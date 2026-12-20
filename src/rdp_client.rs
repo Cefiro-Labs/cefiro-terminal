@@ -1,5 +1,6 @@
-//! RDP sessions with IronRDP: TLS + NLA (CredSSP/NTLM), desktop sized to the
-//! pane (Retina aware), keyboard (scancodes + Unicode) and mouse.
+//! RDP sessions with IronRDP: TLS + NLA (CredSSP/NTLM), or TLS alone with servers
+//! that have no NLA (xrdp), desktop sized to the pane (Retina aware), keyboard
+//! (scancodes + Unicode) and mouse.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -143,9 +144,9 @@ pub struct RdpOptions {
     pub swap_mouse_buttons: bool,
     /// Reconnect on its own when an established session drops.
     pub auto_reconnect: bool,
-    /// Allow plain TLS without NLA/CredSSP (for legacy servers without NLA).
+    /// Give up on a server without NLA/CredSSP instead of going on over TLS.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub allow_tls_without_nla: bool,
+    pub require_nla: bool,
 }
 
 impl Default for RdpOptions {
@@ -174,7 +175,7 @@ impl Default for RdpOptions {
             keyboard_layout: 0,
             swap_mouse_buttons: false,
             auto_reconnect: true,
-            allow_tls_without_nla: false,
+            require_nla: false,
         }
     }
 }
@@ -399,8 +400,14 @@ impl std::fmt::Display for SessionEnded {
 
 impl std::error::Error for SessionEnded {}
 
-/// Whether the negotiation failed because the server would not do NLA, the
-/// only security offered unless the profile allows plain TLS (xrdp, say).
+/// Servers (by their key in `rdp_known_hosts`) that turned out to have no NLA,
+/// until the app quits: their next connections offer TLS from the start. NLA
+/// is still offered, in case they get it.
+static WITHOUT_NLA: std::sync::Mutex<std::collections::BTreeSet<String>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Whether the negotiation failed because the server would not do NLA when it
+/// was the only security offered (xrdp, say).
 fn lacks_nla(kind: &ironrdp_connector::ConnectorErrorKind) -> bool {
     use ironrdp_connector::ConnectorErrorKind as Kind;
     match kind {
@@ -621,6 +628,7 @@ fn config(
     domain: Option<String>,
     size: (u16, u16, u32),
     o: &RdpOptions,
+    nla_only: bool,
 ) -> ironrdp_connector::Config {
     ironrdp_connector::Config {
         desktop_size: DesktopSize {
@@ -634,7 +642,7 @@ fn config(
         device_scale_factor: None,
         monitor_extended_layout: None,
         relative_mouse_input: false,
-        enable_tls: o.allow_tls_without_nla,
+        enable_tls: !nla_only,
         enable_credssp: true,
         enable_standard_rdp_security: false,
         credentials: Credentials::UsernamePassword {
@@ -872,6 +880,35 @@ fn init_tls() {
     });
 }
 
+/// A connection to the server, through its gateway if it has one, and our
+/// address on it.
+async fn open_stream(
+    target: &RdpTarget,
+    user: &str,
+    tty: &Tty,
+) -> Result<(crate::gateway::SyncStream, std::net::SocketAddr)> {
+    if let Some(gw) = &target.gateway {
+        tty.info(&tr!("Going through the gateway “{}”…", gw.name));
+        let s = crate::gateway::connect(gw, &target.host, target.port, user, tty)
+            .await
+            .map_err(|e| anyhow!("{e}"))?;
+        // Our address on the gateway's network is unknown here; the server
+        // only shows it in its logs.
+        return Ok((
+            crate::gateway::SyncStream::new(s),
+            std::net::SocketAddr::from(([0, 0, 0, 0], 0)),
+        ));
+    }
+    let tcp = tokio::time::timeout(
+        Duration::from_secs(15),
+        tokio::net::TcpStream::connect((target.host.as_str(), target.port)),
+    )
+    .await
+    .map_err(|_| anyhow!("{}", tr!("timed out")))??;
+    let addr = tcp.local_addr()?;
+    Ok((crate::gateway::SyncStream::new(Box::new(tcp)), addr))
+}
+
 async fn run(target: &RdpTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume::Receiver<Input>) -> Result<()> {
     init_tls();
     // Validate the gateway up front before asking the user for RDP credentials.
@@ -918,52 +955,55 @@ async fn run(target: &RdpTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
     let step = Duration::from_secs(20);
     let late = || anyhow!("{}", tr!("timed out"));
     let handshake = async {
-        let (stream, client_addr) = match &target.gateway {
-            Some(gw) => {
-                tty.info(&tr!("Going through the gateway “{}”…", gw.name));
-                let s = crate::gateway::connect(gw, &target.host, target.port, &user, tty)
-                    .await
-                    .map_err(|e| anyhow!("{e}"))?;
-                // Our address on the gateway's network is unknown here; the
-                // server only shows it in its logs.
-                (
-                    crate::gateway::SyncStream::new(s),
-                    std::net::SocketAddr::from(([0, 0, 0, 0], 0)),
-                )
-            }
-            None => {
-                let tcp = tokio::time::timeout(
-                    Duration::from_secs(15),
-                    tokio::net::TcpStream::connect((target.host.as_str(), target.port)),
-                )
+        let server_id = known_hosts_key(
+            target.gateway.as_ref(),
+            &target.host.trim().to_ascii_lowercase(),
+            target.port,
+        );
+        // NLA alone first, so nobody on the way can talk the server out of it
+        // unnoticed. Without it the password goes inside TLS, and only once
+        // the server's key has been checked below.
+        let mut nla_only = o.require_nla
+            || !WITHOUT_NLA
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&server_id);
+        let (framed, mut connector, should_upgrade) = loop {
+            let (stream, client_addr) = open_stream(target, &user, tty).await?;
+            let mut framed = TokioFramed::new(stream);
+            let mut connector = ClientConnector::new(
+                config(user.clone(), password.clone(), domain.clone(), size, o, nla_only),
+                client_addr,
+            );
+            match tokio::time::timeout(step, ironrdp_tokio::connect_begin(&mut framed, &mut connector))
                 .await
-                .map_err(|_| late())??;
-                let addr = tcp.local_addr()?;
-                (crate::gateway::SyncStream::new(Box::new(tcp)), addr)
+                .map_err(|_| late())?
+            {
+                Ok(should_upgrade) => break (framed, connector, should_upgrade),
+                Err(e) if nla_only && lacks_nla(e.kind()) => {
+                    if o.require_nla {
+                        bail!(
+                            "{}",
+                            tr!(
+                                "This server doesn't support NLA, and the connection requires it (“Require NLA”, in its Keyboard section)."
+                            )
+                        );
+                    }
+                    tty.info(tr!("This server doesn't support NLA. Trying again with TLS only…"));
+                    nla_only = false;
+                }
+                Err(e) => bail!("{e}"),
             }
         };
-        let mut framed = TokioFramed::new(stream);
-        let mut connector = ClientConnector::new(
-            config(user, password.clone(), domain, size, &target.options),
-            client_addr,
-        );
-        attach_channels(&mut connector, &target.options, remote, &clip_tx, &dvc_tx);
-
-        let should_upgrade = tokio::time::timeout(step, ironrdp_tokio::connect_begin(&mut framed, &mut connector))
-            .await
-            .map_err(|_| late())?
-            .map_err(|e| {
-                if !target.options.allow_tls_without_nla && lacks_nla(e.kind()) {
-                    anyhow!("{e}\n{}", tr!("This server doesn't seem to support NLA. To connect without it, turn on “Allow TLS without NLA (legacy servers)” in the Keyboard section of the connection."))
-                } else {
-                    anyhow!("{e}")
-                }
-            })?;
+        attach_channels(&mut connector, o, remote, &clip_tx, &dvc_tx);
         let (stream, leftover) = framed.into_inner();
         let (tls, key) = tokio::time::timeout(step, upgrade_tls(stream, &target.host))
             .await
             .map_err(|_| late())??;
         check_server_key(tty, target.gateway.as_ref(), &target.host, target.port, &key).await?;
+        if !nla_only {
+            WITHOUT_NLA.lock().unwrap_or_else(|e| e.into_inner()).insert(server_id);
+        }
         let upgraded = ironrdp_tokio::mark_as_upgraded(should_upgrade, &mut connector);
         let mut framed = TokioFramed::new_with_leftover(tls, leftover);
         let mut no_network = NoNetwork;
@@ -1756,7 +1796,7 @@ mod tests {
                 color_depth,
                 ..Default::default()
             };
-            let cfg = config("u".into(), "p".into(), None, (1280, 720, 100), &opts);
+            let cfg = config("u".into(), "p".into(), None, (1280, 720, 100), &opts, true);
             assert_eq!(cfg.support_dyn_vc_gfx_protocol, color_depth == 32);
             assert!(cfg.enable_server_pointer && !cfg.pointer_software_rendering);
         }
@@ -1777,7 +1817,14 @@ mod tests {
         // so a change in its wording does not go unnoticed.
         use ironrdp_connector::{ClientConnector, ClientConnectorState, Sequence as _};
         let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 0));
-        let cfg = config("u".into(), "p".into(), None, (1280, 720, 100), &RdpOptions::default());
+        let cfg = config(
+            "u".into(),
+            "p".into(),
+            None,
+            (1280, 720, 100),
+            &RdpOptions::default(),
+            true,
+        );
         let mut connector = ClientConnector::new(cfg, addr);
         connector.state = ClientConnectorState::ConnectionInitiationWaitConfirm {
             requested_protocol: ironrdp_pdu::nego::SecurityProtocol::HYBRID,
@@ -1794,14 +1841,93 @@ mod tests {
     }
 
     #[test]
-    fn rdp_config_enforces_nla_by_default() {
-        let mut opts = RdpOptions::default();
-        assert!(!opts.allow_tls_without_nla);
-        let cfg = config("u".into(), "p".into(), None, (1280, 720, 100), &opts);
-        assert!(!cfg.enable_tls && cfg.enable_credssp && !cfg.enable_standard_rdp_security);
-        opts.allow_tls_without_nla = true;
-        let cfg = config("u".into(), "p".into(), None, (1280, 720, 100), &opts);
-        assert!(cfg.enable_tls && cfg.enable_credssp && !cfg.enable_standard_rdp_security);
+    fn nla_is_always_offered_and_the_old_rdp_security_never() {
+        let opts = RdpOptions::default();
+        assert!(!opts.require_nla);
+        for nla_only in [true, false] {
+            let cfg = config("u".into(), "p".into(), None, (1280, 720, 100), &opts, nla_only);
+            assert_eq!(cfg.enable_tls, !nla_only);
+            assert!(cfg.enable_credssp && !cfg.enable_standard_rdp_security);
+        }
+    }
+
+    /// A server that only does TLS, like xrdp: the answers to a client that
+    /// offers NLA alone are the two it gives, depending on its settings.
+    #[test]
+    fn a_server_without_nla_is_tried_again_over_tls() {
+        use ironrdp_pdu::nego::{ConnectionConfirm, ConnectionRequest, FailureCode, ResponseFlags, SecurityProtocol};
+        use ironrdp_pdu::{ironrdp_core, x224::X224};
+        use std::io::{Read, Write};
+
+        let read_offer = |sock: &mut std::net::TcpStream| {
+            let mut head = [0u8; 4];
+            sock.read_exact(&mut head).unwrap();
+            let mut pdu = head.to_vec();
+            pdu.resize(usize::from(u16::from_be_bytes([head[2], head[3]])), 0);
+            sock.read_exact(&mut pdu[4..]).unwrap();
+            ironrdp_core::decode::<X224<ConnectionRequest>>(&pdu)
+                .unwrap()
+                .0
+                .protocol
+        };
+        let confirm = |protocol| ConnectionConfirm::Response {
+            flags: ResponseFlags::empty(),
+            protocol,
+        };
+        let refusals = [
+            confirm(SecurityProtocol::empty()),
+            ConnectionConfirm::Failure {
+                code: FailureCode::SSL_REQUIRED_BY_SERVER,
+            },
+        ];
+        for (refusal, require_nla) in refusals.into_iter().flat_map(|r| [(r.clone(), false), (r, true)]) {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let target = RdpTarget {
+                host: "127.0.0.1".into(),
+                port,
+                user: "ana".into(),
+                options: RdpOptions {
+                    require_nla,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let s = connect_session(target);
+            let wait = |what: &str| {
+                let start = std::time::Instant::now();
+                while !s.screen_text().contains(what) {
+                    assert!(start.elapsed() < Duration::from_secs(15), "{what}: {}", s.screen_text());
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            };
+            wait("Password for ana");
+            s.write(b"s3cr3t\r".to_vec());
+
+            let (mut sock, _) = listener.accept().unwrap();
+            assert!(!read_offer(&mut sock).intersects(SecurityProtocol::SSL));
+            sock.write_all(&ironrdp_core::encode_vec(&X224(refusal)).unwrap())
+                .unwrap();
+            drop(sock);
+            if require_nla {
+                wait("Require NLA");
+                listener.set_nonblocking(true).unwrap();
+                assert!(listener.accept().is_err(), "it must not connect again");
+                continue;
+            }
+            let (mut sock, _) = listener.accept().unwrap();
+            let offer = read_offer(&mut sock);
+            assert!(
+                offer.contains(SecurityProtocol::SSL | SecurityProtocol::HYBRID),
+                "{offer}"
+            );
+            sock.write_all(&ironrdp_core::encode_vec(&X224(confirm(SecurityProtocol::SSL))).unwrap())
+                .unwrap();
+            // Next comes the TLS handshake, not the password.
+            let mut hello = [0u8; 3];
+            sock.read_exact(&mut hello).unwrap();
+            assert_eq!(hello[..2], [0x16, 0x03]);
+        }
     }
 }
 
@@ -1868,6 +1994,42 @@ mod real {
         assert_eq!(text, "gw/a/h:3389 aa\nh:3389 cc\n");
         assert_eq!(super::lookup_known(&text, "h:3389").as_deref(), Some("cc"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Against a real xrdp, which has no NLA: CEFIRO_TERMINAL_XRDP_PORT is its
+    /// port on localhost.
+    #[test]
+    #[ignore]
+    fn against_xrdp() {
+        let home = std::env::temp_dir().join(format!("cefiro-terminal-xrdp-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        unsafe { std::env::set_var("HOME", &home) };
+        let target = RdpTarget {
+            host: "127.0.0.1".into(),
+            port: std::env::var("CEFIRO_TERMINAL_XRDP_PORT").unwrap().parse().unwrap(),
+            user: "ana".into(),
+            ..Default::default()
+        };
+        // The second time it goes straight to TLS, with the key already known.
+        for first in [true, false] {
+            let s = connect_session(target.clone());
+            wait(&s, "Password for ana");
+            s.write(b"s3cr3t\r".to_vec());
+            if first {
+                wait(&s, "Trying again with TLS only");
+                wait(&s, "(yes/no)");
+                s.write(b"yes\r".to_vec());
+            }
+            let r = s.remote.clone().unwrap();
+            let start = Instant::now();
+            // Its login window, or the log of the failed login: not a blank screen.
+            while !r.is_active() || r.screen.lock().unwrap().bgra.chunks(4).all(|p| p[..3] == [0, 0, 0]) {
+                assert!(start.elapsed() < Duration::from_secs(20), "no image:\n{}", screen(&s));
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            assert_eq!(screen(&s).contains("Trying again"), first, "{}", screen(&s));
+        }
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

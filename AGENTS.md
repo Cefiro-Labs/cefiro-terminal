@@ -30,6 +30,7 @@ Optional tests (`#[ignore]`), against real servers:
 CEFIRO_TERMINAL_SSHD_PORT=2222 CEFIRO_TERMINAL_SSHD_KEY=~/.ssh/clave CEFIRO_TERMINAL_SSHD_CA=ca.pub cargo test real_openssh -- --ignored
 CEFIRO_TERMINAL_RZSZ_BIN=~/.cargo/bin cargo test with_rzsz -- --ignored
 CEFIRO_TERMINAL_RDP_SERVER="ruta/al/servidor cert.pem key.pem" cargo test against_ironrdp_server -- --ignored
+CEFIRO_TERMINAL_XRDP_PORT=3389 cargo test against_xrdp -- --ignored
 ```
 
 It only builds and runs on macOS (Metal, Keychain, `security-framework`, paths such as

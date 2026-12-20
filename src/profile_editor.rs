@@ -2670,13 +2670,13 @@ impl ProfileEditor {
                     |o| o.auto_reconnect = !o.auto_reconnect,
                 ))
                 .child(check(
-                    "rdp-legacy-tls",
-                    o.allow_tls_without_nla,
-                    tr!("Allow TLS without NLA (legacy servers)"),
+                    "rdp-require-nla",
+                    o.require_nla,
+                    tr!("Require NLA"),
                     cx,
-                    |o| o.allow_tls_without_nla = !o.allow_tls_without_nla,
+                    |o| o.require_nla = !o.require_nla,
                 ))
-                .child(hint(tr!("Less secure: sends credentials over TLS without CredSSP."))),
+                .child(hint(tr!("If off, servers without NLA (like xrdp) are tried over TLS only, after checking their key."))),
             _ => return col,
         };
         page.child(crate::ui::divider()).child(div().flex().child(reset))
@@ -2721,7 +2721,7 @@ impl ProfileEditor {
                 o.keyboard_layout = d.keyboard_layout;
                 o.swap_mouse_buttons = d.swap_mouse_buttons;
                 o.auto_reconnect = d.auto_reconnect;
-                o.allow_tls_without_nla = d.allow_tls_without_nla;
+                o.require_nla = d.require_nla;
             }
             _ => {}
         }
@@ -3654,7 +3654,7 @@ impl ProfileEditor {
                 n(o.keyboard_layout != d.keyboard_layout)
                     + n(o.swap_mouse_buttons != d.swap_mouse_buttons)
                     + n(o.auto_reconnect != d.auto_reconnect)
-                    + n(o.allow_tls_without_nla != d.allow_tls_without_nla)
+                    + n(o.require_nla != d.require_nla)
             }
         }
     }

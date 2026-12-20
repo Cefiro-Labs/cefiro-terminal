@@ -585,9 +585,11 @@ remote desktop, fitted to the pane. When the mouse is over the remote image (exc
 view-only mode), the local macOS pointer is hidden so you only see the remote desktop's.
 Tabs, splits and session restore work the same as with a terminal.
 
-- **RDP**: TLS + NLA (CredSSP/NTLM). The first time it shows the SHA-256 fingerprint of the server's
-  key and remembers it in `~/.config/cefiro-terminal/rdp_known_hosts`. In the profile's
-  sections (each with **Reset this section**):
+- **RDP**: TLS + NLA (CredSSP/NTLM). If the server has no NLA (like xrdp), Cefiro Terminal
+  connects again over TLS only, and sends your password after checking the server's key. The
+  first time it shows the SHA-256 fingerprint of that key and remembers it in
+  `~/.config/cefiro-terminal/rdp_known_hosts`. In the profile's sections (each with
+  **Reset this section**):
   - **Display**: resolution fitted to the window (and following it when resized) or fixed
     (1280×720 … 3840×2160, or custom), optimize for Retina, Windows scaling
     (automatic or 100–300 %) and color quality (32, 24, 16 or 15 bits).
@@ -602,8 +604,8 @@ Tabs, splits and session restore work the same as with a terminal.
     styles, pointer shadow and compression.
   - **Keyboard**: Windows keyboard layout, swap mouse buttons,
     reconnect only if it drops (Esc cancels it; signing out of Windows or another client taking
-    the session is not a drop), and **Allow TLS without NLA (legacy servers)**
-    (off by default; enable only for servers that do not support CredSSP/NLA, such as xrdp).
+    the session is not a drop), and **Require NLA** (off by default; on, a server without
+    NLA is refused instead of tried over TLS only).
 - **VNC**: VNC password, or macOS user and password for another Mac's "Screen Sharing"
   (ARD authentication). Tight (JPEG), ZRLE, CopyRect and Raw encodings.
   - **Display** lets you fit the image to the window, use actual size (the image
