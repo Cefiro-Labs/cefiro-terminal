@@ -36,11 +36,13 @@ fn open_browser(url: &str) -> Result<(), String> {
 pub fn fortinet_cookie(
     server: &str,
     trusted_cert: &str,
+    realm: &str,
+    client_pem: Option<(&[u8], &[u8])>,
     progress: &dyn Fn(&str),
     cancelled: &dyn Fn() -> bool,
 ) -> Result<String, String> {
     let waiter = Waiter::bind(saml::FORTINET_PORT)?;
-    let url = saml::fortinet_login_url(server);
+    let url = saml::fortinet_login_url_with_realm(server, realm)?;
     progress(&tr!("Sign in in the browser ({url})…", url = url));
     open_browser(&url)?;
     let mut redirect = waiter.wait(
@@ -50,7 +52,7 @@ pub fn fortinet_cookie(
     )?;
     let id = saml::fortinet_session_id(&redirect.request_line).unwrap_or_default();
     progress(tr!("Signed in in the browser; validating it with the FortiGate…"));
-    let result = fortinet_exchange(server, trusted_cert, &id);
+    let result = fortinet_exchange(server, trusted_cert, &id, client_pem);
     let page = match &result {
         Ok(_) => tr!("Signed in. You can go back to Cefiro Terminal: the VPN is connecting.").to_string(),
         Err(e) => tr!("Couldn't sign in to the VPN: {e}", e = e),
@@ -81,7 +83,13 @@ pub fn anyconnect_login(
 /// `GET /remote/saml/auth_id?id=…` on the FortiGate, over TLS checked like
 /// openfortivpn does: a certificate pinned in the gateway (`trusted_cert`,
 /// SHA-256 digests) or one the Mac's CAs trust.
-fn fortinet_exchange(server: &str, trusted_cert: &str, id: &str) -> Result<String, String> {
+fn fortinet_exchange(
+    server: &str,
+    trusted_cert: &str,
+    id: &str,
+    client_pem: Option<(&[u8], &[u8])>,
+) -> Result<String, String> {
+    use std::net::ToSocketAddrs;
     let server = server.trim();
     let (host, port) = split_host_port(server);
     let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -102,23 +110,60 @@ fn fortinet_exchange(server: &str, trusted_cert: &str, id: &str) -> Result<Strin
         webpki,
         provider: provider.clone(),
     });
-    let config = rustls::ClientConfig::builder_with_provider(provider)
+    let builder = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| e.to_string())?
         .dangerous()
-        .with_custom_certificate_verifier(verifier)
-        .with_no_client_auth();
+        .with_custom_certificate_verifier(verifier);
+    let config = if let Some((cert_bytes, key_bytes)) = client_pem {
+        use rustls::pki_types::pem::PemObject;
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+        let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(cert_bytes)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("{server}: {e}"))?;
+        let key = PrivateKeyDer::from_pem_slice(key_bytes).map_err(|e| format!("{server}: {e}"))?;
+        builder
+            .with_client_auth_cert(certs, key)
+            .map_err(|e| format!("{server}: {e}"))?
+    } else {
+        builder.with_no_client_auth()
+    };
     let name = rustls::pki_types::ServerName::try_from(host.to_string())
         .map_err(|_| tr!("invalid server name: {host}", host = host))?;
     let conn = rustls::ClientConnection::new(Arc::new(config), name).map_err(|e| e.to_string())?;
-    let tcp = TcpStream::connect((host, port)).map_err(|e| format!("{server}: {e}"))?;
+    let addrs: Vec<_> = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| format!("{server}: {e}"))?
+        .collect();
+    let mut tcp = None;
+    let mut last_err = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, Duration::from_secs(15)) {
+            Ok(s) => {
+                tcp = Some(s);
+                break;
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    let tcp = tcp.ok_or_else(|| {
+        format!(
+            "{server}: {}",
+            last_err.map_or_else(|| "no addresses".into(), |e| e.to_string())
+        )
+    })?;
     tcp.set_read_timeout(Some(Duration::from_secs(20))).ok();
     tcp.set_write_timeout(Some(Duration::from_secs(20))).ok();
     let mut tls = rustls::StreamOwned::new(conn, tcp);
-    let host_header = if port == 443 {
-        host.to_string()
+    let authority = if host.contains(':') {
+        format!("[{host}]")
     } else {
-        format!("{host}:{port}")
+        host.to_string()
+    };
+    let host_header = if port == 443 {
+        authority
+    } else {
+        format!("{authority}:{port}")
     };
     write!(
         tls,

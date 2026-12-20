@@ -93,10 +93,30 @@ def fetch(url: str) -> bytes:
     return b""
 
 
+def _confined_cache_path(rel: str) -> str:
+    if not rel or rel.startswith(("/", "\\")) or "\0" in rel or "\\" in rel:
+        fail(f"unsafe cache path: {rel!r}")
+    parts = rel.split("/")
+    if any(p in ("", ".", "..") for p in parts):
+        fail(f"unsafe cache path: {rel!r}")
+    base = os.path.realpath(cache_dir())
+    target = os.path.realpath(os.path.join(base, *parts))
+    if os.path.commonpath([base, target]) != base or target == base:
+        fail(f"cache path escapes cache directory: {rel!r}")
+    return target
+
+
+def _validate_mod_part(value: str, label: str) -> None:
+    if not value or value.startswith("/") or "\\" in value or "\0" in value or any(c.isspace() for c in value):
+        fail(f"invalid Go {label}: {value!r}")
+    if any(seg in ("", ".", "..") for seg in value.split("/")):
+        fail(f"invalid Go {label}: {value!r}")
+
+
 def cached(rel: str, url: str, check=None) -> bytes:
     """The body of url, kept under rel in the cache. check(data) raises ValueError
     when the data is wrong: a bad cached copy is fetched again, a bad download fails."""
-    path = os.path.join(cache_dir(), rel)
+    path = _confined_cache_path(rel)
     if os.path.isfile(path):
         with open(path, "rb") as f:
             data = f.read()
@@ -187,6 +207,9 @@ def hash1(archive: zipfile.ZipFile) -> str:
 
 
 def sumdb_hash(path: str, version: str) -> str:
+    _validate_mod_part(path, "module path")
+    _validate_mod_part(version, "module version")
+
     def find(data: bytes) -> str:
         for line in data.decode(errors="replace").splitlines():
             fields = line.split()
@@ -199,6 +222,8 @@ def sumdb_hash(path: str, version: str) -> str:
 
 
 def module_zip(path: str, version: str, recorded: str) -> zipfile.ZipFile:
+    _validate_mod_part(path, "module path")
+    _validate_mod_part(version, "module version")
     expected = sumdb_hash(path, version)
     if recorded and recorded != expected:
         fail(f"checksum mismatch for {path}@{version}: binary {recorded}, sum.golang.org {expected}")

@@ -39,6 +39,38 @@ pub fn version() -> &'static str {
     }
 }
 
+const MAX_KITTY_PNG_DIM: u32 = 8192;
+const MAX_KITTY_PNG_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_CLIPBOARD_WRITE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CONTINUATION_BYTES: usize = 4096;
+
+/// Decodes a PNG into RGBA8 after enforcing dimension and total-byte caps
+/// before allocating pixel buffers.
+fn decode_png_rgba_bounded(slice: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_KITTY_PNG_DIM);
+    limits.max_image_height = Some(MAX_KITTY_PNG_DIM);
+    limits.max_alloc = Some(MAX_KITTY_PNG_BYTES);
+
+    let mut probe = image::ImageReader::with_format(std::io::Cursor::new(slice), image::ImageFormat::Png);
+    probe.limits(limits.clone());
+    let (w, h) = probe.into_dimensions().ok()?;
+    if w == 0 || h == 0 || w > MAX_KITTY_PNG_DIM || h > MAX_KITTY_PNG_DIM {
+        return None;
+    }
+    if u64::from(w).checked_mul(u64::from(h))?.checked_mul(4)? > MAX_KITTY_PNG_BYTES {
+        return None;
+    }
+
+    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(slice), image::ImageFormat::Png);
+    reader.limits(limits);
+    let rgba = reader.decode().ok()?.into_rgba8();
+    if rgba.dimensions() != (w, h) || (rgba.as_raw().len() as u64) > MAX_KITTY_PNG_BYTES {
+        return None;
+    }
+    Some((w, h, rgba.into_raw()))
+}
+
 unsafe extern "C" fn decode_png_cb(
     _userdata: *mut c_void,
     allocator: *const sys::GhosttyAllocator,
@@ -51,12 +83,9 @@ unsafe extern "C" fn decode_png_cb(
             return false;
         }
         let slice = unsafe { std::slice::from_raw_parts(data, data_len) };
-        let Ok(img) = image::load_from_memory_with_format(slice, image::ImageFormat::Png) else {
+        let Some((w, h, raw)) = decode_png_rgba_bounded(slice) else {
             return false;
         };
-        let rgba = img.to_rgba8();
-        let (w, h) = rgba.dimensions();
-        let raw = rgba.as_raw();
         let dst = unsafe { sys::ghostty_alloc(allocator, raw.len()) };
         if dst.is_null() {
             return false;
@@ -255,6 +284,7 @@ pub struct TerminalCallbacks {
     pub on_render_hold: Box<dyn Fn(bool) + Send + Sync>,
     pub on_notify: NotifyCallback,
     pub on_progress: ProgressCallback,
+    pub on_status: Box<dyn Fn(crate::program_status::Report) + Send + Sync>,
     pub on_semantic_prompt: SemanticPromptCallback,
 }
 
@@ -353,7 +383,9 @@ unsafe extern "C" fn cb_clipboard_write(
                     } else {
                         b""
                     };
-                    if let Ok(text) = std::str::from_utf8(data) {
+                    if data.len() <= MAX_CLIPBOARD_WRITE_BYTES
+                        && let Ok(text) = std::str::from_utf8(data)
+                    {
                         (state.cb.on_clipboard_write)(text.to_string());
                     }
                     break;
@@ -432,6 +464,45 @@ unsafe extern "C" fn cb_desktop_notification(
         if !title.is_empty() || !body.is_empty() {
             (state.cb.on_notify)(title, body);
         }
+    }));
+}
+
+unsafe extern "C" fn cb_program_status(
+    _: sys::GhosttyTerminal,
+    userdata: *mut c_void,
+    report: *const sys::GhosttyTerminalProgramStatus,
+) {
+    use crate::program_status::{Report, State};
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if userdata.is_null() || report.is_null() {
+            return;
+        }
+        let callbacks = unsafe { &*(userdata as *const CallbackState) };
+        let r = unsafe { &*report };
+        let state = match r.state {
+            0 => State::Idle,
+            1 => State::Working,
+            2 => State::Done,
+            3 => State::Blocked(r.kind),
+            4 => State::Error,
+            5 => State::Clear,
+            _ => return,
+        };
+        // All strings expire when the C callback returns.
+        let copy = |s: sys::GhosttyString| {
+            if s.len == 0 || s.ptr.is_null() {
+                return String::new();
+            }
+            String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(s.ptr, s.len) }).into_owned()
+        };
+        (callbacks.cb.on_status)(Report {
+            state,
+            progress: u8::try_from(r.progress).ok().filter(|n| *n <= 100),
+            id: copy(r.id),
+            app: copy(r.app),
+            title: copy(r.title),
+            message: copy(r.message),
+        });
     }));
 }
 
@@ -586,7 +657,13 @@ fn percent_decode(s: &str) -> String {
             && i + 2 < b.len()
             && let (Some(hi), Some(lo)) = (hex_val(b[i + 1]), hex_val(b[i + 2]))
         {
-            out.push((hi << 4) | lo);
+            let byte = (hi << 4) | lo;
+            // Keep percent-encoded '/' encoded so it cannot become a path separator.
+            if byte == b'/' {
+                out.extend_from_slice(&b[i..i + 3]);
+            } else {
+                out.push(byte);
+            }
             i += 3;
             continue;
         }
@@ -644,6 +721,11 @@ impl Terminal {
             );
             let _ = sys::ghostty_terminal_set(
                 raw,
+                sys::GHOSTTY_TERMINAL_OPT_PROGRAM_STATUS,
+                cb_program_status as *const c_void,
+            );
+            let _ = sys::ghostty_terminal_set(
+                raw,
                 sys::GHOSTTY_TERMINAL_OPT_PROGRESS_REPORT,
                 cb_progress_report as *const c_void,
             );
@@ -673,6 +755,40 @@ impl Terminal {
         }
     }
 
+    unsafe fn apply_safety_limits(raw: sys::GhosttyTerminal) {
+        let gfx_limit: u64 = MAX_KITTY_PNG_BYTES;
+        let cont_limit: usize = MAX_CONTINUATION_BYTES;
+        let clip_limit: usize = MAX_CLIPBOARD_WRITE_BYTES;
+        let no = false;
+        unsafe {
+            let _ = sys::ghostty_terminal_set(
+                raw,
+                sys::GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_STORAGE_LIMIT,
+                ptr::from_ref(&gfx_limit).cast(),
+            );
+            let _ = sys::ghostty_terminal_set(
+                raw,
+                sys::GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_FILE,
+                ptr::from_ref(&no).cast(),
+            );
+            let _ = sys::ghostty_terminal_set(
+                raw,
+                sys::GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_SHARED_MEM,
+                ptr::from_ref(&no).cast(),
+            );
+            let _ = sys::ghostty_terminal_set(
+                raw,
+                sys::GHOSTTY_TERMINAL_OPT_CONTINUATION_MAX_BYTES,
+                ptr::from_ref(&cont_limit).cast(),
+            );
+            let _ = sys::ghostty_terminal_set(
+                raw,
+                sys::GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE_MAX_BYTES,
+                ptr::from_ref(&clip_limit).cast(),
+            );
+        }
+    }
+
     pub fn new(cols: u16, rows: u16, callbacks: TerminalCallbacks) -> Self {
         init_sys();
         let cols = cols.max(2);
@@ -686,16 +802,9 @@ impl Terminal {
             size: Mutex::new((rows, cols, 8, 16)),
             is_dark: AtomicBool::new(true),
         });
-        unsafe { Self::attach_callbacks(raw, &state) };
-        // Keep the Kitty Graphics defaults (below).
         unsafe {
-            // Allow Kitty graphics direct/file/shm up to 64 MiB.
-            let gfx_limit: u64 = 64 * 1024 * 1024;
-            let _ = sys::ghostty_terminal_set(
-                raw,
-                sys::GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_STORAGE_LIMIT,
-                ptr::from_ref(&gfx_limit).cast(),
-            );
+            Self::attach_callbacks(raw, &state);
+            Self::apply_safety_limits(raw);
         }
 
         Self { raw, state }
@@ -1109,11 +1218,17 @@ impl Terminal {
             return false;
         }
         let compress = true;
+        let gfx_limit: u64 = MAX_KITTY_PNG_BYTES;
         unsafe {
             let _ = sys::ghostty_snapshot_decoder_set(
                 decoder,
                 sys::GHOSTTY_SNAPSHOT_DECODER_OPT_COMPRESS_HISTORY,
                 ptr::from_ref(&compress).cast(),
+            );
+            let _ = sys::ghostty_snapshot_decoder_set(
+                decoder,
+                sys::GHOSTTY_SNAPSHOT_DECODER_OPT_KITTY_IMAGE_STORAGE_LIMIT,
+                ptr::from_ref(&gfx_limit).cast(),
             );
         }
         let mut new_raw: sys::GhosttyTerminal = ptr::null_mut();
@@ -1123,26 +1238,10 @@ impl Terminal {
             return false;
         }
 
-        // Re-apply Kitty Graphics safety limits & Cefiro Terminal callbacks on the restored terminal.
-        let limit: u64 = 64 * 1024 * 1024;
-        let no = false;
+        // Re-apply safety limits & Cefiro Terminal callbacks on the restored terminal.
         unsafe {
             Self::attach_callbacks(new_raw, &self.state);
-            let _ = sys::ghostty_terminal_set(
-                new_raw,
-                sys::GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_STORAGE_LIMIT,
-                ptr::from_ref(&limit).cast(),
-            );
-            let _ = sys::ghostty_terminal_set(
-                new_raw,
-                sys::GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_FILE,
-                ptr::from_ref(&no).cast(),
-            );
-            let _ = sys::ghostty_terminal_set(
-                new_raw,
-                sys::GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_SHARED_MEM,
-                ptr::from_ref(&no).cast(),
-            );
+            Self::apply_safety_limits(new_raw);
         }
 
         let old_raw = std::mem::replace(&mut self.raw, new_raw);
@@ -1159,7 +1258,9 @@ impl Terminal {
         if self.is_alt_screen() {
             self.vt_write(b"\x1b[?1049l");
         }
-        self.vt_write(b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?2026l\x1b[>0u\x1b[0m\x1b[?25h");
+        self.vt_write(
+            b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?1015l\x1b[?1016l\x1b[?9l\x1b[?1l\x1b[?66l\x1b[?1004l\x1b[?2004l\x1b[?2026l\x1b[?2031l\x1b[?2048l\x1b[>4;0m\x1b[<99u\x1b[=0;1u\x1b7\x1b[r\x1b8\x1b[0m\x1b[?25h",
+        );
         self.scroll_viewport(ScrollViewport::Bottom);
         self.set_selection(None);
         if self.cursor_pos().0 > 0 {
@@ -1466,6 +1567,7 @@ pub struct RenderCursor {
     pub viewport_x: u16,
     pub viewport_y: u16,
     pub shape: CursorShape,
+    #[allow(dead_code)]
     pub password_input: bool,
 }
 
@@ -1654,6 +1756,29 @@ impl RenderState {
             shape: CursorShape::from_c(c.visual_style),
             password_input: c.password_input,
         })
+    }
+
+    /// True when the terminal cursor reports password input, even if the cursor is hidden.
+    pub fn password_input(&self) -> bool {
+        let mut c = sys::GhosttyRenderStateCursor {
+            size: std::mem::size_of::<sys::GhosttyRenderStateCursor>(),
+            viewport_has_value: false,
+            viewport_x: 0,
+            viewport_y: 0,
+            wide_tail: false,
+            visible: false,
+            blinking: false,
+            password_input: false,
+            visual_style: sys::GHOSTTY_CURSOR_STYLE_BLOCK,
+        };
+        let res = unsafe {
+            sys::ghostty_render_state_get(
+                self.raw,
+                sys::GHOSTTY_RENDER_STATE_DATA_CURSOR,
+                ptr::from_mut(&mut c).cast(),
+            )
+        };
+        res == sys::GHOSTTY_SUCCESS && c.password_input
     }
 
     pub fn colors(&self) -> RenderColors {
@@ -2082,12 +2207,58 @@ impl Search {
         }
     }
 
-    #[cfg(test)]
     pub fn run(&mut self) {
         let _guard = self.term.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             let _ = sys::ghostty_search_run(self.raw);
         }
+    }
+
+    /// Return the first match index, count and OSC 133 output row of each
+    /// adjacent group. Bound both the allocation and the cost of jumping to a
+    /// group. Larger result sets still have a single, searchable pane entry.
+    pub fn output_groups(&self) -> Vec<(usize, usize, Option<u32>)> {
+        let term = self.term.lock().unwrap_or_else(|e| e.into_inner());
+        let n = self.total_matches();
+        if !(1..=256).contains(&n) {
+            return vec![];
+        }
+        let mut matches = vec![sys::GhosttySelection::default(); n];
+        let mut buf = sys::GhosttySelectionBuffer {
+            ptr: matches.as_mut_ptr(),
+            cap: n,
+            len: 0,
+        };
+        // These grid references borrow the live screen. Never let them out of the lock.
+        if unsafe {
+            sys::ghostty_search_get(
+                self.raw,
+                sys::GHOSTTY_SEARCH_DATA_MATCHES,
+                ptr::from_mut(&mut buf).cast(),
+            )
+        } != sys::GHOSTTY_SUCCESS
+        {
+            return vec![];
+        }
+        let mut groups: Vec<(usize, usize, Option<u32>)> = vec![];
+        for (index, m) in matches.iter().take(buf.len).enumerate() {
+            let mut output = sys::GhosttySelection::default();
+            let row = if unsafe { sys::ghostty_terminal_select_output(term.raw(), &m.start, &mut output) }
+                == sys::GHOSTTY_SUCCESS
+            {
+                term.grid_ref_to_screen(&output.start).map(|(_, y)| y)
+            } else {
+                None
+            };
+            if let Some((_, count, last)) = groups.last_mut()
+                && *last == row
+            {
+                *count += 1;
+            } else {
+                groups.push((index, 1, row));
+            }
+        }
+        groups
     }
 
     /// Move to older match (upwards).
@@ -2444,10 +2615,11 @@ pub fn paste_is_safe(text: &str) -> bool {
 /// - Without bracketed paste (mode 2004 off): any unsafe paste (newlines or `\x1b[201~`) warns.
 /// - With bracketed paste (mode 2004 on): newlines are safely framed; only `\x1b[201~` warns.
 pub fn paste_needs_confirm(text: &str, bracketed: bool) -> bool {
+    let breaks_bracket = text.contains("\x1b[201~") || text.contains("\u{009b}201~");
     if bracketed {
-        text.contains("\x1b[201~")
+        breaks_bracket
     } else {
-        !paste_is_safe(text)
+        breaks_bracket || text.contains('\r') || !paste_is_safe(text)
     }
 }
 
@@ -2536,6 +2708,7 @@ mod tests {
             on_render_hold: Box::new(|_| {}),
             on_notify: Box::new(|_, _| {}),
             on_progress: Box::new(|_| {}),
+            on_status: Box::new(|_| {}),
             on_semantic_prompt: Box::new(|_| {}),
         }
     }
@@ -2795,6 +2968,32 @@ mod tests {
     }
 
     #[test]
+    fn kitty_graphics_rejects_oversized_png_before_decoding() {
+        fn header_png(w: u32, h: u32) -> Vec<u8> {
+            let mut png = Vec::from([0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
+            let mut ihdr = Vec::with_capacity(13);
+            ihdr.extend_from_slice(&w.to_be_bytes());
+            ihdr.extend_from_slice(&h.to_be_bytes());
+            ihdr.extend_from_slice(&[8, 0, 0, 0, 0]); // 8-bit grayscale
+            png.extend_from_slice(&(ihdr.len() as u32).to_be_bytes());
+            png.extend_from_slice(b"IHDR");
+            png.extend_from_slice(&ihdr);
+            png.extend_from_slice(&[0; 4]);
+            png
+        }
+        assert!(decode_png_rgba_bounded(&header_png(5000, 5000)).is_none());
+        assert!(decode_png_rgba_bounded(&header_png(10000, 10000)).is_none());
+
+        let mut valid = Vec::new();
+        let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([1, 2, 3, 255]));
+        img.write_to(&mut std::io::Cursor::new(&mut valid), image::ImageFormat::Png)
+            .unwrap();
+        let (w, h, raw) = decode_png_rgba_bounded(&valid).expect("small PNG allowed");
+        assert_eq!((w, h), (2, 2));
+        assert_eq!(&raw[..4], &[1, 2, 3, 255]);
+    }
+
+    #[test]
     fn mouse_encoder_sgr() {
         let mut term = Terminal::new(80, 24, dummy_callbacks());
         term.vt_write(b"\x1b[?1000h\x1b[?1006h");
@@ -2816,6 +3015,26 @@ mod tests {
             )
             .expect("SGR mouse sequence");
         assert_eq!(seq, b"\x1b[<0;3;3M");
+    }
+
+    #[test]
+    fn program_status_from_fragmented_osc_and_reset() {
+        let (tx, rx) = flume::unbounded();
+        let mut term = Terminal::new(
+            80,
+            10,
+            TerminalCallbacks {
+                on_status: Box::new(move |r| tx.send(r).unwrap()),
+                ..dummy_callbacks()
+            },
+        );
+        term.vt_write(b"\x1b]7501;state=blocked:kind=per");
+        term.vt_write(b"mission:app=terraform:msg=QXBwbHk/\x07");
+        let report = rx.try_recv().unwrap();
+        assert_eq!(report.state, crate::program_status::State::Blocked(1));
+        assert_eq!(report.message, "Apply?");
+        term.vt_write(b"\x1bc");
+        assert_eq!(rx.try_recv().unwrap().state, crate::program_status::State::Clear);
     }
 
     #[test]
@@ -3036,5 +3255,27 @@ mod tests {
         assert_eq!(*holds.lock().unwrap(), vec![true]);
         term.vt_write(b"\x1b[?2026l");
         assert_eq!(*holds.lock().unwrap(), vec![true, false]);
+    }
+
+    #[test]
+    fn search_groups_unicode_by_command_without_changing_selection() {
+        let mut t = Terminal::new(40, 12, dummy_callbacks());
+        for text in ["café café", "café"] {
+            t.vt_write(b"\x1b]133;A\x07$ \x1b]133;B\x07cmd\r\n\x1b]133;C\x07");
+            t.vt_write(text.as_bytes());
+            t.vt_write(b"\r\n\x1b]133;D;0\x07");
+        }
+        t.vt_write(b"\x1b]133;A\x07$ \x1b]133;B\x07");
+        let term = Arc::new(Mutex::new(t));
+        let mut search = Search::new(term.clone());
+        search.set_needle("café");
+        search.run();
+        let groups = search.output_groups();
+        assert_eq!(
+            groups.iter().map(|(i, n, _)| (*i, *n)).collect::<Vec<_>>(),
+            [(0, 1), (1, 2)]
+        );
+        assert!(groups.iter().all(|(_, _, row)| row.is_some()));
+        assert!(term.lock().unwrap().selection().is_none());
     }
 }

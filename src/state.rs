@@ -88,10 +88,13 @@ fn restore_once_path() -> Option<PathBuf> {
 
 /// Restores the saved session on the next launch only (restarting to
 /// install an update brings the tabs back whatever the setting).
-pub fn mark_restore_once() {
-    if let Some(p) = restore_once_path() {
-        let _ = mark_at(&p);
-    }
+pub fn mark_restore_once() -> Result<(), String> {
+    let p = restore_once_path().ok_or_else(|| tr!("No session folder.").to_string())?;
+    mark_at(&p).map_err(|e| e.to_string())
+}
+
+pub fn restore_requested() -> bool {
+    restore_once_path().is_some_and(|p| p.exists())
 }
 
 /// Whether the next launch was marked to restore the session; removes the
@@ -135,17 +138,20 @@ fn atomic_write_bytes_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> 
         b.recursive(true).mode(0o700);
         b.create(dir)?;
     }
-    let tmp = path.with_extension("bin.tmp");
+    let tmp = path.with_extension(crate::profiles::new_id("bin.tmp"));
     let mut f = std::fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o600)
         .open(&tmp)?;
-    f.write_all(bytes)?;
-    f.sync_all()?;
-    drop(f);
-    std::fs::rename(&tmp, path)
+    let result = f
+        .write_all(bytes)
+        .and_then(|_| f.sync_all())
+        .and_then(|_| std::fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(tmp);
+    }
+    result
 }
 
 /// Persist a binary terminal snapshot under `~/.config/cefiro-terminal/snapshots/<id>.bin`.
@@ -172,19 +178,46 @@ pub fn read_snapshot(id: &str) -> Option<Vec<u8>> {
     std::fs::read(&file).ok()
 }
 
-/// Remove any snapshot `.bin` files not referenced by `keep`.
-pub fn prune_snapshots(keep: &HashSet<String>) {
+/// Only collect files created by the snapshot writer.
+fn snapshot_name(path: &Path) -> Option<&str> {
+    if path.extension()? != "bin" {
+        return None;
+    }
+    let id = path.file_stem()?.to_str()?;
+    (id.starts_with("snap") && is_valid_snapshot_id(id)).then_some(id)
+}
+
+/// Remove only newly staged snapshots on a failed save. The previous manifest
+/// can still reference any of the other files, even if it is unreadable.
+pub fn discard_staged(staged: &HashSet<String>) {
     let Some(dir) = snapshots_dir() else { return };
-    let Ok(entries) = std::fs::read_dir(&dir) else { return };
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if p.extension().and_then(|e| e.to_str()) == Some("bin") {
-            let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-            if !keep.contains(stem) {
-                let _ = std::fs::remove_file(&p);
+    for id in staged {
+        if id.starts_with("snap") && is_valid_snapshot_id(id) {
+            let _ = std::fs::remove_file(dir.join(format!("{id}.bin")));
+        }
+    }
+}
+
+/// A layout-only save leaves the snapshot collection alone. For a full save,
+/// publish the manifest before garbage collecting the previous generation.
+pub fn save_generation(state: &SavedState, staged: Option<&HashSet<String>>) -> Result<(), String> {
+    if let Err(e) = save(state) {
+        if let Some(ids) = staged {
+            discard_staged(ids);
+        }
+        return Err(e);
+    }
+    if let Some(ids) = staged
+        && let Some(entries) = snapshots_dir().and_then(|dir| std::fs::read_dir(dir).ok())
+    {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if snapshot_name(&path).is_some_and(|id| !ids.contains(id)) {
+                let _ = std::fs::remove_file(path);
             }
         }
     }
+    Ok(())
 }
 
 pub fn load() -> Option<SavedState> {
@@ -192,11 +225,27 @@ pub fn load() -> Option<SavedState> {
     codec::from_str(&text)
 }
 
-pub fn save(state: &SavedState) {
-    let Some(p) = path() else { return };
-    if let Some(text) = codec::to_string(state) {
-        let _ = crate::profiles::atomic_write_private(&p, &text);
+fn save(state: &SavedState) -> Result<(), String> {
+    let p = path().ok_or_else(|| tr!("No session folder.").to_string())?;
+    let text = codec::to_string(state).ok_or_else(|| tr!("Could not encode the session.").to_string())?;
+    crate::profiles::atomic_write_private(&p, &text)
+}
+
+/// A deliberate purge reports failures, unlike background garbage collection.
+pub fn clear_history() -> Result<(), String> {
+    let Some(dir) = snapshots_dir() else {
+        return Err(tr!("No session folder.").into());
+    };
+    if !dir.try_exists().map_err(|e| e.to_string())? {
+        return Ok(());
     }
+    for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
+        let p = entry.map_err(|e| e.to_string())?.path();
+        if snapshot_name(&p).is_some() {
+            std::fs::remove_file(p).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
 }
 
 /// TOML needs a table at the top level: the state goes under `state`.

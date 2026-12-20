@@ -66,6 +66,7 @@ pub enum Effect {
     Halftone,
 }
 
+#[derive(PartialEq)]
 pub struct GradientPreset {
     pub id: &'static str,
     pub index: u8,
@@ -487,7 +488,7 @@ const BAYER8: [[u8; 8]; 8] = [
 // ---- Public vector paint entry point ------------------------------------------
 
 /// Configuration for painting a procedural gradient into a GPUI `canvas`.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct GradientPaint {
     pub preset: &'static GradientPreset,
     pub dir: Direction,
@@ -870,7 +871,7 @@ fn paint_effect(ctx: &PaintCtx, effect: Effect, window: &mut Window, cx: &mut Ap
     match effect {
         Effect::Hatching => paint_hatching(ctx, window),
         Effect::FlowLines => paint_flow_lines(ctx, window),
-        Effect::FilmGrain => paint_grain_tile(ctx, GrainKind::Film, window),
+        Effect::FilmGrain => paint_grain_tile(ctx, GrainKind::Film, window, cx),
         Effect::Digits => paint_digits(ctx, window, cx),
         Effect::RingHalftone => paint_ring_halftone(ctx, window),
         Effect::Engraving => paint_engraving(ctx, window),
@@ -882,7 +883,7 @@ fn paint_effect(ctx: &PaintCtx, effect: Effect, window: &mut Window, cx: &mut Ap
         Effect::ContourBands => paint_contour_bands(ctx, window),
         Effect::Ascii => paint_ascii(ctx, window, cx),
         Effect::Braille => paint_braille(ctx, window, cx),
-        Effect::Mezzotint => paint_grain_tile(ctx, GrainKind::Mezzotint, window),
+        Effect::Mezzotint => paint_grain_tile(ctx, GrainKind::Mezzotint, window, cx),
         Effect::DiamondDots => paint_diamond_dots(ctx, window),
         Effect::BayerDither => paint_bayer_dither(ctx, window),
         Effect::PixelDither => paint_pixel_dither(ctx, window),
@@ -989,7 +990,7 @@ fn paint_flow_lines(ctx: &PaintCtx, window: &mut Window) {
 
 /// 04 Kyoto dusk — 16 px vector CoreText digits (`0–9`).
 fn paint_digits(ctx: &PaintCtx, window: &mut Window, cx: &mut App) {
-    let cell = (16.0 * ctx.scale).max(9.0);
+    let cell = adaptive_pitch(16.0, ctx.scale, ctx.vw(), ctx.vh(), 9_500.).max(9.0);
     let font_size = px((cell * 0.68).max(7.0));
     let mut glyph_font = font(crate::theme::mono_font());
     glyph_font.weight = FontWeight::MEDIUM;
@@ -1515,8 +1516,8 @@ fn paint_contour_bands(ctx: &PaintCtx, window: &mut Window) {
 /// 13 Snow country — `.:-=+*#%@` CoreText vector ASCII ramp.
 fn paint_ascii(ctx: &PaintCtx, window: &mut Window, cx: &mut App) {
     const RAMP: &[u8] = b" .:-=+*#%@";
-    let cell_w = (10.0 * ctx.scale).max(6.0);
-    let cell_h = (13.5 * ctx.scale).max(8.0);
+    let cell_w = adaptive_pitch(10.0, ctx.scale, ctx.vw(), ctx.vh(), 9_500.).max(6.0);
+    let cell_h = cell_w * 1.35;
     let font_size = px((cell_h * 0.78).max(7.0));
     let mut glyph_font = font(crate::theme::mono_font());
     glyph_font.weight = FontWeight::MEDIUM;
@@ -1598,8 +1599,8 @@ fn paint_ascii(ctx: &PaintCtx, window: &mut Window, cx: &mut App) {
 fn paint_braille(ctx: &PaintCtx, window: &mut Window, cx: &mut App) {
     // Ordered density ramp of authentic 2×4 Braille dot patterns.
     const DOTS: [char; 9] = ['⠀', '⠁', '⠃', '⠇', '⠏', '⠟', '⠿', '⡿', '⣿'];
-    let cell_w = (7.5 * ctx.scale).max(5.5);
-    let cell_h = (11.5 * ctx.scale).max(8.0);
+    let cell_w = adaptive_pitch(7.5, ctx.scale, ctx.vw(), ctx.vh(), 9_500.).max(5.5);
+    let cell_h = cell_w * (11.5 / 7.5);
     let font_size = px((cell_h * 0.88).max(7.0));
     let glyph_font = font("Apple Braille");
 
@@ -1979,7 +1980,7 @@ struct GrainTileKey {
 static GRAIN_TILES: LazyLock<Mutex<HashMap<GrainTileKey, Arc<RenderImage>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn paint_grain_tile(ctx: &PaintCtx, kind: GrainKind, window: &mut Window) {
+fn paint_grain_tile(ctx: &PaintCtx, kind: GrainKind, window: &mut Window, cx: &mut App) {
     let scale_factor = window.scale_factor().clamp(1.0, 3.0);
     let dpi_quarter = (scale_factor * 4.0).round().clamp(4.0, 12.0) as u8;
     let exact_dpi = dpi_quarter as f32 / 4.0;
@@ -1998,7 +1999,7 @@ fn paint_grain_tile(ctx: &PaintCtx, kind: GrainKind, window: &mut Window) {
         alpha_q: (alpha * 100.0).round().clamp(1.0, 95.0) as u8,
     };
 
-    let Some(img) = grain_tile_image(key, logical_tile, exact_dpi, ctx.scale, alpha) else {
+    let Some(img) = grain_tile_image(key, logical_tile, exact_dpi, ctx.scale, alpha, cx) else {
         return;
     };
 
@@ -2023,6 +2024,7 @@ fn grain_tile_image(
     dpi: f32,
     tex_scale: f32,
     alpha: f32,
+    cx: &mut App,
 ) -> Option<Arc<RenderImage>> {
     if let Some(hit) = GRAIN_TILES.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned() {
         return Some(hit);
@@ -2093,7 +2095,12 @@ fn grain_tile_image(
     let img = Arc::new(RenderImage::new(vec![image::Frame::new(buf)]));
     let mut cache = GRAIN_TILES.lock().unwrap_or_else(|e| e.into_inner());
     if cache.len() >= 16 {
-        cache.clear();
+        let retired: Vec<_> = cache.drain().map(|(_, img)| img).collect();
+        cx.defer(move |cx| {
+            for img in retired {
+                cx.drop_image(img, None);
+            }
+        });
     }
     cache.insert(key, img.clone());
     Some(img)

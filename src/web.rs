@@ -39,6 +39,7 @@ pub struct Service {
 /// ask cleanly about an untrusted self-signed certificate.
 #[derive(Debug, Clone)]
 pub enum ListError {
+    Rejected(String),
     UntrustedCert {
         host: String,
         key_id: String,
@@ -63,7 +64,13 @@ fn known_hosts_path(service: &Service) -> Option<PathBuf> {
 /// `host:port`, prefixed with the gateway it is reached through (the same
 /// name seen through two gateways may be two different machines).
 pub fn known_hosts_key(gateway: Option<&crate::gateway::Gateway>, host: &str, port: u16) -> String {
-    let clean = host.trim().trim_start_matches('[').trim_end_matches(']');
+    let clean: String = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .chars()
+        .filter(|c| !c.is_whitespace() && !c.is_control())
+        .collect();
     let prefix = gateway.map(|g| g.rdp_key_prefix()).unwrap_or_default();
     format!("{prefix}{clean}:{port}")
 }
@@ -196,15 +203,41 @@ impl ServerCertVerifier for TofuVerifier {
     }
 }
 
-fn build_tls_connector() -> (tokio_rustls::TlsConnector, Arc<Mutex<Option<CertObservation>>>) {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut roots = rustls::RootCertStore::empty();
-    for cert in rustls_native_certs::load_native_certs().certs {
-        let _ = roots.add(cert);
+/// Only the root store and signature policy can be shared. Refresh the
+/// native roots periodically so Keychain changes apply to running windows.
+/// Run the expensive enumeration off the runtime and serialize cold starts.
+async fn native_verifier() -> Option<Arc<rustls::client::WebPkiServerVerifier>> {
+    type Cached = (std::time::Instant, Arc<rustls::client::WebPkiServerVerifier>);
+    static CACHE: tokio::sync::Mutex<Option<Cached>> = tokio::sync::Mutex::const_new(None);
+    let mut slot = CACHE.lock().await;
+    if let Some((at, verifier)) = slot.as_ref()
+        && at.elapsed() < Duration::from_secs(300)
+    {
+        return Some(verifier.clone());
     }
-    let webpki = rustls::client::WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
+    let verifier = tokio::task::spawn_blocking(|| {
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in rustls_native_certs::load_native_certs().certs {
+            let _ = roots.add(cert);
+        }
+        rustls::client::WebPkiServerVerifier::builder_with_provider(
+            Arc::new(roots),
+            Arc::new(rustls::crypto::ring::default_provider()),
+        )
         .build()
-        .ok();
+        .ok()
+    })
+    .await
+    .ok()
+    .flatten()?;
+    *slot = Some((std::time::Instant::now(), verifier.clone()));
+    Some(verifier)
+}
+
+async fn build_tls_connector() -> (tokio_rustls::TlsConnector, Arc<Mutex<Option<CertObservation>>>) {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let webpki = native_verifier().await;
+    // Each dial gets its own observation and TLS session store.
     let observed: Arc<Mutex<Option<CertObservation>>> = Arc::default();
     let verifier = Arc::new(TofuVerifier {
         webpki,
@@ -233,9 +266,10 @@ pub async fn verify_tofu_interactive(
     if obs.ca_trusted {
         return Ok(());
     }
-    let Some(path) = known_hosts_path(service) else {
-        return Ok(());
-    };
+    if obs.fingerprint.is_empty() {
+        bail!("{}", tr!("the server didn't present a public key"));
+    }
+    let path = known_hosts_path(service).ok_or_else(|| anyhow!("cannot determine home directory"))?;
     let id = known_hosts_key(gateway, host, port);
     let known = {
         let _guard = KH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -297,9 +331,10 @@ pub fn verify_tofu_non_interactive(
     if obs.ca_trusted {
         return Ok(());
     }
-    let Some(path) = known_hosts_path(service) else {
-        return Ok(());
-    };
+    if obs.fingerprint.is_empty() {
+        return Err(ListError::Other(tr!("the server didn't present a public key").into()));
+    }
+    let path = known_hosts_path(service).ok_or_else(|| ListError::Other("cannot determine home directory".into()))?;
     let id = known_hosts_key(gateway, host, port);
     let known = {
         let _guard = KH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -376,22 +411,27 @@ pub async fn connect_tls(
 ) -> Result<(TlsStream, CertObservation)> {
     let clean = host.trim().trim_start_matches('[').trim_end_matches(']');
     let tcp = connect_tcp(gateway, clean, port, user, tty).await?;
-    let (connector, observed) = build_tls_connector();
-    let server_name = ServerName::try_from(clean.to_string())
-        .or_else(|_| ServerName::try_from(service.fallback_sni.to_string()))
-        .map_err(|e| anyhow!("invalid host: {e}"))?;
+    let (connector, observed) = build_tls_connector().await;
+    let (server_name, used_fallback) = match ServerName::try_from(clean.to_string()) {
+        Ok(name) => (name, false),
+        Err(_) => (
+            ServerName::try_from(service.fallback_sni.to_string()).map_err(|e| anyhow!("invalid host: {e}"))?,
+            true,
+        ),
+    };
     let stream = tokio::time::timeout(Duration::from_secs(15), connector.connect(server_name, tcp))
         .await
         .map_err(|_| anyhow!("{}", tr!("TLS handshake timed out")))?
         .map_err(|e| anyhow!("TLS: {e}"))?;
-    let obs = observed
+    let mut obs = observed
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .take()
-        .unwrap_or(CertObservation {
-            ca_trusted: false,
-            fingerprint: String::new(),
-        });
+        .ok_or_else(|| anyhow!("{}", tr!("the server didn't present a public key")))?;
+    if used_fallback {
+        // Never bypass TOFU via a WebPKI cert matching the synthetic fallback SNI.
+        obs.ca_trusted = false;
+    }
     Ok((stream, obs))
 }
 
@@ -505,43 +545,72 @@ async fn read_http_head<S: AsyncRead + Unpin>(
     Ok((status, reason, headers, buf))
 }
 
+fn validate_http_token(what: &str, value: &str) -> Result<()> {
+    if value.is_empty() || value.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        bail!("invalid HTTP {what}");
+    }
+    Ok(())
+}
+
+fn validate_http_header_value(what: &str, value: &str) -> Result<()> {
+    if value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+        bail!("invalid HTTP {what}");
+    }
+    Ok(())
+}
+
 async fn read_chunked_buf<S: AsyncRead + Unpin>(stream: &mut S, buf: &mut Vec<u8>) -> Result<Vec<u8>> {
+    const MAX_CHUNK_LINE: usize = 4 * 1024;
+    const MAX_TRAILERS: usize = 16 * 1024;
     let mut out = Vec::new();
     let mut tmp = [0u8; 4096];
     loop {
+        let mut scan_from = 0usize;
         let line_end = loop {
-            if let Some(rel) = buf.windows(2).position(|w| w == b"\r\n") {
-                break rel;
+            if let Some(rel) = buf[scan_from..].windows(2).position(|w| w == b"\r\n") {
+                break scan_from + rel;
             }
+            if buf.len() > MAX_CHUNK_LINE {
+                bail!("HTTP chunk size line too large");
+            }
+            scan_from = buf.len().saturating_sub(1);
             let n = stream.read(&mut tmp).await?;
             if n == 0 {
-                return Ok(out);
+                bail!("unexpected EOF in chunked HTTP response");
             }
             buf.extend_from_slice(&tmp[..n]);
         };
         let size_str = std::str::from_utf8(&buf[..line_end])
-            .unwrap_or("")
+            .context("invalid HTTP chunk size")?
             .split(';')
             .next()
             .unwrap_or("")
-            .trim()
+            .trim_matches(|c| c == ' ' || c == '\t')
             .to_string();
+        if size_str.is_empty() || !size_str.bytes().all(|b| b.is_ascii_hexdigit()) {
+            bail!("invalid HTTP chunk size");
+        }
         buf.drain(..line_end + 2);
         let size = usize::from_str_radix(&size_str, 16).context("invalid HTTP chunk size")?;
         if size == 0 {
             // Consume optional trailer headers up to the terminating CRLF.
+            let mut tr_scan = 0usize;
             loop {
                 if buf.starts_with(b"\r\n") {
                     buf.drain(..2);
                     break;
                 }
-                if let Some(rel) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                    buf.drain(..rel + 4);
+                if let Some(rel) = buf[tr_scan..].windows(4).position(|w| w == b"\r\n\r\n") {
+                    buf.drain(..tr_scan + rel + 4);
                     break;
                 }
+                if buf.len() > MAX_TRAILERS {
+                    bail!("HTTP trailers too large");
+                }
+                tr_scan = buf.len().saturating_sub(3);
                 let n = stream.read(&mut tmp).await?;
                 if n == 0 {
-                    break;
+                    bail!("unexpected EOF in HTTP chunked trailers");
                 }
                 buf.extend_from_slice(&tmp[..n]);
             }
@@ -556,6 +625,9 @@ async fn read_chunked_buf<S: AsyncRead + Unpin>(stream: &mut S, buf: &mut Vec<u8
                 bail!("unexpected EOF in chunked HTTP response");
             }
             buf.extend_from_slice(&tmp[..n]);
+        }
+        if &buf[size..size + 2] != b"\r\n" {
+            bail!("missing CRLF after HTTP chunk");
         }
         out.extend_from_slice(&buf[..size]);
         buf.drain(..size + 2);
@@ -576,62 +648,79 @@ pub async fn http_request_keepalive<S: AsyncRead + AsyncWrite + Unpin>(
     body: &str,
     want_keep_alive: bool,
 ) -> Result<HttpResponse> {
-    let conn_hdr = if want_keep_alive { "keep-alive" } else { "close" };
-    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: {conn_hdr}\r\n");
+    validate_http_token("method", method)?;
+    validate_http_token("path", path)?;
+    validate_http_header_value("Host header", host)?;
     for (k, v) in headers {
-        req.push_str(&format!("{k}: {v}\r\n"));
+        validate_http_token("header name", k)?;
+        validate_http_header_value("header value", v)?;
     }
-    if !body.is_empty() || method == "POST" {
-        req.push_str("Content-Type: application/x-www-form-urlencoded\r\n");
-        req.push_str(&format!("Content-Length: {}\r\n", body.len()));
-    }
-    req.push_str("\r\n");
-    req.push_str(body);
-    stream.write_all(req.as_bytes()).await?;
-    stream.flush().await?;
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let conn_hdr = if want_keep_alive { "keep-alive" } else { "close" };
+        let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: {conn_hdr}\r\n");
+        for (k, v) in headers {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+        if !body.is_empty() || method == "POST" {
+            req.push_str("Content-Type: application/x-www-form-urlencoded\r\n");
+            req.push_str(&format!("Content-Length: {}\r\n", body.len()));
+        }
+        req.push_str("\r\n");
+        req.push_str(body);
+        stream.write_all(req.as_bytes()).await?;
+        stream.flush().await?;
 
-    let (status, reason, resp_headers) = read_http_head_buf(stream, buf).await?;
-    let server_close = resp_headers
-        .get("connection")
-        .is_some_and(|v| v.to_ascii_lowercase().contains("close"));
-    let is_chunked = resp_headers
-        .get("transfer-encoding")
-        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
-    let (body, can_reuse) = if is_chunked {
-        (read_chunked_buf(stream, buf).await?, !server_close)
-    } else if let Some(len) = resp_headers.get("content-length").and_then(|v| v.parse::<usize>().ok()) {
-        if len > MAX_HTTP_BODY {
-            bail!("HTTP response too large");
-        }
-        if buf.len() < len {
-            let need = len - buf.len();
-            let old = buf.len();
-            buf.resize(old + need, 0);
-            stream.read_exact(&mut buf[old..]).await?;
-        }
-        let body: Vec<u8> = buf.drain(..len).collect();
-        (body, !server_close)
-    } else {
-        let mut body = std::mem::take(buf);
-        let mut tmp = [0u8; 4096];
-        loop {
-            let n = stream.read(&mut tmp).await?;
-            if n == 0 {
-                break;
+        let (status, reason, resp_headers) = loop {
+            let head = read_http_head_buf(stream, buf).await?;
+            if head.0 == 101 || !(100..200).contains(&head.0) {
+                break head;
             }
-            if body.len().saturating_add(n) > MAX_HTTP_BODY {
+        };
+        let server_close = resp_headers
+            .get("connection")
+            .is_some_and(|v| v.to_ascii_lowercase().contains("close"));
+        let is_chunked = resp_headers
+            .get("transfer-encoding")
+            .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
+        let (body, can_reuse) = if method == "HEAD" || matches!(status, 101 | 204 | 304) {
+            (Vec::new(), !server_close && status != 101)
+        } else if is_chunked {
+            (read_chunked_buf(stream, buf).await?, !server_close)
+        } else if let Some(len) = resp_headers.get("content-length").and_then(|v| v.parse::<usize>().ok()) {
+            if len > MAX_HTTP_BODY {
                 bail!("HTTP response too large");
             }
-            body.extend_from_slice(&tmp[..n]);
-        }
-        (body, false)
-    };
-    Ok(HttpResponse {
-        status,
-        reason,
-        body,
-        keep_alive: want_keep_alive && can_reuse,
+            if buf.len() < len {
+                let need = len - buf.len();
+                let old = buf.len();
+                buf.resize(old + need, 0);
+                stream.read_exact(&mut buf[old..]).await?;
+            }
+            let body: Vec<u8> = buf.drain(..len).collect();
+            (body, !server_close)
+        } else {
+            let mut body = std::mem::take(buf);
+            let mut tmp = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut tmp).await?;
+                if n == 0 {
+                    break;
+                }
+                if body.len().saturating_add(n) > MAX_HTTP_BODY {
+                    bail!("HTTP response too large");
+                }
+                body.extend_from_slice(&tmp[..n]);
+            }
+            (body, false)
+        };
+        Ok(HttpResponse {
+            status,
+            reason,
+            body,
+            keep_alive: want_keep_alive && can_reuse,
+        })
     })
+    .await?
 }
 
 pub(crate) fn ws_accept_value(key: &str) -> String {
@@ -667,6 +756,8 @@ pub struct WsConn<S> {
     /// written, so a cancelled read or write never leaves half a frame on
     /// the stream.
     out: Vec<u8>,
+    /// Outcome of a received Close frame, kept until `out` finishes flushing.
+    pending_close: Option<std::result::Result<(), String>>,
 }
 
 pub enum WsMsg {
@@ -682,6 +773,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsConn<S> {
         headers: &[(&str, &str)],
         subprotocol: Option<&str>,
     ) -> Result<Self> {
+        validate_http_token("path", path)?;
+        validate_http_header_value("Host header", host)?;
+        if let Some(proto) = subprotocol {
+            validate_http_header_value("Sec-WebSocket-Protocol", proto)?;
+        }
+        for (k, v) in headers {
+            validate_http_token("header name", k)?;
+            validate_http_header_value("header value", v)?;
+        }
         let mut key_bytes = [0u8; 16];
         fill_random(&mut key_bytes);
         let key = base64::engine::general_purpose::STANDARD.encode(key_bytes);
@@ -701,10 +801,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsConn<S> {
             req.push_str(&format!("{k}: {v}\r\n"));
         }
         req.push_str("\r\n");
-        stream.write_all(req.as_bytes()).await?;
-        stream.flush().await?;
-
-        let (status, reason, resp_headers, leftover) = read_http_head(&mut stream).await?;
+        let (status, reason, resp_headers, leftover) = tokio::time::timeout(Duration::from_secs(20), async {
+            stream.write_all(req.as_bytes()).await?;
+            stream.flush().await?;
+            read_http_head(&mut stream).await
+        })
+        .await
+        .map_err(|_| anyhow!("{}", tr!("timed out")))??;
         if status != 101 {
             return Err(UpgradeRefused { status, reason }.into());
         }
@@ -721,6 +824,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsConn<S> {
             buf: leftover,
             frag: None,
             out: Vec::new(),
+            pending_close: None,
         })
     }
 
@@ -783,15 +887,34 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsConn<S> {
     /// it is complete, a fragmented message is kept in the connection, and
     /// replies (pong, close) are queued and written as they can be.
     pub async fn read_msg(&mut self) -> Result<Option<WsMsg>> {
+        if let Some(outcome) = self.pending_close.clone() {
+            let _ = self.flush_out().await;
+            self.pending_close = None;
+            return outcome.map(|()| None).map_err(|e| anyhow!("{e}"));
+        }
         loop {
             while let Some((fin, opcode, payload, used)) = parse_frame(&self.buf)? {
                 self.buf.drain(..used);
                 match opcode {
                     // Control frames (may be interleaved in fragmented messages).
                     0x08 => {
+                        let outcome = match payload.len() {
+                            0 => Ok(()),
+                            1 => Err("invalid WebSocket close frame".into()),
+                            _ => {
+                                let code = u16::from_be_bytes([payload[0], payload[1]]);
+                                if code == 1000 {
+                                    Ok(())
+                                } else {
+                                    Err(format!("WebSocket closed abnormally (code {code})"))
+                                }
+                            }
+                        };
+                        self.pending_close = Some(outcome.clone());
                         self.queue_frame(0x08, &[]);
                         let _ = self.flush_out().await;
-                        return Ok(None);
+                        self.pending_close = None;
+                        return outcome.map(|()| None).map_err(|e| anyhow!("{e}"));
                     }
                     0x09 => {
                         // Ping -> Pong with identical payload, sent before
@@ -800,6 +923,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsConn<S> {
                     }
                     0x0a => {} // Pong
                     0x01 | 0x02 => {
+                        if self.frag.is_some() {
+                            bail!("unexpected WebSocket data frame inside fragmented message");
+                        }
                         if fin {
                             return Ok(Some(if opcode == 0x01 {
                                 WsMsg::Text(payload)
@@ -810,7 +936,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsConn<S> {
                         self.frag = Some((opcode, payload));
                     }
                     0x00 => {
-                        let (op, mut assembled) = self.frag.take().unwrap_or((0x02, Vec::new()));
+                        let Some((op, mut assembled)) = self.frag.take() else {
+                            bail!("unexpected WebSocket continuation frame");
+                        };
                         if assembled.len().saturating_add(payload.len()) > MAX_WS_FRAME {
                             bail!("fragmented WebSocket message too large");
                         }
@@ -824,7 +952,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsConn<S> {
                         }
                         self.frag = Some((op, assembled));
                     }
-                    _ => {}
+                    _ => bail!("unsupported WebSocket opcode {opcode}"),
                 }
             }
             if !self.out.is_empty() {
@@ -833,10 +961,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsConn<S> {
             let mut tmp = [0u8; 8192];
             let r = self.stream.read(&mut tmp).await?;
             if r == 0 {
-                if self.buf.is_empty() {
-                    return Ok(None);
-                }
-                bail!("unexpected EOF in WebSocket stream");
+                bail!("WebSocket closed unexpectedly without a close frame");
             }
             self.buf.extend_from_slice(&tmp[..r]);
         }
@@ -870,6 +995,14 @@ fn parse_frame(buf: &[u8]) -> Result<Option<Frame>> {
         len = u64::from_be_bytes(buf[2..10].try_into().unwrap());
         pos = 10;
     }
+    if (opcode & 0x08) != 0 {
+        if !fin {
+            bail!("fragmented WebSocket control frame");
+        }
+        if len > 125 {
+            bail!("WebSocket control frame too large ({len} bytes)");
+        }
+    }
     if len > MAX_WS_FRAME as u64 {
         bail!("WebSocket frame too large ({len} bytes)");
     }
@@ -897,26 +1030,44 @@ fn parse_frame(buf: &[u8]) -> Result<Option<Frame>> {
 }
 
 /// Adapt a binary WebSocket into an `AsyncRead + AsyncWrite` byte stream for `vnc-rs`.
+/// Splits `pump_end` and drains large server frames incrementally so frames over
+/// 128 KiB cannot deadlock full-duplex writes from `vnc-rs`.
 pub fn ws_into_byte_stream<S>(mut ws: WsConn<S>) -> tokio::io::DuplexStream
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (client_end, mut pump_end) = tokio::io::duplex(128 * 1024);
+    let (client_end, pump_end) = tokio::io::duplex(128 * 1024);
+    let (mut pump_r, mut pump_w) = tokio::io::split(pump_end);
     runtime().spawn(async move {
         let mut out_buf = [0u8; 32 * 1024];
+        let mut to_client: Vec<u8> = Vec::new();
+        let mut sent = 0usize;
         loop {
             tokio::select! {
-                msg = ws.read_msg() => {
+                msg = ws.read_msg(), if to_client.is_empty() => {
                     match msg {
                         Ok(Some(WsMsg::Binary(data) | WsMsg::Text(data))) => {
-                            if pump_end.write_all(&data).await.is_err() {
-                                break;
+                            if !data.is_empty() {
+                                to_client = data;
+                                sent = 0;
                             }
                         }
                         Ok(None) | Err(_) => break,
                     }
                 }
-                n = pump_end.read(&mut out_buf) => {
+                res = pump_w.write(&to_client[sent..]), if !to_client.is_empty() => {
+                    match res {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            sent += n;
+                            if sent >= to_client.len() {
+                                to_client.clear();
+                                sent = 0;
+                            }
+                        }
+                    }
+                }
+                n = pump_r.read(&mut out_buf) => {
                     match n {
                         Ok(0) | Err(_) => {
                             ws.write_close().await;
@@ -939,6 +1090,18 @@ where
 pub(crate) mod tests {
     use super::*;
 
+    #[test]
+    fn concurrent_dials_share_only_native_trust_roots() {
+        runtime().block_on(async {
+            let (a, b) = tokio::join!(native_verifier(), native_verifier());
+            if let Some(a) = a {
+                assert!(Arc::ptr_eq(&a, &b.unwrap()));
+            }
+            let ((_, left), (_, right)) = tokio::join!(build_tls_connector(), build_tls_connector());
+            assert!(!Arc::ptr_eq(&left, &right));
+        });
+    }
+
     const TEST: Service = Service {
         name: "Test",
         known_hosts: "test_known_hosts",
@@ -954,6 +1117,7 @@ pub(crate) mod tests {
                 buf: Vec::new(),
                 frag: None,
                 out: Vec::new(),
+                pending_close: None,
             };
             let short = Duration::from_millis(20);
             // A text frame arriving in pieces, each read given up before it ends.
@@ -975,8 +1139,20 @@ pub(crate) mod tests {
                 panic!("expected binary");
             };
             assert_eq!(b, b"abc");
-            drop(server);
+            // Clean close frame returns Ok(None).
+            server.write_all(&[0x88, 0x00]).await.unwrap();
             assert!(ws.read_msg().await.unwrap().is_none());
+            // Abnormal EOF without a close frame returns Err.
+            let (client2, server2) = tokio::io::duplex(64);
+            let mut ws2 = WsConn {
+                stream: client2,
+                buf: Vec::new(),
+                frag: None,
+                out: Vec::new(),
+                pending_close: None,
+            };
+            drop(server2);
+            assert!(ws2.read_msg().await.is_err());
         });
     }
 
@@ -990,6 +1166,7 @@ pub(crate) mod tests {
                 buf: Vec::new(),
                 frag: None,
                 out: Vec::new(),
+                pending_close: None,
             };
             let ping: Vec<u8> = [0x89u8, 20].into_iter().chain(0..20u8).collect();
             let pinger = tokio::spawn(async move {
@@ -1139,6 +1316,7 @@ pub(crate) mod tests {
                 buf: leftover,
                 frag: None,
                 out: Vec::new(),
+                pending_close: None,
             },
         )
     }
@@ -1164,5 +1342,106 @@ pub(crate) mod tests {
     /// Send an unmasked server WebSocket binary frame (RFC 6455).
     pub(crate) async fn server_send_ws_bin(stream: &mut tokio::net::TcpStream, payload: &[u8]) {
         server_send_ws(stream, 0x02, payload).await
+    }
+
+    #[test]
+    fn http_rejects_crlf_and_bad_chunks_and_ws_controls() {
+        runtime().block_on(async {
+            let (mut client, _server) = tokio::io::duplex(256);
+            let mut buf = Vec::new();
+            assert!(
+                http_request_keepalive(&mut client, &mut buf, "GET", "/ok\r\nX: 1", "h", &[], "", false)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                http_request_keepalive(&mut client, &mut buf, "GET", "/", "h", &[("X", "a\nb")], "", false)
+                    .await
+                    .is_err()
+            );
+            let (mut c1, mut s1) = tokio::io::duplex(256);
+            s1.write_all(b"+3\r\nabc\r\n0\r\n\r\n").await.unwrap();
+            drop(s1);
+            assert!(read_chunked_buf(&mut c1, &mut Vec::new()).await.is_err());
+
+            let (mut c2, mut s2) = tokio::io::duplex(256);
+            s2.write_all(b"3\r\nabcXX0\r\n\r\n").await.unwrap();
+            drop(s2);
+            assert!(read_chunked_buf(&mut c2, &mut Vec::new()).await.is_err());
+
+            let (mut c3, mut s3) = tokio::io::duplex(256);
+            s3.write_all(b"3\r\nabc\r\n").await.unwrap();
+            drop(s3);
+            assert!(read_chunked_buf(&mut c3, &mut Vec::new()).await.is_err());
+
+            let (c4, mut s4) = tokio::io::duplex(256);
+            let mut ws = WsConn {
+                stream: c4,
+                buf: Vec::new(),
+                frag: None,
+                out: Vec::new(),
+                pending_close: None,
+            };
+            s4.write_all(&[0x88, 0x02, 0x03, 0xf3]).await.unwrap(); // 1011
+            assert!(ws.read_msg().await.is_err());
+            assert!(parse_frame(&[0x09, 0x00]).is_err()); // fragmented ping
+            assert!(parse_frame(&[0x89, 126, 0, 126]).is_err()); // >125-byte ping
+        });
+    }
+
+    #[test]
+    fn ws_byte_stream_handles_large_full_duplex_frame() {
+        runtime().block_on(async {
+            let (c, mut s) = tokio::io::duplex(256 * 1024);
+            let ws = WsConn {
+                stream: c,
+                buf: Vec::new(),
+                frag: None,
+                out: Vec::new(),
+                pending_close: None,
+            };
+            let mut stream = ws_into_byte_stream(ws);
+            let big = vec![0x42u8; 200 * 1024];
+            let srv = tokio::spawn(async move {
+                let mut hdr = vec![0x82u8, 127];
+                hdr.extend_from_slice(&(big.len() as u64).to_be_bytes());
+                s.write_all(&hdr).await.unwrap();
+                s.write_all(&big).await.unwrap();
+                s.flush().await.unwrap();
+                let mut got = vec![0u8; 200 * 1024];
+                let mut filled = 0;
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 32 * 1024];
+                while filled < got.len() {
+                    let frame = loop {
+                        if let Ok(Some((_, 0x02, p, used))) = parse_frame(&buf) {
+                            buf.drain(..used);
+                            break p;
+                        }
+                        let n = s.read(&mut tmp).await.unwrap();
+                        assert!(n > 0);
+                        buf.extend_from_slice(&tmp[..n]);
+                    };
+                    let end = (filled + frame.len()).min(got.len());
+                    got[filled..end].copy_from_slice(&frame[..end - filled]);
+                    filled = end;
+                }
+                got
+            });
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let write_task = tokio::spawn(async move {
+                stream.write_all(&vec![0x55u8; 200 * 1024]).await.unwrap();
+                let mut rx = vec![0u8; 200 * 1024];
+                stream.read_exact(&mut rx).await.unwrap();
+                rx
+            });
+            let (server_got, client_got) = tokio::time::timeout(Duration::from_secs(5), async {
+                (srv.await.unwrap(), write_task.await.unwrap())
+            })
+            .await
+            .expect("full-duplex >128 KiB must not deadlock");
+            assert!(server_got.iter().all(|&b| b == 0x55));
+            assert!(client_got.iter().all(|&b| b == 0x42));
+        });
     }
 }

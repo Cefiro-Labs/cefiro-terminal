@@ -19,7 +19,7 @@ out=${OUT:-$here/../out}
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
 
-tarball=${KERNEL_TARBALL:-$(ls /usr/src/linux-source-*/linux-source-*.tar.* 2>/dev/null | sort -V | tail -1)}
+tarball=${KERNEL_TARBALL:-$(printf "%s\n" /usr/src/linux-source-*/linux-source-*.tar.* | sort -V | tail -1)}
 if [ -z "$tarball" ] || [ ! -f "$tarball" ]; then
     echo "No encuentro las fuentes del kernel: instala linux-source o define KERNEL_TARBALL" >&2
     exit 1

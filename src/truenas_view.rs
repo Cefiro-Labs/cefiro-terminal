@@ -16,9 +16,10 @@ use std::time::Duration;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 
+use crate::dashboard::{Outcome, Refresh, UntrustedPrompt};
 use crate::menu::{Entry, context_menu_at};
 use crate::profiles::{Profile, ProfileKind, Store, new_id};
-use crate::session::{LINK_CONNECTING, LINK_DOWN, LINK_UP, Link};
+use crate::session::Link;
 use crate::text_input::{InputEvent, TextInput};
 use crate::theme::{Rgb, accent_text, hairline, hairline_strong, mono_font, surface_elevated, theme, to_hsla};
 use crate::truenas::{
@@ -41,18 +42,11 @@ enum StatusFilter {
     Stopped,
 }
 
-struct UntrustedPrompt {
-    host: String,
-    key_id: String,
-    fingerprint: String,
-    changed: bool,
-}
-
 /// What identifies a VM, container or app on the server.
-type Key = (ResourceKind, String);
+type Key = (crate::truenas::Api, ResourceKind, String);
 
 fn key_of(res: &TrueNasResource) -> Key {
-    (res.kind, res.id.clone())
+    (res.api, res.kind, res.id.clone())
 }
 
 /// The open ⋯ / right-click menu of a machine.
@@ -72,18 +66,11 @@ const MORE_BTN: f32 = 28.;
 pub struct TrueNasView {
     target: TrueNasTarget,
     link: Link,
-    loading: bool,
+    dashboard: Refresh,
     snapshot: Option<ServerSnapshot>,
-    error: Option<String>,
     notice: Option<(std::time::Instant, String)>,
-    untrusted: Option<UntrustedPrompt>,
-    /// Shown when no secret is stored in the Keychain (or it was rejected).
-    needs_secret: bool,
     secret_input: Entity<TextInput>,
     save_secret: bool,
-    session_secret: Option<String>,
-    /// Typed with “Save in the macOS Keychain”: saved once it signs in.
-    pending_save: Option<String>,
     /// Filters.
     search: Entity<TextInput>,
     kind_filter: Option<ResourceKind>,
@@ -93,7 +80,6 @@ pub struct TrueNasView {
     /// `(type, name)` of machine profiles already linked to this server.
     saved: HashSet<(ResourceKind, String)>,
     menu: Option<RowMenu>,
-    req_seq: u64,
     _subs: Vec<Subscription>,
 }
 
@@ -221,7 +207,7 @@ impl TrueNasView {
             cx.subscribe_in(&secret_input, window, |v, _, ev: &InputEvent, window, cx| {
                 if matches!(ev, InputEvent::Submit) {
                     v.submit_secret(window, cx);
-                } else if matches!(ev, InputEvent::Changed) && v.error.take().is_some() {
+                } else if matches!(ev, InputEvent::Changed) && v.dashboard.error.take().is_some() {
                     cx.notify();
                 }
             }),
@@ -230,23 +216,17 @@ impl TrueNasView {
         let mut this = Self {
             target,
             link,
-            loading: false,
+            dashboard: Refresh::default(),
             snapshot: None,
-            error: None,
             notice: None,
-            untrusted: None,
-            needs_secret: false,
             secret_input,
             save_secret: true,
-            session_secret: None,
-            pending_save: None,
             search,
             kind_filter: None,
             status_filter: StatusFilter::All,
             busy: HashMap::new(),
             saved: HashSet::new(),
             menu: None,
-            req_seq: 0,
             _subs: subs,
         };
         this.refresh_saved();
@@ -294,9 +274,14 @@ impl TrueNasView {
     }
 
     fn submit_secret(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let s = self.secret_input.read(cx).text().trim().to_string();
+        let text = self.secret_input.read(cx).text();
+        let s = match self.target.auth {
+            TrueNasAuth::ApiKey => text.trim(),
+            _ => text,
+        }
+        .to_owned();
         if s.is_empty() {
-            self.error = Some(
+            self.dashboard.error = Some(
                 match self.target.auth {
                     TrueNasAuth::ApiKey => tr!("Enter the API key."),
                     TrueNasAuth::Password => tr!("Enter the password."),
@@ -306,11 +291,8 @@ impl TrueNasView {
             cx.notify();
             return;
         }
-        self.session_secret = Some(s.clone());
-        // Into the Keychain only once it proves right (`keep_pending_secret`).
-        self.pending_save = (self.save_secret && self.keychain_target().is_some()).then_some(s);
-        self.needs_secret = false;
-        self.error = None;
+        let remember = self.save_secret && self.keychain_target().is_some();
+        self.dashboard.submit(s, remember);
         self.refresh(window, cx);
     }
 
@@ -326,7 +308,7 @@ impl TrueNasView {
     /// Save the secret typed with “Save in the macOS Keychain” now that
     /// `used` signed in, and have the profile keep it from now on.
     fn keep_pending_secret(&mut self, used: &str, cx: &mut Context<Self>) {
-        let Some(secret) = self.pending_save.take_if(|s| s.as_str() == used) else {
+        let Some(secret) = self.dashboard.pending_save.take_if(|s| s.as_str() == used) else {
             return;
         };
         let Some(id) = self.keychain_target() else { return };
@@ -337,22 +319,17 @@ impl TrueNasView {
                     cx.emit(TrueNasViewEvent::ProfilesChanged);
                 }
             }
-            Err(e) => self.error = Some(tr!("Couldn't save: {e}", e = e)),
+            Err(e) => self.dashboard.error = Some(tr!("Couldn't save: {e}", e = e)),
         }
     }
 
     /// The secret to sign in with: the one typed in this tab, else the Keychain's.
     fn secret_source(&self) -> (Option<String>, Option<String>) {
-        (self.session_secret.clone(), self.target.keychain_id.clone())
+        (self.dashboard.session_secret.clone(), self.target.keychain_id.clone())
     }
 
     fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.req_seq = self.req_seq.wrapping_add(1);
-        let req_id = self.req_seq;
-        self.loading = true;
-        self.error = None;
-        self.untrusted = None;
-        crate::session::set_link(&self.link, LINK_CONNECTING);
+        let req_id = self.dashboard.start(&self.link);
         cx.notify();
 
         let target = self.target.clone();
@@ -382,43 +359,31 @@ impl TrueNasView {
         cx.spawn_in(window, async move |this, cx| {
             let Ok(res) = rx.recv_async().await else { return };
             let _ = this.update_in(cx, |v, window, cx| {
-                if v.req_seq != req_id {
-                    return;
-                }
-                v.loading = false;
-                match res {
-                    Ok((snap, used_secret)) => {
-                        v.needs_secret = false;
-                        v.error = None;
-                        v.untrusted = None;
+                match v.dashboard.finish(req_id, &v.link, v.snapshot.is_some(), res) {
+                    Outcome::Obsolete => return,
+                    Outcome::Ready(snap, used_secret) => {
                         v.keep_pending_secret(&used_secret, cx);
-                        v.session_secret = Some(used_secret);
-                        crate::session::set_link(&v.link, LINK_UP);
+                        if !snap.unavailable.is_empty() {
+                            v.dashboard.error = Some(tr!(
+                                "Incomplete inventory. Unavailable services: {}",
+                                snap.unavailable.join(", ")
+                            ));
+                        }
+                        if v.kind_filter
+                            .is_some_and(|k| !snap.resources.iter().any(|r| r.kind == k))
+                        {
+                            v.kind_filter = None;
+                        }
                         v.snapshot = Some(snap);
                     }
-                    Err(None) => {
-                        v.needs_secret = true;
-                        crate::session::set_link(&v.link, LINK_DOWN);
+                    Outcome::SignIn => {
+                        v.secret_input.update(cx, |i, cx| {
+                            i.select_all();
+                            cx.notify();
+                        });
                         v.secret_input.read(cx).focus(window);
                     }
-                    Err(Some(ListError::UntrustedCert {
-                        host,
-                        key_id,
-                        fingerprint,
-                        changed,
-                    })) => {
-                        crate::session::set_link(&v.link, LINK_DOWN);
-                        v.untrusted = Some(UntrustedPrompt {
-                            host,
-                            key_id,
-                            fingerprint,
-                            changed,
-                        });
-                    }
-                    Err(Some(ListError::Other(msg))) => {
-                        crate::session::set_link(&v.link, LINK_DOWN);
-                        v.error = Some(msg);
-                    }
+                    Outcome::Failed => {}
                 }
                 cx.notify();
             });
@@ -427,14 +392,16 @@ impl TrueNasView {
     }
 
     fn trust_cert_and_retry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(u) = self.untrusted.take() else { return };
+        let Some(u) = self.dashboard.untrusted.take() else {
+            return;
+        };
         if let Err(e) = crate::truenas::trust_host_fingerprint(
             self.target.gateway.as_ref(),
             &u.host,
             self.target.port,
             &u.fingerprint,
         ) {
-            self.error = Some(format!("{e:#}"));
+            self.dashboard.error = Some(format!("{e:#}"));
             cx.notify();
             return;
         }
@@ -494,10 +461,17 @@ impl TrueNasView {
             let _ = this.update(cx, |v, cx| match r {
                 Ok(url) => {
                     cx.open_url(&url);
-                    v.show_notice(tr!("Opened in the browser."), cx);
+                    if v.target.gateway.is_some() {
+                        v.show_notice(
+                            tr!("Opened in the browser (direct connection, bypassing the gateway)."),
+                            cx,
+                        );
+                    } else {
+                        v.show_notice(tr!("Opened in the browser."), cx);
+                    }
                 }
-                Err(ListError::Other(e)) => {
-                    v.error = Some(e);
+                Err(ListError::Other(e) | ListError::Rejected(e)) => {
+                    v.dashboard.error = Some(e);
                     cx.notify();
                 }
                 Err(ListError::UntrustedCert {
@@ -506,7 +480,7 @@ impl TrueNasView {
                     fingerprint,
                     changed,
                 }) => {
-                    v.untrusted = Some(UntrustedPrompt {
+                    v.dashboard.untrusted = Some(UntrustedPrompt {
                         host,
                         key_id,
                         fingerprint,
@@ -532,7 +506,7 @@ impl TrueNasView {
             return;
         }
         self.busy.insert(key.clone(), action);
-        self.error = None;
+        self.dashboard.error = None;
         cx.notify();
 
         let target = self.target.clone();
@@ -577,8 +551,8 @@ impl TrueNasView {
                         }
                         v.refresh(window, cx);
                     }
-                    Err(ListError::Other(e)) => {
-                        v.error = Some(e);
+                    Err(ListError::Other(e) | ListError::Rejected(e)) => {
+                        v.dashboard.error = Some(e);
                     }
                     Err(ListError::UntrustedCert {
                         host,
@@ -586,7 +560,7 @@ impl TrueNasView {
                         fingerprint,
                         changed,
                     }) => {
-                        v.untrusted = Some(UntrustedPrompt {
+                        v.dashboard.untrusted = Some(UntrustedPrompt {
                             host,
                             key_id,
                             fingerprint,
@@ -697,9 +671,9 @@ impl TrueNasView {
                 vnc_options: self.target.vnc_options.clone(),
             },
         };
-        let save_res = Store::load().and_then(|mut s| {
+        let save_res = Store::edit(|s| {
             s.upsert(profile.clone());
-            s.save()
+            Ok(())
         });
         match save_res {
             Ok(()) => {
@@ -708,7 +682,7 @@ impl TrueNasView {
                 self.show_notice(tr!("Saved profile “{}”.", res.name), cx);
             }
             Err(e) => {
-                self.error = Some(tr!("Couldn't save: {e}", e = e));
+                self.dashboard.error = Some(tr!("Couldn't save: {e}", e = e));
                 cx.notify();
             }
         }
@@ -727,7 +701,7 @@ impl TrueNasView {
         let probe = res.probe();
         let compat = probe.compatible;
         let menu_here = self.menu.as_ref().is_some_and(|m| m.key == key);
-        let slug = format!("{:?}-{}", res.kind, res.id);
+        let slug = format!("{:?}-{:?}-{}", res.api, res.kind, res.id);
         let id = |what: &str| SharedString::from(format!("tn-{what}-{slug}"));
 
         let (dot, state): (Option<Hsla>, String) = match busy {
@@ -893,7 +867,13 @@ impl TrueNasView {
     }
 
     /// The ⋯ / right-click menu of `res`: every action on it.
-    fn render_menu(&self, res: &TrueNasResource, menu: &RowMenu, cx: &mut Context<Self>) -> AnyElement {
+    fn render_menu(
+        &self,
+        res: &TrueNasResource,
+        menu: &RowMenu,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let busy = self.busy.contains_key(&menu.key) || res.transitioning();
         let running = res.running();
         let paused = res.paused();
@@ -960,9 +940,18 @@ impl TrueNasView {
             if res.kind == ResourceKind::App && res.containers.len() > 1 {
                 items.push(Entry::Separator);
                 for c in &res.containers {
-                    let service = c.service.clone();
+                    let duplicate =
+                        !c.service.is_empty() && res.containers.iter().filter(|x| x.service == c.service).count() > 1;
+                    let service = if c.service.is_empty() || duplicate {
+                        c.id.clone()
+                    } else {
+                        c.service.clone()
+                    };
+                    let short_id: String = c.id.chars().take(12).collect();
                     let label = if c.service.is_empty() {
-                        c.id.chars().take(12).collect()
+                        short_id
+                    } else if duplicate {
+                        format!("{} ({short_id})", c.service)
                     } else {
                         c.service.clone()
                     };
@@ -1048,12 +1037,12 @@ impl TrueNasView {
                 .enabled(!busy),
             ]);
         }
-        context_menu_at(menu.position, menu.corner, items, on_close).into_any_element()
+        context_menu_at(window, menu.position, menu.corner, items, on_close).into_any_element()
     }
 }
 
 impl Render for TrueNasView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme();
         let accent = to_hsla(t.accent);
         let muted = to_hsla(t.muted);
@@ -1082,7 +1071,7 @@ impl Render for TrueNasView {
                 }
                 (parts.join(" · "), Some(to_hsla(t.ansi[2])))
             }
-            None if self.loading => (tr!("Connecting…").to_string(), Some(to_hsla(t.ansi[3]))),
+            None if self.dashboard.loading => (tr!("Connecting…").to_string(), Some(to_hsla(t.ansi[3]))),
             None => ("TrueNAS".to_string(), None),
         };
         let address = {
@@ -1154,16 +1143,16 @@ impl Render for TrueNasView {
                         crate::ui::btn_icon(
                             "tn-refresh",
                             "refresh",
-                            if self.loading {
+                            if self.dashboard.loading {
                                 tr!("Loading…")
                             } else {
                                 tr!("Refresh")
                             },
                             ButtonKind::Ghost,
                         )
-                        .when(self.loading, |d| d.opacity(0.55).cursor_default())
+                        .when(self.dashboard.loading, |d| d.opacity(0.55).cursor_default())
                         .on_click(cx.listener(|v, _, window, cx| {
-                            if !v.loading {
+                            if !v.dashboard.loading {
                                 v.refresh(window, cx);
                             }
                         })),
@@ -1187,7 +1176,7 @@ impl Render for TrueNasView {
             );
 
         // The menu of a machine that is still listed (it closes otherwise).
-        let list_shown = self.untrusted.is_none() && !self.needs_secret;
+        let list_shown = self.dashboard.untrusted.is_none() && !self.dashboard.needs_secret;
         let menu_target = self
             .menu
             .as_ref()
@@ -1199,7 +1188,7 @@ impl Render for TrueNasView {
         }
         let menu = menu_target
             .zip(self.menu.as_ref())
-            .map(|(res, m)| self.render_menu(&res, m, cx));
+            .map(|(res, m)| self.render_menu(&res, m, window, cx));
 
         let card = || {
             div()
@@ -1214,7 +1203,7 @@ impl Render for TrueNasView {
                 .gap(px(12.))
         };
 
-        let body: AnyElement = if let Some(u) = &self.untrusted {
+        let body: AnyElement = if let Some(u) = &self.dashboard.untrusted {
             let warn_col = to_hsla(if u.changed { t.ansi[1] } else { t.ansi[3] });
             div()
                 .flex_1()
@@ -1274,7 +1263,7 @@ impl Render for TrueNasView {
                         ),
                 )
                 .into_any_element()
-        } else if self.needs_secret {
+        } else if self.dashboard.needs_secret {
             let label = match self.target.auth {
                 TrueNasAuth::ApiKey => tr!("API key"),
                 TrueNasAuth::Password => tr!("Password"),
@@ -1336,7 +1325,7 @@ impl Render for TrueNasView {
                         ),
                 )
                 .into_any_element()
-        } else if self.snapshot.is_none() && self.loading {
+        } else if self.snapshot.is_none() && self.dashboard.loading {
             div()
                 .flex_1()
                 .flex()
@@ -1429,8 +1418,11 @@ impl Render for TrueNasView {
                 ),
                 (ResourceKind::App, tr!("Apps ({n})", n = count(ResourceKind::App))),
             ];
-            let present: Vec<_> = kinds.into_iter().filter(|(k, _)| count(*k) > 0).collect();
-            if present.len() > 1 {
+            let present: Vec<_> = kinds
+                .into_iter()
+                .filter(|(k, _)| count(*k) > 0 || self.kind_filter == Some(*k))
+                .collect();
+            if present.len() > 1 || self.kind_filter.is_some() {
                 status_chips = status_chips.child(div().flex_1());
                 for (i, (k, label)) in present.into_iter().enumerate() {
                     let on = self.kind_filter == Some(k);
@@ -1538,10 +1530,7 @@ impl Render for TrueNasView {
                             // When the saved key or password is the problem.
                             crate::ui::btn("tn-sign-in-again", tr!("Sign in again…"), ButtonKind::Secondary).on_click(
                                 cx.listener(|v, _, window, cx| {
-                                    v.session_secret = None;
-                                    v.pending_save = None;
-                                    v.needs_secret = true;
-                                    v.error = None;
+                                    v.dashboard.sign_in_again();
                                     v.secret_input.read(cx).focus(window);
                                     cx.notify();
                                 }),
@@ -1572,7 +1561,7 @@ impl Render for TrueNasView {
             .text_color(to_hsla(t.foreground))
             .child(header)
             .child(body)
-            .when_some(self.error.clone(), |d, e| d.child(crate::ui::error_bar(e)))
+            .when_some(self.dashboard.error.clone(), |d, e| d.child(crate::ui::error_bar(e)))
             .children(notice_pill)
             .children(menu)
     }

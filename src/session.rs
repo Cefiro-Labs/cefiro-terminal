@@ -98,6 +98,7 @@ pub enum SessionEvent {
     },
     /// Progress bar report (ConEmu OSC 9;4).
     Progress(ProgressReport),
+    ProgramStatus(crate::program_status::Report),
     /// Semantic prompt lifecycle event (OSC 133 A/B/C/D).
     SemanticPrompt(SemanticPromptEvent),
     /// The process or connection on the other side is gone.
@@ -113,6 +114,7 @@ struct Shared {
     script: std::sync::Mutex<Option<crate::script::Runner>>,
     /// Recent output, so a script set just after start still sees the prompt.
     recent: std::sync::Mutex<Vec<u8>>,
+    setup_done: std::sync::atomic::AtomicBool,
     zmodem_active: std::sync::atomic::AtomicBool,
     zmodem_cancel: std::sync::atomic::AtomicBool,
     /// Waiting for the user to accept an incoming Zmodem transfer.
@@ -128,6 +130,14 @@ pub struct GridSize {
     pub rows: u16,
 }
 
+impl GridSize {
+    /// A serial link has no standard guest resize message. Only offer this
+    /// command on the clipboard, never on a session's input channel.
+    pub fn guest_resize_command(self) -> String {
+        format!("stty rows {} cols {}", self.rows, self.cols)
+    }
+}
+
 /// Messages for the writer thread.
 pub enum BackendMsg {
     Data(Vec<u8>),
@@ -136,7 +146,50 @@ pub enum BackendMsg {
 }
 
 /// Connection state of a remote session, shared with its backend thread.
-pub type Link = Arc<std::sync::atomic::AtomicU8>;
+pub type Link = Arc<LinkState>;
+
+#[derive(Default)]
+pub struct LinkState {
+    state: std::sync::atomic::AtomicU8,
+    generation: std::sync::atomic::AtomicU64,
+    pub refreshed: Mutex<Option<Instant>>,
+    pub history: Mutex<std::collections::VecDeque<(Instant, u8)>>,
+    shell_size: Mutex<(ShellSize, Option<GridSize>)>,
+}
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub enum ShellSize {
+    #[default]
+    Unknown,
+    Pending,
+    Confirmed(GridSize),
+    Unavailable,
+}
+impl LinkState {
+    pub fn load(&self, order: Ordering) -> u8 {
+        self.state.load(order)
+    }
+    pub fn epoch(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+    pub fn inventory_updated(&self) {
+        *self.refreshed.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+    }
+    pub fn shell(&self) -> ShellSize {
+        self.shell_size.lock().unwrap_or_else(|e| e.into_inner()).0
+    }
+    pub fn last_confirmed(&self) -> Option<GridSize> {
+        self.shell_size.lock().unwrap_or_else(|e| e.into_inner()).1
+    }
+    pub fn set_shell(&self, size: ShellSize) {
+        let mut state = self.shell_size.lock().unwrap_or_else(|e| e.into_inner());
+        state.0 = size;
+        match size {
+            ShellSize::Confirmed(g) => state.1 = Some(g),
+            ShellSize::Unknown => state.1 = None,
+            _ => {}
+        }
+    }
+}
 /// Local shell, or a backend that does not report its state.
 #[allow(dead_code)]
 pub const LINK_NONE: u8 = 0;
@@ -146,7 +199,17 @@ pub const LINK_UP: u8 = 2;
 pub const LINK_DOWN: u8 = 3;
 
 pub fn set_link(link: &Link, state: u8) {
-    link.store(state, std::sync::atomic::Ordering::Relaxed);
+    if link.state.swap(state, Ordering::AcqRel) != state {
+        link.generation.fetch_add(1, Ordering::Release);
+        if state != LINK_UP {
+            link.set_shell(ShellSize::Unknown);
+        }
+        let mut history = link.history.lock().unwrap_or_else(|e| e.into_inner());
+        if history.len() == 12 {
+            history.pop_front();
+        }
+        history.push_back((Instant::now(), state));
+    }
 }
 
 /// Shown when a connection fails or drops.
@@ -299,6 +362,8 @@ pub trait Resizer: Send {
     fn is_password_prompt(&self) -> bool {
         false
     }
+    /// Wake a blocked reader (e.g. when Zmodem transfer is cancelled).
+    fn wake(&self) {}
 }
 
 /// What a new tab carries over from its profile besides how to connect.
@@ -352,6 +417,7 @@ pub struct Session {
     settings_gen: u64,
     resizer: Box<dyn Resizer>,
     size: GridSize,
+    cells: Option<(u16, u16)>,
     pub events: flume::Receiver<SessionEvent>,
 }
 
@@ -388,6 +454,7 @@ impl Session {
         let cb_ui_hold = ui_tx.clone();
         let cb_ui_notify = ui_tx.clone();
         let cb_ui_progress = ui_tx.clone();
+        let cb_ui_status = ui_tx.clone();
         let cb_ui_prompt = ui_tx.clone();
         let cb_cwd = reported_cwd.clone();
         let cb_hold = render_hold.clone();
@@ -441,6 +508,9 @@ impl Session {
                 on_notify: Box::new(move |title, body| {
                     let _ = cb_ui_notify.send(SessionEvent::Notify { title, body });
                 }),
+                on_status: Box::new(move |report| {
+                    let _ = cb_ui_status.send(SessionEvent::ProgramStatus(report));
+                }),
                 on_progress: Box::new(move |report| {
                     let _ = cb_ui_progress.send(SessionEvent::Progress(report));
                 }),
@@ -485,8 +555,11 @@ impl Session {
                         Ok(n) => {
                             let raw = &buf[..n];
                             let mut log = shared_r.log.lock().unwrap_or_else(|e| e.into_inner());
-                            if let Some(log) = log.as_mut() {
-                                log.write(raw);
+                            if let Some(writer) = log.as_mut()
+                                && let Err(e) = writer.write(raw)
+                            {
+                                *log = None;
+                                show(format!("\r\n{}\r\n", tr!("Log stopped: {}", e)).as_bytes());
                             }
                             {
                                 let mut script = shared_r.script.lock().unwrap_or_else(|e| e.into_inner());
@@ -499,46 +572,47 @@ impl Session {
                                             *script = None;
                                         }
                                     }
-                                    None => {
+                                    None if !shared_r.setup_done.load(std::sync::atomic::Ordering::Relaxed) => {
                                         let mut recent = shared_r.recent.lock().unwrap_or_else(|e| e.into_inner());
-                                        recent.extend_from_slice(raw);
-                                        if recent.len() > 8192 {
-                                            let cut = recent.len() - 8192;
-                                            recent.drain(..cut);
-                                        }
+                                        let tail = &raw[raw.len().saturating_sub(8192)..];
+                                        let cut = (recent.len() + tail.len()).saturating_sub(8192);
+                                        recent.drain(..cut);
+                                        recent.extend_from_slice(tail);
                                     }
+                                    None => {}
                                 }
                             }
                             drop(log);
-                            // A Zmodem header split across two reads: look at the
-                            // end of the last chunk joined to the start of this one.
-                            let mut joined = Vec::new();
-                            if !zmodem_tail.is_empty() {
-                                let mut edge = zmodem_tail.clone();
-                                edge.extend_from_slice(&raw[..raw.len().min(crate::zmodem::SIGNATURE_LEN - 1)]);
-                                match crate::zmodem::detect(&edge) {
-                                    crate::zmodem::Detect::Receive(a) | crate::zmodem::Detect::Send(a)
-                                        if a < zmodem_tail.len() =>
-                                    {
-                                        joined = zmodem_tail[a..].to_vec();
-                                        joined.extend_from_slice(raw);
-                                    }
-                                    _ => {}
-                                }
-                            }
-                            let chunk: &[u8] = if joined.is_empty() { raw } else { &joined };
+                            // A Zmodem header split across multiple reads: accumulate the
+                            // tail across reads so even 1-byte chunks still match.
+                            let combined = if zmodem_tail.is_empty() {
+                                None
+                            } else {
+                                let mut c = Vec::with_capacity(zmodem_tail.len() + raw.len());
+                                c.extend_from_slice(&zmodem_tail);
+                                c.extend_from_slice(raw);
+                                Some(c)
+                            };
+                            let chunk: &[u8] = combined.as_deref().unwrap_or(raw);
                             let keep = chunk.len().min(crate::zmodem::SIGNATURE_LEN - 1);
                             zmodem_tail.clear();
                             zmodem_tail.extend_from_slice(&chunk[chunk.len() - keep..]);
                             match crate::zmodem::detect(chunk) {
-                                crate::zmodem::Detect::None => show(chunk),
+                                crate::zmodem::Detect::None => {
+                                    // Flush only the bytes that came from `raw`, keeping any
+                                    // already-shown `zmodem_tail` bytes out of the terminal.
+                                    show(raw);
+                                }
                                 d => {
                                     zmodem_tail.clear();
                                     let at = match d {
                                         crate::zmodem::Detect::Receive(a) | crate::zmodem::Detect::Send(a) => a,
                                         crate::zmodem::Detect::None => 0,
                                     };
-                                    show(&chunk[..at]);
+                                    let old_len = combined.as_ref().map_or(0, |c| c.len() - raw.len());
+                                    if at > old_len {
+                                        show(&raw[..at - old_len]);
+                                    }
                                     let _ = ui_r.send(SessionEvent::Wakeup);
                                     let rest = run_zmodem(
                                         d,
@@ -558,9 +632,9 @@ impl Session {
                                     show(&rest);
                                 }
                             }
-                            // Coalescing happens on the UI side; skip wakeups while
-                            // synchronized output (DEC mode 2026) holds rendering.
-                            if !render_hold_active(&hold_r, &hold_since_r) {
+                            // Any queued event already causes a repaint. Keep ordered events
+                            // intact but avoid building a backlog of redundant wakeups.
+                            if !render_hold_active(&hold_r, &hold_since_r) && ui_r.is_empty() {
                                 let _ = ui_r.send(SessionEvent::Wakeup);
                             }
                         }
@@ -590,6 +664,7 @@ impl Session {
             to_backend: backend_tx,
             resizer,
             size,
+            cells: None,
             events: ui_rx,
             launch: None,
             transient: false,
@@ -672,8 +747,11 @@ impl Session {
                         // Output that came before the log was opened (the
                         // reader keeps the log locked while it files a chunk).
                         let mut slot = self.shared.log.lock().unwrap_or_else(|e| e.into_inner());
-                        log.write(&self.shared.recent.lock().unwrap_or_else(|e| e.into_inner()));
-                        *slot = Some(log);
+                        if let Err(e) = log.write(&self.shared.recent.lock().unwrap_or_else(|e| e.into_inner())) {
+                            self.write_to_screen(format!("{}\r\n", tr!("Log stopped: {}", e)));
+                        } else {
+                            *slot = Some(log);
+                        }
                     }
                     self.write_to_screen(format!("\x1b[2m{}\x1b[0m\r\n", tr!("Log: {}", path.display())));
                 }
@@ -686,16 +764,9 @@ impl Session {
         self.terminal = opts;
     }
 
-    /// Exit code of the local shell once it has ended (waits a moment for
-    /// it to be reaped).
+    /// Non-blocking. The shell can still be exiting when the PTY reaches EOF.
     pub fn exit_code(&self) -> Option<u32> {
-        for _ in 0..25 {
-            if let Some(c) = self.resizer.exit_code() {
-                return Some(c);
-            }
-            thread::sleep(std::time::Duration::from_millis(10));
-        }
-        None
+        self.resizer.exit_code()
     }
 
     /// Current directory of the local shell.
@@ -810,16 +881,27 @@ impl Session {
         // shell keep the PTY open, and a plain blocking read would then pin
         // the reader thread and the terminal state forever.
         let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let reader: Box<dyn Read + Send> = match PtyReader::new(pty.master.as_ref(), closed.clone()) {
+        let (wake_read, wake_write) = match make_wake_pipe() {
+            Some((r, w)) => (Some(r), Some(w)),
+            None => (None, None),
+        };
+        let reader: Box<dyn Read + Send> = match PtyReader::new(pty.master.as_ref(), closed.clone(), wake_read) {
             Some(r) => Box::new(r),
             None => pty.master.try_clone_reader()?,
         };
-        let writer = pty.master.take_writer()?;
+        // Duplicate the master FD directly so dropping the writer never injects
+        // synthetic `\n` + VEOF (as `portable_pty::UnixMasterWriter::drop` does).
+        let writer: Box<dyn Write + Send> = match dup_cloexec_file(pty.master.as_ref()) {
+            Some(f) => Box::new(f),
+            None => pty.master.take_writer()?,
+        };
         // Keep the child handle alive alongside the master.
         let resizer = Box::new(LocalPty {
             master: Some(pty.master),
             child: std::sync::Mutex::new(Some(child)),
             closed,
+            wake_write: std::sync::Mutex::new(wake_write),
+            pid,
         });
         let mut s = Self::from_streams_with_snapshot(size, reader, writer, resizer, snapshot);
         s.launch = Some(crate::profiles::Launch::Local(opts.clone()));
@@ -851,27 +933,41 @@ impl Session {
             .vt_write(text.as_ref());
     }
 
+    pub fn transferring(&self) -> bool {
+        self.shared.zmodem_active.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub fn write(&self, bytes: impl Into<Vec<u8>>) {
         let bytes = bytes.into();
         if self.shared.zmodem_active.load(std::sync::atomic::Ordering::Relaxed) {
             let confirming = self.shared.zmodem_confirm.load(std::sync::atomic::Ordering::Relaxed);
-            if confirming && !bytes.contains(&0x03) {
+            let is_ctrl_c = bytes.contains(&0x03)
+                || bytes == b"\x1b[99;5u"
+                || (bytes.starts_with(b"\x1b[99;5:") && bytes.ends_with(b"u") && !bytes.ends_with(b":3u"));
+            let is_enter = bytes.contains(&b'\r')
+                || bytes.contains(&b'\n')
+                || bytes == b"\x1b[13u"
+                || bytes == b"\x1b[13;1u"
+                || bytes == b"\x1b[13;1:1u";
+            let is_esc = bytes == [0x1b] || bytes == b"\x1b[27u" || bytes == b"\x1b[27;1u" || bytes == b"\x1b[27;1:1u";
+            if confirming && !is_ctrl_c {
                 // Intro accepts the incoming transfer; Esc declines it.
-                if bytes.contains(&b'\r') || bytes.contains(&b'\n') {
+                if is_enter {
                     let _ = self.zmodem_pick.send(Some(Vec::new()));
-                } else if bytes == [0x1b] {
+                } else if is_esc {
                     let _ = self.zmodem_pick.send(None);
                 }
                 return;
             }
             // During a transfer the keyboard only cancels (⌃C).
-            if bytes.contains(&0x03) {
+            if is_ctrl_c {
                 if confirming {
                     let _ = self.zmodem_pick.send(None);
                 }
                 self.shared
                     .zmodem_cancel
                     .store(true, std::sync::atomic::Ordering::Relaxed);
+                self.resizer.wake();
                 let _ = self.to_backend.send(BackendMsg::Data(crate::zmodem::CANCEL.to_vec()));
             }
             return;
@@ -890,14 +986,15 @@ impl Session {
 
     /// Run a login script on this session's output from now on.
     pub fn set_login_script(&mut self, steps: Vec<crate::script::Step>) {
+        // The script mutex also serializes the last pre-setup read.
+        let mut script = self.shared.script.lock().unwrap_or_else(|e| e.into_inner());
+        self.shared.setup_done.store(true, std::sync::atomic::Ordering::Relaxed);
+        let recent = std::mem::take(&mut *self.shared.recent.lock().unwrap_or_else(|e| e.into_inner()));
         if steps.is_empty() {
             return;
         }
         match crate::script::Runner::new(&steps) {
             Ok(mut r) => {
-                // Catch up with what was already printed.
-                let mut script = self.shared.script.lock().unwrap_or_else(|e| e.into_inner());
-                let recent = std::mem::take(&mut *self.shared.recent.lock().unwrap_or_else(|e| e.into_inner()));
                 for reply in r.feed(&recent) {
                     let _ = self.to_backend.send(BackendMsg::Data(reply));
                 }
@@ -918,10 +1015,11 @@ impl Session {
     }
 
     pub fn resize(&mut self, size: GridSize, cell_w: u16, cell_h: u16) {
-        if size == self.size || size.cols == 0 || size.rows == 0 {
+        if (size == self.size && self.cells == Some((cell_w, cell_h))) || size.cols == 0 || size.rows == 0 {
             return;
         }
         self.size = size;
+        self.cells = Some((cell_w, cell_h));
         self.term
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -944,31 +1042,65 @@ struct LocalPty {
     child: std::sync::Mutex<Option<Box<dyn portable_pty::Child + Send + Sync>>>,
     /// Tells the reader thread the tab is gone.
     closed: Arc<std::sync::atomic::AtomicBool>,
+    /// Write end of the self-pipe that wakes [`PtyReader`] immediately on drop.
+    wake_write: std::sync::Mutex<Option<std::fs::File>>,
+    pid: Option<u32>,
 }
 
-/// Reads the PTY master through its own descriptor, waking up now and then
-/// to see whether the session was closed.
+fn dup_cloexec_file(master: &(dyn MasterPty + Send)) -> Option<std::fs::File> {
+    use std::os::fd::FromRawFd;
+    let fd = master.as_raw_fd()?;
+    // SAFETY: duplicating a descriptor we know is open; the copy is ours.
+    let dup = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if dup < 0 {
+        return None;
+    }
+    // SAFETY: `dup` is a fresh descriptor owned by nobody else.
+    Some(unsafe { std::fs::File::from_raw_fd(dup) })
+}
+
+fn make_wake_pipe() -> Option<(std::fs::File, std::fs::File)> {
+    use std::os::fd::FromRawFd;
+    let mut fds = [0 as libc::c_int; 2];
+    // SAFETY: valid two-element fd buffer.
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    for fd in fds {
+        // SAFETY: newly created pipe descriptors owned by us.
+        unsafe {
+            let _ = libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            let flags = libc::fcntl(fd, libc::F_GETFL);
+            if flags >= 0 {
+                let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
+        }
+    }
+    // SAFETY: each descriptor is wrapped in exactly one `File`.
+    Some(unsafe { (std::fs::File::from_raw_fd(fds[0]), std::fs::File::from_raw_fd(fds[1])) })
+}
+
+/// Reads the PTY master through its own descriptor, waking immediately on close
+/// via a self-pipe (or polling every 250 ms if pipe creation failed).
 struct PtyReader {
     file: std::fs::File,
     closed: Arc<std::sync::atomic::AtomicBool>,
+    wake_read: Option<std::fs::File>,
     /// poll() misbehaved once: read without it from then on.
     plain: bool,
 }
 
 impl PtyReader {
-    fn new(master: &(dyn MasterPty + Send), closed: Arc<std::sync::atomic::AtomicBool>) -> Option<Self> {
-        use std::os::fd::FromRawFd;
-        let fd = master.as_raw_fd()?;
-        // SAFETY: duplicating a descriptor we know is open; the copy is ours.
-        let dup = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
-        if dup < 0 {
-            return None;
-        }
-        // SAFETY: `dup` is a fresh descriptor owned by nobody else.
-        let file = unsafe { std::fs::File::from_raw_fd(dup) };
+    fn new(
+        master: &(dyn MasterPty + Send),
+        closed: Arc<std::sync::atomic::AtomicBool>,
+        wake_read: Option<std::fs::File>,
+    ) -> Option<Self> {
+        let file = dup_cloexec_file(master)?;
         Some(Self {
             file,
             closed,
+            wake_read,
             plain: false,
         })
     }
@@ -977,18 +1109,47 @@ impl PtyReader {
 impl Read for PtyReader {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         use std::os::fd::AsRawFd;
-        use std::sync::atomic::Ordering::Relaxed;
         while !self.plain {
-            if self.closed.load(Relaxed) {
+            if self.closed.load(Ordering::Acquire) {
                 return Ok(0);
             }
-            let mut pfd = libc::pollfd {
-                fd: self.file.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
+            let (r, woke) = if let Some(wake) = &self.wake_read {
+                let mut pfds = [
+                    libc::pollfd {
+                        fd: self.file.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                    libc::pollfd {
+                        fd: wake.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                ];
+                // SAFETY: two valid pollfds.
+                let r = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
+                let woke = (pfds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0;
+                (r, woke)
+            } else {
+                let mut pfd = libc::pollfd {
+                    fd: self.file.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: one valid pollfd.
+                let r = unsafe { libc::poll(&mut pfd, 1, 250) };
+                (r, false)
             };
-            // SAFETY: one valid pollfd.
-            let r = unsafe { libc::poll(&mut pfd, 1, 250) };
+            if self.closed.load(Ordering::Acquire) {
+                return Ok(0);
+            }
+            if woke {
+                if let Some(wake) = &self.wake_read {
+                    let mut drain = [0u8; 64];
+                    let _ = unsafe { libc::read(wake.as_raw_fd(), drain.as_mut_ptr().cast(), drain.len()) };
+                }
+                return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "wake"));
+            }
             if r > 0 {
                 break;
             }
@@ -1033,25 +1194,42 @@ impl Resizer for LocalPty {
         let t = unsafe { termios.assume_init() };
         (t.c_lflag & libc::ICANON) != 0 && (t.c_lflag & libc::ECHO) == 0
     }
+
+    fn wake(&self) {
+        if let Some(mut wake) = self.wake_write.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            let _ = wake.write_all(&[1]);
+        }
+    }
 }
 
 impl Drop for LocalPty {
     fn drop(&mut self) {
-        self.closed.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.closed.store(true, Ordering::Release);
+        if let Some(mut wake) = self.wake_write.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = wake.write_all(&[1]);
+        }
         // Close master first so the shell gets SIGHUP and can flush history.
         drop(self.master.take());
         if let Some(mut child) = self.child.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
+            let still_running = child.try_wait().ok().flatten().is_none();
+            if still_running && let Some(pid) = self.pid {
+                // SAFETY: `child` has not been reaped yet, so `pid` is still our process group leader.
+                unsafe {
+                    libc::kill(-(pid as libc::pid_t), libc::SIGHUP);
+                }
+            }
             // Reap off the UI thread to prevent zombie processes without blocking.
             let _ = thread::Builder::new()
                 .name("cefiro-terminal-reaper".into())
                 .spawn(move || {
-                    if child.try_wait().ok().flatten().is_none() {
-                        thread::sleep(std::time::Duration::from_millis(80));
-                        if child.try_wait().ok().flatten().is_none() {
-                            let _ = child.kill();
+                    for _ in 0..20 {
+                        if child.try_wait().ok().flatten().is_some() {
+                            return;
                         }
-                        let _ = child.wait();
+                        thread::sleep(std::time::Duration::from_millis(20));
                     }
+                    let _ = child.kill();
+                    let _ = child.wait();
                 });
         }
     }
@@ -1191,13 +1369,18 @@ pub fn default_lang() -> String {
     static CACHED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     CACHED
         .get_or_init(|| {
-            std::process::Command::new("defaults")
+            std::process::Command::new("/usr/bin/defaults")
                 .args(["read", "-g", "AppleLocale"])
                 .output()
                 .ok()
-                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .and_then(|o| o.status.success().then_some(o.stdout))
+                .and_then(|b| String::from_utf8(b).ok())
                 .map(|l| l.trim().split('@').next().unwrap_or("").to_string())
-                .filter(|l| l.contains('_'))
+                .filter(|l| {
+                    l.contains('_')
+                        && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                        && std::path::Path::new(&format!("/usr/share/locale/{l}.UTF-8")).is_dir()
+                })
                 .map(|l| format!("{l}.UTF-8"))
                 .unwrap_or_else(|| "en_US.UTF-8".into())
         })
@@ -1389,6 +1572,10 @@ mod tests {
             }
             assert!(start.elapsed().as_secs() < 5);
         }
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while s.exit_code().is_none() && std::time::Instant::now() < until {
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
         assert_eq!(s.exit_code(), Some(3));
         drop(s);
         let logs: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().collect();
@@ -1447,5 +1634,57 @@ mod tests {
             cwd.canonicalize().unwrap(),
             std::env::current_dir().unwrap().canonicalize().unwrap()
         );
+    }
+
+    #[test]
+    fn closing_local_shell_does_not_execute_unsubmitted_line() {
+        let marker = std::env::temp_dir().join(format!("cefiro-pty-noexec-{}", crate::profiles::new_id("m")));
+        let _ = std::fs::remove_file(&marker);
+        let opts = crate::profiles::LocalOpts {
+            shell: Some("/bin/sh".into()),
+            no_login: true,
+            ..Default::default()
+        };
+        let s = Session::local_shell(GridSize { cols: 120, rows: 10 }, &opts).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let line = format!("touch '{}'", marker.display());
+        s.write(line.as_bytes().to_vec());
+        let start = std::time::Instant::now();
+        while !s.screen_text().contains("touch ") {
+            assert!(start.elapsed().as_secs() < 5, "{}", s.screen_text());
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        drop(s);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(!marker.exists(), "closing the tab executed an unsubmitted command");
+    }
+
+    #[test]
+    fn closing_local_shell_delivers_sighup_before_sigkill() {
+        let marker = std::env::temp_dir().join(format!("cefiro-pty-hup-{}", crate::profiles::new_id("h")));
+        let _ = std::fs::remove_file(&marker);
+        let cmd = format!(
+            "trap 'echo hup > \"{}\"; exit 0' HUP; echo READY; sleep 30",
+            marker.display()
+        );
+        let opts = crate::profiles::LocalOpts {
+            shell: Some("/bin/sh".into()),
+            args: vec!["-c".into(), cmd],
+            ..Default::default()
+        };
+        let s = Session::local_shell(GridSize { cols: 80, rows: 10 }, &opts).unwrap();
+        let start = std::time::Instant::now();
+        while !s.screen_text().contains("READY") {
+            assert!(start.elapsed().as_secs() < 5, "{}", s.screen_text());
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        drop(s);
+        let wait = std::time::Instant::now();
+        while !marker.exists() && wait.elapsed().as_secs() < 2 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let body = std::fs::read_to_string(&marker).unwrap_or_default();
+        let _ = std::fs::remove_file(&marker);
+        assert!(body.contains("hup"), "expected SIGHUP trap output, got {body:?}");
     }
 }

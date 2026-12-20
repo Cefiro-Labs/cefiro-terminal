@@ -82,14 +82,9 @@ fn base64(input: &[u8]) -> String {
 fn validate_host(host: &str) -> Result<(), String> {
     if host.is_empty()
         || host.starts_with('-')
-        || host.bytes().any(|b| {
-            b <= 0x20
-                || b == 0x7f
-                || matches!(
-                    b,
-                    b';' | b'&' | b'|' | b'$' | b'`' | b'(' | b')' | b'<' | b'>' | b'\\' | b'\'' | b'"' | b'*' | b'?'
-                )
-        })
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
     {
         return Err(tr!("invalid host for a proxy: “{host}”", host = host));
     }
@@ -97,15 +92,11 @@ fn validate_host(host: &str) -> Result<(), String> {
 }
 
 fn validate_user(user: &str) -> Result<(), String> {
-    if user.starts_with('-')
-        || user.bytes().any(|b| {
-            b <= 0x20
-                || b == 0x7f
-                || matches!(
-                    b,
-                    b';' | b'&' | b'|' | b'$' | b'`' | b'(' | b')' | b'<' | b'>' | b'\\' | b'\'' | b'"' | b'*' | b'?'
-                )
-        })
+    if user.is_empty()
+        || user.starts_with('-')
+        || !user
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'@' | b'+' | b'-'))
     {
         return Err(tr!("invalid user for a proxy: “{user}”", user = user));
     }
@@ -167,6 +158,7 @@ pub async fn connect_logged(
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped())
+                .process_group(0)
                 .kill_on_drop(true)
                 .spawn()
                 .map_err(|e| format!("ProxyCommand: {e}"))?;
@@ -250,7 +242,12 @@ pub async fn connect_over(
             let status = String::from_utf8_lossy(&head);
             let line = status.lines().next().unwrap_or("");
             if line.split_whitespace().nth(1) != Some("200") {
-                return Err(tr!("the HTTP proxy answered: {line}", line = line));
+                let safe: String = crate::ssh::sanitize_server_text(line)
+                    .replace(['\r', '\n'], " ")
+                    .chars()
+                    .take(256)
+                    .collect();
+                return Err(tr!("the HTTP proxy answered: {line}", line = safe));
             }
             Ok(s)
         }
@@ -333,10 +330,21 @@ async fn socks5_connect(
     Ok(())
 }
 
-/// stdin/stdout of a ProxyCommand as one stream; owns the child.
+/// stdin/stdout of a ProxyCommand as one stream; owns the child process group.
 struct ChildStream {
     io: tokio::io::Join<tokio::process::ChildStdout, tokio::process::ChildStdin>,
     _child: tokio::process::Child,
+}
+
+impl Drop for ChildStream {
+    fn drop(&mut self) {
+        if self._child.try_wait().ok().flatten().is_none()
+            && let Some(pid) = self._child.id().and_then(|p| i32::try_from(p).ok()).filter(|&p| p > 0)
+        {
+            // SAFETY: `process_group(0)` made `pid` the leader of its own process group.
+            unsafe { libc::killpg(pid, libc::SIGKILL) };
+        }
+    }
 }
 
 impl AsyncRead for ChildStream {

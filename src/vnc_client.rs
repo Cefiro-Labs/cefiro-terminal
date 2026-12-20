@@ -1,9 +1,9 @@
 //! VNC sessions (RFB via `vnc-rs`): VNC password or Apple Remote Desktop
-//! (macOS user + password), Tight/ZRLE/TRLE/CopyRect/Raw.
+//! (macOS user + password), Tight/ZRLE/CopyRect/Raw and optional ExtendedDesktopSize.
 
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
@@ -44,6 +44,9 @@ pub struct VncOptions {
     pub view_only: bool,
     /// Real size (one remote pixel per point) instead of fitting the pane.
     pub actual_size: bool,
+    /// Opt in because changes to a shared desktop affect other viewers.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub follow_resize: bool,
     pub clipboard: crate::rdp_client::ClipboardMode,
     pub auto_reconnect: bool,
     /// Let other viewers stay connected.
@@ -60,6 +63,7 @@ impl Default for VncOptions {
         Self {
             view_only: false,
             actual_size: false,
+            follow_resize: false,
             clipboard: crate::rdp_client::ClipboardMode::Both,
             auto_reconnect: false,
             shared: true,
@@ -170,24 +174,41 @@ pub fn connect_session(target: VncTarget) -> Session {
     session
 }
 
-/// Copy text to the macOS clipboard off the async executor (capped at 1 MiB).
+/// Maximum clipboard text accepted for macOS `pbcopy`.
+const MAX_CLIP: usize = 4 * 1024 * 1024;
+/// Maximum RFB `CopyText` payload supported by `vnc-rs`.
+const MAX_COPY_TEXT: usize = 1024 * 1024;
+
+/// Copy text to the macOS clipboard off the async executor (capped at 4 MiB),
+/// coalescing rapid updates onto a single background worker thread.
 pub fn set_clipboard(text: &str) {
-    if text.len() > 1024 * 1024 {
+    if text.len() > MAX_CLIP {
         return;
     }
-    let data = text.as_bytes().to_vec();
-    std::thread::spawn(move || {
-        use std::io::Write;
-        if let Ok(mut p) = std::process::Command::new("pbcopy")
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-        {
-            if let Some(mut i) = p.stdin.take() {
-                let _ = i.write_all(&data);
+    static TX: OnceLock<flume::Sender<String>> = OnceLock::new();
+    let tx = TX.get_or_init(|| {
+        let (tx, rx) = flume::unbounded::<String>();
+        std::thread::spawn(move || {
+            use std::io::Write;
+            while let Ok(mut latest) = rx.recv() {
+                while let Ok(newer) = rx.try_recv() {
+                    latest = newer;
+                }
+                if let Ok(mut p) = std::process::Command::new("/usr/bin/pbcopy")
+                    .env("LC_CTYPE", "UTF-8")
+                    .stdin(std::process::Stdio::piped())
+                    .spawn()
+                {
+                    if let Some(mut i) = p.stdin.take() {
+                        let _ = i.write_all(latest.as_bytes());
+                    }
+                    let _ = p.wait();
+                }
             }
-            let _ = p.wait();
-        }
+        });
+        tx
     });
+    let _ = tx.send(text.to_owned());
 }
 
 fn is_loopback_host(host: &str) -> bool {
@@ -271,10 +292,12 @@ async fn run(target: &VncTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
     }
     connector = connector
         .add_encoding(VncEncoding::Zrle)
-        .add_encoding(VncEncoding::Trle)
         .add_encoding(VncEncoding::CopyRect)
         .add_encoding(VncEncoding::Raw)
         .add_encoding(VncEncoding::DesktopSizePseudo);
+    if o.follow_resize {
+        connector = connector.add_encoding(VncEncoding::ExtendedDesktopSizePseudo);
+    }
     if o.local_cursor && !reduced {
         connector = connector.add_encoding(VncEncoding::CursorPseudo);
     }
@@ -341,10 +364,12 @@ where
     }
     connector = connector
         .add_encoding(VncEncoding::Zrle)
-        .add_encoding(VncEncoding::Trle)
         .add_encoding(VncEncoding::CopyRect)
         .add_encoding(VncEncoding::Raw)
         .add_encoding(VncEncoding::DesktopSizePseudo);
+    if o.follow_resize {
+        connector = connector.add_encoding(VncEncoding::ExtendedDesktopSizePseudo);
+    }
     if o.local_cursor && !reduced {
         connector = connector.add_encoding(VncEncoding::CursorPseudo);
     }
@@ -372,6 +397,14 @@ fn char_to_keysym(c: char) -> u32 {
     }
 }
 
+fn resize_target(pane: (f32, f32, f32), view_only: bool) -> Option<(u16, u16)> {
+    let (w, h, _) = pane;
+    if view_only || !w.is_finite() || !h.is_finite() || w < 320. || h < 200. {
+        return None;
+    }
+    Some((w.round().min(7680.) as u16, h.round().min(4320.) as u16))
+}
+
 async fn run_vnc_loop(
     vnc: vnc::VncClient,
     o: &VncOptions,
@@ -379,8 +412,15 @@ async fn run_vnc_loop(
     remote: &Arc<Remote>,
     input: &flume::Receiver<Input>,
 ) -> Result<()> {
-    let mut refresh = tokio::time::interval(Duration::from_millis(33));
-    refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    use tokio::time::Instant;
+    let mut refresh = Instant::now();
+    let mut last_request = refresh;
+    let mut resize_tick = tokio::time::interval(Duration::from_millis(250));
+    resize_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut candidate = None;
+    let mut requested = None;
+    let mut resize_enabled = o.follow_resize && !o.actual_size;
+    let mut resizing = None;
     let mut buttons = 0u8;
     // The server may push clipboard text at any time. It only replaces the
     // local clipboard while the user is working on this desktop (never while
@@ -396,6 +436,7 @@ async fn run_vnc_loop(
     // Paced clipboard-typing queue so QEMU's PS/2 buffer doesn't drop characters.
     let mut type_queue: VecDeque<char> = VecDeque::new();
     let mut type_next: Option<tokio::time::Instant> = None;
+    let mut last_sent_clip: Option<String> = None;
 
     let res = loop {
         tokio::select! {
@@ -404,17 +445,56 @@ async fn run_vnc_loop(
                     Ok(ev) => ev,
                     Err(e) => break Err(anyhow!("VNC: {e}")),
                 };
-                if let Err(e) = handle_event(ev, remote, clipboard_ok(last_input), pf) {
-                    break Err(e);
-                }
+                let pixels = |ev: &VncEvent| {
+                    matches!(ev, VncEvent::RawImage(..) | VncEvent::Copy(..) | VncEvent::JpegImage(..))
+                };
+                let mut dirty = pixels(&ev);
+                let mut need_full_refresh = match handle_event(ev, remote, clipboard_ok(last_input), pf) {
+                    Ok(resized) => resized,
+                    Err(e) => break Err(e),
+                };
                 // Drain what is already there before repainting.
                 while let Ok(Some(ev)) = vnc.poll_event().await {
-                    if let Err(e) = handle_event(ev, remote, clipboard_ok(last_input), pf) {
-                        remote.typing_paste.store(false, Ordering::Relaxed);
-                        return Err(e);
+                    dirty |= pixels(&ev);
+                    match handle_event(ev, remote, clipboard_ok(last_input), pf) {
+                        Ok(resized) => need_full_refresh |= resized,
+                        Err(e) => {
+                            remote.typing_paste.store(false, Ordering::Relaxed);
+                            return Err(e);
+                        }
                     }
                 }
-                remote.changed();
+                if need_full_refresh
+                    && let Err(e) = vnc.input(X11Event::FullRefresh).await
+                {
+                    break Err(anyhow!("VNC: {e}"));
+                }
+                if dirty || need_full_refresh {
+                    remote.changed();
+                    refresh = (last_request + Duration::from_millis(33)).max(Instant::now());
+                }
+            }
+            // Keep consuming framebuffer events during negotiation, including
+            // the acknowledgement. Stop trying after a refusal or timeout.
+            _ = resize_tick.tick(), if resize_enabled && resizing.is_none() => {
+                let target = resize_target(remote.pane(), remote.view_only.load(Ordering::Relaxed));
+                if target != candidate {
+                    candidate = target;
+                    continue;
+                }
+                if let Some((w, h)) = target
+                    && target != requested
+                    && let Some(layout) = vnc.desktop_layout()
+                    && layout.screens.len() == 1
+                    && (layout.width, layout.height) != (w, h)
+                {
+                    requested = target;
+                    resizing = Some(Box::pin(vnc.resize_desktop(w, h)));
+                }
+            }
+            result = async { resizing.as_mut().unwrap().await }, if resizing.is_some() => {
+                resizing = None;
+                resize_enabled = result.is_ok();
             }
             _ = async {
                 if let Some(deadline) = type_next {
@@ -432,7 +512,7 @@ async fn run_vnc_loop(
                     if type_queue.is_empty() {
                         type_next = None;
                         remote.typing_paste.store(false, Ordering::Relaxed);
-                        remote.changed();
+                        remote.wake_view();
                     } else {
                         let gap = if c == '\n' {
                             Duration::from_millis(25)
@@ -444,7 +524,7 @@ async fn run_vnc_loop(
                 } else {
                     type_next = None;
                     remote.typing_paste.store(false, Ordering::Relaxed);
-                    remote.changed();
+                    remote.wake_view();
                 }
             }
             i = input.recv_async() => {
@@ -480,7 +560,7 @@ async fn run_vnc_loop(
                             type_queue.clear();
                             type_next = None;
                             remote.typing_paste.store(false, Ordering::Relaxed);
-                            remote.changed();
+                            remote.wake_view();
                             Vec::new()
                         } else {
                             keysym(&key).map(|k| vec![X11Event::KeyEvent((k, down).into())]).unwrap_or_default()
@@ -495,7 +575,7 @@ async fn run_vnc_loop(
                             if !type_queue.is_empty() {
                                 type_next = Some(tokio::time::Instant::now() + Duration::from_millis(15));
                                 remote.typing_paste.store(true, Ordering::Relaxed);
-                                remote.changed();
+                                remote.wake_view();
                             }
                             vec![
                                 X11Event::KeyEvent((mod_keysym(Mod::Shift), false).into()),
@@ -518,7 +598,7 @@ async fn run_vnc_loop(
                         if !type_queue.is_empty() {
                             type_next = Some(tokio::time::Instant::now() + Duration::from_millis(15));
                             remote.typing_paste.store(true, Ordering::Relaxed);
-                            remote.changed();
+                            remote.wake_view();
                             // Ensure no held Shift/Ctrl/Alt corrupts the typed text.
                             vec![
                                 X11Event::KeyEvent((mod_keysym(Mod::Shift), false).into()),
@@ -534,7 +614,7 @@ async fn run_vnc_loop(
                             type_queue.clear();
                             type_next = None;
                             remote.typing_paste.store(false, Ordering::Relaxed);
-                            remote.changed();
+                            remote.wake_view();
                         }
                         Vec::new()
                     }
@@ -546,7 +626,15 @@ async fn run_vnc_loop(
                         X11Event::KeyEvent((mod_keysym(Mod::Alt), false).into()),
                         X11Event::KeyEvent((mod_keysym(Mod::Control), false).into()),
                     ],
-                    Input::Clipboard(t) if o.clipboard.to_remote() => vec![X11Event::CopyText(latin1(&t))],
+                    Input::Clipboard(t) if o.clipboard.to_remote() => {
+                        let text = latin1(&t);
+                        if text.len() > MAX_COPY_TEXT || last_sent_clip.as_deref() == Some(text.as_str()) {
+                            Vec::new()
+                        } else {
+                            last_sent_clip = Some(text.clone());
+                            vec![X11Event::CopyText(text)]
+                        }
+                    }
                     Input::Clipboard(_) => Vec::new(),
                     Input::Close => {
                         let _ = vnc.close().await;
@@ -560,7 +648,11 @@ async fn run_vnc_loop(
                     }
                 }
             }
-            _ = refresh.tick() => {
+            _ = tokio::time::sleep_until(refresh) => {
+                // Leave an incremental request outstanding. An idle server
+                // holds it until damage arrives. Retry at most once a second.
+                last_request = Instant::now();
+                refresh = last_request + Duration::from_secs(1);
                 if let Err(e) = vnc.input(X11Event::Refresh).await {
                     break Err(anyhow!("VNC: {e}"));
                 }
@@ -616,15 +708,34 @@ fn latin1(s: &str) -> String {
     s.chars().map(|c| if (c as u32) < 256 { c } else { '?' }).collect()
 }
 
-fn handle_event(ev: VncEvent, remote: &Remote, allow_clipboard: bool, pf: Pixels) -> Result<()> {
+fn update_resolution(remote: &Remote, width: u16, height: u16) -> Result<bool> {
+    let (w, h) = (u32::from(width), u32::from(height));
+    if !crate::remote::screen_fits(w, h) || w == 0 || h == 0 {
+        return Err(anyhow!("{}", tr!("Remote desktop exceeds the memory limit.")));
+    }
+    let first = !remote.is_active();
+    let mut screen = remote.screen.lock().unwrap_or_else(|e| e.into_inner());
+    if !first && (screen.width, screen.height) == (w, h) {
+        return Ok(false);
+    }
+    screen.resize(w, h);
+    drop(screen);
+    if first {
+        remote.set_active(true);
+    }
+    Ok(true)
+}
+
+fn handle_event(ev: VncEvent, remote: &Remote, allow_clipboard: bool, pf: Pixels) -> Result<bool> {
+    let mut resized = false;
     match ev {
+        VncEvent::DesktopUpdate(update) => {
+            if let Some(layout) = update.layout {
+                resized = update_resolution(remote, layout.width, layout.height)?;
+            }
+        }
         VncEvent::SetResolution(s) => {
-            remote
-                .screen
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .resize(s.width as u32, s.height as u32);
-            remote.set_active(true);
+            resized = update_resolution(remote, s.width, s.height)?;
         }
         VncEvent::RawImage(r, data) => {
             let data = if pf == Pixels::Rgb565 {
@@ -641,17 +752,19 @@ fn handle_event(ev: VncEvent, remote: &Remote, allow_clipboard: bool, pf: Pixels
             );
         }
         VncEvent::SetCursor(r, data) => {
-            let mut slot = remote.cursor.lock().unwrap_or_else(|e| e.into_inner());
-            let generation = slot.as_ref().map_or(0, |c| c.generation) + 1;
+            let generation = remote.cursor_gen.fetch_add(1, Ordering::Relaxed) + 1;
             let (w, h) = (r.width as u32, r.height as u32);
-            *slot = (w > 0 && h > 0 && data.len() == (w * h * 4) as usize).then_some(crate::remote::RemoteCursor {
-                width: w,
-                height: h,
-                hot_x: r.x as u32,
-                hot_y: r.y as u32,
-                bgra: data,
-                generation,
-            });
+            remote.set_pointer(
+                (w > 0 && h > 0 && data.len() == w as usize * h as usize * 4).then_some(crate::remote::RemoteCursor {
+                    width: w,
+                    height: h,
+                    hot_x: r.x as u32,
+                    hot_y: r.y as u32,
+                    bgra: data,
+                    generation,
+                }),
+                false,
+            );
         }
         VncEvent::Copy(dst, src) => {
             remote.screen.lock().unwrap_or_else(|e| e.into_inner()).copy_rect(
@@ -664,10 +777,23 @@ fn handle_event(ev: VncEvent, remote: &Remote, allow_clipboard: bool, pf: Pixels
             );
         }
         VncEvent::JpegImage(r, data) => {
+            if r.width == 0 || r.height == 0 {
+                return Ok(false);
+            }
+            let (rw, rh) = (u32::from(r.width), u32::from(r.height));
             // Decoding is CPU work: tell the runtime so other connections keep moving.
             let decoded = tokio::task::block_in_place(|| {
-                let img = image::load_from_memory_with_format(&data, image::ImageFormat::Jpeg).ok()?;
+                let mut reader = image::ImageReader::with_format(std::io::Cursor::new(&data), image::ImageFormat::Jpeg);
+                let mut limits = image::Limits::default();
+                limits.max_image_width = Some(rw);
+                limits.max_image_height = Some(rh);
+                limits.max_alloc = Some((u64::from(rw) * u64::from(rh) * 4 + 4 * 1024 * 1024).min(64 * 1024 * 1024));
+                reader.limits(limits);
+                let img = reader.decode().ok()?;
                 let (iw, ih) = (img.width(), img.height());
+                if iw != rw || ih != rh {
+                    return None;
+                }
                 let mut rgba = img.to_rgba8().into_raw();
                 for px in rgba.as_chunks_mut::<4>().0 {
                     px.swap(0, 2);
@@ -690,7 +816,7 @@ fn handle_event(ev: VncEvent, remote: &Remote, allow_clipboard: bool, pf: Pixels
         VncEvent::Error(e) => return Err(anyhow!("VNC: {e}")),
         _ => {}
     }
-    Ok(())
+    Ok(resized)
 }
 
 #[cfg(test)]
@@ -927,6 +1053,94 @@ mod tests {
         }
         assert!(screen(&s).contains("gateway “Prueba”"), "{}", screen(&s));
         assert_eq!(seen.lock().unwrap().as_slice(), [format!("escritorio-interno:{port}")]);
+    }
+
+    /// Speak RFB directly so we can inspect SetDesktopSize, including the
+    /// monitor id the server supplied. The independent test server above
+    /// does not implement this extension.
+    #[test]
+    fn extended_desktop_size_over_loopback() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        fn layout(reason: u16, w: u16, h: u16) -> Vec<u8> {
+            let mut msg = vec![0, 0, 0, 1]; // framebuffer update, one rectangle
+            for field in [reason, 0, w, h] {
+                msg.extend(field.to_be_bytes());
+            }
+            msg.extend((-308i32).to_be_bytes());
+            msg.extend([1, 0, 0, 0]); // one monitor
+            msg.extend(71u32.to_be_bytes());
+            for field in [0, 0, w, h] {
+                msg.extend(field.to_be_bytes());
+            }
+            msg.extend(0u32.to_be_bytes());
+            msg
+        }
+        runtime().block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let session = connect_session(VncTarget {
+                host: "127.0.0.1".into(),
+                port: listener.local_addr().unwrap().port(),
+                options: super::VncOptions {
+                    follow_resize: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+            let remote = session.remote.as_ref().unwrap();
+            *remote.viewport.lock().unwrap() = (640., 400., 2.);
+            tokio::time::timeout(Duration::from_secs(8), async {
+                let (mut peer, _) = listener.accept().await.unwrap();
+                peer.write_all(b"RFB 003.008\n").await.unwrap();
+                let mut version = [0; 12];
+                peer.read_exact(&mut version).await.unwrap();
+                assert_eq!(&version, b"RFB 003.008\n");
+                peer.write_all(&[1, 1]).await.unwrap();
+                assert_eq!(peer.read_u8().await.unwrap(), 1);
+                peer.write_u32(0).await.unwrap();
+                assert_eq!(peer.read_u8().await.unwrap(), 1);
+                peer.write_u16(320).await.unwrap();
+                peer.write_u16(200).await.unwrap();
+                peer.write_all(&Vec::from(vnc::PixelFormat::bgra())).await.unwrap();
+                peer.write_u32(0).await.unwrap();
+                peer.read_exact(&mut [0; 20]).await.unwrap(); // SetPixelFormat
+                assert_eq!(peer.read_u16().await.unwrap(), 0x0200); // SetEncodings
+                let mut extended = false;
+                for _ in 0..peer.read_u16().await.unwrap() {
+                    extended |= peer.read_i32().await.unwrap() == -308;
+                }
+                assert!(extended);
+                peer.write_all(&layout(0, 320, 200)).await.unwrap();
+                loop {
+                    match peer.read_u8().await.unwrap() {
+                        3 => {
+                            peer.read_exact(&mut [0; 9]).await.unwrap();
+                        }
+                        251 => break,
+                        msg => panic!("unexpected RFB message {msg}"),
+                    }
+                }
+                let mut request = [0; 23];
+                peer.read_exact(&mut request).await.unwrap();
+                assert_eq!(&request[1..6], &[2, 128, 1, 144, 1]); // 640 × 400
+                assert_eq!(&request[7..11], &71u32.to_be_bytes());
+                assert_eq!(remote.screen.lock().unwrap().width, 320);
+                peer.write_all(&layout(1, 640, 400)).await.unwrap();
+                while remote.screen.lock().unwrap().width != 640 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                assert_eq!(remote.screen.lock().unwrap().height, 400);
+            })
+            .await
+            .expect("VNC resize negotiation timed out");
+        });
+    }
+
+    #[test]
+    fn resize_is_opt_in_and_respects_view_only() {
+        assert!(!super::VncOptions::default().follow_resize);
+        assert_eq!(super::resize_target((1024., 768., 2.), true), None);
+        assert_eq!(super::resize_target((0., 0., 1.), false), None);
+        assert_eq!(super::resize_target((1024., 768., 2.), false), Some((1024, 768)));
     }
 
     #[test]

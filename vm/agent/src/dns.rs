@@ -179,12 +179,13 @@ pub fn resolve_with_search(
     for name in &names {
         for &server in servers {
             let mut server_dead = false;
+            let mut found = Vec::new();
             for qtype in [TYPE_A, TYPE_AAAA] {
                 if server_dead {
                     break;
                 }
                 match query(name, server, qtype, mark) {
-                    Ok(Some(addrs)) if !addrs.is_empty() => return Ok(addrs),
+                    Ok(Some(addrs)) if !addrs.is_empty() => found.extend(addrs),
                     Ok(Some(_)) => last = msg!("{name} has no addresses"),
                     Ok(None) => {
                         server_dead = true;
@@ -200,9 +201,52 @@ pub fn resolve_with_search(
                     }
                 }
             }
+            if !found.is_empty() {
+                return Ok(found);
+            }
         }
     }
     Err(msg!("can't resolve {host}: {last}"))
+}
+
+fn random_txid() -> u16 {
+    let mut b = [0u8; 2];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom")
+        && std::io::Read::read_exact(&mut f, &mut b).is_ok()
+    {
+        return u16::from_be_bytes(b);
+    }
+    let nanos = std::time::UNIX_EPOCH.elapsed().map_or(7, |d| d.subsec_nanos());
+    let pid = std::process::id();
+    ((nanos ^ (nanos >> 16) ^ pid) & 0xffff) as u16
+}
+
+fn query_tcp(server: IpAddr, q: &[u8], id: u16, mark: u32) -> Result<Vec<IpAddr>, String> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    use std::io::{Read, Write};
+    let addr = SocketAddr::new(server, 53);
+    let sock = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP)).map_err(|e| e.to_string())?;
+    sock.set_mark(mark).map_err(|e| e.to_string())?;
+    sock.connect_timeout(&addr.into(), Duration::from_secs(3))
+        .map_err(|e| format!("DNS TCP {server}: {e}"))?;
+    let mut stream: std::net::TcpStream = sock.into();
+    stream.set_read_timeout(Some(Duration::from_secs(3))).ok();
+    stream.set_write_timeout(Some(Duration::from_secs(3))).ok();
+    let len = u16::try_from(q.len()).map_err(|_| msg!("invalid DNS query"))?;
+    stream
+        .write_all(&len.to_be_bytes())
+        .and_then(|()| stream.write_all(q))
+        .map_err(|e| format!("DNS TCP {server}: {e}"))?;
+    let mut hdr = [0u8; 2];
+    stream
+        .read_exact(&mut hdr)
+        .map_err(|e| format!("DNS TCP {server}: {e}"))?;
+    let rlen = u16::from_be_bytes(hdr) as usize;
+    let mut buf = vec![0u8; rlen];
+    stream
+        .read_exact(&mut buf)
+        .map_err(|e| format!("DNS TCP {server}: {e}"))?;
+    parse_reply(id, &buf)
 }
 
 /// Asks `server` for `host`: the addresses, `None` when it never answers, or
@@ -214,7 +258,7 @@ fn query(host: &str, server: IpAddr, qtype: u16, mark: u32) -> Result<Option<Vec
     sock.set_mark(mark).map_err(|e| e.to_string())?;
     sock.connect(&addr.into()).map_err(|e| format!("DNS {server}: {e}"))?;
     let sock: std::net::UdpSocket = sock.into();
-    let id = std::time::UNIX_EPOCH.elapsed().map_or(7, |d| d.subsec_nanos() as u16) ^ qtype;
+    let id = random_txid();
     let q = build_query(id, host, qtype)?;
     let mut buf = [0u8; 1500];
     for timeout in [1, 2] {
@@ -223,6 +267,7 @@ fn query(host: &str, server: IpAddr, qtype: u16, mark: u32) -> Result<Option<Vec
         loop {
             match sock.recv(&mut buf) {
                 Ok(n) if !is_reply_to(id, &buf[..n]) => continue,
+                Ok(_) if buf[2] & 0x02 != 0 => return query_tcp(server, &q, id, mark).map(Some),
                 Ok(n) => return parse_reply(id, &buf[..n]).map(Some),
                 Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => break,
                 Err(e) => return Err(format!("DNS {server}: {e}")),

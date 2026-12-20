@@ -17,11 +17,17 @@ pub struct Screen {
 }
 
 const MAX_SCREEN_DIM: u32 = 16_384;
+/// Allow 8K desktops while bounding a single BGRA surface at 256 MiB.
+pub fn screen_fits(w: u32, h: u32) -> bool {
+    w <= MAX_SCREEN_DIM && h <= MAX_SCREEN_DIM && u64::from(w) * u64::from(h) <= 64 * 1024 * 1024
+}
 
 impl Screen {
     pub fn resize(&mut self, w: u32, h: u32) {
-        let w = w.min(MAX_SCREEN_DIM);
-        let h = h.min(MAX_SCREEN_DIM);
+        if !screen_fits(w, h) {
+            *self = Self::default();
+            return;
+        }
         let Some(bytes) = (w as usize).checked_mul(h as usize).and_then(|p| p.checked_mul(4)) else {
             return;
         };
@@ -66,33 +72,18 @@ impl Screen {
 
     /// Move a rectangle within the screen (VNC CopyRect).
     pub fn copy_rect(&mut self, sx: u32, sy: u32, dx: u32, dy: u32, w: u32, h: u32) {
-        if w == 0 || h == 0 || w > MAX_SCREEN_DIM || h > MAX_SCREEN_DIM {
+        let w = w.min(self.width.saturating_sub(sx.max(dx)));
+        let h = h.min(self.height.saturating_sub(sy.max(dy)));
+        if w == 0 || h == 0 {
             return;
         }
-        let Some(cap) = (w as usize).checked_mul(h as usize).and_then(|p| p.checked_mul(4)) else {
-            return;
-        };
-        let mut tmp = Vec::with_capacity(cap);
-        for row in 0..h {
-            let Some(y) = sy.checked_add(row) else {
-                tmp.extend(std::iter::repeat_n(0, (w as usize) * 4));
-                continue;
-            };
-            if y >= self.height || sx >= self.width {
-                tmp.extend(std::iter::repeat_n(0, (w as usize) * 4));
-                continue;
-            }
-            let cw = w.min(self.width - sx) as usize;
-            let start = ((y as usize) * (self.width as usize) + (sx as usize)) * 4;
-            let end = start + cw * 4;
-            if end <= self.bgra.len() {
-                tmp.extend_from_slice(&self.bgra[start..end]);
-            } else {
-                tmp.extend(std::iter::repeat_n(0, cw * 4));
-            }
-            tmp.extend(std::iter::repeat_n(0, (w as usize - cw) * 4));
+        // Like memmove, preserve overlapping rows by copying in the right direction.
+        for i in 0..h {
+            let row = if dy > sy { h - 1 - i } else { i };
+            let from = (((sy + row) * self.width + sx) * 4) as usize;
+            let to = (((dy + row) * self.width + dx) * 4) as usize;
+            self.bgra.copy_within(from..from + (w as usize) * 4, to);
         }
-        self.blit(dx, dy, w, h, &tmp);
     }
 
     /// Crop a clamped rectangle from the BGRA framebuffer and return it as RGBA8.
@@ -208,7 +199,10 @@ pub struct Remote {
     /// True while a paced clipboard paste (`Input::TypeText`) is actively typing.
     pub typing_paste: AtomicBool,
     /// The remote pointer, drawn locally where the mouse is.
-    pub cursor: Mutex<Option<RemoteCursor>>,
+    pub cursor: Mutex<Option<Arc<RemoteCursor>>>,
+    /// Monotonic counter for cursor generations (never reused across clears).
+    pub cursor_gen: AtomicU64,
+    pub default_pointer: AtomicBool,
     wake: flume::Sender<SessionEvent>,
 }
 
@@ -264,6 +258,8 @@ impl Remote {
             view_only: AtomicBool::new(false),
             typing_paste: AtomicBool::new(false),
             cursor: Mutex::new(None),
+            cursor_gen: AtomicU64::new(0),
+            default_pointer: AtomicBool::new(false),
             wake,
         });
         (r, rx)
@@ -275,10 +271,27 @@ impl Remote {
         let _ = self.wake.send(SessionEvent::Wakeup);
     }
 
+    /// Cursor-only updates never invalidate the framebuffer texture.
+    pub fn set_pointer(&self, cursor: Option<RemoteCursor>, default: bool) {
+        self.default_pointer.store(default, Ordering::Relaxed);
+        *self.cursor.lock().unwrap_or_else(|e| e.into_inner()) = cursor.map(Arc::new);
+        self.wake_view();
+    }
+
+    pub fn wake_view(&self) {
+        let _ = self.wake.send(SessionEvent::Wakeup);
+    }
+
     pub fn set_active(&self, on: bool) {
         self.active.store(on, Ordering::Relaxed);
         if on {
             crate::session::set_link(&self.link, crate::session::LINK_UP);
+        } else {
+            // A disconnected tab can sit at a reconnect prompt indefinitely.
+            *self.screen.lock().unwrap_or_else(|e| e.into_inner()) = Screen::default();
+            *self.cursor.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            self.default_pointer.store(false, Ordering::Relaxed);
+            self.typing_paste.store(false, Ordering::Relaxed);
         }
         self.changed();
     }
@@ -798,6 +811,33 @@ pub fn mod_scancode(m: Mod) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cursor_changes_wake_view_without_reuploading_the_desktop() {
+        let (tx, rx) = flume::unbounded();
+        let (r, _) = Remote::new(tx);
+        r.set_pointer(Some(RemoteCursor::default()), false);
+        assert!(matches!(rx.try_recv(), Ok(SessionEvent::Wakeup)));
+        r.set_pointer(None, true);
+        assert!(r.default_pointer.load(Ordering::Relaxed));
+        assert!(r.cursor.lock().unwrap().is_none());
+        assert_eq!(r.generation.load(Ordering::Relaxed), 0);
+        r.changed();
+        assert_eq!(r.generation.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn disconnect_releases_pixels_while_waiting_to_reconnect() {
+        let (tx, _) = flume::unbounded();
+        let (r, _) = Remote::new(tx);
+        r.set_active(true);
+        r.screen.lock().unwrap().resize(800, 600);
+        r.set_pointer(Some(RemoteCursor::default()), false);
+        r.set_active(false);
+        assert!(r.cursor.lock().unwrap().is_none());
+        assert_eq!(r.screen.lock().unwrap().bgra.capacity(), 0);
+        assert!(!r.is_active());
+    }
 
     #[test]
     fn pane_gone_takes_nothing_from_the_keyboard() {

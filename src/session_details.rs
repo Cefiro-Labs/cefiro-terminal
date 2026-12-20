@@ -1,7 +1,7 @@
 //! The Session details sheet (status bar, the header's "⋯", View › Session
 //! Details…): what a pane is connected to — its name, kind and address, the
 //! route from this Mac through its gateways, link state, input mode, working
-//! directory and profile — with a button to copy the address. It follows the
+//! directory, grid, resize acknowledgements and a redacted report. It follows the
 //! pane live and closes itself when the pane goes away.
 
 use std::time::Duration;
@@ -25,6 +25,9 @@ pub struct SessionDetails {
     focus: FocusHandle,
     /// Set while the copy button says "Copied"; dropping it cancels the reset.
     copied: Option<Task<()>>,
+    _observe: Option<Subscription>,
+    _refresh: Task<()>,
+    copied_kind: &'static str,
 }
 
 impl SessionDetails {
@@ -36,15 +39,27 @@ impl SessionDetails {
     ) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus);
+        let observe = term.upgrade().map(|t| cx.observe(&t, |_, _, cx| cx.notify()));
         SessionDetails {
             term,
             profile,
             focus,
             copied: None,
+            _observe: observe,
+            _refresh: cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(Duration::from_secs(1)).await;
+                    if this.update(cx, |_, cx| cx.notify()).is_err() {
+                        break;
+                    }
+                }
+            }),
+            copied_kind: "",
         }
     }
 
-    fn copy_address(&mut self, address: String, cx: &mut Context<Self>) {
+    fn copy(&mut self, kind: &'static str, address: String, cx: &mut Context<Self>) {
+        self.copied_kind = kind;
         cx.write_to_clipboard(ClipboardItem::new_string(address));
         self.copied = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(COPIED_FOR).await;
@@ -168,11 +183,12 @@ fn fact(label: &'static str, value: impl IntoElement) -> Div {
 
 impl Render for SessionDetails {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(st) = self.term.upgrade().map(|term| term.read(cx).status()) else {
+        let Some(term) = self.term.upgrade() else {
             // The pane is gone: so is what this sheet describes.
             window.defer(cx, ui::close_active_modal);
             return div().into_any_element();
         };
+        let st = term.read(cx).status();
         let t = theme();
         let badge = st.gateway.as_ref().map(|g| gateway_badge(g, t));
         let kind_address = if st.address.is_empty() {
@@ -222,6 +238,97 @@ impl Render for SessionDetails {
         if let Some(name) = self.profile.clone() {
             rows.push((tr!("Profile"), div().truncate().child(name).into_any_element()));
         }
+        // The report is built from an allow-list. Keep names, paths, output,
+        // addresses, errors and commands out of it, including gateway labels.
+        let session = term.read(cx).session();
+        let size = session.size();
+        let mut report = format!(
+            "Cefiro Terminal {} · {} · {}",
+            env!("CARGO_PKG_VERSION"),
+            st.kind.label(),
+            link
+        );
+        let mut fact_line = |key: &'static str, value: String| {
+            report.push_str(&format!("\n{key} · {value}"));
+            rows.push((key, div().child(value).into_any_element()));
+        };
+        let text = !st.is_dashboard && !st.is_remote_desktop;
+        if text {
+            fact_line(tr!("Columns × rows"), format!("{} × {}", size.cols, size.rows));
+        }
+        let guest = text && matches!(st.kind, KindTag::Serial | KindTag::TrueNas | KindTag::Proxmox);
+        if guest {
+            use crate::session::ShellSize;
+            let response = match session.link.shell() {
+                ShellSize::Pending => Some(tr!("Waiting for TrueNAS…").to_string()),
+                ShellSize::Confirmed(g) => Some(tr!("TrueNAS accepted {} × {}.", g.cols, g.rows)),
+                ShellSize::Unavailable => Some(tr!("Resize unconfirmed").to_string()),
+                ShellSize::Unknown => None,
+            };
+            if let Some(state) = response {
+                fact_line(tr!("Web shell"), state);
+            }
+            if let Some(previous) = session.link.last_confirmed()
+                && session.link.shell() != ShellSize::Confirmed(previous)
+            {
+                fact_line(tr!("Last accepted"), format!("{} × {}", previous.cols, previous.rows));
+            }
+        }
+        if let Some(ts) = *session.link.refreshed.lock().unwrap_or_else(|e| e.into_inner()) {
+            fact_line(tr!("Last inventory"), tr!("{} s ago", ts.elapsed().as_secs()));
+        }
+        let mut route = vec![];
+        if let Some(b) = &badge {
+            for hop in &b.hops {
+                let kind = if hop.vpn { "VPN" } else { tr!("Gateway") };
+                let status = if hop.alert {
+                    tr!("No connection")
+                } else if hop.connecting {
+                    tr!("Connecting…")
+                } else {
+                    tr!("Ready")
+                };
+                route.push(format!("{kind} ({status})"));
+            }
+        }
+        route.extend(st.own_hops.iter().map(|_| tr!("Proxy").to_string()));
+        if !route.is_empty() {
+            fact_line(tr!("Route status"), route.join(" → "));
+        }
+        let history = session
+            .link
+            .history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(ts, state)| {
+                let label = match *state {
+                    crate::session::LINK_UP => tr!("Connected"),
+                    crate::session::LINK_DOWN => tr!("No connection"),
+                    _ => tr!("Connecting…"),
+                };
+                format!("{} · {label}", tr!("{} s ago", ts.elapsed().as_secs()))
+            })
+            .collect::<Vec<_>>();
+        if !history.is_empty() {
+            fact_line(tr!("Recent events"), history.join("\n"));
+        }
+        if guest {
+            rows.push((
+                tr!("Guest terminal"),
+                div().child(tr!("Check the guest with stty size.")).into_any_element(),
+            ));
+        }
+        let cmd_label = if self.copied.is_some() && self.copied_kind == "guest" {
+            tr!("Copied")
+        } else {
+            tr!("Copy guest resize command")
+        };
+        let report_label = if self.copied.is_some() && self.copied_kind == "report" {
+            tr!("Copied")
+        } else {
+            tr!("Copy redacted diagnostics")
+        };
         let facts = rows
             .into_iter()
             .enumerate()
@@ -233,13 +340,13 @@ impl Render for SessionDetails {
         // the wrapped name and address beside it don't reflow on a copy.
         let copy = can_copy.then(|| {
             let address = st.address.clone();
-            let copied = self.copied.is_some();
+            let copied = self.copied.is_some() && self.copied_kind == "address";
             // The click is the wrapper's, so "Copied" copies again too.
             div()
                 .id("sd-copy-wrap")
                 .flex_none()
                 .relative()
-                .on_click(cx.listener(move |d, _, _, cx| d.copy_address(address.clone(), cx)))
+                .on_click(cx.listener(move |d, _, _, cx| d.copy("address", address.clone(), cx)))
                 .child(
                     ui::btn_icon("sd-copy", "clipboard", tr!("Copy address"), ButtonKind::Ghost)
                         .when(copied, |b| b.invisible()),
@@ -253,7 +360,7 @@ impl Render for SessionDetails {
                 })
         });
 
-        ui::sheet_frame(440.)
+        ui::sheet_frame(490.)
             .id("session-details")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|_, ev: &KeyDownEvent, window, cx| {
@@ -311,7 +418,46 @@ impl Render for SessionDetails {
                     .when(st.kind.uses_gateway(), |d| {
                         d.child(route_card(&st, badge.as_ref()).flex_none())
                     })
-                    .child(facts.flex_none()),
+                    .child(facts.flex_none())
+                    .when(guest, |d| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(8.))
+                                .items_center()
+                                .child(
+                                    ui::btn("guest-size", cmd_label, ButtonKind::Secondary).on_click(cx.listener(
+                                        |d, _, _, cx| {
+                                            // The pane can resize between the last refresh and this click.
+                                            if let Some(term) = d.term.upgrade() {
+                                                let cmd = term.read(cx).session().size().guest_resize_command();
+                                                d.copy("guest", cmd, cx);
+                                            }
+                                        },
+                                    )),
+                                )
+                                .child(div().font_family(mono_font()).child(size.guest_resize_command())),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .items_start()
+                            .child(
+                                ui::btn("copy-diagnostic", report_label, ButtonKind::Secondary)
+                                    .on_click(cx.listener(move |d, _, _, cx| d.copy("report", report.clone(), cx))),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .child(tr!("Only copied to the clipboard. Nothing is sent.")),
+                            ),
+                    ),
             )
             .child(
                 ui::sheet_footer()

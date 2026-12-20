@@ -31,7 +31,9 @@ suite=${SUITE:-noble}
 mirror=${MIRROR:-http://ports.ubuntu.com/ubuntu-ports}
 keyring=/usr/share/keyrings/ubuntu-archive-keyring.gpg
 packages=(iproute2 nftables wireguard-tools openvpn openconnect openfortivpn ppp
-    strongswan-charon strongswan-swanctl libstrongswan-standard-plugins libcharon-extra-plugins libcharon-extauth-plugins ca-certificates busybox-static ${EXTRA_PACKAGES:-})
+    strongswan-charon strongswan-swanctl libstrongswan-standard-plugins libcharon-extra-plugins libcharon-extauth-plugins ca-certificates busybox-static)
+read -r -a extra_packages <<< "${EXTRA_PACKAGES:-}"
+packages+=("${extra_packages[@]}")
 name=${NAME:-rootfs.erofs}
 
 [ -n "${AGENT:-}" ] && [ -f "$AGENT" ] || { echo "Define AGENT con la ruta de cefiro-terminal-vm-agent (aarch64 musl)" >&2; exit 1; }
@@ -81,7 +83,8 @@ done
 printf '%s\n' "${sources[@]}" | sort -u > "$out/${name%.erofs}-sources.txt"
 if [ -n "${SOURCES_DIR:-}" ]; then
     mkdir -p "$SOURCES_DIR"
-    (cd "$SOURCES_DIR" && apt-get "${apt_opts[@]}" source --download-only -qq $(cat "$out/${name%.erofs}-sources.txt"))
+    mapfile -t source_packages < "$out/${name%.erofs}-sources.txt"
+    (cd "$SOURCES_DIR" && apt-get "${apt_opts[@]}" source --download-only -qq "${source_packages[@]}")
 fi
 
 cd "$rootfs"

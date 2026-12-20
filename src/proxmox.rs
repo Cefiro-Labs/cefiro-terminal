@@ -185,6 +185,8 @@ pub struct ConsoleProbe {
     pub tag: VideoTag,
     /// Short hardware explanation (e.g. `vga: virtio + serial0` or `vga: none`).
     pub detail: String,
+    /// Preferred serial socket device (`serial0`..`serial3`) when present.
+    pub serial_device: Option<String>,
 }
 
 impl Default for ConsoleProbe {
@@ -195,6 +197,7 @@ impl Default for ConsoleProbe {
             secondary: None,
             tag: VideoTag::AutoUnknown,
             detail: String::new(),
+            serial_device: None,
         }
     }
 }
@@ -257,6 +260,7 @@ pub struct ClusterSnapshot {
     pub resources: Vec<ProxmoxResource>,
     /// Host that answered (primary host or a cluster failover node).
     pub active_host: String,
+    pub(crate) probes: ProbeCache,
     /// Additional node IPs discovered in a cluster (for automatic failover).
     pub fallback_hosts: Vec<String>,
 }
@@ -734,33 +738,39 @@ pub fn analyze_qemu_config(cfg: &serde_json::Value) -> ConsoleProbe {
             secondary: None,
             tag: VideoTag::Template,
             detail: tr!("VM template (cannot be started or connected)").into(),
+            serial_device: None,
         };
     }
     let raw_vga = cfg.get("vga").and_then(|v| v.as_str()).unwrap_or("").trim();
     let vga_type = raw_vga.split(',').next().unwrap_or("").trim().to_ascii_lowercase();
-    let has_serial0 = cfg
-        .get("serial0")
-        .and_then(|v| v.as_str())
-        .is_some_and(|s| s.trim().starts_with("socket"));
-    let has_any_serial_socket = ["serial0", "serial1", "serial2", "serial3"].iter().any(|k| {
-        cfg.get(*k)
+    let has_socket = |k: &str| {
+        cfg.get(k)
             .and_then(|v| v.as_str())
             .is_some_and(|s| s.trim().starts_with("socket"))
-    });
+    };
+    let has_serial0 = has_socket("serial0");
+    let first_serial = ["serial0", "serial1", "serial2", "serial3"]
+        .into_iter()
+        .find(|k| has_socket(k))
+        .map(str::to_string);
+    let has_any_serial_socket = first_serial.is_some();
 
     if vga_type.starts_with("serial") {
-        let matching_socket = cfg
-            .get(vga_type.as_str())
-            .and_then(|v| v.as_str())
-            .is_some_and(|s| s.trim().starts_with("socket"))
-            || has_serial0;
-        if matching_socket {
+        let matched = if has_socket(vga_type.as_str()) {
+            Some(vga_type.clone())
+        } else if has_serial0 {
+            Some("serial0".to_string())
+        } else {
+            None
+        };
+        if let Some(dev) = matched {
             return ConsoleProbe {
                 compatible: true,
                 primary: Some(ResolvedConsole::Terminal),
                 secondary: None,
                 tag: VideoTag::Serial,
                 detail: format!("vga: {vga_type} + serial socket"),
+                serial_device: Some(dev),
             };
         }
         return ConsoleProbe {
@@ -769,6 +779,7 @@ pub fn analyze_qemu_config(cfg: &serde_json::Value) -> ConsoleProbe {
             secondary: None,
             tag: VideoTag::NoConsole,
             detail: format!("vga: {vga_type} (missing socket)"),
+            serial_device: None,
         };
     }
 
@@ -780,6 +791,7 @@ pub fn analyze_qemu_config(cfg: &serde_json::Value) -> ConsoleProbe {
                 secondary: None,
                 tag: VideoTag::SerialHeadless,
                 detail: "vga: none + serial0: socket".into(),
+                serial_device: first_serial,
             };
         }
         return ConsoleProbe {
@@ -788,6 +800,7 @@ pub fn analyze_qemu_config(cfg: &serde_json::Value) -> ConsoleProbe {
             secondary: None,
             tag: VideoTag::NoConsole,
             detail: tr!("vga: none without serial0 socket").into(),
+            serial_device: None,
         };
     }
 
@@ -803,6 +816,7 @@ pub fn analyze_qemu_config(cfg: &serde_json::Value) -> ConsoleProbe {
             secondary: has_serial0.then_some(ResolvedConsole::Terminal),
             tag: VideoTag::NovncQxl,
             detail,
+            serial_device: first_serial,
         };
     }
 
@@ -814,6 +828,7 @@ pub fn analyze_qemu_config(cfg: &serde_json::Value) -> ConsoleProbe {
             secondary: Some(ResolvedConsole::Terminal),
             tag: VideoTag::NovncAndSerial,
             detail: format!("vga: {vga_display} + serial0: socket"),
+            serial_device: first_serial,
         }
     } else {
         ConsoleProbe {
@@ -822,6 +837,7 @@ pub fn analyze_qemu_config(cfg: &serde_json::Value) -> ConsoleProbe {
             secondary: None,
             tag: VideoTag::Novnc,
             detail: format!("vga: {vga_display}"),
+            serial_device: first_serial,
         }
     }
 }
@@ -835,6 +851,7 @@ pub fn analyze_lxc_config(cfg: &serde_json::Value) -> ConsoleProbe {
             secondary: None,
             tag: VideoTag::Template,
             detail: tr!("Container template (cannot be started or connected)").into(),
+            serial_device: None,
         };
     }
     let cmode = cfg
@@ -849,6 +866,7 @@ pub fn analyze_lxc_config(cfg: &serde_json::Value) -> ConsoleProbe {
         secondary: Some(ResolvedConsole::Novnc),
         tag: VideoTag::LxcTerminal,
         detail: format!("LXC cmode: {cmode}"),
+        serial_device: None,
     }
 }
 
@@ -859,6 +877,7 @@ pub fn probe_for_node() -> ConsoleProbe {
         secondary: Some(ResolvedConsole::Novnc),
         tag: VideoTag::NodeShell,
         detail: tr!("Proxmox host shell").into(),
+        serial_device: None,
     }
 }
 
@@ -870,6 +889,7 @@ fn fallback_probe_without_config(resource: ResourceKind, template: bool) -> Cons
             secondary: None,
             tag: VideoTag::Template,
             detail: tr!("Template").into(),
+            serial_device: None,
         };
     }
     match resource {
@@ -880,6 +900,7 @@ fn fallback_probe_without_config(resource: ResourceKind, template: bool) -> Cons
             secondary: Some(ResolvedConsole::Novnc),
             tag: VideoTag::LxcTerminal,
             detail: "LXC".into(),
+            serial_device: None,
         },
         ResourceKind::Qemu => ConsoleProbe {
             compatible: true,
@@ -887,6 +908,7 @@ fn fallback_probe_without_config(resource: ResourceKind, template: bool) -> Cons
             secondary: None,
             tag: VideoTag::AutoUnknown,
             detail: tr!("Auto (config unreadable; requires VM.Audit)").into(),
+            serial_device: None,
         },
     }
 }
@@ -1111,7 +1133,9 @@ async fn authenticate_interactive(
 
     match target.auth {
         ProxmoxAuth::ApiToken => {
-            let header = format!("PVEAPIToken={user}={secret}");
+            let trimmed = secret.trim();
+            let newly_typed = newly_typed.map(|s| s.trim().to_string());
+            let header = format!("PVEAPIToken={user}={trimmed}");
             Ok((AuthCreds::ApiToken { header }, newly_typed))
         }
         ProxmoxAuth::Password => {
@@ -1186,6 +1210,12 @@ fn resource_api_segment(resource: ResourceKind) -> Option<&'static str> {
     }
 }
 
+fn parse_vmid(v: &serde_json::Value) -> Option<u32> {
+    v.as_u64()
+        .and_then(|n| u32::try_from(n).ok())
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u32>().ok()))
+}
+
 /// If a VM/LXC migrated to another node in a cluster, look up its current node.
 async fn relocate_vm_node(
     api: &mut ApiClient,
@@ -1207,7 +1237,7 @@ async fn relocate_vm_node(
         .ok()?;
     let data = parse_pve_json(&resp).ok()?;
     for item in data.as_array()? {
-        let same_id = item.get("vmid").and_then(|v| v.as_u64()) == Some(vmid as u64);
+        let same_id = item.get("vmid").and_then(parse_vmid) == Some(vmid);
         let same_kind = item.get("type").and_then(|v| v.as_str()) == Some(want_type);
         if same_id && same_kind {
             return item.get("node").and_then(|v| v.as_str()).map(String::from);
@@ -1249,6 +1279,7 @@ async fn run_machine(
     if node.is_empty() {
         bail!("{}", tr!("Proxmox node name is required"));
     }
+    let mut token_verified = false;
 
     // 1. Check live VM/LXC status, relocate if migrated in cluster, and offer to start if stopped.
     if let (Some(seg), Some(vmid)) = (resource_api_segment(target.resource), target.vmid) {
@@ -1257,6 +1288,7 @@ async fn run_machine(
             .request_interactive("GET", &status_path(&node), &auth.headers(false), "", tty)
             .await?;
         if resp.status == 401
+            && !token_verified
             && matches!(target.auth, ProxmoxAuth::ApiToken)
             && newly_typed.is_none()
             && let Some(id) = &target.keychain_id
@@ -1266,7 +1298,7 @@ async fn run_machine(
         if resp.status == 401 {
             parse_pve_json(&resp)?;
         }
-        if (resp.status == 500 || resp.status == 404)
+        if matches!(resp.status, 404 | 500 | 595 | 596)
             && let Some(new_node) = relocate_vm_node(&mut api, &auth, target.resource, vmid, tty).await
             && new_node != node
         {
@@ -1283,6 +1315,7 @@ async fn run_machine(
         if (200..300).contains(&resp.status)
             && let Ok(data) = parse_pve_json(&resp)
         {
+            token_verified = true;
             if let (Some(id), Some(secret)) = (&target.keychain_id, newly_typed.take()) {
                 crate::keychain::set(id, &secret);
             }
@@ -1342,9 +1375,26 @@ async fn run_machine(
 
     // 2. Resolve console format (auto-detecting video/serial hardware when `Auto`).
     let mut allow_serial_fallback = false;
+    let mut serial_device: Option<String> = None;
     let resolved = match target.console {
         ConsoleKind::Novnc => ResolvedConsole::Novnc,
-        ConsoleKind::Terminal => ResolvedConsole::Terminal,
+        ConsoleKind::Terminal => {
+            if target.resource == ResourceKind::Qemu
+                && let Some(vmid) = target.vmid
+            {
+                let cfg_path = format!("/api2/json/nodes/{}/qemu/{vmid}/config", url_encode(&node));
+                if let Ok(cfg_resp) = api
+                    .request_interactive("GET", &cfg_path, &auth.headers(false), "", tty)
+                    .await
+                    && (200..300).contains(&cfg_resp.status)
+                    && let Ok(cfg) = parse_pve_json(&cfg_resp)
+                {
+                    token_verified = true;
+                    serial_device = analyze_qemu_config(&cfg).serial_device;
+                }
+            }
+            ResolvedConsole::Terminal
+        }
         ConsoleKind::Auto => match (resource_api_segment(target.resource), target.vmid) {
             (None, _) => ResolvedConsole::Terminal, // Node shell
             (Some(seg), Some(vmid)) => {
@@ -1355,6 +1405,7 @@ async fn run_machine(
                 if (200..300).contains(&cfg_resp.status)
                     && let Ok(cfg) = parse_pve_json(&cfg_resp)
                 {
+                    token_verified = true;
                     let probe = match target.resource {
                         ResourceKind::Qemu => analyze_qemu_config(&cfg),
                         ResourceKind::Lxc => analyze_lxc_config(&cfg),
@@ -1369,6 +1420,7 @@ async fn run_machine(
                             )
                         );
                     }
+                    serial_device = probe.serial_device;
                     let chosen = probe.primary.unwrap_or(ResolvedConsole::Novnc);
                     tty.info(&tr!("Console: {} ({})", probe.tag.badge(), probe.detail));
                     chosen
@@ -1386,11 +1438,20 @@ async fn run_machine(
 
     // 3. Request proxy ticket (with automatic fallback to serial termproxy if Auto lacked VM.Audit).
     let (mut active_console, pt) = {
-        let (proxy_path, proxy_body) = proxy_endpoint(target.resource, &node, target.vmid, resolved)?;
+        let (proxy_path, base_body) = proxy_endpoint(target.resource, &node, target.vmid, resolved)?;
+        let proxy_body = if resolved == ResolvedConsole::Terminal
+            && target.resource == ResourceKind::Qemu
+            && let Some(dev) = serial_device.as_deref()
+        {
+            format!("serial={}", url_encode(dev))
+        } else {
+            base_body.to_string()
+        };
         let resp = api
-            .request_interactive("POST", &proxy_path, &auth.headers(true), proxy_body, tty)
+            .request_interactive("POST", &proxy_path, &auth.headers(true), &proxy_body, tty)
             .await?;
         if resp.status == 401
+            && !token_verified
             && matches!(target.auth, ProxmoxAuth::ApiToken)
             && newly_typed.is_none()
             && let Some(id) = &target.keychain_id
@@ -1406,10 +1467,17 @@ async fn run_machine(
             }
             Err(first_err) if allow_serial_fallback && resolved == ResolvedConsole::Novnc => {
                 tty.info(tr!("noVNC unavailable; switching automatically to serial terminal…"));
-                let (tp_path, tp_body) =
+                let (tp_path, base_tp_body) =
                     proxy_endpoint(target.resource, &node, target.vmid, ResolvedConsole::Terminal)?;
+                let tp_body = if target.resource == ResourceKind::Qemu
+                    && let Some(dev) = serial_device.as_deref()
+                {
+                    format!("serial={}", url_encode(dev))
+                } else {
+                    base_tp_body.to_string()
+                };
                 let resp2 = api
-                    .request_interactive("POST", &tp_path, &auth.headers(true), tp_body, tty)
+                    .request_interactive("POST", &tp_path, &auth.headers(true), &tp_body, tty)
                     .await?;
                 let data2 = parse_pve_json(&resp2).map_err(|_| first_err)?;
                 if let (Some(id), Some(secret)) = (&target.keychain_id, newly_typed.take()) {
@@ -1422,6 +1490,7 @@ async fn run_machine(
     };
 
     let ws_path = ws_endpoint(target.resource, &node, target.vmid, &pt.port, &pt.ticket)?;
+    api.conn.take();
     let ws_tls = open_verified_tls(
         &SERVICE,
         target.gateway.as_ref(),
@@ -1546,6 +1615,11 @@ async fn connect_non_interactive_client(
     gateway: Option<&crate::gateway::Gateway>,
 ) -> std::result::Result<(ApiClient, AuthCreds), ListError> {
     let hosts = candidate_hosts(host, fallback_hosts);
+    let secret = if auth == ProxmoxAuth::ApiToken {
+        secret.trim()
+    } else {
+        secret
+    };
     let user = user.trim();
     if hosts.is_empty() {
         return Err(ListError::Other(tr!("Host is required").into()));
@@ -1585,6 +1659,9 @@ async fn connect_non_interactive_client(
             let resp = api
                 .request_non_interactive("POST", "/api2/json/access/ticket", &[], &body)
                 .await?;
+            if resp.status == 401 {
+                return Err(ListError::Rejected(tr!("Proxmox rejected the credentials.").into()));
+            }
             let data = parse_pve_json(&resp).map_err(|e| ListError::Other(format!("{e:#}")))?;
             if data.get("NeedTFA").is_some_and(json_is_truthy) {
                 return Err(ListError::Other(
@@ -1610,6 +1687,21 @@ async fn connect_non_interactive_client(
     Ok((api, creds))
 }
 
+// Only a dashboard retains probes. Manual detection and console opens
+// always read fresh configuration. Never cache a denied or failed request.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ProbeCache {
+    host: String,
+    entries: std::collections::BTreeMap<String, (std::time::Instant, ConsoleProbe)>,
+}
+
+impl ProbeCache {
+    fn lookup(&self, host: &str, path: &str) -> Option<(std::time::Instant, ConsoleProbe)> {
+        let (when, probe) = self.entries.get(path)?;
+        (self.host == host && when.elapsed().as_secs() < 60).then(|| (*when, probe.clone()))
+    }
+}
+
 /// Discover topology (standalone vs multi-node cluster), all nodes/VMs/LXCs,
 /// live status/CPU/RAM, and auto-detected video/console hardware (`vga`,
 /// `serial0`, LXC `cmode`) over reusable HTTP/1.1 Keep-Alive connections.
@@ -1623,19 +1715,25 @@ pub async fn discover_cluster(
     secret: &str,
     gateway: Option<&crate::gateway::Gateway>,
     probe_configs: bool,
+    previous: Option<&ProbeCache>,
 ) -> std::result::Result<ClusterSnapshot, ListError> {
     let (mut api, creds) =
         connect_non_interactive_client(host, port, fallback_hosts, auth, user, secret, gateway).await?;
 
     // 1. Detect cluster vs standalone topology via `/cluster/status` (with `/nodes` fallback).
     let mut topology: Option<ClusterTopology> = None;
-    if let Ok(resp) = api
-        .request_non_interactive("GET", "/api2/json/cluster/status", &creds.headers(false), "")
-        .await
-        && (200..300).contains(&resp.status)
-        && let Ok(data) = parse_pve_json(&resp)
     {
-        topology = parse_cluster_status(&data);
+        let resp = api
+            .request_non_interactive("GET", "/api2/json/cluster/status", &creds.headers(false), "")
+            .await?;
+        if resp.status == 401 {
+            return Err(ListError::Rejected(tr!("Proxmox rejected the credentials.").into()));
+        }
+        if (200..300).contains(&resp.status)
+            && let Ok(data) = parse_pve_json(&resp)
+        {
+            topology = parse_cluster_status(&data);
+        }
     }
 
     // 2. Fetch `/nodes` for per-node CPU/RAM metrics (and fallback topology if `/cluster/status` was 403).
@@ -1645,6 +1743,9 @@ pub async fn discover_cluster(
         let resp = api
             .request_non_interactive("GET", "/api2/json/nodes", &creds.headers(false), "")
             .await?;
+        if resp.status == 401 {
+            return Err(ListError::Rejected(tr!("Proxmox rejected the credentials.").into()));
+        }
         let data = parse_pve_json(&resp).map_err(|e| ListError::Other(format!("{e:#}")))?;
         if let Some(arr) = data.as_array() {
             for item in arr {
@@ -1719,15 +1820,24 @@ pub async fn discover_cluster(
         }
     };
 
-    // Extract discovered cluster node IPs as failover candidates (excluding primary host).
+    // Merge manual failover hosts first, then discovered cluster node IPs (excluding primary host).
     let mut learned_fallbacks: Vec<String> = Vec::new();
+    let mut push_fallback = |h: &str| {
+        let h = h.trim();
+        if !h.is_empty()
+            && !h.eq_ignore_ascii_case(host.trim())
+            && !learned_fallbacks.iter().any(|x| x.eq_ignore_ascii_case(h))
+        {
+            learned_fallbacks.push(h.to_string());
+        }
+    };
+    for h in fallback_hosts {
+        push_fallback(h);
+    }
     if let ClusterTopology::Cluster { nodes, .. } = &topology {
         for n in nodes {
-            if let Some(ip) = &n.ip
-                && !ip.eq_ignore_ascii_case(host.trim())
-                && !learned_fallbacks.iter().any(|x| x.eq_ignore_ascii_case(ip))
-            {
-                learned_fallbacks.push(ip.clone());
+            if let Some(ip) = &n.ip {
+                push_fallback(ip);
             }
         }
     }
@@ -1738,7 +1848,7 @@ pub async fn discover_cluster(
                          fallback_kind: Option<ResourceKind>|
      -> Option<ProxmoxResource> {
         let node = item.get("node").and_then(|v| v.as_str()).or(fallback_node)?;
-        let vmid = item.get("vmid").and_then(|v| v.as_u64()).map(|n| n as u32)?;
+        let vmid = item.get("vmid").and_then(parse_vmid)?;
         let kind = match item.get("type").and_then(|v| v.as_str()) {
             Some("qemu") => ResourceKind::Qemu,
             Some("lxc") => ResourceKind::Lxc,
@@ -1769,51 +1879,74 @@ pub async fn discover_cluster(
         })
     };
 
-    let cluster_ok = match api
-        .request_non_interactive("GET", "/api2/json/cluster/resources?type=vm", &creds.headers(false), "")
-        .await
-    {
-        Ok(resp) if (200..300).contains(&resp.status) => {
-            if let Ok(data) = parse_pve_json(&resp)
-                && let Some(arr) = data.as_array()
-            {
+    let cluster_ok = {
+        let resp = api
+            .request_non_interactive("GET", "/api2/json/cluster/resources?type=vm", &creds.headers(false), "")
+            .await?;
+        if resp.status == 401 {
+            return Err(ListError::Rejected(tr!("Proxmox rejected the credentials.").into()));
+        }
+        if (200..300).contains(&resp.status) {
+            let data = parse_pve_json(&resp).map_err(|e| ListError::Other(format!("{e:#}")))?;
+            if let Some(arr) = data.as_array() {
                 for item in arr {
                     if let Some(res) = parse_vm_item(item, None, None) {
                         out.push(res);
                     }
                 }
-                true
-            } else {
-                false
             }
+            true
+        } else {
+            false
         }
-        _ => false,
     };
 
     if !cluster_ok {
+        let mut any_ok = false;
+        let mut last_err: Option<ListError> = None;
         for n in &node_list {
             if !n.online {
                 continue;
             }
             for (kind, seg) in [(ResourceKind::Qemu, "qemu"), (ResourceKind::Lxc, "lxc")] {
                 let path = format!("/api2/json/nodes/{}/{seg}", url_encode(&n.name));
-                if let Ok(resp) = api
+                let resp = api
                     .request_non_interactive("GET", &path, &creds.headers(false), "")
-                    .await
-                    && let Ok(data) = parse_pve_json(&resp)
-                    && let Some(arr) = data.as_array()
-                {
-                    for item in arr {
-                        if let Some(res) = parse_vm_item(item, Some(&n.name), Some(kind)) {
-                            out.push(res);
+                    .await?;
+                if resp.status == 401 {
+                    return Err(ListError::Rejected(tr!("Proxmox rejected the credentials.").into()));
+                }
+                if matches!(resp.status, 595 | 596) {
+                    last_err = Some(ListError::Other(format!("HTTP {} on node {}", resp.status, n.name)));
+                    continue;
+                }
+                match parse_pve_json(&resp) {
+                    Ok(data) => {
+                        any_ok = true;
+                        if let Some(arr) = data.as_array() {
+                            for item in arr {
+                                if let Some(res) = parse_vm_item(item, Some(&n.name), Some(kind)) {
+                                    out.push(res);
+                                }
+                            }
                         }
+                    }
+                    Err(e) => {
+                        last_err = Some(ListError::Other(format!("{e:#}")));
                     }
                 }
             }
         }
+        if !any_ok && let Some(err) = last_err {
+            return Err(err);
+        }
     }
 
     // 4. Probe `/config` over Keep-Alive for non-template QEMU/LXC resources to detect video/serial compatibility.
+    let mut probes = ProbeCache {
+        host: api.host.clone(),
+        ..Default::default()
+    };
     if probe_configs {
         for r in &mut out {
             if r.template {
@@ -1832,25 +1965,36 @@ pub async fn discover_cluster(
                 continue;
             }
             let path = format!("/api2/json/nodes/{}/{seg}/{vmid}/config", url_encode(&r.node));
-            if let Ok(resp) = api
+            let key = format!("{path}:{}:{}", r.name, r.status);
+            if let Some((started, probe)) = previous.and_then(|cache| cache.lookup(&api.host, &key)) {
+                r.probe = probe.clone();
+                r.template = probe.tag == VideoTag::Template;
+                probes.entries.insert(key, (started, probe));
+                continue;
+            }
+            let resp = match api
                 .request_non_interactive("GET", &path, &creds.headers(false), "")
                 .await
             {
-                if resp.status == 403 {
-                    // Token lacks VM.Audit — stop probing further configs to save roundtrips.
-                    break;
-                }
-                if (200..300).contains(&resp.status)
-                    && let Ok(cfg) = parse_pve_json(&resp)
-                {
-                    r.probe = match r.resource {
-                        ResourceKind::Qemu => analyze_qemu_config(&cfg),
-                        ResourceKind::Lxc => analyze_lxc_config(&cfg),
-                        ResourceKind::Node => probe_for_node(),
-                    };
-                    if r.probe.tag == VideoTag::Template {
-                        r.template = true;
-                    }
+                Ok(resp) => resp,
+                // Stop probing further configs on transport failure instead of hanging per VM.
+                Err(_) => break,
+            };
+            if resp.status == 403 {
+                // Token lacks VM.Audit — stop probing further configs to save roundtrips.
+                break;
+            }
+            if (200..300).contains(&resp.status)
+                && let Ok(cfg) = parse_pve_json(&resp)
+            {
+                r.probe = match r.resource {
+                    ResourceKind::Qemu => analyze_qemu_config(&cfg),
+                    ResourceKind::Lxc => analyze_lxc_config(&cfg),
+                    ResourceKind::Node => probe_for_node(),
+                };
+                probes.entries.insert(key, (std::time::Instant::now(), r.probe.clone()));
+                if r.probe.tag == VideoTag::Template {
+                    r.template = true;
                 }
             }
         }
@@ -1863,6 +2007,7 @@ pub async fn discover_cluster(
             .then_with(|| a.vmid.cmp(&b.vmid))
     });
     Ok(ClusterSnapshot {
+        probes,
         topology,
         resources: out,
         active_host: api.host,
@@ -1870,9 +2015,10 @@ pub async fn discover_cluster(
     })
 }
 
-/// Trigger a power action (`Start`, `Shutdown`, `Reboot`, `Stop`, `Resume`) on a VM or LXC.
+/// Trigger a power action and poll its UPID task (reusing a single HTTP/1.1 connection),
+/// falling back to `status/current` on `403` or an empty UPID.
 #[allow(clippy::too_many_arguments)]
-pub async fn power_action(
+pub async fn power_action_and_wait(
     host: &str,
     port: u16,
     fallback_hosts: &[String],
@@ -1884,44 +2030,61 @@ pub async fn power_action(
     node: &str,
     vmid: u32,
     action: PowerAction,
-) -> std::result::Result<String, ListError> {
-    let seg = resource_api_segment(resource)
-        .ok_or_else(|| ListError::Other(tr!("Power actions apply only to VMs and containers.").into()))?;
-    let (mut api, creds) =
-        connect_non_interactive_client(host, port, fallback_hosts, auth, user, secret, gateway).await?;
-    let path = format!(
-        "/api2/json/nodes/{}/{seg}/{vmid}/status/{}",
-        url_encode(node),
-        action.api_segment()
-    );
-    let resp = api
-        .request_non_interactive("POST", &path, &creds.headers(true), "")
-        .await?;
-    let data = parse_pve_json(&resp).map_err(|e| ListError::Other(format!("{e:#}")))?;
-    Ok(data.as_str().unwrap_or("").to_string())
-}
-
-/// Poll a VM/LXC until `status == "running"` (or timeout), returning `Ok(())` once ready.
-#[allow(clippy::too_many_arguments)]
-pub async fn wait_until_running(
-    host: &str,
-    port: u16,
-    fallback_hosts: &[String],
-    auth: ProxmoxAuth,
-    user: &str,
-    secret: &str,
-    gateway: Option<&crate::gateway::Gateway>,
-    resource: ResourceKind,
-    node: &str,
-    vmid: u32,
     timeout: Duration,
 ) -> std::result::Result<(), ListError> {
     let seg = resource_api_segment(resource)
         .ok_or_else(|| ListError::Other(tr!("Power actions apply only to VMs and containers.").into()))?;
     let (mut api, creds) =
         connect_non_interactive_client(host, port, fallback_hosts, auth, user, secret, gateway).await?;
-    let path = format!("/api2/json/nodes/{}/{seg}/{vmid}/status/current", url_encode(node));
+    let act_path = format!(
+        "/api2/json/nodes/{}/{seg}/{vmid}/status/{}",
+        url_encode(node),
+        action.api_segment()
+    );
+    let resp = api
+        .request_non_interactive("POST", &act_path, &creds.headers(true), "")
+        .await?;
+    let data = parse_pve_json(&resp).map_err(|e| ListError::Other(format!("{e:#}")))?;
+    let upid = data.as_str().unwrap_or("").trim();
     let deadline = std::time::Instant::now() + timeout;
+    let poll_status = matches!(action, PowerAction::Start | PowerAction::Resume);
+
+    if !upid.is_empty() {
+        let task_path = format!(
+            "/api2/json/nodes/{}/tasks/{}/status",
+            url_encode(node),
+            url_encode(upid)
+        );
+        loop {
+            let tresp = api
+                .request_non_interactive("GET", &task_path, &creds.headers(false), "")
+                .await?;
+            if tresp.status == 403 {
+                break;
+            }
+            let tdata = parse_pve_json(&tresp).map_err(|e| ListError::Other(format!("{e:#}")))?;
+            if tdata.get("status").and_then(|v| v.as_str()) == Some("stopped") {
+                if let Some(exit) = tdata.get("exitstatus").and_then(|v| v.as_str())
+                    && exit != "OK"
+                {
+                    return Err(ListError::Other(exit.to_string()));
+                }
+                if !poll_status {
+                    return Ok(());
+                }
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(ListError::Other(tr!("Timed out waiting for the Proxmox task.").into()));
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+
+    if !poll_status {
+        return Ok(());
+    }
+    let path = format!("/api2/json/nodes/{}/{seg}/{vmid}/status/current", url_encode(node));
     loop {
         let resp = api
             .request_non_interactive("GET", &path, &creds.headers(false), "")
@@ -1942,6 +2105,22 @@ pub async fn wait_until_running(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dashboard_probes_expire_and_do_not_follow_host_or_node_changes() {
+        let mut probes = ProbeCache {
+            host: "cluster-a".into(),
+            ..Default::default()
+        };
+        let path = "/nodes/node1/qemu/101/config";
+        let now = std::time::Instant::now();
+        probes.entries.insert(path.into(), (now, ConsoleProbe::default()));
+        assert!(probes.lookup("cluster-a", path).is_some());
+        assert!(probes.lookup("cluster-b", path).is_none());
+        assert!(probes.lookup("cluster-a", "/nodes/node2/qemu/101/config").is_none());
+        probes.entries.get_mut(path).unwrap().0 = now - std::time::Duration::from_secs(61);
+        assert!(probes.lookup("cluster-a", path).is_none());
+    }
     use crate::web::tests::{accept_ws, server_send_ws_bin};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 

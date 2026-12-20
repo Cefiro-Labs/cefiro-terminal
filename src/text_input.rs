@@ -289,6 +289,9 @@ impl TextInput {
     }
 
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.marked.is_some() {
+            return;
+        }
         let k = &ev.keystroke;
         let m = k.modifiers;
         let cmd = m.platform;
@@ -467,10 +470,11 @@ impl EntityInputHandler for TextInput {
         _w: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<String> {
-        let a = utf16_to_char(&self.text, range.start);
-        let b = utf16_to_char(&self.text, range.end).max(a);
-        *adjusted = Some(char_to_utf16(&self.text, a)..char_to_utf16(&self.text, b));
-        Some(self.text.chars().skip(a).take(b - a).collect())
+        let display = self.display_text();
+        let a = utf16_to_char(&display, range.start);
+        let b = utf16_to_char(&display, range.end).max(a);
+        *adjusted = Some(char_to_utf16(&display, a)..char_to_utf16(&display, b));
+        Some(display.chars().skip(a).take(b - a).collect())
     }
 
     fn selected_text_range(
@@ -574,6 +578,7 @@ impl Render for TextInput {
         let display = self.display_text();
         let cursor_byte = byte_at(&display, self.cursor);
         let marked = self.marked.clone();
+        let is_masked = self.is_masked();
         let empty = self.text.is_empty() && marked.is_none();
         let placeholder = self.placeholder.clone();
         // Selection as byte offsets into the displayed text.
@@ -597,7 +602,8 @@ impl Render for TextInput {
             .flex_1()
             .min_w_0()
             .h_full()
-            .when(room > 0., |d| d.mr(px(room)).overflow_hidden());
+            .overflow_hidden()
+            .when(room > 0., |d| d.mr(px(room)));
 
         div()
             .id("text-input")
@@ -672,7 +678,11 @@ impl Render for TextInput {
                             }
                             // Composition text is shown inline at the cursor, underlined.
                             let (before, after) = display.split_at(cursor_byte);
-                            let m = marked.clone().unwrap_or_default();
+                            let m = match marked.as_deref() {
+                                Some(raw) if is_masked => "•".repeat(raw.chars().count()),
+                                Some(raw) => raw.to_string(),
+                                None => String::new(),
+                            };
                             let full = format!("{before}{m}{after}");
                             let fg = to_hsla(theme().foreground);
                             let mut runs = vec![run(before.len(), fg, false)];
@@ -686,15 +696,17 @@ impl Render for TextInput {
                             let line = window.text_system().shape_line(full.into(), font_size, &runs, None);
                             let caret = line.x_for_index(before.len() + m.len());
 
-                            // Keep the caret visible by scrolling horizontally.
+                            // Keep the caret visible by scrolling horizontally and clamp to bounds.
                             let width = bounds.size.width - px(2.);
-                            let mut sx = if line.width <= width { px(0.) } else { scroll_x };
+                            let max_scroll = (line.width - width).max(px(0.));
+                            let mut sx = scroll_x.clamp(px(0.), max_scroll);
                             if caret - sx > width {
                                 sx = caret - width;
                             }
                             if caret < sx {
                                 sx = caret;
                             }
+                            sx = sx.clamp(px(0.), max_scroll);
                             let origin = point(bounds.left() - sx, y);
                             // No selection exists while composing, so its offsets
                             // are not shifted by the inline composition text.

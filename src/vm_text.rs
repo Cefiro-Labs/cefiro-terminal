@@ -65,7 +65,7 @@ impl Catalog {
         if let Some(t) = self.exact.get(text) {
             return t.to_string();
         }
-        if depth < MAX_DEPTH {
+        if depth < MAX_DEPTH && text.len() <= 1024 {
             let mut values = Vec::new();
             for t in &self.templates {
                 values.clear();
@@ -204,11 +204,24 @@ fn text_len(parts: &[Part]) -> usize {
 /// that lets the rest match, so the last one keeps any `": "` of a nested
 /// error.
 fn capture<'t, 's>(parts: &'t [Part], text: &'s str, values: &mut Vec<(&'t str, &'s str)>) -> bool {
+    capture_bounded(parts, text, values, &mut 2048)
+}
+
+fn capture_bounded<'t, 's>(
+    parts: &'t [Part],
+    text: &'s str,
+    values: &mut Vec<(&'t str, &'s str)>,
+    budget: &mut usize,
+) -> bool {
+    if *budget == 0 {
+        return false;
+    }
+    *budget -= 1;
     match parts {
         [] => text.is_empty(),
         [Part::Text(t), rest @ ..] => text
             .strip_prefix(t.as_str())
-            .is_some_and(|after| capture(rest, after, values)),
+            .is_some_and(|after| capture_bounded(rest, after, values, budget)),
         [Part::Hole(name)] => {
             values.push((name, text));
             true
@@ -220,10 +233,13 @@ fn capture<'t, 's>(parts: &'t [Part], text: &'s str, values: &mut Vec<(&'t str, 
             let kept = values.len();
             for (i, _) in text.match_indices(next.as_str()) {
                 values.push((name, &text[..i]));
-                if capture(rest, &text[i..], values) {
+                if capture_bounded(rest, &text[i..], values, budget) {
                     return true;
                 }
                 values.truncate(kept);
+                if *budget == 0 {
+                    return false;
+                }
             }
             false
         }

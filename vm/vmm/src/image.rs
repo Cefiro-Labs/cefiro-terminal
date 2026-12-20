@@ -92,6 +92,27 @@ fn image_pair_in(dir: &Path) -> Option<(PathBuf, PathBuf)> {
     (kernel.is_file() && rootfs.is_file()).then_some((kernel, rootfs))
 }
 
+/// Smoke check for the packaged executable. Exercise the same path lookup
+/// as the daemon, without local overrides, downloads or a running VM.
+pub fn check_bundle() -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let Some((kernel, rootfs)) = bundled_vm_dir().and_then(|dir| image_pair_in(&dir)) else {
+        return false;
+    };
+    let Some(proxy) = bundled_gvproxy() else {
+        return false;
+    };
+    let readable = |path: &Path| {
+        std::fs::File::open(path)
+            .and_then(|mut file| file.read_exact(&mut [0u8; 1]))
+            .is_ok()
+    };
+    readable(&kernel)
+        && readable(&rootfs)
+        && readable(&proxy)
+        && proxy.metadata().is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+}
+
 /// Kernel and root filesystem bundled inside `Cefiro Terminal.app/Contents/Resources/vm/`,
 /// or pointed to by `CEFIRO_TERMINAL_VM_IMAGE_DIR` during development.
 pub fn ensure_image(log: &dyn Fn(&str)) -> Result<(PathBuf, PathBuf), String> {
@@ -132,17 +153,19 @@ pub fn ensure_gvproxy(base: &Path, log: &dyn Fn(&str)) -> Result<PathBuf, String
     if !GVPROXY_SHA256.is_empty() && matches(&ours, GVPROXY_SHA256) {
         return Ok(ours);
     }
-    // Check known fixed system installation paths (never arbitrary writable $PATH entries).
-    let candidates = [
-        "/opt/podman/bin/gvproxy",
-        "/opt/homebrew/opt/podman/libexec/podman/gvproxy",
-        "/usr/local/opt/podman/libexec/podman/gvproxy",
-        "/opt/homebrew/bin/gvproxy",
-        "/Applications/Podman Desktop.app/Contents/Resources/gvproxy",
-    ]
-    .map(PathBuf::from);
-    if let Some(found) = candidates.into_iter().find(|p| p.is_file()) {
-        return Ok(found);
+    // Check known system installation paths only when verified against the pinned SHA-256.
+    if !GVPROXY_SHA256.is_empty() {
+        let candidates = [
+            "/opt/podman/bin/gvproxy",
+            "/opt/homebrew/opt/podman/libexec/podman/gvproxy",
+            "/usr/local/opt/podman/libexec/podman/gvproxy",
+            "/opt/homebrew/bin/gvproxy",
+            "/Applications/Podman Desktop.app/Contents/Resources/gvproxy",
+        ]
+        .map(PathBuf::from);
+        if let Some(found) = candidates.into_iter().find(|p| matches(p, GVPROXY_SHA256)) {
+            return Ok(found);
+        }
     }
     if GVPROXY_SHA256.is_empty() {
         return Err(msg!(

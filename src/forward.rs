@@ -49,14 +49,24 @@ pub struct Parsed {
 }
 
 /// Split on ':' but keep "[v6::addr]" together.
-fn fields(spec: &str) -> Vec<String> {
+fn fields(spec: &str) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut in_br = false;
     for c in spec.chars() {
         match c {
-            '[' => in_br = true,
-            ']' => in_br = false,
+            '[' => {
+                if in_br {
+                    return Err(tr!("format: [address:]port:destination:port").into());
+                }
+                in_br = true;
+            }
+            ']' => {
+                if !in_br {
+                    return Err(tr!("format: [address:]port:destination:port").into());
+                }
+                in_br = false;
+            }
             ':' if !in_br => {
                 out.push(std::mem::take(&mut cur));
                 continue;
@@ -67,39 +77,72 @@ fn fields(spec: &str) -> Vec<String> {
             cur.push(c);
         }
     }
+    if in_br {
+        return Err(tr!("format: [address:]port:destination:port").into());
+    }
     out.push(cur);
-    out
+    Ok(out)
+}
+
+fn fmt_host_port(host: &str, port: u16) -> String {
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
 }
 
 impl Forward {
     pub fn parse(&self) -> Result<Parsed, String> {
-        let f = fields(self.spec.trim());
-        let port = |s: &str| s.trim().parse::<u16>().map_err(|_| tr!("invalid port: “{s}”", s = s));
+        let f = fields(self.spec.trim())?;
+        let port = |s: &str, allow_zero: bool| {
+            let p = s.trim().parse::<u16>().map_err(|_| tr!("invalid port: “{s}”", s = s))?;
+            if p == 0 && !allow_zero {
+                return Err(tr!("invalid port: “{s}”", s = s));
+            }
+            Ok(p)
+        };
+        let norm_bind = |b: &str, remote: bool| -> String {
+            let b = b.trim();
+            if b.is_empty() || b == "*" {
+                if remote { String::new() } else { "0.0.0.0".to_string() }
+            } else {
+                b.to_string()
+            }
+        };
+        let check_host = |h: &str| -> Result<String, String> {
+            let h = h.trim();
+            if h.is_empty() {
+                return Err(tr!("format: [address:]port:destination:port").into());
+            }
+            Ok(h.to_string())
+        };
         let default_bind = "127.0.0.1".to_string();
+        let is_remote = self.kind == ForwardKind::Remote;
         match (self.kind, f.as_slice()) {
             (ForwardKind::Dynamic, [p]) => Ok(Parsed {
                 bind_addr: default_bind,
-                bind_port: port(p)?,
+                bind_port: port(p, false)?,
                 host: String::new(),
                 port: 0,
             }),
             (ForwardKind::Dynamic, [b, p]) => Ok(Parsed {
-                bind_addr: b.clone(),
-                bind_port: port(p)?,
+                bind_addr: norm_bind(b, false),
+                bind_port: port(p, false)?,
                 host: String::new(),
                 port: 0,
             }),
             (ForwardKind::Local | ForwardKind::Remote, [p, h, hp]) => Ok(Parsed {
                 bind_addr: default_bind,
-                bind_port: port(p)?,
-                host: h.clone(),
-                port: port(hp)?,
+                bind_port: port(p, is_remote)?,
+                host: check_host(h)?,
+                port: port(hp, false)?,
             }),
             (ForwardKind::Local | ForwardKind::Remote, [b, p, h, hp]) => Ok(Parsed {
-                bind_addr: b.clone(),
-                bind_port: port(p)?,
-                host: h.clone(),
-                port: port(hp)?,
+                bind_addr: norm_bind(b, is_remote),
+                bind_port: port(p, is_remote)?,
+                host: check_host(h)?,
+                port: port(hp, false)?,
             }),
             (ForwardKind::Dynamic, _) => Err(tr!("format: [address:]port").into()),
             _ => Err(tr!("format: [address:]port:destination:port").into()),
@@ -110,10 +153,26 @@ impl Forward {
     pub fn describe(&self) -> String {
         match (self.kind, self.parse()) {
             (ForwardKind::Dynamic, Ok(p)) => tr!("SOCKS on {}:{}", p.bind_addr, p.bind_port),
-            (ForwardKind::Local, Ok(p)) => format!("{}:{} → {}:{}", p.bind_addr, p.bind_port, p.host, p.port),
-            (ForwardKind::Remote, Ok(p)) => {
-                tr!("remote {}:{} → {}:{}", p.bind_addr, p.bind_port, p.host, p.port)
-            }
+            (ForwardKind::Local, Ok(p)) => format!(
+                "{} → {}",
+                fmt_host_port(&p.bind_addr, p.bind_port),
+                fmt_host_port(&p.host, p.port)
+            ),
+            (ForwardKind::Remote, Ok(p)) => tr!(
+                "remote {}:{} → {}:{}",
+                if p.bind_addr.contains(':') {
+                    format!("[{}]", p.bind_addr)
+                } else {
+                    p.bind_addr
+                },
+                p.bind_port,
+                if p.host.contains(':') {
+                    format!("[{}]", p.host)
+                } else {
+                    p.host
+                },
+                p.port
+            ),
             (_, Err(e)) => format!("{} (error: {e})", self.spec),
         }
     }
@@ -137,13 +196,18 @@ pub struct Entry {
     pub saved: bool,
 }
 
+type RemoteTarget = (u64, String, u16);
+type RemoteMap = HashMap<(String, u32), RemoteTarget>;
+
 /// The forwards of one SSH tab.
 #[derive(Default)]
 pub struct Forwards {
     entries: Mutex<Vec<Entry>>,
     tasks: Mutex<HashMap<u64, tokio::task::AbortHandle>>,
-    /// Remote forwards: (address, port) the server listens on -> local target.
-    remote: Mutex<HashMap<(String, u32), (String, u16)>>,
+    /// Active forwarded connection pipe tasks, aborted on `stop_all`/`remove`.
+    pipe_tasks: Mutex<Vec<(Option<u64>, tokio::task::AbortHandle)>>,
+    /// Remote forwards: (address, port) the server listens on -> (owner id, local target).
+    remote: Mutex<RemoteMap>,
     /// Remote forwards to cancel, by id.
     remote_ids: Mutex<HashMap<u64, (String, u32)>>,
     next: AtomicU64,
@@ -173,6 +237,16 @@ impl Forwards {
         self.entries.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    /// Number of currently active port forwards.
+    pub fn active_count(&self) -> usize {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|e| matches!(e.status, Status::Active))
+            .count()
+    }
+
     pub fn specs(&self) -> Vec<Forward> {
         self.entries
             .lock()
@@ -194,8 +268,7 @@ impl Forwards {
         }
     }
 
-    /// Local target for a connection the server opened on a remote forward.
-    pub fn remote_target(&self, address: &str, port: u32) -> Option<(String, u16)> {
+    pub fn remote_entry(&self, address: &str, port: u32) -> Option<(u64, String, u16)> {
         let map = self.remote.lock().unwrap_or_else(|e| e.into_inner());
         map.get(&(address.to_string(), port))
             .or_else(|| {
@@ -206,9 +279,18 @@ impl Forwards {
             .cloned()
     }
 
-    /// Stop all active forward listeners and clear remote forward state.
+    pub fn track_pipe(&self, id: Option<u64>, task: tokio::task::AbortHandle) {
+        let mut pipes = self.pipe_tasks.lock().unwrap_or_else(|e| e.into_inner());
+        pipes.retain(|(_, h)| !h.is_finished());
+        pipes.push((id, task));
+    }
+
+    /// Stop all active forward listeners, active pipes, and remote forward state.
     pub fn stop_all(&self) {
         for (_, t) in self.tasks.lock().unwrap_or_else(|e| e.into_inner()).drain() {
+            t.abort();
+        }
+        for (_, t) in self.pipe_tasks.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
             t.abort();
         }
         self.remote.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -247,11 +329,24 @@ impl Forwards {
         if let Some(t) = self.tasks.lock().unwrap_or_else(|e| e.into_inner()).remove(&id) {
             t.abort();
         }
+        {
+            let mut pipes = self.pipe_tasks.lock().unwrap_or_else(|e| e.into_inner());
+            pipes.retain(|(owner, h)| {
+                if *owner == Some(id) {
+                    h.abort();
+                    false
+                } else {
+                    !h.is_finished()
+                }
+            });
+        }
         if let Some((addr, port)) = self.remote_ids.lock().unwrap_or_else(|e| e.into_inner()).remove(&id) {
-            self.remote
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&(addr.clone(), port));
+            {
+                let mut remote = self.remote.lock().unwrap_or_else(|e| e.into_inner());
+                if remote.get(&(addr.clone(), port)).is_some_and(|(o, _, _)| *o == id) {
+                    remote.remove(&(addr.clone(), port));
+                }
+            }
             if let Some(h) = handle {
                 crate::ssh::runtime().spawn(async move {
                     let _ = h.cancel_tcpip_forward(addr, port).await;
@@ -285,10 +380,12 @@ impl Forwards {
             .await
             .map_err(|e| e.to_string())?;
         self.set_status(id, Status::Active);
+        let mut conns = tokio::task::JoinSet::new();
         loop {
+            while conns.try_join_next().is_some() {}
             let (sock, peer) = listener.accept().await.map_err(|e| e.to_string())?;
             let (h, host, port) = (handle.clone(), p.host.clone(), p.port);
-            tokio::spawn(async move {
+            conns.spawn(async move {
                 if let Ok(ch) = h
                     .channel_open_direct_tcpip(host, port as u32, peer.ip().to_string(), peer.port() as u32)
                     .await
@@ -304,10 +401,12 @@ impl Forwards {
             .await
             .map_err(|e| e.to_string())?;
         self.set_status(id, Status::Active);
+        let mut conns = tokio::task::JoinSet::new();
         loop {
+            while conns.try_join_next().is_some() {}
             let (mut sock, peer) = listener.accept().await.map_err(|e| e.to_string())?;
             let h = handle.clone();
-            tokio::spawn(async move {
+            conns.spawn(async move {
                 let Ok((host, port, reply)) = socks_handshake(&mut sock).await else {
                     return;
                 };
@@ -329,29 +428,58 @@ impl Forwards {
     }
 
     async fn run_remote(&self, id: u64, p: Parsed, handle: SshHandle) -> Result<(), String> {
+        let pre_key = (p.bind_addr.clone(), p.bind_port as u32);
         if p.bind_port != 0 {
-            self.remote
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert((p.bind_addr.clone(), p.bind_port as u32), (p.host.clone(), p.port));
+            let mut remote = self.remote.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((owner, _, _)) = remote.get(&pre_key)
+                && *owner != id
+            {
+                return Err(tr!(
+                    "the server doesn't allow it ({e})",
+                    e = "remote forward already active"
+                ));
+            }
+            remote.insert(pre_key.clone(), (id, p.host.clone(), p.port));
         }
         let bound = match handle.tcpip_forward(p.bind_addr.clone(), p.bind_port as u32).await {
             Ok(b) => b,
             Err(e) => {
                 if p.bind_port != 0 {
-                    self.remote
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&(p.bind_addr, p.bind_port as u32));
+                    let mut remote = self.remote.lock().unwrap_or_else(|e| e.into_inner());
+                    if remote.get(&pre_key).is_some_and(|(o, _, _)| *o == id) {
+                        remote.remove(&pre_key);
+                    }
                 }
                 return Err(tr!("the server doesn't allow it ({e})", e = e));
             }
         };
         let port = if p.bind_port == 0 { bound } else { p.bind_port as u32 };
+        let still_present = self
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|e| e.id == id);
+        if !still_present {
+            {
+                let mut remote = self.remote.lock().unwrap_or_else(|e| e.into_inner());
+                if remote.get(&pre_key).is_some_and(|(o, _, _)| *o == id) {
+                    remote.remove(&pre_key);
+                }
+            }
+            let _ = handle.cancel_tcpip_forward(p.bind_addr, port).await;
+            return Ok(());
+        }
+        if port != p.bind_port as u32 && p.bind_port != 0 {
+            let mut remote = self.remote.lock().unwrap_or_else(|e| e.into_inner());
+            if remote.get(&pre_key).is_some_and(|(o, _, _)| *o == id) {
+                remote.remove(&pre_key);
+            }
+        }
         self.remote
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert((p.bind_addr.clone(), port), (p.host, p.port));
+            .insert((p.bind_addr.clone(), port), (id, p.host, p.port));
         self.remote_ids
             .lock()
             .unwrap_or_else(|e| e.into_inner())

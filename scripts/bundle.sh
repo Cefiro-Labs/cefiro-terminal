@@ -14,7 +14,7 @@ set -eu
 cd "$(dirname "$0")/.."
 
 if [ "${SKIP_BUILD:-0}" != "1" ]; then
-  cargo build --release
+  cargo build --release --locked
 fi
 
 VERSION="${APP_VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)}"
@@ -122,6 +122,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
+  <key>NSMicrophoneUsageDescription</key><string>Cefiro Terminal uses the microphone only when you enable microphone redirection in an RDP connection.</string>
 </dict>
 </plist>
 PLIST
@@ -135,6 +136,7 @@ cat > "$ENT" <<ENTITLEMENTS
 <plist version="1.0">
 <dict>
   <key>com.apple.security.virtualization</key><true/>
+  <key>com.apple.security.device.audio-input</key><true/>
 </dict>
 </plist>
 ENTITLEMENTS
@@ -158,6 +160,10 @@ fi
 codesign --verify --deep --strict "$APP"
 codesign -d --entitlements - --xml "$APP" 2>/dev/null | grep -q com.apple.security.virtualization || {
   echo "Error: $APP was not signed with com.apple.security.virtualization" >&2
+  exit 1
+}
+codesign -d --entitlements - --xml "$APP" 2>/dev/null | grep -q com.apple.security.device.audio-input || {
+  echo "Error: $APP was not signed with com.apple.security.device.audio-input" >&2
   exit 1
 }
 echo "Listo: $APP (v$VERSION, firma: $SIGN_IDENTITY, vm incluida: $BUNDLED_VM, gvproxy: $BUNDLED_GVPROXY)"

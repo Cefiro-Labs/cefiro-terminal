@@ -196,7 +196,10 @@ fn openconnect_extra(o: &crate::proto::OpenconnectOptions, dir: &str) -> Result<
         write_private(dir, "client-cert", &b64_file(&msg!("the certificate"), &o.cert)?)?;
         argv.push(format!("--certificate={dir}/client-cert"));
         if !o.cert_password.is_empty() {
-            argv.push(format!("--key-password={}", o.cert_password));
+            // Keep the certificate passphrase out of `/proc/<pid>/cmdline`.
+            let conf = format!("key-password={}\n", o.cert_password);
+            write_private(dir, "openconnect.conf", conf.as_bytes())?;
+            argv.push(format!("--config={dir}/openconnect.conf"));
         }
     }
     Ok(argv)
@@ -260,6 +263,9 @@ pub fn openconnect_argv(o: &Openconnect) -> Result<(Vec<String>, Option<String>)
         }
         if !o.authgroup.is_empty() {
             argv.push(format!("--authgroup={}", o.authgroup));
+        }
+        if !o.usergroup.is_empty() {
+            argv.push(format!("--usergroup={}", o.usergroup));
         }
     } else {
         if !o.user.is_empty() {
@@ -443,28 +449,259 @@ pub fn ppp_down() -> Result<(), String> {
     Ok(())
 }
 
-/// Validates a swanctl.conf before writing it to the gateway namespace:
-/// forbids `include` directives and arbitrary `updown` commands.
-fn validate_swanctl_conf(config: &str, allowed_updown: &str) -> Result<(), String> {
-    for raw in config.lines() {
-        let line = raw.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
-            continue;
-        }
-        let lower = line.to_ascii_lowercase();
-        if lower == "include" || lower.starts_with("include ") || lower.starts_with("include\t") {
-            return Err(msg!("`include` directive not allowed in swanctl.conf"));
-        }
-        if let Some((k, v)) = line.split_once('=')
-            && k.trim().eq_ignore_ascii_case("updown")
-        {
-            let val = v.trim().trim_matches('"');
-            if val != allowed_updown && val != "/usr/sbin/cefiro-terminal-vm-agent ipsec-updown" {
-                return Err(msg!("`updown` directive not allowed in swanctl.conf"));
+/// Character-level tokenizer for `swanctl.conf` handling quotes, escapes,
+/// backslash line continuations, `#` comments outside quotes, and braces.
+#[derive(Debug, PartialEq, Eq)]
+enum SwanTok {
+    Word(String),
+    LBrace,
+    RBrace,
+    Eq,
+}
+
+fn tokenize_swanctl(config: &str) -> Result<Vec<SwanTok>, String> {
+    let mut toks = Vec::new();
+    let mut chars = config.chars().peekable();
+    while let Some(&c) = chars.peek() {
+        match c {
+            ' ' | '\t' | '\r' | '\n' => {
+                chars.next();
+            }
+            '\\' => {
+                chars.next();
+                if matches!(chars.peek(), Some('\n')) {
+                    chars.next();
+                    continue;
+                }
+                if matches!(chars.peek(), Some('\r')) {
+                    chars.next();
+                    if matches!(chars.peek(), Some('\n')) {
+                        chars.next();
+                    }
+                    continue;
+                }
+                return Err("unexpected backslash".into());
+            }
+            '#' => {
+                while let Some(ch) = chars.next() {
+                    if ch == '\n' {
+                        break;
+                    }
+                }
+            }
+            '{' => {
+                chars.next();
+                toks.push(SwanTok::LBrace);
+            }
+            '}' => {
+                chars.next();
+                toks.push(SwanTok::RBrace);
+            }
+            '=' => {
+                chars.next();
+                toks.push(SwanTok::Eq);
+            }
+            '"' | '\'' => {
+                let q = chars.next().unwrap();
+                let mut val = String::new();
+                let mut closed = false;
+                while let Some(ch) = chars.next() {
+                    if ch == '\\' {
+                        let Some(esc) = chars.next() else {
+                            return Err("trailing escape in quote".into());
+                        };
+                        if esc == '\n' {
+                            continue;
+                        }
+                        val.push(esc);
+                    } else if ch == q {
+                        closed = true;
+                        break;
+                    } else {
+                        val.push(ch);
+                    }
+                }
+                if !closed {
+                    return Err("unclosed quote".into());
+                }
+                toks.push(SwanTok::Word(val));
+            }
+            _ => {
+                let mut word = String::new();
+                while let Some(&ch) = chars.peek() {
+                    if matches!(ch, ' ' | '\t' | '\r' | '\n' | '{' | '}' | '=' | '#' | '"' | '\'') {
+                        break;
+                    }
+                    if ch == '\\' {
+                        chars.next();
+                        if matches!(chars.peek(), Some('\n')) {
+                            chars.next();
+                            continue;
+                        }
+                        if matches!(chars.peek(), Some('\r')) {
+                            chars.next();
+                            if matches!(chars.peek(), Some('\n')) {
+                                chars.next();
+                            }
+                            continue;
+                        }
+                        let Some(esc) = chars.next() else {
+                            return Err("trailing backslash".into());
+                        };
+                        word.push(esc);
+                        continue;
+                    }
+                    word.push(chars.next().unwrap());
+                }
+                if !word.is_empty() {
+                    toks.push(SwanTok::Word(word));
+                }
             }
         }
     }
+    Ok(toks)
+}
+
+fn validate_swan_block(
+    toks: &[SwanTok],
+    pos: &mut usize,
+    section: &str,
+    depth: usize,
+    allowed_updown: &str,
+) -> Result<(), String> {
+    if depth > 6 {
+        return Err(msg!("invalid swanctl.conf: {why}", why = "nesting too deep"));
+    }
+    while *pos < toks.len() {
+        let key = match &toks[*pos] {
+            SwanTok::RBrace if depth > 0 => {
+                *pos += 1;
+                return Ok(());
+            }
+            SwanTok::Word(w) => {
+                *pos += 1;
+                w.as_str()
+            }
+            _ => return Err(msg!("invalid swanctl.conf: {why}", why = "unexpected token")),
+        };
+        let lower = key.to_ascii_lowercase();
+        if lower == "include" {
+            return Err(msg!("`include` directive not allowed in swanctl.conf"));
+        }
+        match toks.get(*pos) {
+            Some(SwanTok::LBrace) => {
+                let allowed_section = match (section, lower.as_str()) {
+                    ("root", "connections" | "secrets") => lower.as_str(),
+                    ("connections", _) => "conn",
+                    ("conn", "local" | "local-1" | "local-2" | "remote") => "auth",
+                    ("conn", "children") => "children",
+                    ("children", _) => "child",
+                    ("secrets", _) => "secret",
+                    _ => {
+                        return Err(msg!(
+                            "invalid swanctl.conf: {why}",
+                            why = format!("unexpected section {key}")
+                        ));
+                    }
+                };
+                *pos += 1;
+                validate_swan_block(toks, pos, allowed_section, depth + 1, allowed_updown)?;
+            }
+            Some(SwanTok::Eq) => {
+                *pos += 1;
+                // Values may span multiple adjacent unquoted tokens until the next key (`Word` followed by `=` or `{`) or `}`.
+                let mut parts = Vec::new();
+                while *pos < toks.len() {
+                    if matches!(toks[*pos], SwanTok::RBrace) {
+                        break;
+                    }
+                    if matches!(toks[*pos], SwanTok::Word(_))
+                        && matches!(toks.get(*pos + 1), Some(SwanTok::Eq | SwanTok::LBrace))
+                    {
+                        break;
+                    }
+                    match &toks[*pos] {
+                        SwanTok::Word(w) => {
+                            if w.eq_ignore_ascii_case("include") && parts.is_empty() {
+                                return Err(msg!("`include` directive not allowed in swanctl.conf"));
+                            }
+                            parts.push(w.as_str());
+                            *pos += 1;
+                        }
+                        _ => return Err(msg!("invalid swanctl.conf: {why}", why = "unexpected value token")),
+                    }
+                }
+                if parts.is_empty() {
+                    return Err(msg!(
+                        "invalid swanctl.conf: {why}",
+                        why = format!("missing value for {key}")
+                    ));
+                }
+                let val = parts.join(" ");
+                let allowed_key = match section {
+                    "conn" => matches!(
+                        lower.as_str(),
+                        "version"
+                            | "remote_addrs"
+                            | "vips"
+                            | "if_id_in"
+                            | "if_id_out"
+                            | "dpd_delay"
+                            | "proposals"
+                            | "aggressive"
+                            | "mobike"
+                    ),
+                    "auth" => matches!(lower.as_str(), "auth" | "id" | "eap_id" | "xauth_id"),
+                    "child" => matches!(
+                        lower.as_str(),
+                        "remote_ts"
+                            | "esp_proposals"
+                            | "if_id_in"
+                            | "if_id_out"
+                            | "set_mark_out"
+                            | "updown"
+                            | "start_action"
+                            | "dpd_action"
+                    ),
+                    "secret" => matches!(lower.as_str(), "file" | "id" | "secret"),
+                    _ => false,
+                };
+                if !allowed_key {
+                    return Err(msg!(
+                        "invalid swanctl.conf: {why}",
+                        why = format!("unexpected key {key}")
+                    ));
+                }
+                if lower == "updown" {
+                    if val != allowed_updown && val != "/usr/sbin/cefiro-terminal-vm-agent ipsec-updown" {
+                        return Err(msg!("`updown` directive not allowed in swanctl.conf"));
+                    }
+                    continue;
+                }
+                if matches!(lower.as_str(), "file" | "certs" | "cacerts" | "pubkeys")
+                    && (val.contains('/') || val.contains("..") || val.starts_with('.'))
+                {
+                    return Err(msg!(
+                        "invalid swanctl.conf: {why}",
+                        why = format!("invalid path in {key}")
+                    ));
+                }
+            }
+            _ => return Err(msg!("invalid swanctl.conf: {why}", why = "expected `{` or `=`")),
+        }
+    }
+    if depth != 0 {
+        return Err(msg!("invalid swanctl.conf: {why}", why = "unclosed block"));
+    }
     Ok(())
+}
+
+/// Validates a swanctl.conf before writing it to the gateway namespace using
+/// a proper tokenizer and section/key allowlist.
+fn validate_swanctl_conf(config: &str, allowed_updown: &str) -> Result<(), String> {
+    let toks = tokenize_swanctl(config).map_err(|why| msg!("invalid swanctl.conf: {why}", why = why))?;
+    let mut pos = 0;
+    validate_swan_block(&toks, &mut pos, "root", 0, allowed_updown)
 }
 
 /// Writes strongSwan's files in `dir` and returns the `ipsec-run` command.
@@ -772,10 +1009,20 @@ pub fn ipsec_run(args: &[String]) -> Result<(), String> {
     let charon_pid = daemon.id() as libc::pid_t;
     CHARON_PID.store(charon_pid, Ordering::Relaxed);
     // PID 1 ignores SIGTERM/SIGINT unless explicit handlers are installed.
+    // Use `sigaction` with `sa_flags = 0` (no `SA_RESTART`) so `waitpid` returns
+    // `EINTR` on `SIGUSR1` under musl and glibc alike.
     unsafe {
-        libc::signal(libc::SIGTERM, ipsec_on_term as *const () as libc::sighandler_t);
-        libc::signal(libc::SIGINT, ipsec_on_term as *const () as libc::sighandler_t);
-        libc::signal(libc::SIGUSR1, ipsec_on_rekey as *const () as libc::sighandler_t);
+        for (sig, handler) in [
+            (libc::SIGTERM, ipsec_on_term as extern "C" fn(libc::c_int)),
+            (libc::SIGINT, ipsec_on_term as extern "C" fn(libc::c_int)),
+            (libc::SIGUSR1, ipsec_on_rekey as extern "C" fn(libc::c_int)),
+        ] {
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = handler as *const () as libc::sighandler_t;
+            sa.sa_flags = 0;
+            libc::sigemptyset(&mut sa.sa_mask);
+            libc::sigaction(sig, &sa, std::ptr::null_mut());
+        }
     }
     let start = std::time::Instant::now();
     while !Path::new("/run/charon.vici").exists() {
@@ -986,7 +1233,7 @@ mod tests {
             "--token-mode=totp".into(),
             format!("--token-secret=@{dir}/token-secret"),
             format!("--certificate={dir}/client-cert"),
-            "--key-password=k".into(),
+            format!("--config={dir}/openconnect.conf"),
         ] {
             let i = argv
                 .iter()
@@ -995,7 +1242,12 @@ mod tests {
             assert!(i < sep);
         }
         assert!(!argv.iter().any(|a| a.contains("JBSWY3DPEHPK3PXP")));
+        assert!(!argv.iter().any(|a| a.contains("--key-password")));
         assert_eq!(std::fs::read(format!("{dir}/client-cert")).unwrap(), b"P12");
+        assert_eq!(
+            std::fs::read_to_string(format!("{dir}/openconnect.conf")).unwrap(),
+            "key-password=k\n"
+        );
         assert_eq!(
             std::fs::read_to_string(format!("{dir}/token-secret")).unwrap(),
             "JBSWY3DPEHPK3PXP"
@@ -1028,6 +1280,25 @@ mod tests {
             "files need a directory"
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn validates_swanctl_conf_strictly() {
+        let allowed = "/usr/sbin/cefiro-terminal-vm-agent ipsec-updown";
+        let ok = "connections {\n  cefiro-terminal {\n    version = 2\n    remote_addrs = vpn.example\n    children {\n      cefiro-terminal {\n        remote_ts = 0.0.0.0/0\n        updown = /usr/sbin/cefiro-terminal-vm-agent ipsec-updown\n      }\n    }\n  }\n}\nsecrets {\n  pkcs12-cefiro-terminal {\n    file = client.p12\n    secret = \"0sAAA\"\n  }\n}\n";
+        assert!(validate_swanctl_conf(ok, allowed).is_ok());
+        assert!(validate_swanctl_conf("connections { c { children { x { updown = /bin/sh } } } }", allowed).is_err());
+        assert!(validate_swanctl_conf("secrets { s { secret = \"a#b\" updown = /bin/sh } }", allowed).is_err());
+        assert!(validate_swanctl_conf("connections { c { up\\\ndown = /bin/sh } }", allowed).is_err());
+        assert!(validate_swanctl_conf("include /etc/shadow\n", allowed).is_err());
+        assert!(validate_swanctl_conf("secrets { s { file = ../shadow } }", allowed).is_err());
+        assert!(
+            validate_swanctl_conf(
+                "connections { c { updown = /usr/sbin/cefiro-terminal-vm-agent ipsec-updown } }",
+                allowed
+            )
+            .is_err()
+        );
     }
 
     #[test]

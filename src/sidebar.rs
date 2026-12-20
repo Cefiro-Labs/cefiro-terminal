@@ -39,6 +39,30 @@ const ROW_H_DETAILED: f32 = 44.;
 
 type WatchStamp = Vec<(PathBuf, Option<(SystemTime, u64, u64)>)>;
 
+/// Share the parsed SSH configuration between window reloads. Called on
+/// the background executor, including metadata checks on included files.
+fn sidebar_ssh_config() -> std::sync::Arc<SshConfig> {
+    use std::sync::{Arc, Mutex};
+    struct Cached {
+        config: Arc<SshConfig>,
+        signature: WatchStamp,
+    }
+    static CACHE: Mutex<Option<Cached>> = Mutex::new(None);
+    let mut slot = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(prev) = slot.as_ref()
+        && prev.signature == watch_signature(prev.config.watch_paths())
+    {
+        return prev.config.clone();
+    }
+    let config = Arc::new(SshConfig::load_default());
+    let signature = watch_signature(config.watch_paths());
+    *slot = Some(Cached {
+        config: config.clone(),
+        signature,
+    });
+    config
+}
+
 fn watch_signature(paths: &[PathBuf]) -> WatchStamp {
     paths
         .iter()
@@ -279,6 +303,7 @@ pub struct Sidebar {
     create_menu_was_open: bool,
     watch_paths: Vec<PathBuf>,
     watch_sig: WatchStamp,
+    reload_task: Option<Task<()>>,
     /// Sessions open in this window (pushed by the workspace).
     pub(crate) open_sessions: OpenSessions,
     _sub: Subscription,
@@ -374,7 +399,7 @@ impl Sidebar {
                 if next_sig != prev_sig
                     && this
                         .update(cx, |sb, cx| {
-                            sb.reload();
+                            sb.reload(cx);
                             cx.notify();
                         })
                         .is_err()
@@ -406,12 +431,13 @@ impl Sidebar {
             create_menu_was_open: false,
             watch_paths: Vec::new(),
             watch_sig: Vec::new(),
+            reload_task: None,
             open_sessions: Default::default(),
             _sub: sub,
             _watch: watch,
             _tunnels: tunnels,
         };
-        s.reload();
+        s.reload(cx);
         s
     }
 
@@ -587,64 +613,79 @@ impl Sidebar {
         cx.notify();
     }
 
-    pub fn reload(&mut self) {
-        let ssh = SshConfig::load_default();
-        let mut watch_paths = vec![crate::profiles::path()];
-        for p in ssh.watch_paths() {
-            if !watch_paths.contains(p) {
-                watch_paths.push(p.clone());
-            }
-        }
-        self.watch_sig = watch_signature(&watch_paths);
-        self.watch_paths = watch_paths;
-        let mut items = Vec::new();
-        match Store::load() {
-            Ok(store) => {
-                self.error = None;
-                self.groups = store.groups.clone();
-                self.gateways = store.gateways.clone();
-                for p in &store.profiles {
-                    let valid_folder = p.group.clone().filter(|g| store.container_exists(g));
-                    let folder_path = valid_folder
-                        .as_deref()
-                        .map(|fid| store.folder_path(fid))
-                        .unwrap_or_default();
-                    let group = valid_folder.unwrap_or_else(|| UNGROUPED.into());
-                    let launch = store.launch(p, &ssh);
-                    let subtitle = p.subtitle();
-                    items.push(Item {
-                        name: p.name.clone(),
-                        subtitle,
-                        group,
-                        folder_path,
-                        kind: p.kind.tag(),
-                        launch,
-                        profile: Some(p.clone()),
-                    });
+    pub fn reload(&mut self, cx: &mut Context<Self>) {
+        // Replacing the task cancels delivery of an older configuration.
+        self.reload_task = Some(cx.spawn(async move |this, cx| {
+            let (ssh, watch_paths, sig, store, aliases) = cx
+                .background_executor()
+                .spawn(async move {
+                    let ssh = sidebar_ssh_config();
+                    let mut watch_paths = vec![crate::profiles::path()];
+                    for p in ssh.watch_paths() {
+                        if !watch_paths.contains(p) {
+                            watch_paths.push(p.clone());
+                        }
+                    }
+                    let sig = watch_signature(&watch_paths);
+                    let mut aliases = Vec::new();
+                    for alias in ssh.hosts() {
+                        let t = SshTarget::resolve(&alias, &ssh);
+                        aliases.push(Item {
+                            subtitle: format!("{}@{}", t.user, t.host),
+                            name: alias,
+                            group: SSH_CONFIG.into(),
+                            folder_path: "~/.ssh/config".into(),
+                            kind: KindTag::Ssh,
+                            profile: None,
+                            launch: Launch::Ssh(t),
+                        });
+                    }
+                    (ssh, watch_paths, sig, Store::load(), aliases)
+                })
+                .await;
+            let _ = this.update(cx, |sb, cx| {
+                sb.watch_sig = sig;
+                sb.watch_paths = watch_paths;
+                let mut items = Vec::new();
+                match store {
+                    Ok(store) => {
+                        sb.error = None;
+                        sb.groups = store.groups.clone();
+                        sb.gateways = store.gateways.clone();
+                        for p in &store.profiles {
+                            let valid_folder = p.group.clone().filter(|g| store.container_exists(g));
+                            let folder_path = valid_folder
+                                .as_deref()
+                                .map(|fid| store.folder_path(fid))
+                                .unwrap_or_default();
+                            let group = valid_folder.unwrap_or_else(|| UNGROUPED.into());
+                            let launch = store.launch(p, &ssh);
+                            let subtitle = p.subtitle();
+                            items.push(Item {
+                                name: p.name.clone(),
+                                subtitle,
+                                group,
+                                folder_path,
+                                kind: p.kind.tag(),
+                                launch,
+                                profile: Some(p.clone()),
+                            });
+                        }
+                    }
+                    Err(e) => sb.error = Some(e),
                 }
-            }
-            Err(e) => self.error = Some(e),
-        }
-        for alias in ssh.hosts() {
-            let t = SshTarget::resolve(&alias, &ssh);
-            items.push(Item {
-                subtitle: format!("{}@{}", t.user, t.host),
-                name: alias,
-                group: SSH_CONFIG.into(),
-                folder_path: "~/.ssh/config".into(),
-                kind: KindTag::Ssh,
-                profile: None,
-                launch: Launch::Ssh(t),
+                items.extend(aliases);
+                sb.items = items;
+                sb.totals = sb
+                    .groups
+                    .iter()
+                    .map(|g| &g.id)
+                    .chain(sb.gateways.iter().map(|g| &g.id))
+                    .map(|id| (id.clone(), sb.folder_total(id, &mut HashSet::new())))
+                    .collect();
+                cx.notify();
             });
-        }
-        self.items = items;
-        self.totals = self
-            .groups
-            .iter()
-            .map(|g| &g.id)
-            .chain(self.gateways.iter().map(|g| &g.id))
-            .map(|id| (id.clone(), self.folder_total(id, &mut HashSet::new())))
-            .collect();
+        }));
     }
 
     pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -744,15 +785,12 @@ impl Sidebar {
     }
 
     fn handle_drop(&mut self, dragged: &DraggedNode, target_folder: Option<String>, cx: &mut Context<Self>) {
-        let res = Store::load().and_then(|mut s| {
+        let res = Store::edit(|s| {
             let changed = match dragged {
                 DraggedNode::Profile { id, .. } => s.move_profile(id, target_folder.clone())?,
                 DraggedNode::Folder { id, .. } => s.move_folder(id, target_folder.clone())?,
                 DraggedNode::Gateway { id, .. } => s.move_gateway(id, target_folder.clone())?,
             };
-            if changed {
-                s.save()?;
-            }
             Ok(changed)
         });
         match res {
@@ -834,7 +872,13 @@ impl Sidebar {
         }))
     }
 
-    fn render_context_menu(&self, target: ContextTarget, pos: Point<Pixels>, cx: &mut Context<Self>) -> AnyElement {
+    fn render_context_menu(
+        &self,
+        target: ContextTarget,
+        pos: Point<Pixels>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let weak = cx.entity().downgrade();
         let w = weak.clone();
         let on_close = Rc::new(move |_: &mut Window, cx: &mut App| {
@@ -1165,7 +1209,7 @@ impl Sidebar {
             }
         };
 
-        context_menu_at(pos, corner, entries, on_close).into_any_element()
+        context_menu_at(window, pos, corner, entries, on_close).into_any_element()
     }
 
     /// A connection's row: kind icon, name (with the address under it when
@@ -2308,7 +2352,7 @@ impl Render for Sidebar {
         let menu = self
             .menu
             .clone()
-            .map(|(target, pos)| self.render_context_menu(target, pos, cx));
+            .map(|(target, pos)| self.render_context_menu(target, pos, window, cx));
 
         div()
             .w(px(settings.sidebar_width))

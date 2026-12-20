@@ -32,6 +32,14 @@ fn has_entitlement(exe: &Path) -> bool {
         .unwrap_or(false)
 }
 
+fn verifies(exe: &Path) -> bool {
+    Command::new(CODESIGN)
+        .args(["--verify", "--strict"])
+        .arg(exe)
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
 fn signed_copy_dir() -> Result<PathBuf, String> {
     let home = std::env::var_os("HOME").ok_or_else(|| msg!("HOME isn't set"))?;
     Ok(PathBuf::from(home).join("Library/Application Support/Cefiro Terminal/bin"))
@@ -53,9 +61,11 @@ pub fn ensure_entitled(name: &str) -> Result<(), String> {
     let stamp = dir.join(format!("{name}.sha256"));
     let exe_sha = crate::image::sha256_file(&exe).map_err(|e| e.to_string())?;
 
-    // Reuse the existing signed copy if it already matches this exact binary.
-    let reusable =
-        copy.is_file() && std::fs::read_to_string(&stamp).is_ok_and(|s| s.trim() == exe_sha) && has_entitlement(&copy);
+    // Reuse the existing signed copy only if its SHA-256 stamp, entitlement, and signature all verify.
+    let reusable = copy.is_file()
+        && std::fs::read_to_string(&stamp).is_ok_and(|s| s.trim() == exe_sha)
+        && has_entitlement(&copy)
+        && verifies(&copy);
     if !reusable {
         let pid = std::process::id();
         let plist = dir.join(format!("{name}.entitlements.{pid}"));

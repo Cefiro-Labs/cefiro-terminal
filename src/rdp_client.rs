@@ -143,6 +143,9 @@ pub struct RdpOptions {
     pub swap_mouse_buttons: bool,
     /// Reconnect on its own when an established session drops.
     pub auto_reconnect: bool,
+    /// Allow plain TLS without NLA/CredSSP (for legacy servers without NLA).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_tls_without_nla: bool,
 }
 
 impl Default for RdpOptions {
@@ -171,6 +174,7 @@ impl Default for RdpOptions {
             keyboard_layout: 0,
             swap_mouse_buttons: false,
             auto_reconnect: true,
+            allow_tls_without_nla: false,
         }
     }
 }
@@ -319,8 +323,8 @@ enum ClipEvent {
 #[derive(Debug)]
 struct ClipBackend {
     tx: flume::Sender<ClipEvent>,
-    /// Format asked for in the paste now in flight.
-    asked: Option<ClipboardFormatId>,
+    /// Formats asked for in pastes currently in flight (FIFO).
+    asked: std::collections::VecDeque<ClipboardFormatId>,
 }
 
 ironrdp_pdu::ironrdp_core::impl_as_any!(ClipBackend);
@@ -335,6 +339,7 @@ impl CliprdrBackend for ClipBackend {
     }
 
     fn on_ready(&mut self) {
+        self.asked.clear();
         let _ = self.tx.send(ClipEvent::Ready);
     }
 
@@ -355,10 +360,19 @@ impl CliprdrBackend for ClipBackend {
     }
 
     fn on_format_data_response(&mut self, response: FormatDataResponse<'_>) {
+        let Some(asked) = self.asked.pop_front() else {
+            return;
+        };
         let text = if response.is_error() {
             None
-        } else if self.asked == Some(ClipboardFormatId::CF_TEXT) {
-            response.to_string().ok()
+        } else if asked == ClipboardFormatId::CF_TEXT {
+            if response.data().len() > MAX_CLIP {
+                None
+            } else {
+                response.to_string().ok()
+            }
+        } else if response.data().len() > MAX_CLIP * 2 {
+            None
         } else {
             response.to_unicode_string().ok()
         };
@@ -370,6 +384,18 @@ impl CliprdrBackend for ClipBackend {
     fn on_lock(&mut self, _: LockDataId) {}
     fn on_unlock(&mut self, _: LockDataId) {}
 }
+
+/// Marker error for a user-initiated disconnect from the remote desktop.
+#[derive(Debug)]
+struct UserDisconnect(String);
+
+impl std::fmt::Display for UserDisconnect {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for UserDisconnect {}
 
 /// Largest clipboard text passed either way.
 const MAX_CLIP: usize = 4 * 1024 * 1024;
@@ -414,6 +440,7 @@ pub fn connect_session(target: RdpTarget) -> Session {
             };
             remote.set_active(false);
             let was_up = remote.link.load(std::sync::atomic::Ordering::Relaxed) == crate::session::LINK_UP;
+            let user_ended = r.as_ref().is_err_and(|e| e.downcast_ref::<UserDisconnect>().is_some());
             let why = match r {
                 Ok(()) => {
                     crate::session::set_link(&remote.link, crate::session::LINK_DOWN);
@@ -422,7 +449,7 @@ pub fn connect_session(target: RdpTarget) -> Session {
                 Err(e) => format!("{e:#}"),
             };
             crate::session::set_link(&remote.link, crate::session::LINK_DOWN);
-            let auto = was_up && target.options.auto_reconnect;
+            let auto = was_up && target.options.auto_reconnect && !user_ended;
             let wait = if auto { DownWait::AutoRetry } else { DownWait::Choice };
             set_down(&down, Some(DownInfo::new(&why, was_up, wait)));
             tty.error(&format!("\n{why}"));
@@ -592,7 +619,7 @@ fn config(
         device_scale_factor: None,
         monitor_extended_layout: None,
         relative_mouse_input: false,
-        enable_tls: true,
+        enable_tls: o.allow_tls_without_nla,
         enable_credssp: true,
         enable_standard_rdp_security: false,
         credentials: Credentials::UsernamePassword {
@@ -632,10 +659,193 @@ fn config(
             .compression
             .then_some(ironrdp_pdu::rdp::client_info::CompressionType::Rdp61),
         enable_server_pointer: true,
-        // The pointer is drawn into the image: one cursor, at the right place.
-        pointer_software_rendering: true,
+        pointer_software_rendering: false,
         multitransport_flags: None,
-        support_dyn_vc_gfx_protocol: false,
+        support_dyn_vc_gfx_protocol: o.color_depth == 32,
+    }
+}
+
+/// Verifies TLS handshake signatures cryptographically while deferring
+/// certificate identity pinning to TOFU (`rdp_known_hosts`).
+#[derive(Debug)]
+struct RdpTofuVerifier {
+    algs: rustls::crypto::WebPkiSupportedAlgorithms,
+}
+
+impl rustls::client::danger::ServerCertVerifier for RdpTofuVerifier {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        // Real verification happens immediately after the TLS handshake against
+        // `rdp_known_hosts`, before CredSSP or any credentials are sent.
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.algs)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algs)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.algs.supported_schemes()
+    }
+}
+
+/// Reads one ASN.1 DER TLV `(tag, body, rest)`.
+fn der_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let (&tag, rest) = input.split_first()?;
+    let (&first_len, mut rest) = rest.split_first()?;
+    let len = if first_len < 0x80 {
+        first_len as usize
+    } else {
+        let count = (first_len & 0x7f) as usize;
+        if count == 0 || count > 4 || rest.len() < count {
+            return None;
+        }
+        let mut n = 0usize;
+        for &b in &rest[..count] {
+            n = (n << 8) | b as usize;
+        }
+        rest = &rest[count..];
+        n
+    };
+    if rest.len() < len {
+        return None;
+    }
+    let (body, tail) = rest.split_at(len);
+    Some((tag, body, tail))
+}
+
+/// Extracts the raw `subjectPublicKey` bit-string bytes from an X.509 DER certificate
+/// (matching `ironrdp_tls::extract_tls_server_public_key` for CredSSP and TOFU pinning).
+fn extract_spki_public_key(cert_der: &[u8]) -> Option<&[u8]> {
+    let (cert_tag, cert_body, _) = der_tlv(cert_der)?;
+    if cert_tag != 0x30 {
+        return None;
+    }
+    let (tbs_tag, mut tbs, _) = der_tlv(cert_body)?;
+    if tbs_tag != 0x30 {
+        return None;
+    }
+    // Optional [0] EXPLICIT version.
+    if tbs.first() == Some(&0xa0) {
+        let (_, _, rest) = der_tlv(tbs)?;
+        tbs = rest;
+    }
+    // Skip serialNumber, signature, issuer, validity, subject.
+    for _ in 0..5 {
+        let (_, _, rest) = der_tlv(tbs)?;
+        tbs = rest;
+    }
+    // subjectPublicKeyInfo SEQUENCE { algorithm, subjectPublicKey BIT STRING }.
+    let (spki_tag, spki_body, _) = der_tlv(tbs)?;
+    if spki_tag != 0x30 {
+        return None;
+    }
+    let (_, _, after_alg) = der_tlv(spki_body)?;
+    let (pk_tag, pk_body, _) = der_tlv(after_alg)?;
+    if pk_tag != 0x03 || pk_body.first() != Some(&0) || pk_body.len() < 2 {
+        return None;
+    }
+    Some(&pk_body[1..])
+}
+
+async fn upgrade_tls<S>(stream: S, host: &str) -> Result<(tokio_rustls::client::TlsStream<S>, Vec<u8>)>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::AsyncWriteExt;
+
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut cfg = rustls::ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| anyhow!("TLS: {e}"))?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(RdpTofuVerifier {
+            algs: provider.signature_verification_algorithms,
+        }))
+        .with_no_client_auth();
+    // CredSSP binds to the fresh TLS handshake; never resume or write SSLKEYLOGFILE.
+    cfg.resumption = rustls::client::Resumption::disabled();
+    let clean = host.trim().trim_start_matches('[').trim_end_matches(']');
+    let domain = rustls::pki_types::ServerName::try_from(clean.to_string())
+        .or_else(|_| rustls::pki_types::ServerName::try_from("rdp.local".to_string()))
+        .map_err(|e| anyhow!("invalid host: {e}"))?;
+    let mut tls = tokio_rustls::TlsConnector::from(Arc::new(cfg))
+        .connect(domain, stream)
+        .await
+        .map_err(|e| anyhow!("TLS: {e}"))?;
+    tls.flush().await.map_err(|e| anyhow!("TLS: {e}"))?;
+    let cert = tls
+        .get_ref()
+        .1
+        .peer_certificates()
+        .and_then(|c| c.first())
+        .ok_or_else(|| anyhow!("{}", tr!("the server didn't present a public key")))?;
+    let key = extract_spki_public_key(cert.as_ref())
+        .ok_or_else(|| anyhow!("{}", tr!("the server didn't present a public key")))?
+        .to_vec();
+    Ok((tls, key))
+}
+
+/// Drops captured microphone packets while the pane is in view-only mode.
+struct ViewOnlyCaptureHandler {
+    inner: ironrdp_rdpsnd_native::capture::RdpeaiCaptureBackend,
+    remote: Arc<Remote>,
+}
+
+impl ironrdp_rdpeai::client::RdpeaiCaptureHandler for ViewOnlyCaptureHandler {
+    fn supported_formats(&self) -> &[ironrdp_rdpsnd::pdu::AudioFormat] {
+        self.inner.supported_formats()
+    }
+
+    fn choose_formats(
+        &self,
+        server_formats: &[ironrdp_rdpsnd::pdu::AudioFormat],
+    ) -> Vec<ironrdp_rdpsnd::pdu::AudioFormat> {
+        self.inner.choose_formats(server_formats)
+    }
+
+    fn open(
+        &mut self,
+        capture_format: &ironrdp_rdpsnd::pdu::AudioFormat,
+        encode_format: &ironrdp_rdpsnd::pdu::AudioFormat,
+        packet_size: usize,
+        mut sink: ironrdp_rdpeai::client::AudioPacketSink,
+    ) -> i32 {
+        let remote = self.remote.clone();
+        let gated: ironrdp_rdpeai::client::AudioPacketSink = Box::new(move |packet| {
+            if !remote.view_only.load(std::sync::atomic::Ordering::Relaxed) {
+                sink(packet);
+            }
+        });
+        self.inner.open(capture_format, encode_format, packet_size, gated)
+    }
+
+    fn set_format(&mut self, encode_format: &ironrdp_rdpsnd::pdu::AudioFormat, packet_size: usize) -> bool {
+        self.inner.set_format(encode_format, packet_size)
+    }
+
+    fn close(&mut self) {
+        self.inner.close();
     }
 }
 
@@ -672,7 +882,7 @@ async fn run(target: &RdpTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
     let o = &target.options;
     // Channel traffic that starts outside `ActiveStage::process`.
     let (clip_tx, clip_rx) = flume::unbounded::<ClipEvent>();
-    let (dvc_tx, dvc_rx) = flume::unbounded::<Vec<SvcMessage>>();
+    let (dvc_tx, dvc_rx) = flume::bounded::<Vec<SvcMessage>>(64);
     remote
         .clipboard_sync
         .store(o.clipboard.to_remote(), std::sync::atomic::Ordering::Relaxed);
@@ -722,20 +932,16 @@ async fn run(target: &RdpTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
             config(user, password.clone(), domain, size, &target.options),
             client_addr,
         );
-        attach_channels(&mut connector, &target.options, &clip_tx, &dvc_tx);
+        attach_channels(&mut connector, &target.options, remote, &clip_tx, &dvc_tx);
 
         let should_upgrade = tokio::time::timeout(step, ironrdp_tokio::connect_begin(&mut framed, &mut connector))
             .await
             .map_err(|_| late())?
             .map_err(|e| anyhow!("{e}"))?;
         let (stream, leftover) = framed.into_inner();
-        let (tls, cert) = tokio::time::timeout(step, ironrdp_tls::upgrade(stream, &target.host))
+        let (tls, key) = tokio::time::timeout(step, upgrade_tls(stream, &target.host))
             .await
-            .map_err(|_| late())?
-            .map_err(|e| anyhow!("TLS: {e}"))?;
-        let key = ironrdp_tls::extract_tls_server_public_key(&cert)
-            .ok_or_else(|| anyhow!("{}", tr!("the server didn't present a public key")))?
-            .to_vec();
+            .map_err(|_| late())??;
         check_server_key(tty, target.gateway.as_ref(), &target.host, target.port, &key).await?;
         let upgraded = ironrdp_tokio::mark_as_upgraded(should_upgrade, &mut connector);
         let mut framed = TokioFramed::new_with_leftover(tls, leftover);
@@ -801,12 +1007,16 @@ async fn run(target: &RdpTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
 
     let ds = result.desktop_size;
     let activation_factory = result.activation_factory;
+    if !crate::remote::screen_fits(ds.width.into(), ds.height.into()) {
+        bail!("{}", tr!("Remote desktop exceeds the memory limit."));
+    }
     let mut image = DecodedImage::new(PixelFormat::BgrA32, ds.width, ds.height);
     remote
         .screen
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .resize(ds.width as u32, ds.height as u32);
+    remote.set_pointer(None, true);
     remote.set_active(true);
     let mut stage: ActiveStage = ActiveStageBuilder {
         static_channels: result.static_channels,
@@ -825,15 +1035,19 @@ async fn run(target: &RdpTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
     // Follow the pane: ask for a new size once it has held still for a tick.
     let follow = o.fits_pane() && o.follow_resize;
     let mut tick = tokio::time::interval(Duration::from_millis(400));
-    let mut asked = (ds.width, ds.height);
+    let mut asked = (ds.width, ds.height, size.2);
     let mut pending: Option<(u16, u16, u32)> = None;
+    use std::sync::atomic::Ordering;
+    let mut typing = std::collections::VecDeque::<char>::new();
+    let mut next = tokio::time::Instant::now();
 
     loop {
         let mut closing = false;
         let outputs = tokio::select! {
             ev = clip_rx.recv_async() => {
                 let Ok(ev) = ev else { continue };
-                clip.on_event(ev, o.clipboard, &mut stage)?
+                let view_only = remote.view_only.load(Ordering::Acquire);
+                clip.on_event(ev, o.clipboard, view_only, &mut stage)?
             }
             msgs = dvc_rx.recv_async() => {
                 let Ok(msgs) = msgs else { continue };
@@ -841,7 +1055,7 @@ async fn run(target: &RdpTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
             }
             _ = tick.tick(), if follow => {
                 let want = o.desktop_size(remote.pane());
-                if (want.0, want.1) == asked {
+                if want == asked {
                     pending = None;
                     Vec::new()
                 } else if pending != Some(want) {
@@ -849,10 +1063,16 @@ async fn run(target: &RdpTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
                     Vec::new()
                 } else {
                     match stage.encode_resize(u32::from(want.0), u32::from(want.1), Some(want.2), None) {
-                        Some(frame) => {
-                            asked = (want.0, want.1);
+                        Some(Ok(frame)) => {
+                            asked = want;
                             pending = None;
-                            frame_output(frame.map_err(|e| anyhow!("RDP: {e}"))?)
+                            frame_output(frame)
+                        }
+                        Some(Err(e)) => {
+                            tty.info(&tr!("RDP resize failed: {e}", e = e));
+                            asked = want;
+                            pending = None;
+                            Vec::new()
                         }
                         // The display channel is not up yet: try again later.
                         None => Vec::new(),
@@ -860,11 +1080,39 @@ async fn run(target: &RdpTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
                 }
             }
             frame = reader.read_pdu() => {
+                let received_at = reader.last_read_at();
                 let (action, payload) = frame.map_err(|e| anyhow!("{}", tr!("connection: {e}", e = e)))?;
-                stage.process(&mut image, action, &payload, None).map_err(|e| anyhow!("RDP: {e}"))?
+                stage.process(&mut image, action, &payload, received_at).map_err(|e| anyhow!("RDP: {e}"))?
             }
-            i = input.recv_async() => {
-                let Ok(i) = i else { break };
+            i = async {
+                tokio::select! {
+                    biased;
+                    input = input.recv_async() => input.ok(),
+                    _ = tokio::time::sleep_until(next), if !typing.is_empty() => typing.pop_front().map(|ch| {
+                        let delay = if ch == '\n' { 25 } else { 10 };
+                        next = tokio::time::Instant::now() + Duration::from_millis(delay);
+                        Input::Text(ch.to_string())
+                    }),
+                }
+            } => {
+                let Some(i) = i else { break };
+                let view_only = remote.view_only.load(Ordering::Acquire);
+                if view_only || i == Input::CancelType {
+                    typing.clear();
+                }
+                if typing.is_empty() && remote.typing_paste.swap(false, Ordering::AcqRel) {
+                    remote.wake_view();
+                }
+                if (view_only && !i.passes_view_only()) || i == Input::CancelType {
+                    continue;
+                }
+                if let Input::TypeText(text) = i {
+                    typing = normalize_newlines(&text).chars().take(10_000).collect();
+                    next = tokio::time::Instant::now() + Duration::from_millis(15);
+                    remote.typing_paste.store(!typing.is_empty(), Ordering::Release);
+                    remote.wake_view();
+                    continue;
+                }
                 if i == Input::Close {
                     closing = true;
                     stage.graceful_shutdown().map_err(|e| anyhow!("{e}"))?
@@ -890,10 +1138,36 @@ async fn run(target: &RdpTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
                         .map_err(|_| anyhow!("{}", tr!("timed out sending an RDP frame")))?
                         .map_err(|e| anyhow!("{}", tr!("connection: {e}", e = e)))?;
                 }
+                ActiveStageOutput::PointerDefault => remote.set_pointer(None, true),
+                ActiveStageOutput::PointerHidden => remote.set_pointer(None, false),
+                ActiveStageOutput::PointerBitmap(pointer) => {
+                    let mut bgra = pointer.bitmap_data.clone();
+                    for px in bgra.as_chunks_mut::<4>().0 {
+                        px.swap(0, 2);
+                    }
+                    remote.set_pointer(
+                        Some(crate::remote::RemoteCursor {
+                            width: pointer.width.into(),
+                            height: pointer.height.into(),
+                            hot_x: pointer.hotspot_x.into(),
+                            hot_y: pointer.hotspot_y.into(),
+                            bgra,
+                            generation: remote.cursor_gen.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
+                        }),
+                        false,
+                    );
+                }
                 ActiveStageOutput::GraphicsUpdate(rect) => dirty_rects.push(rect),
                 ActiveStageOutput::Terminate(reason) => {
-                    tty.info(&tr!("RDP session ended: {reason}", reason = reason));
-                    return Ok(());
+                    let msg = tr!("RDP session ended: {reason}", reason = reason);
+                    if closing {
+                        tty.info(&msg);
+                        return Ok(());
+                    }
+                    if matches!(reason, ironrdp_session::GracefulDisconnectReason::UserInitiated) {
+                        return Err(anyhow::Error::new(UserDisconnect(msg)));
+                    }
+                    return Err(anyhow!("{msg}"));
                 }
                 ActiveStageOutput::DeactivateAll => {
                     // Deactivation-Reactivation: the server renegotiates the
@@ -948,6 +1222,9 @@ async fn run(target: &RdpTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
                             "{}",
                             tr!("RDP: the server negotiated an invalid channel size on reactivation")
                         );
+                    }
+                    if !crate::remote::screen_fits(size.width.into(), size.height.into()) {
+                        bail!("{}", tr!("Remote desktop exceeds the memory limit."));
                     }
                     image = DecodedImage::new(PixelFormat::BgrA32, size.width, size.height);
                     remote
@@ -1018,29 +1295,43 @@ fn frame_output(frame: Vec<u8>) -> Vec<ActiveStageOutput> {
 fn attach_channels(
     connector: &mut ClientConnector,
     o: &RdpOptions,
+    remote: &Arc<Remote>,
     clip_tx: &flume::Sender<ClipEvent>,
     dvc_tx: &flume::Sender<Vec<SvcMessage>>,
 ) {
     let mut dvc = DrdynvcClient::new();
+    if o.color_depth == 32 {
+        // ActiveStage drains and composites the EGFX output into DecodedImage.
+        // Without an AVC decoder IronRDP advertises only non-AVC capabilities.
+        struct Graphics;
+        impl ironrdp_egfx::client::GraphicsPipelineHandler for Graphics {}
+        dvc = dvc.with_dynamic_channel(ironrdp_egfx::client::GraphicsPipelineClient::new(
+            Box::new(Graphics),
+            None,
+        ));
+    }
     if o.fits_pane() && o.follow_resize {
         dvc = dvc.with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new())));
     }
     if o.microphone {
         let tx = dvc_tx.clone();
         let uplink: ironrdp_rdpeai::client::DvcUplink = Box::new(move |_, messages| {
-            let _ = tx.send(messages);
-            Ok(())
+            tx.try_send(messages).map_err(|e| match e {
+                flume::TrySendError::Full(_) => ironrdp_pdu::pdu_other_err!("AUDIO_INPUT uplink full"),
+                flume::TrySendError::Disconnected(_) => ironrdp_pdu::pdu_other_err!("AUDIO_INPUT uplink closed"),
+            })
         });
-        dvc = dvc.with_dynamic_channel(ironrdp_rdpeai::client::RdpeaiClient::new(
-            Box::new(ironrdp_rdpsnd_native::capture::RdpeaiCaptureBackend::new()),
-            uplink,
-        ));
+        let handler = ViewOnlyCaptureHandler {
+            inner: ironrdp_rdpsnd_native::capture::RdpeaiCaptureBackend::new(),
+            remote: remote.clone(),
+        };
+        dvc = dvc.with_dynamic_channel(ironrdp_rdpeai::client::RdpeaiClient::new(Box::new(handler), uplink));
     }
     connector.attach_static_channel(dvc);
     if o.clipboard != ClipboardMode::Off {
         connector.attach_static_channel(CliprdrClient::new(Box::new(ClipBackend {
             tx: clip_tx.clone(),
-            asked: None,
+            asked: std::collections::VecDeque::new(),
         })));
     }
     if o.audio {
@@ -1135,6 +1426,7 @@ impl ClipState {
         {
             return Ok(Vec::new());
         }
+        self.from_remote = None;
         self.local = Some(text);
         let formats = self.formats(mode);
         Self::send(stage, |c| {
@@ -1150,6 +1442,7 @@ impl ClipState {
         &mut self,
         ev: ClipEvent,
         mode: ClipboardMode,
+        view_only: bool,
         stage: &mut ActiveStage,
     ) -> Result<Vec<ActiveStageOutput>> {
         match ev {
@@ -1158,14 +1451,27 @@ impl ClipState {
                 Self::send(stage, |c| c.initiate_copy(&formats))
             }
             ClipEvent::RemoteCopy(formats) => {
-                let Some(format) = pick_text_format(&formats).filter(|_| mode.to_local()) else {
+                self.local = None;
+                let Some(format) = pick_text_format(&formats).filter(|_| mode.to_local() && !view_only) else {
                     return Ok(Vec::new());
                 };
                 Self::send(stage, |c| {
-                    if let Some(b) = c.downcast_backend_mut::<ClipBackend>() {
-                        b.asked = Some(format);
+                    if !c.is_ready() {
+                        return Ok(Vec::new().into());
                     }
-                    c.initiate_paste(format)
+                    if let Some(b) = c.downcast_backend_mut::<ClipBackend>() {
+                        if b.asked.len() >= 16 {
+                            return Ok(Vec::new().into());
+                        }
+                        b.asked.push_back(format);
+                    }
+                    let res = c.initiate_paste(format);
+                    if res.is_err()
+                        && let Some(b) = c.downcast_backend_mut::<ClipBackend>()
+                    {
+                        b.asked.pop_back();
+                    }
+                    res
                 })
             }
             ClipEvent::DataRequest(format) => {
@@ -1180,10 +1486,9 @@ impl ClipState {
             }
             ClipEvent::Data(Some(text)) => {
                 let text = text.trim_end_matches('\0').to_string();
-                if !text.is_empty() && text.len() <= MAX_CLIP {
+                if mode.to_local() && !view_only && !text.is_empty() && text.len() <= MAX_CLIP {
                     set_mac_clipboard(&text);
-                    self.from_remote = Some(text.clone());
-                    self.local = Some(text);
+                    self.from_remote = Some(text);
                 }
                 Ok(Vec::new())
             }
@@ -1353,6 +1658,101 @@ mod tests {
         let f = o.performance_flags();
         assert!(f.contains(PerformanceFlags::ENABLE_FONT_SMOOTHING));
         assert!(!f.contains(PerformanceFlags::DISABLE_WALLPAPER));
+    }
+
+    #[test]
+    fn extract_spki_public_key_parses_v1_and_v3_certs() {
+        fn tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+            let mut out = vec![tag];
+            if body.len() < 0x80 {
+                out.push(body.len() as u8);
+            } else {
+                out.extend([0x81, body.len() as u8]);
+            }
+            out.extend_from_slice(body);
+            out
+        }
+        let key_bytes = [0x04u8, 0xaa, 0xbb, 0xcc, 0xdd];
+        let mut bit_string = vec![0u8];
+        bit_string.extend_from_slice(&key_bytes);
+        let spki = tlv(0x30, &[tlv(0x30, &[]), tlv(0x03, &bit_string)].concat());
+        let build = |with_version: bool, bad_unused: bool| {
+            let mut tbs = Vec::new();
+            if with_version {
+                tbs.extend(tlv(0xa0, &tlv(0x02, &[2])));
+            }
+            for _ in 0..5 {
+                tbs.extend(tlv(0x30, &[]));
+            }
+            if bad_unused {
+                let mut bad = vec![1u8];
+                bad.extend_from_slice(&key_bytes);
+                tbs.extend(tlv(0x30, &[tlv(0x30, &[]), tlv(0x03, &bad)].concat()));
+            } else {
+                tbs.extend_from_slice(&spki);
+            }
+            tlv(0x30, &tlv(0x30, &tbs))
+        };
+        assert_eq!(extract_spki_public_key(&build(true, false)), Some(key_bytes.as_slice()));
+        assert_eq!(
+            extract_spki_public_key(&build(false, false)),
+            Some(key_bytes.as_slice())
+        );
+        assert_eq!(extract_spki_public_key(&build(true, true)), None);
+        assert_eq!(extract_spki_public_key(&[0x30, 0x01]), None);
+    }
+
+    #[test]
+    fn rdp_tofu_verifier_rejects_invalid_tls_signatures() {
+        use rustls::client::danger::ServerCertVerifier;
+        use rustls::pki_types::CertificateDer;
+        use rustls::{DigitallySignedStruct, SignatureScheme};
+
+        let provider = rustls::crypto::ring::default_provider();
+        let verifier = RdpTofuVerifier {
+            algs: provider.signature_verification_algorithms,
+        };
+        let bogus_cert = CertificateDer::from(vec![0x30, 0x03, 0x02, 0x01, 0x01]);
+        use rustls::internal::msgs::codec::{Codec, Reader};
+        let mut raw = Vec::with_capacity(68);
+        raw.extend_from_slice(&u16::from(SignatureScheme::ED25519).to_be_bytes());
+        raw.extend_from_slice(&64u16.to_be_bytes());
+        raw.extend_from_slice(&[0u8; 64]);
+        let dss = DigitallySignedStruct::read(&mut Reader::init(&raw)).unwrap();
+        assert!(
+            verifier
+                .verify_tls12_signature(b"handshake", &bogus_cert, &dss)
+                .is_err()
+        );
+        assert!(
+            verifier
+                .verify_tls13_signature(b"handshake", &bogus_cert, &dss)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn graphics_pipeline_requires_full_color_and_separate_pointer() {
+        for color_depth in [15, 16, 24, 32] {
+            let opts = RdpOptions {
+                color_depth,
+                ..Default::default()
+            };
+            let cfg = config("u".into(), "p".into(), None, (1280, 720, 100), &opts);
+            assert_eq!(cfg.support_dyn_vc_gfx_protocol, color_depth == 32);
+            assert!(cfg.enable_server_pointer && !cfg.pointer_software_rendering);
+        }
+    }
+
+    #[test]
+    fn rdp_config_enforces_nla_by_default() {
+        let mut opts = RdpOptions::default();
+        assert!(!opts.allow_tls_without_nla);
+        let cfg = config("u".into(), "p".into(), None, (1280, 720, 100), &opts);
+        assert!(!cfg.enable_tls && cfg.enable_credssp && !cfg.enable_standard_rdp_security);
+        opts.allow_tls_without_nla = true;
+        let cfg = config("u".into(), "p".into(), None, (1280, 720, 100), &opts);
+        assert!(cfg.enable_tls && cfg.enable_credssp && !cfg.enable_standard_rdp_security);
     }
 }
 

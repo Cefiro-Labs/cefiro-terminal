@@ -42,14 +42,17 @@ pub enum Detect {
 }
 
 pub fn detect(buf: &[u8]) -> Detect {
-    let Some(at) = buf.windows(HEX.len()).position(|w| w == HEX) else {
-        return Detect::None;
-    };
-    match buf.get(at + 4..at + 6) {
-        Some(b"00") => Detect::Receive(at),
-        Some(b"01") => Detect::Send(at),
-        _ => Detect::None,
+    for (at, w) in buf.windows(HEX.len()).enumerate() {
+        if w != HEX {
+            continue;
+        }
+        match buf.get(at + 4..at + 6) {
+            Some(b"00") => return Detect::Receive(at),
+            Some(b"01") => return Detect::Send(at),
+            _ => continue,
+        }
     }
+    Detect::None
 }
 
 /// What the transfer needs from the session.
@@ -98,16 +101,28 @@ impl Progress {
 }
 
 const MAX_RECEIVE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_RECEIVE_FILES: usize = 10_000;
+
+fn is_bidi_control(c: char) -> bool {
+    matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}')
+}
 
 fn safe_name(raw: &[u8]) -> String {
     let s = String::from_utf8_lossy(raw);
-    let base = s
+    let mut base = s
         .rsplit(['/', '\\'])
         .next()
         .unwrap_or("")
         .chars()
-        .filter(|c| !c.is_control())
+        .filter(|&c| !c.is_control() && !is_bidi_control(c))
         .collect::<String>();
+    if base.len() > 240 {
+        let mut end = 240;
+        while !base.is_char_boundary(end) {
+            end -= 1;
+        }
+        base.truncate(end);
+    }
     let base = base.trim().trim_start_matches('.');
     if base.is_empty() || base == "." || base == ".." {
         "file".into()
@@ -151,7 +166,11 @@ fn refill(
 ) -> Result<(), String> {
     if pending.is_empty() {
         let mut buf = [0u8; 16 * 1024];
-        let n = (io.read)(&mut buf).map_err(|e| e.to_string())?;
+        let n = match (io.read)(&mut buf) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => return Ok(()),
+            Err(e) => return Err(e.to_string()),
+        };
         if n == 0 {
             return Err(tr!("the connection closed during the transfer").into());
         }
@@ -170,7 +189,7 @@ pub fn receive(initial: &[u8], io: &mut Io, dir: &Path) -> Result<(Vec<PathBuf>,
 }
 
 fn receive_inner(initial: &[u8], io: &mut Io, dir: &Path) -> Result<(Vec<PathBuf>, Vec<u8>), String> {
-    let mut rx = zmodem2::Receiver::new().map_err(|e| format!("{e:?}"))?;
+    let mut rx = zmodem2::Receiver::with_flow_control(0, true).map_err(|e| format!("{e:?}"))?;
     let mut pending = initial.to_vec();
     let mut saved = Vec::new();
     let mut file: Option<(File, PathBuf, String, Option<u64>, u64)> = None;
@@ -224,6 +243,14 @@ fn receive_inner(initial: &[u8], io: &mut Io, dir: &Path) -> Result<(Vec<PathBuf
                 }
             }
             Action::Event(Event::FileStarted(info)) => {
+                if saved.len() >= MAX_RECEIVE_FILES {
+                    rx.abort().ok();
+                    if let Action::WriteWire(w) = rx.poll() {
+                        (io.write)(w);
+                    }
+                    cleanup(&mut file);
+                    return Err(tr!("too many files in Zmodem transfer").into());
+                }
                 let name = safe_name(info.name);
                 let (f, path) = create_unique(dir, &name)?;
                 progress = Progress::new();
@@ -272,6 +299,8 @@ pub fn send(initial: &[u8], io: &mut Io, files: &[PathBuf]) -> Result<Vec<u8>, S
 
 fn send_inner(initial: &[u8], io: &mut Io, files: &[PathBuf]) -> Result<Vec<u8>, String> {
     let mut tx = zmodem2::Sender::new().map_err(|e| format!("{e:?}"))?;
+    // The sender applies this only to peers advertising full streaming.
+    tx.set_streaming_window(128);
     let mut pending = initial.to_vec();
     let mut queue: std::collections::VecDeque<PathBuf> = files.iter().cloned().collect();
     let mut current: Option<(File, String, u64, u64)> = None;

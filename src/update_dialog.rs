@@ -407,7 +407,16 @@ fn list_item(t: &str) -> Option<(String, &str)> {
 /// [`closing_run`]), and a backtick only with one to close it: in
 /// `a * b`, `snake_case`, `*.ovpn`, `Cefiro-Terminal-*-arm64.dmg` or `` a ` b `` they
 /// stay.
+const MAX_INLINE_DEPTH: usize = 32;
+
 fn inline_text(s: &str) -> String {
+    inline_text_depth(s, 0)
+}
+
+fn inline_text_depth(s: &str, depth: usize) -> String {
+    if depth >= MAX_INLINE_DEPTH {
+        return s.to_string();
+    }
     let chars: Vec<char> = s.chars().collect();
     let mut out = String::with_capacity(s.len());
     let mut i = 0;
@@ -439,7 +448,7 @@ fn inline_text(s: &str) -> String {
             }
             '!' if chars.get(i + 1) == Some(&'[') => match link(&chars, i + 1) {
                 Some((text, next)) => {
-                    out.push_str(&inline_text(&text));
+                    out.push_str(&inline_text_depth(&text, depth + 1));
                     i = next;
                 }
                 None => {
@@ -449,7 +458,7 @@ fn inline_text(s: &str) -> String {
             },
             '[' => match link(&chars, i) {
                 Some((text, next)) => {
-                    out.push_str(&inline_text(&text));
+                    out.push_str(&inline_text_depth(&text, depth + 1));
                     i = next;
                 }
                 None => {
@@ -494,7 +503,7 @@ fn inline_text(s: &str) -> String {
                 match close {
                     Some(end) => {
                         let inner: String = chars[i + run..end].iter().collect();
-                        out.push_str(&inline_text(&inner));
+                        out.push_str(&inline_text_depth(&inner, depth + 1));
                         i = end + run;
                     }
                     None => {

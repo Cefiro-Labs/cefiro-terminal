@@ -139,15 +139,29 @@ impl SerialOptions {
 
 pub const DATA_BITS: [u8; 4] = [5, 6, 7, 8];
 
-/// Bytes typed by the user, ready for the wire: Return becomes the chosen
-/// line break.
+/// Bytes typed by the user, ready for the wire: Return/newline pairs become
+/// the chosen line break once each.
 pub fn encode_keys(o: &SerialOptions, bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len());
-    for &b in bytes {
-        if b == b'\r' {
-            out.extend_from_slice(o.send_newline.bytes());
-        } else {
-            out.push(b);
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\r' => {
+                out.extend_from_slice(o.send_newline.bytes());
+                if bytes.get(i + 1) == Some(&b'\n') {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            b'\n' => {
+                out.extend_from_slice(o.send_newline.bytes());
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
         }
     }
     out
@@ -247,23 +261,37 @@ fn local_time() -> String {
     )
 }
 
-/// Raise or lower DTR and RTS.
-fn set_modem_lines(fd: libc::c_int, dtr: bool, rts: bool) {
+/// Raise or lower DTR (and RTS when hardware flow control is off) in a single
+/// `TIOCMSET` ioctl to avoid transient glitches that reset MCU boards.
+fn set_modem_lines(fd: libc::c_int, dtr: bool, rts: bool, hw_flow: bool) {
     #[cfg(target_os = "macos")]
     {
-        const TIOCMBIS: libc::c_ulong = 0x8004_746c;
-        const TIOCMBIC: libc::c_ulong = 0x8004_746b;
+        const TIOCMGET: libc::c_ulong = 0x4004_746a;
+        const TIOCMSET: libc::c_ulong = 0x8004_746d;
         const TIOCM_DTR: libc::c_int = 0x2;
         const TIOCM_RTS: libc::c_int = 0x4;
-        for (bit, on) in [(TIOCM_DTR, dtr), (TIOCM_RTS, rts)] {
-            // SAFETY: plain ioctl on a descriptor we own, with an int argument.
-            unsafe {
-                libc::ioctl(fd, if on { TIOCMBIS } else { TIOCMBIC }, &bit);
+        let mut bits: libc::c_int = 0;
+        // SAFETY: plain ioctl on a descriptor we own, with an int pointer.
+        unsafe {
+            if libc::ioctl(fd, TIOCMGET, &mut bits) == 0 {
+                if dtr {
+                    bits |= TIOCM_DTR;
+                } else {
+                    bits &= !TIOCM_DTR;
+                }
+                if !hw_flow {
+                    if rts {
+                        bits |= TIOCM_RTS;
+                    } else {
+                        bits &= !TIOCM_RTS;
+                    }
+                }
+                libc::ioctl(fd, TIOCMSET, &bits);
             }
         }
     }
     #[cfg(not(target_os = "macos"))]
-    let _ = (fd, dtr, rts);
+    let _ = (fd, dtr, rts, hw_flow);
 }
 use crate::session::{GridSize, Resizer, Session};
 use crate::ssh::{ChanReader, ChanWriter};
@@ -282,12 +310,8 @@ fn open_port(device: &str, baud: u32, o: &SerialOptions) -> std::io::Result<File
             return Err(std::io::Error::last_os_error());
         }
         let file = File::from_raw_fd(fd);
-        // Clear O_NONBLOCK after opening so blocking write_all doesn't fail with EAGAIN on paste.
-        let flags = libc::fcntl(fd, libc::F_GETFL);
-        if flags >= 0 {
-            let _ = libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK);
-        }
-        // Best-effort exclusive access (ignored on pseudo-terminals).
+        // Keep O_NONBLOCK enabled so writes under stalled CTS/XOFF can be polled
+        // and cancelled cleanly without deadlocking tab close.
         let _ = libc::ioctl(fd, libc::TIOCEXCL as libc::c_ulong);
 
         let mut tio: libc::termios = std::mem::zeroed();
@@ -297,6 +321,11 @@ fn open_port(device: &str, baud: u32, o: &SerialOptions) -> std::io::Result<File
         libc::cfmakeraw(&mut tio);
         tio.c_cflag &= !(libc::CSIZE | libc::PARENB | libc::PARODD | libc::CSTOPB | libc::CRTSCTS);
         tio.c_cflag |= libc::CLOCAL | libc::CREAD;
+        if o.dtr {
+            tio.c_cflag |= libc::HUPCL;
+        } else {
+            tio.c_cflag &= !libc::HUPCL;
+        }
         tio.c_cflag |= match o.data_bits {
             5 => libc::CS5,
             6 => libc::CS6,
@@ -305,8 +334,14 @@ fn open_port(device: &str, baud: u32, o: &SerialOptions) -> std::io::Result<File
         };
         match o.parity {
             Parity::None => {}
-            Parity::Even => tio.c_cflag |= libc::PARENB,
-            Parity::Odd => tio.c_cflag |= libc::PARENB | libc::PARODD,
+            Parity::Even => {
+                tio.c_cflag |= libc::PARENB;
+                tio.c_iflag |= libc::INPCK;
+            }
+            Parity::Odd => {
+                tio.c_cflag |= libc::PARENB | libc::PARODD;
+                tio.c_iflag |= libc::INPCK;
+            }
         }
         if o.stop_bits == 2 {
             tio.c_cflag |= libc::CSTOPB;
@@ -336,10 +371,10 @@ fn open_port(device: &str, baud: u32, o: &SerialOptions) -> std::io::Result<File
             return Err(std::io::Error::last_os_error());
         }
         if !speed_ok {
-            // macOS IOSSIOSPEED ioctl for non-standard / high baud rates (>230400).
+            // macOS IOSSIOSPEED ioctl (`_IOW('T', 2, speed_t)` with 64-bit `speed_t`).
             #[cfg(target_os = "macos")]
             {
-                const IOSSIOSPEED: libc::c_ulong = 0x8004_5402;
+                const IOSSIOSPEED: libc::c_ulong = 0x8008_5402;
                 let speed = baud as libc::speed_t;
                 if libc::ioctl(fd, IOSSIOSPEED, &speed) != 0 {
                     return Err(std::io::Error::last_os_error());
@@ -348,7 +383,7 @@ fn open_port(device: &str, baud: u32, o: &SerialOptions) -> std::io::Result<File
             #[cfg(not(target_os = "macos"))]
             return Err(std::io::Error::last_os_error());
         }
-        set_modem_lines(fd, o.dtr, o.rts);
+        set_modem_lines(fd, o.dtr, o.rts, o.flow == FlowControl::RtsCts);
         Ok(file)
     }
 }
@@ -457,22 +492,65 @@ fn wait_for_device(device: &str, keys_rx: &flume::Receiver<Vec<u8>>) -> Option<b
     }
 }
 
+/// Non-blocking write loop that polls `POLLOUT` so a stalled serial line
+/// (CTS low / XOFF) never deadlocks tab close.
+fn write_polled(w: &mut File, mut data: &[u8], stopped: &impl Fn() -> bool) -> std::io::Result<()> {
+    let fd = w.as_raw_fd();
+    while !data.is_empty() {
+        if stopped() {
+            // Flush unsent bytes so closing the descriptor won't block draining.
+            unsafe { libc::tcflush(fd, libc::TCOFLUSH) };
+            return Ok(());
+        }
+        match w.write(data) {
+            Ok(0) => return Err(std::io::Error::from(std::io::ErrorKind::WriteZero)),
+            Ok(n) => data = &data[n..],
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                let mut pfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                let r = unsafe { libc::poll(&mut pfd, 1, 50) };
+                if r > 0 && pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+                    return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 /// Write typed bytes, pausing after each character or line when asked.
-fn send_keys(w: &mut File, o: &SerialOptions, bytes: &[u8]) -> std::io::Result<()> {
+fn send_keys(w: &mut File, o: &SerialOptions, bytes: &[u8], stopped: impl Fn() -> bool) -> std::io::Result<()> {
+    if stopped() {
+        return Ok(());
+    }
     let wire = encode_keys(o, bytes);
     if o.char_delay_ms == 0 && o.line_delay_ms == 0 {
-        return w.write_all(&wire);
+        return write_polled(w, &wire, &stopped);
     }
     let last = o.send_newline.bytes().last().copied().unwrap_or(b'\r');
     for &b in &wire {
-        w.write_all(&[b])?;
+        if stopped() {
+            unsafe { libc::tcflush(w.as_raw_fd(), libc::TCOFLUSH) };
+            break;
+        }
+        write_polled(w, &[b], &stopped)?;
         let pause = if b == last {
             o.line_delay_ms.max(o.char_delay_ms)
         } else {
             o.char_delay_ms
         };
-        if pause > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(u64::from(pause)));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(u64::from(pause));
+        while let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) {
+            if stopped() {
+                unsafe { libc::tcflush(w.as_raw_fd(), libc::TCOFLUSH) };
+                return Ok(());
+            }
+            std::thread::sleep(left.min(std::time::Duration::from_millis(10)));
         }
     }
     Ok(())
@@ -534,8 +612,9 @@ fn run_once(
         let (o, echo_tx) = (opts.clone(), screen_tx.clone());
         std::thread::spawn(move || {
             loop {
-                if done.load(Ordering::Relaxed) {
-                    return;
+                if done.load(Ordering::Relaxed) || keys_rx.is_disconnected() {
+                    closed.store(true, Ordering::Relaxed);
+                    return None;
                 }
                 if break_rx.try_recv().is_ok() {
                     // SAFETY: tcsendbreak on a descriptor we own (0 = the default ~0.25-0.5 s).
@@ -546,8 +625,11 @@ fn run_once(
                         if o.local_echo {
                             let _ = echo_tx.send(echo_bytes(&bytes));
                         }
-                        if send_keys(&mut writer, &o, &bytes).is_err() {
-                            return;
+                        if let Err(e) = send_keys(&mut writer, &o, &bytes, || {
+                            keys_rx.is_disconnected() || done.load(Ordering::Relaxed)
+                        }) {
+                            closed.store(true, Ordering::Relaxed);
+                            return Some(e.to_string());
                         }
                     }
                     Err(flume::RecvTimeoutError::Timeout) => {}
@@ -555,6 +637,7 @@ fn run_once(
                 }
             }
             closed.store(true, Ordering::Relaxed);
+            None
         })
     };
     // Poll so a closed tab ends the loop.
@@ -612,8 +695,7 @@ fn run_once(
         }
     }
     done.store(true, Ordering::Relaxed);
-    let _ = writer_thread.join();
-    failure
+    failure.or(writer_thread.join().ok().flatten())
 }
 
 #[cfg(test)]

@@ -27,6 +27,7 @@ const INLINE: &[&str] = &[
     "tls-crypt-v2",
     "extra-certs",
     "dh",
+    "crl-verify",
 ];
 
 /// Inline PEM/key blocks whose contents are not OpenVPN directives.
@@ -83,7 +84,11 @@ const FORBIDDEN_OVPN_DIRECTIVES: &[&str] = &[
     "tls-verify",
     "tls-crypt-v2-verify",
     "client-crresponse",
+    "dns-updown",
+    "iproute",
     "plugin",
+    "pkcs11-providers",
+    "engine",
     "config",
     "management",
     "askpass",
@@ -91,6 +96,26 @@ const FORBIDDEN_OVPN_DIRECTIVES: &[&str] = &[
     "ifconfig-pool-persist",
     "replay-persist",
     "inetd",
+    "tls-export-cert",
+    "capath",
+    "client-config-dir",
+    "genkey",
+    "dev-node",
+    "http-proxy-user-pass",
+];
+
+const OVPN_FILE_DIRECTIVES: &[&str] = &[
+    "ca",
+    "cert",
+    "key",
+    "tls-auth",
+    "tls-crypt",
+    "tls-crypt-v2",
+    "extra-certs",
+    "dh",
+    "secret",
+    "crl-verify",
+    "pkcs12",
 ];
 
 const MAX_INLINE_FILE_BYTES: u64 = 1 << 20;
@@ -344,12 +369,24 @@ pub fn sanitize_ovpn(config: &str, with_auth_file: bool) -> Result<String, Strin
             continue;
         };
         let directive = first.trim_start_matches('-').to_ascii_lowercase();
-        if FORBIDDEN_OVPN_DIRECTIVES.contains(&directive.as_str()) {
+        if directive == "providers" {
+            let valid =
+                words.len() == 3 && words[1].eq_ignore_ascii_case("legacy") && words[2].eq_ignore_ascii_case("default");
+            if !valid {
+                return Err(
+                    "la configuración OpenVPN contiene una directiva no permitida por seguridad: providers".into(),
+                );
+            }
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
+        if directive.starts_with("management") || FORBIDDEN_OVPN_DIRECTIVES.contains(&directive.as_str()) {
             return Err(format!(
                 "la configuración OpenVPN contiene una directiva no permitida por seguridad: {directive}"
             ));
         }
-        if matches!(directive.as_str(), "crl-verify" | "pkcs12") && words.get(1).is_some_and(|a| a != "[inline]") {
+        if OVPN_FILE_DIRECTIVES.contains(&directive.as_str()) && words.get(1).is_some_and(|a| a != "[inline]") {
             return Err(format!(
                 "la directiva `{directive}` con un archivo externo no está permitida: vuelve a importar el .ovpn desde su carpeta"
             ));
@@ -367,6 +404,11 @@ pub fn sanitize_ovpn(config: &str, with_auth_file: bool) -> Result<String, Strin
         }
         out.push_str(line);
         out.push('\n');
+    }
+    if let Some(tag) = in_tag {
+        return Err(format!(
+            "etiqueta en línea sin cerrar en la configuración OpenVPN: <{tag}>"
+        ));
     }
     Ok(out)
 }
@@ -579,7 +621,8 @@ fn swan_str(what: &str, v: &str) -> Result<String, String> {
 fn swan_secret(what: &str, v: &str) -> Result<String, String> {
     use base64::Engine;
     one_line(what, v)?;
-    if v.starts_with("0x") || v.starts_with("0s") {
+    let low = v.to_ascii_lowercase();
+    if low.starts_with("0x") || low.starts_with("0s") {
         Ok(format!(
             "0s{}",
             base64::engine::general_purpose::STANDARD.encode(v.as_bytes())
@@ -714,7 +757,7 @@ pub fn ipsec_request_with(
                 format!("    local {{\n      auth = pubkey\n{id_line}    }}\n"),
                 format!(
                     "  pkcs12-cefiro-terminal {{\n    file = client.p12\n    secret = {}\n  }}\n",
-                    swan_str("la contraseña del certificado", password)?
+                    swan_secret("la contraseña del certificado", password)?
                 ),
             )
         }
@@ -744,7 +787,7 @@ pub fn ipsec_request_with(
                 ),
                 format!(
                     "  pkcs12-cefiro-terminal {{\n    file = client.p12\n    secret = {}\n  }}\n  eap-cefiro-terminal {{\n    id = {user}\n    secret = {}\n  }}\n",
-                    swan_str("la contraseña del certificado", p12_password)?,
+                    swan_secret("la contraseña del certificado", p12_password)?,
                     swan_secret("la contraseña", password)?
                 ),
             )
@@ -1148,11 +1191,13 @@ pub fn openvpn_request_with(
     opts: &OpenvpnOptions,
     secrets: &VpnSecrets,
 ) -> Result<Value, String> {
-    let mut req = openvpn_request(config, user, password)?;
+    let source = if opts.cert {
+        replace_ovpn_client_cert(config, &secrets.cert)?
+    } else {
+        config.to_string()
+    };
+    let mut req = openvpn_request(&source, user, password)?;
     let mut cfg = apply_openvpn_options(req["config"].as_str().unwrap_or_default(), opts)?;
-    if opts.cert {
-        cfg = replace_ovpn_client_cert(&cfg, &secrets.cert)?;
-    }
     let key_password = secrets.key_password.as_str();
     if !key_password.is_empty() {
         one_line("la contraseña de la clave", key_password)?;
@@ -1486,7 +1531,7 @@ impl WgDoc {
     }
 
     /// What is wrong with it, if anything.
-    pub fn check(&self) -> Result<(), String> {
+    pub fn check_interface(&self) -> Result<(), String> {
         let fields = [
             ("la clave privada", &self.private_key),
             ("las direcciones", &self.address),
@@ -1518,6 +1563,10 @@ impl WgDoc {
         if !self.listen_port.trim().is_empty() && self.listen_port.trim().parse::<u16>().is_err() {
             return Err("el puerto de escucha no es válido".into());
         }
+        Ok(())
+    }
+    pub fn check(&self) -> Result<(), String> {
+        self.check_interface()?;
         if self.peers.is_empty() {
             return Err("añade al menos un par (peer)".into());
         }
@@ -1735,6 +1784,16 @@ mod tests {
         assert!(openvpn_request("remote a 1\nauth-user-pass\n", "", "").is_err());
         assert!(openvpn_request("remote a 1\nplugin /tmp/evil.so\n", "", "").is_err());
         assert!(openvpn_request("remote a 1\n--tls-verify /bin/sh\n", "", "").is_err());
+        let stripped = openvpn_request("remote a 1\n\"up\" /bin/sh\n", "", "").unwrap();
+        assert_eq!(stripped["config"], "remote a 1\n");
+        assert!(openvpn_request("remote a 1\n\"plugin\" /tmp/evil.so\n", "", "").is_err());
+        assert!(openvpn_request("remote a 1\n\\dns-updown /bin/sh\n", "", "").is_err());
+        assert!(openvpn_request("remote a 1\ndns-updown /bin/sh\n", "", "").is_err());
+        assert!(openvpn_request("remote a 1\nca /etc/passwd\n", "", "").is_err());
+        assert!(openvpn_request("remote a 1\nhttp-proxy-user-pass /etc/passwd\n", "", "").is_err());
+        assert!(openvpn_request("remote a 1\n<ca>\nunclosed\n", "", "").is_err());
+        assert!(openvpn_request("remote a 1\nproviders legacy default\n", "", "").is_ok());
+        assert!(openvpn_request("remote a 1\nproviders /tmp/evil.so\n", "", "").is_err());
         assert!(openvpn_request("remote a 1\nauth-user-pass\n", "ana\npw", "x").is_err());
         let r = openvpn_request("remote a 1\n", "", "").unwrap();
         assert!(r.get("files").is_none());
@@ -1923,7 +1982,7 @@ mod tests {
         let r = openvpn_request_with(profile, "", "", &opts, &s).unwrap();
         assert_eq!(
             r["config"],
-            "remote a 1\n<ca>\nC\n</ca>\n# Cefiro Terminal: opciones del editor de gateways\n<pkcs12>\nUDEy\n</pkcs12>\naskpass key-pass.txt\n"
+            "remote a 1\n<ca>\nC\n</ca>\n<pkcs12>\nUDEy\n</pkcs12>\n# Cefiro Terminal: opciones del editor de gateways\naskpass key-pass.txt\n"
         );
         assert!(openvpn_request_with(profile, "", "", &opts, &VpnSecrets::default()).is_err());
     }

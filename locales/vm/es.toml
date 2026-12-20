@@ -160,3 +160,8 @@
 "{}: isn't a safe directory" = "{}: no es un directorio seguro"
 "{}: the directory belongs to another user" = "{}: el directorio pertenece a otro usuario"
 "{}: unexpected format" = "{}: formato inesperado"
+"unsupported VPN mode" = "modo VPN no admitido"
+"unclosed quote in OpenVPN config" = "comilla sin cerrar en la configuración de OpenVPN"
+"unclosed inline tag in OpenVPN: {tag}" = "etiqueta en línea sin cerrar en OpenVPN: {tag}"
+"invalid swanctl.conf: {why}" = "swanctl.conf no válido: {why}"
+"invalid DNS query" = "consulta DNS no válida"

@@ -108,6 +108,8 @@ Cefiro Terminal updates itself from the [GitHub releases](https://github.com/Cef
 | ⌘B | Show / hide sidebar |
 | ⌘I | Session details of the active pane (in a remote desktop that sends ⌘ as Ctrl, it reaches the remote as Ctrl+I) |
 | ⇧⌘F | SFTP pane of the active SSH tab |
+| ⌥⌘F | Find in all terminal panes in this window |
+| ⌥⌘L | Save a layout or preview one offline |
 | ⌘F | Search the terminal (↑/Return = older, ↓ = newer, Esc closes) |
 | ⌘↑ / ⌘↓ | Jump to previous / next prompt (OSC 133) |
 | ⇧⌘O | Select the output of the last command (or right-click an output) |
@@ -137,8 +139,7 @@ Cefiro Terminal updates itself from the [GitHub releases](https://github.com/Cef
   the destination, the gateway route and the number of panes.
 - **Top bar**: the traffic-light area is as wide as the sidebar and holds the
   button that shows or hides it (⌘B). On the right: **SFTP** (only on SSH tabs, ⇧⌘F), the
-  **split** button (split right or down, maximize, equalize, previous or next
-  pane, close pane) and **⋯** with the active pane's actions: **Session
+  **split** button (layout, broadcast, navigation and close pane) and **⋯** with the active pane's actions: **Session
   Details…**, read-only mode (or **View only** / **Remote control** in a remote desktop),
   **Edit connection…** (if the pane's profile is still saved), **Port
   forwarding…** (SSH), **Safe paste…** and **Settings…**. The Settings gear only appears
@@ -153,6 +154,20 @@ Cefiro Terminal updates itself from the [GitHub releases](https://github.com/Cef
 - Drag the divider between panes to resize them, or double-click it (or **⌥⌘=**)
   to equalize the splits. **⇧⌘↵** temporarily maximizes the active pane. Unfocused panes
   are dimmed slightly (turn it off in Settings → Appearance).
+- Open the **split** menu to **Swap sides** or **Rotate split** between a row
+  and a column. Both act on the nearest divider containing the focused pane.
+  **Move pane to new tab** keeps the session and its history running.
+- Choose **Broadcast input** in the **split** menu to type in several panes of one
+  tab. The amber bar shows how many panes participate. Click **Stop broadcasting**
+  there when finished. You need at least two connected, writable local, SSH,
+  Telnet or serial panes. Other session types, read-only panes, detected password
+  prompts and active Zmodem transfers are excluded. The group is fixed when you
+  start. Changing its membership, reconnecting or maximizing a pane stops sharing.
+  Mouse clicks stay local to each pane.
+  - **Always stop before entering secrets.** Programs on remote hosts can ask
+    for a password without telling the terminal.
+  - Every broadcast paste previews the destinations, even for one line. Return
+    confirms and Esc cancels. If a recipient changes during preview, paste again.
 - In a split tab, each pane has a title row with its icon, name, folder
   (local shell) or address, a dot if it is connecting or dropped, a lock if it is read-only
   and **×** to close it; the focused pane has a colored stripe. Clicking the row
@@ -162,6 +177,21 @@ Cefiro Terminal updates itself from the [GitHub releases](https://github.com/Cef
   status bar): name, type and address (with **Copy address**), the route "This
   Mac → gateways → destination", the connection state, the input (typing, read-only or
   view only), the directory and the profile, with buttons to edit the connection or the gateway.
+  The sheet also shows columns and rows, up to 12 recent connection changes, tunnel status
+  and the age of the last successful dashboard refresh. **Copy redacted diagnostics** puts
+  the app version, connection type, states, timings and dimensions on the clipboard.
+  It omits names, addresses, paths, input, credentials and terminal contents. Nothing is sent.
+- **Edit › Find in All Panes…** (⌥⌘F) searches the terminal grids and scrollback in the
+  current window. Choose a result to focus its pane and step through matches with Return
+  or the arrows. **Group by command output** uses OSC 133 boundaries when available.
+  Panes with more than 256 matches keep one row with the total. Searches have no on-disk index.
+- **File › Saved Layouts…** (⌥⌘L) saves the window's tabs, split directions and proportions
+  in `~/.config/cefiro-terminal/layouts.json`. Saved connections are referenced by ID with
+  a destination and route fingerprint. Local shells without a profile use the default shell.
+  The preview is offline. Select panes, then choose **Connect selected** to open them in
+  a new window. Missing profiles, unsaved remote connections and changed destinations or
+  routes stay unavailable. To accept a new route, open the connection separately and save
+  a new layout. Delete an old layout from the same sheet.
 - With no tabs, the window shows the welcome screen: **New local terminal** (⌘T), **Search or
   connect…** (⌘P), **New connection…** and **Settings…** (⌘,); below, more discreet, up to 4
   saved connections, the local terminals (or the detected shells), **New folder…** and
@@ -177,6 +207,12 @@ Cefiro Terminal updates itself from the [GitHub releases](https://github.com/Cef
   always pastes through that preview.
 - **Progress and notifications**: OSC 9;4 progress bars appear in the pane and its
   tab, and OSC 9 / 777 notifications are shown as native macOS notifications.
+  Programs that send OSC 7501 can show work in progress (… or a percentage),
+  completion (✓), failure (!) or a request for input (?) on the tab. A request
+  for input takes priority over other states. An unfocused pane can notify you
+  when a task finishes, fails or needs attention. In the installed app, click
+  the notification to return to the originating pane while it is still open.
+  macOS may ask for notification permission the first time.
 - Idle scrollback is compressed automatically in the background with LZ4.
 - The sidebar and the SFTP pane are resized by dragging their edge.
 - Right-click in the terminal: if text is selected it copies it (and clears the selection); otherwise,
@@ -192,10 +228,13 @@ Cefiro Terminal updates itself from the [GitHub releases](https://github.com/Cef
   `passwd`…) or in Cefiro Terminal's prompts (SSH, VNC, RDP, VPN), macOS
   *Secure Keyboard Input* (`EnableSecureEventInput`) turns on automatically and is released on exit or focus loss.
   While it is on, the pane shows a "Secure input" pill.
-- When you reopen Cefiro Terminal, your windows (with their position and size), tabs, splits and
-  **the screen contents and scrollback** come back (binary `libghostty-vt` snapshots in
-  `~/.config/cefiro-terminal/snapshots/`, local shells in their folder and reconnected SSH ones). It can be
-  turned off in Settings.
+- **Settings › Behavior › Restore previous session** reopens windows, tabs, splits and
+  working directories. **Save terminal history** separately controls screen contents
+  and scrollback saved to `~/.config/cefiro-terminal/snapshots/`. You can also exclude
+  an individual profile in its terminal settings. A restart for an update respects
+  both history controls even though it always restores the window layout.
+  **Clear saved history…** deletes the snapshots after confirmation. Open terminals,
+  named layouts and text logs remain. Turn saving off to prevent new snapshots at quit.
 - If an SSH, Telnet, serial, RDP, VNC, Proxmox or TrueNAS connection drops (or never gets to connect), the
   pane does not close: a band at the bottom explains the reason and the gateway route, and says if the
   cause is that its VPN is down or that the gateway no longer exists. **Reconnect** and **Close**
@@ -424,10 +463,14 @@ pages of each type, with what the official client allows:
   real-time charts (the last minute, one sample per second), CPU and
   memory use inside the VM. A specific VPN's logs can also be opened from its context
   menu or on the Logs page of its editor.
-- The first time, Cefiro Terminal downloads the VM image (about 39 MB) from the repository's
-  *releases* and checks its SHA-256. While the repository is private it needs a
-  token: the one from `gh auth login` or the `GITHUB_TOKEN` variable. It also needs `gvproxy`,
-  which podman already ships (`brew install podman`).
+  Current VM images include received and sent MiB in the tunnel log. These
+  totals include tunnel overhead and reset when the gateway is recreated.
+  WireGuard also shows the age of the oldest peer handshake once all peers
+  have connected. Older images omit these readings.
+- The release app includes the Linux kernel, root filesystem and `gvproxy`. Starting the
+  gateway VM requires no GitHub token or Podman installation. For a development build,
+  set `CEFIRO_TERMINAL_VM_IMAGE_DIR` to a directory containing `Image` and `rootfs.erofs`.
+  Set `CEFIRO_TERMINAL_GVPROXY` to the local executable for offline development.
 - When running with `cargo run`, the first time Cefiro Terminal copies itself to
   `~/Library/Application Support/Cefiro Terminal/bin/cefiro-terminal-vmd` and signs it with the
   virtualization entitlement; `scripts/bundle.sh` signs the app with that entitlement directly.
@@ -459,6 +502,17 @@ Keychain" the password is stored in the macOS Keychain (service "Cefiro Terminal
 successful login, and is deleted automatically if it stops working. Host fingerprints are verified
 against `~/.ssh/known_hosts`.
 
+- **Agent selection** follows `IdentityAgent` in `~/.ssh/config` for both login
+  and agent forwarding. Set an absolute socket path (quote paths with spaces),
+  a path starting with `~/`, or an environment variable such as `$MY_AGENT`.
+  The default is `SSH_AUTH_SOCK`. Use `none` to disable the agent for a host.
+  Apps opened from Finder only see variables in their own environment.
+- **OpenSSH user certificates** can come from the agent or from one or more
+  `CertificateFile` entries. Without an explicit entry, Cefiro looks for a
+  sibling such as `~/.ssh/id_ed25519-cert.pub` alongside the identity. It pairs
+  the certificate with the matching private key on disk or in the selected
+  agent. With `IdentitiesOnly yes`, an `IdentityFile` can point to the public
+  key of an identity held by the agent.
 - **Host certificates**: if `known_hosts` has a `@cert-authority` line that covers the
   host, Cefiro Terminal requests the certificate and accepts it without asking when that CA signed it, it is
   valid and it is for that name. Otherwise, it falls back to the normal key (and asks as usual).
@@ -499,11 +553,27 @@ terminal-server consoles) and reconnect by itself if it drops.
   pauses between characters and between lines when pasting, hexadecimal view and a timestamp on each line.
 - **BREAK**: ⇧⌘B or Edit › Send BREAK (serial).
 
+### Fitting a serial console to the pane
+
+Open **Session details** (⌘I) to see the current **Columns × rows**. In a TrueNAS
+web shell, the sheet also reports the server's acknowledgement. **Resize unconfirmed**
+means the request failed, timed out or could not be sent. A VM's serial TTY may still
+have a different size even if the TrueNAS host accepted the change.
+
+At an idle Unix shell prompt inside the guest, run `stty size`. It prints rows first,
+then columns. If they differ, use **Copy guest resize command** in Session details.
+Review the command, paste it at the guest prompt and press Return. For example, a pane
+of 112 columns and 35 rows uses `stty rows 35 cols 112`. Redraw with Ctrl+L and run
+`stty size` again. Repeat after changing the pane size if the guest cannot track it.
+Cefiro never types this into a login prompt, editor or bootloader automatically.
+
 ### Login script
 
 On any profile: "wait → type" pairs. Cefiro Terminal watches the output (without colors) and when the
 text appears (or `/regex/` if it is between slashes; empty = as soon as it starts) it types the
 reply and presses Return. It accepts `\n \t \e`. Useful for menus, `sudo -i`, `cd`, etc.
+Each read is matched before old data is discarded. When the unmatched text exceeds
+16 KiB, about 8 KiB are retained for matches spanning the next read.
 It is saved as plain text in `profiles.toml`: for passwords, the Keychain is better.
 
 ### Remote desktop: RDP and VNC
@@ -520,18 +590,28 @@ Tabs, splits and session restore work the same as with a terminal.
   - **Display**: resolution fitted to the window (and following it when resized) or fixed
     (1280×720 … 3840×2160, or custom), optimize for Retina, Windows scaling
     (automatic or 100–300 %) and color quality (32, 24, 16 or 15 bits).
+    At 32 bits Cefiro offers the MS-RDPEGFX graphics pipeline without AVC/H.264.
+    Classic bitmap updates remain available. Pointer shape changes are drawn
+    locally and can update independently of the desktop image.
   - **Devices**: two-way text clipboard, one-way to the remote, one-way from the remote
     or off; sound on this Mac or no sound; the Mac's microphone; a folder
     of the Mac as a drive in Windows; printing to the Mac's default printer.
   - **Experience**: connection speed (sets the checkboxes), desktop background,
     font smoothing, composition, drag with contents, animations, visual
     styles, pointer shadow and compression.
-  - **Keyboard**: Windows keyboard layout, swap mouse buttons
-    and reconnect only if it drops (Esc cancels it).
+  - **Keyboard**: Windows keyboard layout, swap mouse buttons,
+    reconnect only if it drops (Esc cancels it), and **Allow TLS without NLA (legacy servers)**
+    (off by default; enable only for servers that do not support CredSSP/NLA).
 - **VNC**: VNC password, or macOS user and password for another Mac's "Screen Sharing"
-  (ARD authentication). Tight (JPEG), ZRLE, TRLE, CopyRect and Raw encodings.
-  - **Display**: fit to window or actual size (the image scrolls with the pointer),
-    millions or thousands of colors (16 bits, faster) and draw the pointer here, without lag.
+  (ARD authentication). Tight (JPEG), ZRLE, CopyRect and Raw encodings.
+  - **Display** lets you fit the image to the window, use actual size (the image
+    scrolls with the pointer) or choose **Resize desktop**. Choose millions or
+    thousands of colors (16 bits, faster) and optionally draw the pointer locally.
+  - **Resize desktop** asks a single-monitor server supporting ExtendedDesktopSize
+    to change resolution once the pane size settles. This can affect everyone
+    sharing the desktop and is off by default. In view-only mode, on a server
+    with several displays or if the request fails, Cefiro fits the image locally.
+    The same option applies to VNC consoles in Proxmox and TrueNAS profiles.
   - **Control**: view only (how it starts; ⇧⌘L changes it live), clipboard (in
     both directions, only to the remote, only to the Mac or none; what you copy on the Mac
     is transferred on click), send ⌘ as Ctrl for PC or Linux, share the session with other
@@ -574,6 +654,9 @@ compatible with gateways (VPN, SSH jump host, proxy), in **two modes**:
     as profile** (linked profile) and **Reboot…** / **Shut down…**, which ask for confirmation
     showing the machine, its VMID and its node. While an action is in progress, the row shows it
     (Starting…, Shutting down…, Rebooting…).
+  - The dashboard reuses successful console detection results for up to a minute
+    on the same host and node. Opening a console and running manual detection
+    check the configuration again.
 - **Specific machine mode**:
   - You can link it to an already saved **Server / Cluster** profile (inheriting host, port,
     Keychain token, fallback nodes and gateway without duplicating credentials) or enter
@@ -607,7 +690,8 @@ compatible with gateways (VPN, SSH jump host, proxy), in **two modes**:
 **TrueNAS** profiles that talk to the TrueNAS API over WebSocket on HTTPS
 (port `443`): JSON-RPC at `/api/current` (25.04 and later) or the older protocol at
 `/websocket` (24.10 and CORE), chosen automatically. They support gateways (VPN, SSH jump host, proxy) and have
-**two modes**:
+**two modes**. Cefiro remembers the older API path for up to five minutes per
+server and gateway. Each connection still checks the TLS certificate.
 
 - **Server mode**: opens a **Dashboard tab**. The header shows the server's
   name, its version, uptime, cores and memory, and offers **System shell**
@@ -649,15 +733,17 @@ compatible with gateways (VPN, SSH jump host, proxy), in **two modes**:
 
 ### Zmodem
 
-If you run `sz file` on the server, Cefiro Terminal receives it into Downloads; with `rz`, it asks you for the
-files and sends them. Progress appears in the terminal itself; ⌃C cancels.
+Run `sz file` on the server and confirm the download to Downloads. With `rz`,
+choose files to send. Cefiro uses streaming when supported by the peer.
+Progress appears in the terminal. Press ⌃C to cancel.
 
 ## SFTP
 
 ⇧⌘F or the "SFTP" button in the top bar opens and closes it; the **×** in its header
 ("name · SFTP") also closes it. The pane follows the active tab and reuses its
 already authenticated SSH connection (also after reconnecting); if the tab is still connecting,
-it waits.
+it waits. Transfers can keep several requests in flight to reduce waiting on
+high-latency links. Large folders render only the rows in view.
 
 - It opens in the terminal's folder if known. Next to the path, which you can type:
   **←** parent folder, **⌂** home folder and **⌖** the terminal's folder.
@@ -670,7 +756,16 @@ it waits.
   selection), copy the path (it shows "Path copied") and **⋯**, the same menu as a right-
   click: edit locally, download (folders too), rename/move, permissions, copy
   path and delete (folders included).
-- **Edit locally** opens the file with your editor and uploads it each time you save.
+- **Edit locally** opens a private copy and uploads saves in sequence. Unconfirmed edits
+  survive closing a tab under `~/Library/Application Support/Cefiro Terminal/edits/`.
+  Reopen SFTP on the same connection and route to find them. Recovered edits are paused.
+  **Reveal** shows the local copy, **Retry** checks the server file's size and modification
+  time, and **Discard** asks before deleting the local copy. If the server file changed,
+  compare the copies before uploading. A server with coarse timestamps may miss same-size changes.
+- Transfers use temporary files. An upload that cannot safely replace an existing remote
+  file reports a rename error. Try a new name. Folder uploads skip symlinks and special
+  files, report traversal errors and offer **Retry failed files** for failed copies.
+  Moving an SSH tab to another window keeps its SFTP transfers and edits.
 - Transfers stay pinned at the bottom, with the host in their header (hovering a
   name shows the host and the remote path): percentage, speed, time remaining and **×**
   to cancel. **Show in Finder** shows a finished download; **Clear** removes the
@@ -689,6 +784,19 @@ For Cefiro Terminal to know the remote shell's folder, the title must be "user@h
 PROMPT_COMMAND='printf "\033]7;file://%s%s\007" "$HOSTNAME" "$PWD"'
 ```
 
+## Logging and reconnection
+
+Each logged session creates a private file, including tabs with the same title opened in
+the same second. Plain-text logs strip formatting and carriage returns. Backspace removes
+one UTF-8 character from the editable tail of the current line. Completed lines are
+written immediately. Very long lines flush in chunks, and closing the session flushes
+the remaining tail. A write failure stops the log and shows an error.
+
+SSH and Telnet reconnect with the latest pane dimensions. A connection change cancels
+a pending paste preview. If bracketed paste mode changes, review the new preview.
+Typed remote desktop paste accepts up to 10,000 characters at once and stops on Escape,
+view-only mode or disconnect.
+
 ## Tests
 
 ```bash
@@ -697,7 +805,13 @@ cargo test
 
 It includes an end-to-end test with an SSH/SFTP server on localhost, Telnet against
 a local server and Serial against a pseudo-terminal. SSH, Telnet and VNC are also tested
-through a SOCKS5 gateway on localhost (RDP's is in its optional test). Optional tests against a real OpenSSH:
+through a SOCKS5 gateway on localhost (RDP's is in its optional test). Folder uploads,
+failed-file retries and downloads also run against the OpenSSH SFTP subsystem included
+with macOS, over a private socket. This needs no login or SSH server configuration.
+See the [macOS smoke checklist](reviews/cefiro-terminal-0.4.1-follow-up.md#native-smoke-checklist)
+for additional checks.
+
+Optional tests against a running OpenSSH server
 
 ```bash
 CEFIRO_TERMINAL_SSHD_PORT=2222 CEFIRO_TERMINAL_SSHD_KEY=~/.ssh/clave_de_prueba CEFIRO_TERMINAL_SSHD_CA=ca.pub cargo test real_openssh -- --ignored

@@ -134,6 +134,8 @@ pub struct Settings {
     #[serde(default, skip_serializing_if = "RightClick::is_default")]
     pub right_click: RightClick,
     pub restore_session: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disable_history: bool,
     pub scrollback: usize,
     /// Default local shell path (empty = system login shell from $SHELL).
     pub default_shell: String,
@@ -210,6 +212,7 @@ impl Default for Settings {
             mouse_hide_while_typing: false,
             right_click: RightClick::CopyPaste,
             restore_session: true,
+            disable_history: false,
             scrollback: 10_000,
             default_shell: String::new(),
             shell_integration: true,
@@ -306,13 +309,34 @@ pub fn get() -> Settings {
     SETTINGS.read().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+static SETTINGS_LOCK: LazyLock<std::sync::Mutex<()>> = LazyLock::new(|| std::sync::Mutex::new(()));
+static READ_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub fn load() {
     let s: Settings = path()
         .and_then(|p| {
-            let text = std::fs::read_to_string(&p).ok()?;
-            match toml::from_str(&text) {
-                Ok(s) => Some(s),
+            let text = match std::fs::read_to_string(&p) {
+                Ok(text) => text,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    READ_FAILED.store(false, std::sync::atomic::Ordering::Relaxed);
+                    return None;
+                }
                 Err(e) => {
+                    READ_FAILED.store(true, std::sync::atomic::Ordering::Relaxed);
+                    eprintln!(
+                        "cefiro-terminal: could not read {} ({e}); using defaults without overwriting.",
+                        p.display()
+                    );
+                    return None;
+                }
+            };
+            match toml::from_str(&text) {
+                Ok(s) => {
+                    READ_FAILED.store(false, std::sync::atomic::Ordering::Relaxed);
+                    Some(s)
+                }
+                Err(e) => {
+                    READ_FAILED.store(false, std::sync::atomic::Ordering::Relaxed);
                     // Defaults are used, and the next change rewrites the file:
                     // keep the unreadable one so hand edits are not lost.
                     let mut keep = p.clone().into_os_string();
@@ -397,8 +421,9 @@ fn apply(s: Settings) {
     GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Change settings, persist them atomically, and return the new value.
+/// Change settings, persist them atomically under a write lock, and return the new value.
 pub fn update(f: impl FnOnce(&mut Settings)) -> Settings {
+    let _file_lock = SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let snapshot = {
         let mut guard = SETTINGS.write().unwrap_or_else(|e| e.into_inner());
         let mut next = guard.clone();
@@ -410,8 +435,11 @@ pub fn update(f: impl FnOnce(&mut Settings)) -> Settings {
         GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         next
     };
-    if let (Some(p), Ok(text)) = (path(), toml::to_string_pretty(&snapshot)) {
-        let _ = crate::profiles::atomic_write_private(&p, &text);
+    if !READ_FAILED.load(std::sync::atomic::Ordering::Relaxed)
+        && let (Some(p), Ok(text)) = (path(), toml::to_string_pretty(&snapshot))
+        && crate::profiles::atomic_write_private(&p, &text).is_err()
+    {
+        eprintln!("cefiro-terminal: could not save settings to {}", p.display());
     }
     snapshot
 }

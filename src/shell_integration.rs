@@ -268,12 +268,20 @@ fi
 "#;
 
 const FISH_INTEGRATION: &str = r#"# Cefiro Terminal OSC 7 + OSC 133 integration for interactive fish.
-status is-interactive; or exit 0
-set -q _cefiro_terminal_si_loaded; and exit 0
+if set -q CEFIRO_TERMINAL_ORIG_XDG_DATA_DIRS
+    if test -n "$CEFIRO_TERMINAL_ORIG_XDG_DATA_DIRS"
+        set -gx XDG_DATA_DIRS "$CEFIRO_TERMINAL_ORIG_XDG_DATA_DIRS"
+    else
+        set -e XDG_DATA_DIRS
+    end
+    set -e CEFIRO_TERMINAL_ORIG_XDG_DATA_DIRS
+end
+status is-interactive; or return 0
+set -q _cefiro_terminal_si_loaded; and return 0
 set -g _cefiro_terminal_si_loaded 1
 
 function _cefiro_terminal_osc7 --on-variable PWD
-    set -l host (string replace -ra '[\x00-\x1f\x7f]' '' -- (hostname))
+    set -l host (string replace -ra '[\x00-\x1f\x7f]' '' -- "$hostname")
     set -l dir (string replace -ra '[\x00-\x1f\x7f]' '' -- "$PWD")
     set dir (string replace -a '%' '%25' -- "$dir")
     set dir (string replace -a ' ' '%20' -- "$dir")
@@ -402,14 +410,16 @@ pub fn configure_command(
         }
         ShellKind::Fish => {
             let fish_dir = root.join("fish");
-            let existing = custom_env
+            let prev = custom_env
                 .iter()
                 .rev()
                 .find(|(k, _)| k == "XDG_DATA_DIRS")
                 .map(|(_, v)| v.clone())
-                .or_else(|| std::env::var("XDG_DATA_DIRS").ok())
+                .or_else(|| std::env::var("XDG_DATA_DIRS").ok());
+            cmd.env("CEFIRO_TERMINAL_ORIG_XDG_DATA_DIRS", prev.as_deref().unwrap_or(""));
+            let existing = prev
                 .filter(|v| !v.is_empty())
-                .unwrap_or_else(|| "/usr/local/share:/usr/share".into());
+                .unwrap_or_else(|| "/opt/homebrew/share:/usr/local/share:/usr/share".into());
             cmd.env("XDG_DATA_DIRS", format!("{}:{existing}", fish_dir.display()));
             false
         }
@@ -419,6 +429,30 @@ pub fn configure_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fish_integration_returns_restores_xdg_and_keeps_homebrew() {
+        assert!(!FISH_INTEGRATION.contains("exit 0"));
+        assert!(FISH_INTEGRATION.contains("status is-interactive; or return 0"));
+        assert!(FISH_INTEGRATION.contains("set -q _cefiro_terminal_si_loaded; and return 0"));
+        assert!(FISH_INTEGRATION.contains("\"$hostname\""));
+        assert!(!FISH_INTEGRATION.contains("(hostname)"));
+        assert!(FISH_INTEGRATION.contains("CEFIRO_TERMINAL_ORIG_XDG_DATA_DIRS"));
+
+        let mut cmd = CommandBuilder::new("/opt/homebrew/bin/fish");
+        let handled = configure_command(&mut cmd, "/opt/homebrew/bin/fish", true, false, &[]);
+        assert!(!handled);
+        let orig = cmd
+            .get_env("CEFIRO_TERMINAL_ORIG_XDG_DATA_DIRS")
+            .and_then(|v| v.to_str())
+            .unwrap();
+        let dirs = cmd.get_env("XDG_DATA_DIRS").and_then(|v| v.to_str()).unwrap();
+        if orig.is_empty() {
+            assert!(dirs.contains("/opt/homebrew/share"), "{dirs}");
+        } else {
+            assert!(dirs.ends_with(orig), "{dirs} vs {orig}");
+        }
+    }
 
     #[test]
     fn detects_supported_shells() {

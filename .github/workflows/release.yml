@@ -37,9 +37,14 @@ on:
         type: boolean
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  app-tests:
+    uses: ./.github/workflows/macos.yml
+    permissions:
+      contents: read
+
   vm-image:
     name: Build and test the Linux micro-VM
     runs-on: ubuntu-24.04
@@ -59,7 +64,7 @@ jobs:
           rustup target add aarch64-unknown-linux-musl
 
       - name: Agent and cefiro-terminal-vmm tests
-        run: cargo test
+        run: cargo test --locked
 
       - name: Build kernel and rootfs
         # SOURCES_DIR: the corresponding source (kernel tarball and Ubuntu source
@@ -102,9 +107,11 @@ jobs:
 
   release:
     name: Build Cefiro Terminal.app and generate DMG
-    needs: [vm-image]
+    needs: [app-tests, vm-image]
     runs-on: macos-15
     timeout-minutes: 45
+    permissions:
+      contents: write
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -113,9 +120,14 @@ jobs:
 
       - name: Resolve version and tag
         id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          INPUT_DRAFT: ${{ inputs.draft }}
         run: |
           CARGO_VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          if [ "${{ github.event_name }}" = "push" ]; then
+          if [ "$EVENT_NAME" = "push" ]; then
             TAG="${GITHUB_REF_NAME}"
             VERSION="${TAG#v}"
             if [ "$VERSION" != "$CARGO_VERSION" ]; then
@@ -129,15 +141,19 @@ jobs:
             fi
             DRAFT="false"
           else
-            TAG="${{ inputs.tag }}"
+            TAG="$INPUT_TAG"
             if [ -z "$TAG" ]; then
               TAG="v${CARGO_VERSION}"
             fi
             VERSION="${TAG#v}"
-            PRERELEASE="${{ inputs.prerelease }}"
-            DRAFT="${{ inputs.draft }}"
+            PRERELEASE="$INPUT_PRERELEASE"
+            DRAFT="$INPUT_DRAFT"
           fi
 
+          if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$'; then
+            echo "::error::Invalid release tag format."
+            exit 1
+          fi
           if [ "$TAG" != "v$CARGO_VERSION" ]; then
             echo "::error::The tag must match the Cargo version."
             exit 1
@@ -184,7 +200,14 @@ jobs:
             security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
             security import "$CERT_PATH" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
             security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
-            security list-keychains -d user -s "$KEYCHAIN_PATH" $(security list-keychains -d user | tr -d '"')
+            EXISTING_KEYCHAINS=()
+            while IFS= read -r kc; do
+              kc="${kc#\"}"
+              kc="${kc%\"}"
+              kc="${kc#"${kc%%[![:space:]]*}"}"
+              [ -n "$kc" ] && EXISTING_KEYCHAINS+=("$kc")
+            done < <(security list-keychains -d user)
+            security list-keychains -d user -s "$KEYCHAIN_PATH" "${EXISTING_KEYCHAINS[@]}"
             rm -f "$CERT_PATH"
 
             echo "sign_identity=$APPLE_SIGNING_IDENTITY" >> "$GITHUB_OUTPUT"
@@ -215,16 +238,15 @@ jobs:
       - name: Download verified gvproxy
         run: OUT=vm/out vm/image/fetch-gvproxy.sh
 
-      - name: Build Cefiro Terminal.app and generate DMG
+      - name: Build and verify Cefiro Terminal.app
         env:
           APP_VERSION: ${{ steps.meta.outputs.version }}
-          APP_ARCH: ${{ steps.meta.outputs.arch }}
           SIGN_IDENTITY: ${{ steps.signing.outputs.sign_identity }}
           VM_IMAGE_DIR: vm/out
           REQUIRE_VM_IMAGE: "1"
         run: |
           chmod +x scripts/bundle.sh scripts/dmg.sh scripts/release-notes.sh
-          scripts/dmg.sh
+          scripts/bundle.sh
           test "$GITHUB_REPOSITORY" = "Cefiro-Labs/cefiro-terminal"
           grep -Fq "https://api.github.com/repos/$GITHUB_REPOSITORY/releases?" src/updater.rs
           APP="dist/Cefiro Terminal.app"
@@ -234,20 +256,47 @@ jobs:
           test "$(plutil -extract CFBundleIdentifier raw "$PLIST")" = "$EXPECTED_ID"
           test "$(plutil -extract CFBundleExecutable raw "$PLIST")" = cefiro-terminal
           test "$(plutil -extract CFBundleShortVersionString raw "$PLIST")" = "$APP_VERSION"
+          plutil -extract NSMicrophoneUsageDescription raw "$PLIST" >/dev/null
           codesign -dv "$APP" 2>&1 | grep -Fx "Identifier=$EXPECTED_ID"
+          ENT_XML=$(codesign -d --entitlements - --xml "$APP" 2>/dev/null)
+          printf '%s' "$ENT_XML" | grep -q com.apple.security.virtualization
+          printf '%s' "$ENT_XML" | grep -q com.apple.security.device.audio-input
           test -x "$APP/Contents/MacOS/cefiro-terminal"
           test -s "$APP/Contents/Resources/CefiroTerminal.icns"
-          test -s "dist/Cefiro-Terminal-$APP_VERSION-$APP_ARCH.dmg"
+          test -x "$APP/Contents/MacOS/gvproxy"
+          for image in Image rootfs.erofs; do
+            test -s "$APP/Contents/Resources/vm/$image"
+            cmp "vm/out/$image" "$APP/Contents/Resources/vm/$image"
+          done
+          env -i HOME="$RUNNER_TEMP" "$APP/Contents/MacOS/cefiro-terminal" --check-bundled-vm
 
-      - name: Notarize DMG with Apple (optional)
+      - name: Notarize Cefiro Terminal.app and generate DMG
         id: notarize
         env:
           SIGNED: ${{ steps.signing.outputs.signed }}
+          APP_VERSION: ${{ steps.meta.outputs.version }}
+          APP_ARCH: ${{ steps.meta.outputs.arch }}
+          SIGN_IDENTITY: ${{ steps.signing.outputs.sign_identity }}
           DMG_PATH: ${{ steps.meta.outputs.dmg_path }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
         run: |
+          APP="dist/Cefiro Terminal.app"
+          if [ "$SIGNED" = "true" ] && [ -n "$APPLE_ID" ] && [ -n "$APPLE_TEAM_ID" ] && [ -n "$APPLE_APP_PASSWORD" ]; then
+            APP_ZIP="$RUNNER_TEMP/cefiro-terminal-app.zip"
+            ditto -c -k --keepParent "$APP" "$APP_ZIP"
+            xcrun notarytool submit "$APP_ZIP" \
+              --apple-id "$APPLE_ID" \
+              --team-id "$APPLE_TEAM_ID" \
+              --password "$APPLE_APP_PASSWORD" \
+              --wait
+            rm -f "$APP_ZIP"
+            xcrun stapler staple "$APP"
+            xcrun stapler validate "$APP"
+          fi
+          SKIP_BUNDLE=1 scripts/dmg.sh
+          test -s "$DMG_PATH"
           if [ "$SIGNED" = "true" ] && [ -n "$APPLE_ID" ] && [ -n "$APPLE_TEAM_ID" ] && [ -n "$APPLE_APP_PASSWORD" ]; then
             xcrun notarytool submit "$DMG_PATH" \
               --apple-id "$APPLE_ID" \
@@ -259,7 +308,7 @@ jobs:
             # Recompute SHA-256 after stapling modifies the DMG.
             (cd dist && shasum -a 256 "$(basename "$DMG_PATH")" > "$(basename "$DMG_PATH").sha256")
             echo "notarized=true" >> "$GITHUB_OUTPUT"
-            echo "DMG notarized and stapled successfully."
+            echo "App and DMG notarized and stapled successfully."
           else
             echo "notarized=false" >> "$GITHUB_OUTPUT"
             echo "Notarization skipped (no Apple credentials or ad-hoc signing)."
@@ -275,11 +324,12 @@ jobs:
 
       - name: Generate release notes
         env:
+          TAG: ${{ steps.meta.outputs.tag }}
           DMG_PATH: ${{ steps.meta.outputs.dmg_path }}
           NOTARIZED: ${{ steps.notarize.outputs.notarized }}
           REPO: ${{ github.repository }}
         run: |
-          scripts/release-notes.sh "${{ steps.meta.outputs.tag }}" > dist/RELEASE_NOTES.md
+          scripts/release-notes.sh "$TAG" > dist/RELEASE_NOTES.md
           cat dist/RELEASE_NOTES.md
 
       - name: Upload workflow artifacts
@@ -309,12 +359,11 @@ jobs:
               exit 1
             fi
             gh release upload "$TAG" "$DMG_PATH" "${DMG_PATH}.sha256" "$SOURCES" --clobber
-            EDIT_FLAGS=""
+            EDIT_FLAGS=(--draft="$DRAFT" --prerelease="$PRERELEASE")
             if [ "$PRERELEASE" != "true" ] && [ "$DRAFT" != "true" ]; then
-              EDIT_FLAGS="--latest"
+              EDIT_FLAGS+=(--latest)
             fi
-            # shellcheck disable=SC2086
-            gh release edit "$TAG" --title "Cefiro Terminal $TAG" --notes-file dist/RELEASE_NOTES.md $EDIT_FLAGS
+            gh release edit "$TAG" --title "Cefiro Terminal $TAG" --notes-file dist/RELEASE_NOTES.md "${EDIT_FLAGS[@]}"
           else
             FLAGS=""
             if [ "$PRERELEASE" = "true" ]; then

@@ -1,0 +1,507 @@
+diff --git a/src/main.rs b/src/main.rs
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -2,6 +2,8 @@
+ #[macro_use]
+ mod i18n;
+
++#[cfg(test)]
++mod audit_tests;
+ mod cert_store;
+ mod config;
+ mod forward;
+diff --git a/src/audit_tests.rs b/src/audit_tests.rs
+new file mode 100644
+--- /dev/null
++++ b/src/audit_tests.rs
+@@ -0,0 +1,302 @@
++//! Regression probes for Cefiro Terminal 0.4.1. All fixtures are local.
++use crate::sftp_panel::{self, OnExists, XferOpts};
++use crate::term_options::{AnsiStripper, SessionLog};
++use russh_sftp::{client::SftpSession, protocol::*};
++use std::path::PathBuf;
++use std::sync::{Arc, Mutex};
++
++struct Fixture(PathBuf);
++impl Fixture {
++    fn new() -> Self {
++        let path = std::env::temp_dir().join(crate::profiles::new_id("cefiro-check"));
++        std::fs::create_dir(&path).unwrap();
++        Self(path)
++    }
++}
++impl Drop for Fixture {
++    fn drop(&mut self) {
++        let _ = std::fs::remove_dir_all(&self.0);
++    }
++}
++
++#[derive(Default)]
++struct TransferServer {
++    removed: Arc<Mutex<Vec<String>>>,
++}
++
++fn ok(id: u32) -> Status {
++    Status {
++        id,
++        status_code: StatusCode::Ok,
++        error_message: "Ok".into(),
++        language_tag: "en".into(),
++    }
++}
++
++impl russh_sftp::server::Handler for TransferServer {
++    type Error = StatusCode;
++    fn unimplemented(&self) -> Self::Error {
++        StatusCode::OpUnsupported
++    }
++    async fn open(
++        &mut self,
++        id: u32,
++        file: SftpString,
++        _flags: OpenFlags,
++        _attrs: FileAttributes,
++    ) -> Result<Handle, Self::Error> {
++        if file.to_string() == "gone" {
++            return Err(StatusCode::NoSuchFile);
++        }
++        Ok(Handle {
++            id,
++            handle: file.into(),
++        })
++    }
++    async fn lstat(&mut self, id: u32, _path: SftpString) -> Result<Attrs, Self::Error> {
++        Ok(Attrs {
++            id,
++            attrs: FileAttributes::empty(),
++        })
++    }
++    async fn write(
++        &mut self,
++        id: u32,
++        _handle: SftpHandle,
++        _offset: u64,
++        _data: Vec<u8>,
++    ) -> Result<Status, Self::Error> {
++        Ok(ok(id))
++    }
++    async fn close(&mut self, id: u32, _handle: SftpHandle) -> Result<Status, Self::Error> {
++        Ok(ok(id))
++    }
++    async fn rename(&mut self, _id: u32, _from: SftpString, _to: SftpString) -> Result<Status, Self::Error> {
++        Err(StatusCode::PermissionDenied)
++    }
++    async fn remove(&mut self, id: u32, file: SftpString) -> Result<Status, Self::Error> {
++        self.removed.lock().unwrap().push(file.to_string());
++        Ok(ok(id))
++    }
++}
++async fn connection(server: TransferServer) -> SftpSession {
++    let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++    let client = tokio::net::TcpStream::connect(listen.local_addr().unwrap())
++        .await
++        .unwrap();
++    let (stream, _) = listen.accept().await.unwrap();
++    russh_sftp::server::run(stream, server).await;
++    SftpSession::new(client).await.unwrap()
++}
++
++#[tokio::test]
++async fn failed_open_preserves_local_file() {
++    let dir = Fixture::new();
++    let file = dir.0.join("original.txt");
++    std::fs::write(&file, b"original").unwrap();
++    let sftp = connection(Default::default()).await;
++    let x = XferOpts {
++        on_exists: OnExists::Overwrite,
++        ..Default::default()
++    };
++    let result = sftp_panel::download_file(&sftp, "gone".into(), &file, &Default::default(), &x, |_| {}).await;
++    assert!(result.is_err());
++    assert_eq!(std::fs::read(&file).ok(), Some(b"original".to_vec()), "{result:?}");
++}
++
++#[tokio::test]
++async fn failed_rename_preserves_remote_file() {
++    let dir = Fixture::new();
++    let file = dir.0.join("new.txt");
++    std::fs::write(&file, b"replacement").unwrap();
++    let server = TransferServer::default();
++    let removed = server.removed.clone();
++    let sftp = connection(server).await;
++    let x = XferOpts {
++        on_exists: OnExists::Overwrite,
++        ..Default::default()
++    };
++    let result = sftp_panel::upload_file(&sftp, &file, "original".into(), &Default::default(), &x, |_| {}).await;
++    assert!(result.is_err());
++    let deleted = removed.lock().unwrap().clone();
++    assert!(
++        !deleted.iter().any(|name| name == "original"),
++        "{result:?}, REMOVE requests {deleted:?}"
++    );
++}
++
++#[test]
++fn separate_session_logs() {
++    let dir = Fixture::new();
++    let mut paths = std::collections::HashSet::new();
++    for _ in 0..3 {
++        let mut log = SessionLog::create(&dir.0, "web").unwrap();
++        log.write(b"hello");
++        assert!(paths.insert(log.path.clone()), "reused {:?}", log.path.file_name());
++    }
++}
++
++#[test]
++fn backspace_keeps_utf8_valid() {
++    let bytes = AnsiStripper::default().feed("café\u{8}e".as_bytes());
++    assert_eq!(String::from_utf8(bytes).as_deref().ok(), Some("cafe"));
++}
++
++#[test]
++fn prompt_survives_large_read() {
++    let steps = [crate::script::Step {
++        expect: "ready>".into(),
++        send: "hello".into(),
++    }];
++    let mut runner = crate::script::Runner::new(&steps).unwrap();
++    let text = format!("ready>{}", "a".repeat(20000));
++    let replies = runner.feed(text.as_bytes());
++    assert_eq!(replies, vec![b"hello\r".to_vec()]);
++}
++
++#[test]
++fn include_respects_parent() {
++    let dir = Fixture::new();
++    let extra = dir.0.join("extra");
++    std::fs::write(&extra, "Port 2201\n").unwrap();
++    let text = format!("Host first\n  Include {}\nHost second\n  Port 2202\n", extra.display());
++    let cfg = crate::ssh_config::SshConfig::parse(&text);
++    assert_eq!(cfg.resolve("first").port, Some(2201));
++    assert_eq!(cfg.resolve("second").port, Some(2202));
++}
++
++#[test]
++fn config_link_leaves_existing_parent_permissions_alone() {
++    use std::os::unix::fs::{PermissionsExt, symlink};
++    let dir = Fixture::new();
++    let shared = dir.0.join("dotfiles");
++    std::fs::create_dir(&shared).unwrap();
++    let config = shared.join("settings.toml");
++    std::fs::write(&config, "old").unwrap();
++    let link = dir.0.join("link.toml");
++    symlink(&config, &link).unwrap();
++    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o750)).unwrap();
++    crate::profiles::atomic_write_private(&link, "new").unwrap();
++    assert_eq!(std::fs::read_to_string(&config).unwrap(), "new");
++    assert_eq!(std::fs::metadata(&shared).unwrap().permissions().mode() & 0o777, 0o750);
++}
++
++#[tokio::test]
++async fn http_no_content_finishes_without_eof() {
++    use tokio::io::AsyncWriteExt;
++    let (mut client, mut server) = tokio::io::duplex(4096);
++    server
++        .write_all(b"HTTP/1.1 204 No Content\r\nConnection: keep-alive\r\n\r\n")
++        .await
++        .unwrap();
++    let mut buffer = Vec::new();
++    let req = crate::web::http_request_keepalive(&mut client, &mut buffer, "GET", "/", "localhost", &[], "", true);
++    let response = tokio::time::timeout(std::time::Duration::from_secs(1), req)
++        .await
++        .expect("waited for EOF")
++        .unwrap();
++    assert_eq!(response.status, 204);
++    assert!(response.body.is_empty());
++}
++
++#[test]
++fn closing_serial_stops_paced_input() {
++    use std::io::Read;
++    use std::os::fd::FromRawFd;
++    use std::time::{Duration, Instant};
++    let (mut master, mut slave) = (0, 0);
++    // SAFETY: openpty initializes both descriptors. Keep the slave alive while we read the master.
++    let path = unsafe {
++        assert_eq!(
++            libc::openpty(
++                &mut master,
++                &mut slave,
++                std::ptr::null_mut(),
++                std::ptr::null_mut(),
++                std::ptr::null_mut()
++            ),
++            0
++        );
++        let name = libc::ttyname(slave);
++        assert!(!name.is_null());
++        std::ffi::CStr::from_ptr(name).to_string_lossy().to_string()
++    };
++    // SAFETY: each file receives sole ownership of a different descriptor.
++    let (mut port, _slave) = unsafe { (std::fs::File::from_raw_fd(master), std::fs::File::from_raw_fd(slave)) };
++    let opts = crate::serial::SerialOptions {
++        char_delay_ms: 50,
++        ..Default::default()
++    };
++    let s = crate::serial::connect_session(path, 9600, opts);
++    let start = Instant::now();
++    while s.link.load(std::sync::atomic::Ordering::Relaxed) != crate::session::LINK_UP {
++        assert!(start.elapsed() < Duration::from_secs(3));
++        std::thread::sleep(Duration::from_millis(10));
++    }
++    let readable = |timeout| {
++        let mut poll = libc::pollfd {
++            fd: master,
++            events: libc::POLLIN,
++            revents: 0,
++        };
++        // SAFETY: the single valid pollfd refers to the open master.
++        unsafe { libc::poll(&mut poll, 1, timeout) > 0 && poll.revents & libc::POLLIN != 0 }
++    };
++    s.write(b"abcdefghijklmno".to_vec());
++    assert!(readable(2000));
++    let mut first = [0; 1];
++    port.read_exact(&mut first).unwrap();
++    assert_eq!(first[0], b'a');
++    drop(s);
++    std::thread::sleep(Duration::from_millis(350));
++    let mut bytes = [0; 64];
++    if readable(0) {
++        let n = port.read(&mut bytes).unwrap();
++        assert!(n <= 1, "{} more bytes after closing the pane", n);
++    }
++}
++
++#[test]
++fn search_first_step() {
++    use crate::session::{GridSize, Session};
++    struct NoResize;
++    impl crate::session::Resizer for NoResize {
++        fn resize(&self, _: GridSize, _: u16, _: u16) {}
++    }
++    let s = Session::from_streams(
++        GridSize { cols: 40, rows: 10 },
++        Box::new(std::io::empty()),
++        Box::new(std::io::sink()),
++        Box::new(NoResize),
++    );
++    s.write_to_screen("uno error\r\ndos\r\ntres Error\r\ncuatro\r\n");
++    let mut search = crate::vt::Search::new(s.term.clone());
++    search.set_needle("error");
++    let ok = search.select_next();
++    let (_, cur) = search.collect_viewport_spans(&s.term.lock().unwrap());
++    assert_eq!(search.total_matches(), 2);
++    assert!(ok && !cur.is_empty(), "selection {cur:?} result {ok}");
++}
++
++/// Only measures the alias-resolution loop used by Sidebar::reload.
++/// No network, UI or filesystem operations are included in the timing.
++#[test]
++#[ignore]
++fn profile_alias_resolution() {
++    for n in [100, 250, 500, 1000] {
++        let text = (0..n)
++            .map(|i| format!("Host server-{i:04}\n HostName node-{i:04}.test\n User admin\n"))
++            .collect::<String>();
++        let cfg = crate::ssh_config::SshConfig::parse(&text);
++        let mut samples = [0u128; 3];
++        for t in &mut samples {
++            let start = std::time::Instant::now();
++            for alias in cfg.hosts() {
++                std::hint::black_box(crate::ssh::SshTarget::resolve(&alias, &cfg));
++            }
++            *t = start.elapsed().as_micros();
++        }
++        samples.sort_unstable();
++        println!("{n} aliases: {} microseconds (median of 3 runs)", samples[1]);
++    }
++}
+diff --git a/src/ssh_tests.rs b/src/ssh_tests.rs
+--- a/src/ssh_tests.rs
++++ b/src/ssh_tests.rs
+@@ -289,11 +289,13 @@
+     assert_eq!(names.1, vec!["logs", "notas.txt"]);
+
+     // 2nd connection: host is known now -> straight to the password prompt.
+-    let s2 = connect_session(target.clone());
++    let mut s2 = connect_session(target.clone());
++    s2.resize(crate::session::GridSize { cols: 132, rows: 43 }, 9, 18);
+     wait_for(&s2, "password:");
+     assert!(!screen(&s2).contains("(yes/no)"));
+     s2.write(b"secret\r".to_vec());
+     wait_for(&s2, "bienvenido");
++    assert_eq!(*pty.lock().unwrap(), Some((132, 43)));
+     let first = s2.ssh_handle.lock().unwrap().clone().expect("conectado");
+
+     // Connection lost -> offer to reconnect; "r" reconnects on the same tab.
+@@ -305,6 +307,7 @@
+     wait_count(&s2, "password:", 2);
+     s2.write(b"secret\r".to_vec());
+     wait_count(&s2, "bienvenido", 2);
++    let reconnected_pty = *pty.lock().unwrap();
+     let second = s2.ssh_handle.lock().unwrap().clone().expect("reconectado");
+     assert!(!Arc::ptr_eq(&first, &second), "conexión nueva tras reconectar");
+
+@@ -339,6 +342,7 @@
+     drop(s);
+     drop(s2);
+     let _ = std::fs::remove_dir_all(&home);
++    assert_eq!(reconnected_pty, Some((132, 43)), "SSH size after reconnect");
+ }
+
+ /// Keep the real ~/.ssh/known_hosts untouched.
+diff --git a/src/truenas.rs b/src/truenas.rs
+--- a/src/truenas.rs
++++ b/src/truenas.rs
+@@ -2363,6 +2363,150 @@
+         }
+     }
+
++    async fn audit_pair(path: &str) -> (WsConn<tokio::net::TcpStream>, WsConn<tokio::net::TcpStream>) {
++        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let addr = listener.local_addr().unwrap();
++        let sock = tokio::net::TcpStream::connect(addr).await.unwrap();
++        let (peer, _) = listener.accept().await.unwrap();
++        let host = addr.to_string();
++        let (client, (_, _, server)) = tokio::join!(WsConn::connect(sock, path, &host, &[], None), accept_ws(peer));
++        (client.unwrap(), server)
++    }
++
++    /// Drive the same resize, emulator and WebSocket path as a VM console.
++    /// The peer is local. It has no guest OS and cannot establish the guest's TTY size.
++    async fn audit_console(reject_second: bool) {
++        let (api_ws, mut control) = audit_pair("/api/current").await;
++        let (shell, mut peer) = audit_pair("/websocket/shell/").await;
++        let mut api = Rpc::handshake(api_ws, Flavor::JsonRpc).await.unwrap();
++        let (screen_tx, screen_rx) = flume::bounded(256);
++        let (keys_tx, keys_rx) = flume::unbounded();
++        let (resize_tx, resize_rx) = flume::unbounded();
++        let initial = GridSize { cols: 80, rows: 24 };
++        let mut session = Session::from_streams(
++            initial,
++            Box::new(ChanReader {
++                rx: screen_rx,
++                pending: Vec::new(),
++            }),
++            Box::new(ChanWriter(keys_tx)),
++            Box::new(TermResizer(resize_tx)),
++        );
++        let link = session.link.clone();
++        let client = tokio::spawn(async move {
++            let mut size = initial;
++            run_shell(
++                shell, "sh-1", false, &mut api, &screen_tx, &keys_rx, &resize_rx, &mut size, &link,
++            )
++            .await
++        });
++        for (i, (cols, rows)) in [(80, 24), (112, 35), (65, 18), (132, 43)].into_iter().enumerate() {
++            session.resize(GridSize { cols, rows }, 9, 18);
++            let Some(WsMsg::Text(b)) = control.read_msg().await.unwrap() else {
++                panic!("missing resize request")
++            };
++            let v: Value = serde_json::from_slice(&b).unwrap();
++            assert_eq!(v["method"], "core.resize_shell");
++            assert_eq!(v["params"], json!(["sh-1", cols, rows]));
++            println!("TrueNAS resize {:?}", v["params"]);
++            if reject_second && i == 1 {
++                let err = json!({"jsonrpc":"2.0","id":v["id"],"error":{"code":-32001,"message":"resize denied","data":{"error":1,"reason":"resize denied"}}});
++                server_send_ws(&mut control.stream, 0x01, err.to_string().as_bytes()).await;
++                let start = tokio::time::Instant::now();
++                while start.elapsed() < Duration::from_secs(1) {
++                    if session.screen_text().contains("resize denied") || client.is_finished() {
++                        break;
++                    }
++                    tokio::time::sleep(Duration::from_millis(10)).await;
++                }
++                let visible = session.screen_text().contains("resize denied");
++                peer.write_close().await;
++                let result = client.await.unwrap();
++                assert!(
++                    visible || result.is_err(),
++                    "resize RPC refusal disappeared, screen={:?}, result={result:?}",
++                    session.screen_text()
++                );
++                return;
++            }
++            let ok = json!({"jsonrpc":"2.0","id":v["id"],"result":null});
++            server_send_ws(&mut control.stream, 0x01, ok.to_string().as_bytes()).await;
++            // Ask for character dimensions, then move to the bottom right and request cursor position.
++            for (query, expected) in [
++                (b"\x1b[18t".as_slice(), format!("\x1b[8;{rows};{cols}t")),
++                (b"\x1b[999;999H\x1b[6n".as_slice(), format!("\x1b[{rows};{cols}R")),
++            ] {
++                server_send_ws_bin(&mut peer.stream, query).await;
++                let Some(WsMsg::Binary(answer)) = peer.read_msg().await.unwrap() else {
++                    panic!("missing terminal reply")
++                };
++                println!("VT response {:?}", String::from_utf8_lossy(&answer));
++                assert_eq!(answer, expected.as_bytes());
++            }
++        }
++        peer.write_close().await;
++        client.await.unwrap().unwrap();
++    }
++
++    #[tokio::test]
++    async fn audit_tests_console_size_roundtrip() {
++        tokio::time::timeout(Duration::from_secs(5), audit_console(false))
++            .await
++            .unwrap();
++    }
++
++    #[tokio::test]
++    async fn audit_tests_resize_rejection_is_visible() {
++        tokio::time::timeout(Duration::from_secs(5), audit_console(true))
++            .await
++            .unwrap();
++    }
++
++    #[test]
++    fn audit_tests_restored_grid_matches_initial_layout() {
++        let initial = GridSize { cols: 80, rows: 24 };
++        let (tx, _rx) = flume::unbounded();
++        let make = |snapshot: Option<&[u8]>| {
++            Session::from_streams_with_snapshot(
++                initial,
++                Box::new(std::io::empty()),
++                Box::new(std::io::sink()),
++                Box::new(TermResizer(tx.clone())),
++                snapshot,
++            )
++        };
++        let mut previous = make(None);
++        previous.resize(GridSize { cols: 48, rows: 12 }, 9, 18);
++        previous.write_to_screen("saved output");
++        let snapshot = previous.encode_snapshot().unwrap();
++        let mut restored = make(Some(&snapshot));
++        restored.resize(initial, 9, 18);
++        assert!(restored.screen_text().contains("saved output"));
++        assert_eq!(restored.size(), initial);
++        let term = restored.term.lock().unwrap();
++        assert_eq!((term.cols(), term.rows()), (initial.cols, initial.rows));
++    }
++
++    #[tokio::test]
++    async fn audit_tests_disconnected_inventory_is_an_error() {
++        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let addr = listener.local_addr().unwrap();
++        let server = tokio::spawn(async move {
++            let (sock, _) = listener.accept().await.unwrap();
++            let (_, _, mut ws) = accept_ws(sock).await;
++            assert!(matches!(ws.read_msg().await.unwrap(), Some(WsMsg::Text(_))));
++            ws.write_close().await;
++        });
++        let sock = tokio::net::TcpStream::connect(addr).await.unwrap();
++        let ws = WsConn::connect(sock, "/api/current", &addr.to_string(), &[], None)
++            .await
++            .unwrap();
++        let mut api = Rpc::handshake(ws, Flavor::JsonRpc).await.unwrap();
++        let inventory = list_resources(&mut api).await;
++        server.await.unwrap();
++        assert!(inventory.is_err(), "closed WebSocket returned {inventory:?}");
++    }
++
+     #[test]
+     fn json_rpc_and_legacy_api() {
+         for legacy in [false, true] {

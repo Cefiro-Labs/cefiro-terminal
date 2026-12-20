@@ -179,24 +179,29 @@ impl Gateway {
 
 /// WireGuard has no connection: the tunnel counts as up while the last
 /// handshake with every peer is recent (they renew every 2 minutes).
-fn wireguard_state(index: u32) -> String {
+fn wireguard_state(index: u32) -> (String, Option<u64>) {
     let Ok(out) = run_in(index, &["wg", "show", "wg0", "latest-handshakes"], None) else {
-        return format!("down ({})", msg!("no wg0"));
+        return (format!("down ({})", msg!("no wg0")), None);
     };
     let now = std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_secs());
     handshake_state(&out, now)
 }
 
-fn handshake_state(latest_handshakes: &str, now: u64) -> String {
-    let times: Vec<u64> = latest_handshakes
+fn handshake_state(latest_handshakes: &str, now: u64) -> (String, Option<u64>) {
+    let oldest = latest_handshakes
         .lines()
-        .filter_map(|l| l.split_whitespace().nth(1)?.parse().ok())
-        .collect();
-    match times.iter().min() {
-        None | Some(0) => format!("connecting ({})", msg!("no handshake")),
-        Some(&t) if now.saturating_sub(t) > 180 => format!("down ({})", msg!("last handshake {} s ago", now - t)),
-        Some(_) => "up".into(),
-    }
+        .filter_map(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok())
+        .min();
+    let Some(t) = oldest.filter(|t| *t != 0) else {
+        return (format!("connecting ({})", msg!("no handshake")), None);
+    };
+    let age = now.saturating_sub(t);
+    let state = if age > 180 {
+        format!("down ({})", msg!("last handshake {} s ago", age))
+    } else {
+        "up".into()
+    };
+    (state, Some(age))
 }
 
 /// Address `host` (1 = root side, 2 = gateway side) of gateway `index`'s /30.
@@ -212,8 +217,8 @@ fn ns_path(index: u32) -> String {
     format!("/run/netns/rgw{index}")
 }
 
-fn state_dir_path(index: u32) -> String {
-    format!("/var/lib/cefiro-terminal/gw{index}")
+fn state_dir_path(index: u32, seq: u64) -> String {
+    format!("/var/lib/cefiro-terminal/gw{index}-{seq}")
 }
 
 fn push_log(log: &Log, line: impl Into<String>) {
@@ -226,10 +231,20 @@ fn push_log(log: &Log, line: impl Into<String>) {
 }
 
 /// Root namespace rules: NAT the gateways out of the uplink, keep them away
-/// from each other and from the VM's own services (IPv4 and IPv6).
+/// from each other, from the VM's own services, and from host loopback via
+/// gvproxy (`192.168.127.0/24`, allowing only DNS port 53 to configured uplink DNS).
 pub fn setup_root() -> Result<(), String> {
     std::fs::write("/proc/sys/net/ipv4/ip_forward", "1").map_err(|e| format!("ip_forward: {e}"))?;
     let up = uplink();
+    let mut dns_rules = String::new();
+    for ip in uplink_dns() {
+        if let IpAddr::V4(v4) = ip {
+            dns_rules += &format!(
+                "    iifname \"rgw*\" ip saddr 198.18.0.0/15 oifname \"{up}\" ip daddr {v4} udp dport 53 accept\n\
+                 iifname \"rgw*\" ip saddr 198.18.0.0/15 oifname \"{up}\" ip daddr {v4} tcp dport 53 accept\n"
+            );
+        }
+    }
     let rules = format!(
         "table ip cefiro_terminal {{
   chain postrouting {{ type nat hook postrouting priority srcnat; policy accept;
@@ -237,6 +252,7 @@ pub fn setup_root() -> Result<(), String> {
   }}
   chain forward {{ type filter hook forward priority filter; policy drop;
     ct state established,related accept
+{dns_rules}    iifname \"rgw*\" ip daddr 192.168.127.0/24 drop
     iifname \"rgw*\" ip saddr 198.18.0.0/15 oifname \"{up}\" accept
   }}
   chain input {{ type filter hook input priority filter; policy accept;
@@ -342,8 +358,8 @@ fn delete_ns(index: u32) {
     let _ = run(&["ip", "link", "del", &ns]);
 }
 
-fn remove_client_dir(index: u32) {
-    let _ = std::fs::remove_dir_all(state_dir_path(index));
+fn remove_client_dir(index: u32, seq: u64) {
+    let _ = std::fs::remove_dir_all(state_dir_path(index, seq));
 }
 
 struct WgSetup {
@@ -470,6 +486,7 @@ impl Output {
 /// `first_input` is written to its stdin right away (a password).
 fn spawn_client(
     index: u32,
+    seq: u64,
     id: &str,
     argv: &[String],
     first_input: Option<&str>,
@@ -480,7 +497,7 @@ fn spawn_client(
     let mut child = Command::new(exe)
         .arg("nsrun")
         .arg("--dir")
-        .arg(state_dir_path(index))
+        .arg(state_dir_path(index, seq))
         .arg(ns_path(index))
         .arg("--")
         .args(argv)
@@ -564,6 +581,9 @@ fn spawn_client(
         *running.lock().unwrap() = false;
         *stdin_slot.lock().unwrap() = None;
         *output_tx_slot.lock().unwrap() = None;
+        // Remove the unique state directory (keyed by index+seq) so credentials
+        // do not linger on tmpfs after the client exits on its own.
+        remove_client_dir(index, seq);
         let msg = msg!(
             "the VPN client exited: {}",
             status.map_or_else(|e| e.to_string(), |s| s.to_string())
@@ -574,9 +594,9 @@ fn spawn_client(
     Ok(handle)
 }
 
-/// A fresh private directory for gateway `index`'s client files.
-fn client_dir(index: u32) -> Result<String, String> {
-    let dir = state_dir_path(index);
+/// A fresh private directory for gateway `index`/`seq`'s client files.
+fn client_dir(index: u32, seq: u64) -> Result<String, String> {
+    let dir = state_dir_path(index, seq);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).map_err(|e| format!("{dir}: {e}"))?;
     std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)).map_err(|e| e.to_string())?;
@@ -602,7 +622,11 @@ const FORBIDDEN_OVPN_DIRECTIVES: &[&str] = &[
     "tls-verify",
     "tls-crypt-v2-verify",
     "client-crresponse",
+    "dns-updown",
+    "iproute",
     "plugin",
+    "pkcs11-providers",
+    "engine",
     "config",
     "management",
     "askpass",
@@ -621,6 +645,12 @@ const FORBIDDEN_OVPN_DIRECTIVES: &[&str] = &[
     "setenv-safe",
     "user",
     "group",
+    "tls-export-cert",
+    "capath",
+    "client-config-dir",
+    "genkey",
+    "dev-node",
+    "http-proxy-user-pass",
 ];
 
 /// Inline PEM/key blocks whose body is not parsed as directives.
@@ -637,6 +667,59 @@ const OVPN_OPAQUE_TAGS: &[&str] = &[
     "crl-verify",
     "pkcs12",
 ];
+
+/// Tokenizes one OpenVPN configuration line matching OpenVPN's quoting/escaping rules.
+fn tokenize_ovpn_line(line: &str) -> Result<Vec<String>, String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if let Some(q) = quote {
+            if c == '\\' && q == '"' {
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            } else if c == q {
+                quote = None;
+            } else {
+                cur.push(c);
+            }
+            continue;
+        }
+        match c {
+            '#' | ';' if !in_token => break,
+            '"' | '\'' => {
+                quote = Some(c);
+                in_token = true;
+            }
+            '\\' => {
+                in_token = true;
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            }
+            c if c.is_whitespace() => {
+                if in_token {
+                    tokens.push(std::mem::take(&mut cur));
+                    in_token = false;
+                }
+            }
+            _ => {
+                in_token = true;
+                cur.push(c);
+            }
+        }
+    }
+    if quote.is_some() {
+        return Err(msg!("unclosed quote in OpenVPN config"));
+    }
+    if in_token {
+        tokens.push(cur);
+    }
+    Ok(tokens)
+}
 
 fn validate_openvpn_conf(config: &str) -> Result<(), String> {
     let mut in_tag: Option<String> = None;
@@ -662,43 +745,50 @@ fn validate_openvpn_conf(config: &str) -> Result<(), String> {
                 continue;
             }
         }
-        let mut parts = trimmed.split_whitespace();
-        let Some(first) = parts.next() else { continue };
+        let tokens = tokenize_ovpn_line(raw)?;
+        let Some(first) = tokens.first() else { continue };
         let directive = first.trim_start_matches('-').to_ascii_lowercase();
         // The private key's password, in the file the host sends next to the config.
-        if directive == "askpass" && parts.clone().eq(["key-pass.txt"]) {
+        if directive == "askpass" && tokens.len() == 2 && tokens[1] == "key-pass.txt" {
             continue;
         }
-        if FORBIDDEN_OVPN_DIRECTIVES.contains(&directive.as_str()) {
+        if directive == "providers" {
+            if tokens.len() == 3
+                && tokens[1].eq_ignore_ascii_case("legacy")
+                && tokens[2].eq_ignore_ascii_case("default")
+            {
+                continue;
+            }
             return Err(msg!("OpenVPN directive not allowed for security: {directive}"));
         }
-        if directive == "auth-user-pass"
-            && let Some(arg) = parts.next()
-            && !arg.starts_with('#')
-            && !arg.starts_with(';')
-            && arg != "auth.txt"
-        {
-            return Err(msg!("auth-user-pass with an outside path isn't allowed: {arg}"));
+        if directive.starts_with("management") || FORBIDDEN_OVPN_DIRECTIVES.contains(&directive.as_str()) {
+            return Err(msg!("OpenVPN directive not allowed for security: {directive}"));
         }
-        if matches!(directive.as_str(), "crl-verify" | "pkcs12")
-            && let Some(arg) = parts.next()
-            && !arg.starts_with('#')
-            && !arg.starts_with(';')
-            && arg != "[inline]"
-        {
+        if directive == "auth-user-pass" {
+            if tokens.len() > 2 || tokens.get(1).is_some_and(|arg| arg != "auth.txt") {
+                let arg = tokens.get(1).map_or("", String::as_str);
+                return Err(msg!("auth-user-pass with an outside path isn't allowed: {arg}"));
+            }
+            continue;
+        }
+        if OVPN_OPAQUE_TAGS.contains(&directive.as_str()) && tokens.get(1).is_some_and(|arg| arg != "[inline]") {
             return Err(msg!("{directive} with an outside path isn't allowed"));
         }
+    }
+    if let Some(tag) = in_tag {
+        return Err(msg!("unclosed inline tag in OpenVPN: {tag}"));
     }
     Ok(())
 }
 
 fn openvpn_argv(
     index: u32,
+    seq: u64,
     config: &str,
     files: &std::collections::BTreeMap<String, String>,
 ) -> Result<Vec<String>, String> {
     validate_openvpn_conf(config)?;
-    let dir = client_dir(index)?;
+    let dir = client_dir(index, seq)?;
     clients::write_private(&dir, "client.conf", config.as_bytes())?;
     for (name, body) in files {
         if name == "client.conf" || name.contains('/') {
@@ -731,6 +821,9 @@ fn openvpn_argv(
 pub fn up(id: &str, vpn: Vpn) -> Result<(), String> {
     if id.is_empty() || id.len() > 64 {
         return Err(msg!("invalid gateway id"));
+    }
+    if matches!(vpn, Vpn::Command { .. } | Vpn::None) && !crate::server::allow_exec() {
+        return Err(msg!("unsupported VPN mode"));
     }
     let log: Log = Default::default();
     let running = Arc::new(Mutex::new(false));
@@ -794,8 +887,8 @@ pub fn up(id: &str, vpn: Vpn) -> Result<(), String> {
                 })
             }
             Vpn::Openvpn { config, files } => {
-                let argv = openvpn_argv(index, config, files)?;
-                Ok(client_only(spawn_client(index, id, &argv, None, client)?))
+                let argv = openvpn_argv(index, seq, config, files)?;
+                Ok(client_only(spawn_client(index, seq, id, &argv, None, client)?))
             }
             Vpn::Openconnect {
                 protocol,
@@ -809,7 +902,7 @@ pub fn up(id: &str, vpn: Vpn) -> Result<(), String> {
                 saml,
                 options,
             } => {
-                let dir = client_dir(index)?;
+                let dir = client_dir(index, seq)?;
                 let opts = clients::Openconnect {
                     protocol,
                     server,
@@ -824,7 +917,14 @@ pub fn up(id: &str, vpn: Vpn) -> Result<(), String> {
                     dir: &dir,
                 };
                 let (argv, first) = clients::openconnect_argv(&opts)?;
-                Ok(client_only(spawn_client(index, id, &argv, first.as_deref(), client)?))
+                Ok(client_only(spawn_client(
+                    index,
+                    seq,
+                    id,
+                    &argv,
+                    first.as_deref(),
+                    client,
+                )?))
             }
             Vpn::Openfortivpn {
                 server,
@@ -835,7 +935,7 @@ pub fn up(id: &str, vpn: Vpn) -> Result<(), String> {
                 options,
             } => {
                 let (argv, first) = clients::openfortivpn_argv(
-                    &client_dir(index)?,
+                    &client_dir(index, seq)?,
                     server,
                     user,
                     password,
@@ -843,14 +943,21 @@ pub fn up(id: &str, vpn: Vpn) -> Result<(), String> {
                     cookie,
                     options,
                 )?;
-                Ok(client_only(spawn_client(index, id, &argv, first.as_deref(), client)?))
+                Ok(client_only(spawn_client(
+                    index,
+                    seq,
+                    id,
+                    &argv,
+                    first.as_deref(),
+                    client,
+                )?))
             }
             Vpn::Ipsec { config, files } => {
-                let argv = clients::ipsec_argv(&client_dir(index)?, config, files)?;
-                Ok(client_only(spawn_client(index, id, &argv, None, client)?))
+                let argv = clients::ipsec_argv(&client_dir(index, seq)?, config, files)?;
+                Ok(client_only(spawn_client(index, seq, id, &argv, None, client)?))
             }
             Vpn::Command { argv } if argv.is_empty() => Err(msg!("the VPN command is empty")),
-            Vpn::Command { argv } => Ok(client_only(spawn_client(index, id, argv, None, client)?)),
+            Vpn::Command { argv } => Ok(client_only(spawn_client(index, seq, id, argv, None, client)?)),
             Vpn::None => {
                 let resolv = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
                 let cfg = dns::parse_resolv_conf(&resolv);
@@ -883,7 +990,7 @@ pub fn up(id: &str, vpn: Vpn) -> Result<(), String> {
                     stop_client(&c, &running);
                 }
                 delete_ns(index);
-                remove_client_dir(index);
+                remove_client_dir(index, seq);
                 gateways().reserved.remove(&index);
                 Err(msg!("the gateway {id} was cancelled while starting"))
             }
@@ -894,7 +1001,7 @@ pub fn up(id: &str, vpn: Vpn) -> Result<(), String> {
             }
             drop(st);
             delete_ns(index);
-            remove_client_dir(index);
+            remove_client_dir(index, seq);
             gateways().reserved.remove(&index);
             println!("[{id}] {e}");
             Err(e)
@@ -916,7 +1023,7 @@ pub fn down(id: &str) -> Result<(), String> {
         stop_client(c, &gw.running);
     }
     delete_ns(gw.index);
-    remove_client_dir(gw.index);
+    remove_client_dir(gw.index, gw.seq);
     println!("[{id}] {}", msg!("gateway removed"));
     Ok(())
 }
@@ -938,6 +1045,21 @@ fn stop_client(client: &ClientHandle, running: &Arc<Mutex<bool>>) {
         std::thread::sleep(Duration::from_millis(100));
     }
     let _ = client.signal(libc::SIGKILL);
+}
+
+// The root end of the veth receives what the gateway sends. These
+// are wire counters (including encapsulation), not payload sizes.
+fn gateway_traffic(net_dev: &str, index: u32) -> Option<(u64, u64)> {
+    let name = ns_name(index);
+    let fields = net_dev
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .find(|(device, _)| device.trim() == name)?
+        .1;
+    let mut values = fields.split_ascii_whitespace();
+    let tx = values.next()?.parse().ok()?;
+    let rx = values.nth(7)?.parse().ok()?;
+    Some((rx, tx))
 }
 
 pub fn list() -> Vec<GatewayInfo> {
@@ -967,15 +1089,16 @@ pub fn list() -> Vec<GatewayInfo> {
             prompt: g.prompt.lock().unwrap().clone(),
         })
         .collect();
+    let counters = std::fs::read_to_string("/proc/net/dev").unwrap_or_default();
     let mut v: Vec<GatewayInfo> = snaps
         .into_iter()
         .map(|s| {
-            let state = match s.client_pid {
-                _ if !s.up => "starting".into(),
-                Some(pid) if !s.running => format!("down ({})", msg!("pid {pid} exited")),
-                Some(pid) if s.vpn != "command" && !client_marker_exists(pid) => "starting".into(),
+            let (state, handshake_age_secs) = match s.client_pid {
+                _ if !s.up => ("starting".into(), None),
+                Some(pid) if !s.running => (format!("down ({})", msg!("pid {pid} exited")), None),
+                Some(pid) if s.vpn != "command" && !client_marker_exists(pid) => ("starting".into(), None),
                 None if s.vpn == "wireguard" => wireguard_state(s.index),
-                _ => "up".into(),
+                _ => ("up".into(), None),
             };
             let dns = match s.client_pid {
                 Some(pid) => read_client_dns(pid).servers,
@@ -988,7 +1111,11 @@ pub fn list() -> Vec<GatewayInfo> {
                 Some(pid) if state == "starting" => client_saml_url(pid),
                 _ => None,
             };
+            let traffic = gateway_traffic(&counters, s.index);
             GatewayInfo {
+                handshake_age_secs,
+                rx_bytes: traffic.map(|t| t.0),
+                tx_bytes: traffic.map(|t| t.1),
                 id: s.id,
                 index: s.index,
                 vpn: s.vpn,
@@ -1138,9 +1265,18 @@ pub fn connect(id: &str, host: &str, port: u16) -> Result<TcpStream, String> {
         util::enter_netns(&path)?;
         let addrs = dns::resolve_with_search(&host, &dns_cfg.servers, &dns_cfg.search, MARK)?;
         let mut last = String::new();
-        for ip in addrs {
+        let until = std::time::Instant::now() + CONNECT_TIMEOUT;
+        let mut addrs = addrs;
+        if let Some(i) = addrs.iter().position(|ip| ip.is_ipv6() != addrs[0].is_ipv6()) {
+            addrs.swap(1, i);
+        }
+        let count = addrs.len();
+        for (i, ip) in addrs.into_iter().enumerate() {
             let addr = SocketAddr::new(ip, port);
-            match connect_marked(addr) {
+            let Some(left) = until.checked_duration_since(std::time::Instant::now()) else {
+                break;
+            };
+            match connect_marked(addr, left / (count - i) as u32) {
                 Ok(s) => return Ok(s),
                 Err(e) => last = format!("{addr}: {e}"),
             }
@@ -1155,11 +1291,11 @@ pub fn connect(id: &str, host: &str, port: u16) -> Result<TcpStream, String> {
     result
 }
 
-fn connect_marked(addr: SocketAddr) -> std::io::Result<TcpStream> {
+fn connect_marked(addr: SocketAddr, timeout: Duration) -> std::io::Result<TcpStream> {
     use socket2::{Domain, Protocol, Socket, TcpKeepalive, Type};
     let sock = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
     sock.set_mark(MARK)?;
-    sock.connect_timeout(&addr.into(), CONNECT_TIMEOUT)?;
+    sock.connect_timeout(&addr.into(), timeout)?;
     sock.set_tcp_nodelay(true)?;
     let ka = TcpKeepalive::new()
         .with_time(Duration::from_secs(30))
@@ -1171,14 +1307,24 @@ fn connect_marked(addr: SocketAddr) -> std::io::Result<TcpStream> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn veth_counters_are_from_the_gateway_perspective() {
+        let dev = " rgw11: 4 0 0 0 0 0 0 0 3\n rgw1: 12 1 0 0 0 0 0 0 90 2";
+        assert_eq!(super::gateway_traffic(dev, 1), Some((90, 12)));
+        assert_eq!(super::gateway_traffic(dev, 2), None);
+    }
+
     use super::*;
 
     #[test]
     fn handshake_states() {
-        assert_eq!(handshake_state("pk1\t0\n", 1000), "connecting (no handshake)");
-        assert_eq!(handshake_state("pk1\t990\npk2\t950\n", 1000), "up");
-        assert!(handshake_state("pk1\t500\n", 1000).starts_with("down"));
-        assert_eq!(handshake_state("", 1000), "connecting (no handshake)");
+        assert_eq!(
+            handshake_state("pk1\t0\n", 1000),
+            ("connecting (no handshake)".into(), None)
+        );
+        assert_eq!(handshake_state("pk1\t990\npk2\t950\n", 1000), ("up".into(), Some(50)));
+        assert!(handshake_state("pk1\t500\n", 1000).0.starts_with("down"));
+        assert_eq!(handshake_state("", 1000), ("connecting (no handshake)".into(), None));
     }
 
     #[test]
@@ -1207,6 +1353,14 @@ mod tests {
         assert!(validate_openvpn_conf("remote vpn 1194\npkcs12 /var/lib/cefiro-terminal/gw1/x.p12\n").is_err());
         assert!(validate_openvpn_conf("remote vpn 1194\nauth-user-pass /etc/shadow\n").is_err());
         assert!(validate_openvpn_conf("<connection>\ntls-verify /bin/sh\n</connection>\n").is_err());
+        assert!(validate_openvpn_conf("remote vpn 1194\n\"up\" /bin/sh\n").is_err());
+        assert!(validate_openvpn_conf("remote vpn 1194\n\\script-security 3\n").is_err());
+        assert!(validate_openvpn_conf("remote vpn 1194\ndns-updown /bin/sh\n").is_err());
+        assert!(validate_openvpn_conf("remote vpn 1194\nca /etc/passwd\n").is_err());
+        assert!(validate_openvpn_conf("remote vpn 1194\nhttp-proxy-user-pass /etc/passwd\n").is_err());
+        assert!(validate_openvpn_conf("remote vpn 1194\n<ca>\nunclosed\n").is_err());
+        assert!(validate_openvpn_conf("remote vpn 1194\nproviders legacy default\n").is_ok());
+        assert!(validate_openvpn_conf("remote vpn 1194\nproviders /tmp/evil.so\n").is_err());
     }
 
     #[test]

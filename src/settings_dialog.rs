@@ -128,6 +128,31 @@ fn change(f: impl FnOnce(&mut Settings), cx: &mut App) {
     cx.refresh_windows();
 }
 
+fn confirm_clear_history(window: &mut Window, cx: &mut App) {
+    let answer = window.prompt(
+        PromptLevel::Warning,
+        tr!("Delete all saved terminal snapshots?"),
+        Some(tr!("Open terminals and text logs are unaffected.")),
+        &[tr!("Delete"), tr!("Cancel")],
+        cx,
+    );
+    window
+        .spawn(cx, async move |cx| {
+            if answer.await != Ok(0) {
+                return;
+            }
+            let result = cx
+                .background_executor()
+                .spawn(async { crate::state::clear_history() })
+                .await;
+            let _ = cx.update(|window, cx| {
+                let msg = result.err().unwrap_or_else(|| tr!("Saved history cleared.").into());
+                let _answer = window.prompt(PromptLevel::Info, &msg, None, &[tr!("OK")], cx);
+            });
+        })
+        .detach();
+}
+
 fn setting_row(title: &'static str, subtitle: Option<&'static str>, control: impl IntoElement) -> Div {
     let t = theme();
     div()
@@ -490,11 +515,13 @@ impl SettingsDialog {
         let vm_poll = cx.spawn(async move |this, cx| {
             let mut tick = 0u32;
             loop {
-                let Ok(on_gateways) = this.read_with(cx, |d, _| d.tab == Tab::Gateways) else {
+                let Ok((on_gateways, vm_busy)) =
+                    this.read_with(cx, |d, _| (d.tab == Tab::Gateways, d.vm_task.is_some()))
+                else {
                     break;
                 };
-                // The VM every 2 s while its page is shown.
-                if on_gateways && tick.is_multiple_of(4) {
+                // The VM every 2 s while its page is shown (skip while a VM task is running).
+                if on_gateways && !vm_busy && tick.is_multiple_of(4) {
                     let vm = cx.background_executor().spawn(async { query_vm_state() }).await;
                     if this
                         .update(cx, |d, cx| {
@@ -509,7 +536,7 @@ impl SettingsDialog {
                     }
                 }
                 // The VM's load every second, for the Monitoring charts.
-                if on_gateways && tick.is_multiple_of(2) {
+                if on_gateways && !vm_busy && tick.is_multiple_of(2) {
                     let Ok(running) = this.read_with(cx, |d, _| matches!(d.vm, VmState::Running { .. })) else {
                         break;
                     };
@@ -604,7 +631,9 @@ impl SettingsDialog {
 
     fn render_appearance(&self, st: &Settings, cx: &mut Context<Self>) -> Div {
         let t = theme();
-        let active_grad = crate::theme::active_gradient();
+        let active_grad = edited_theme(st, self.theme_slot)
+            .gradient
+            .and_then(crate::gradients::by_id);
 
         let total = THEMES.len();
         let grad_count = THEMES.iter().filter(|th| th.gradient.is_some()).count();
@@ -1546,7 +1575,7 @@ impl SettingsDialog {
                                     "restore",
                                     st.restore_session,
                                     tr!("Restore previous session"),
-                                    Some(tr!("Reopens windows, tabs, splits, folders and terminal history on launch")),
+                                    Some(tr!("Reopens windows, tabs, splits and folders on launch")),
                                 )
                                 .on_click(|_, _, cx| change(|s| s.restore_session = !s.restore_session, cx)),
                             ),
@@ -1554,6 +1583,24 @@ impl SettingsDialog {
                         .child(ui::divider())
                         .child(
                             div().w_full().min_w_0().px(px(14.)).py(px(11.)).child(
+                                ui::switch_row(
+                                    "save-history",
+                                    !st.disable_history,
+                                    tr!("Save terminal history"),
+                                    Some(tr!("Keep screen contents and scrollback across restarts")),
+                                )
+                                .on_click(|_, _, cx| change(|s| s.disable_history = !s.disable_history, cx)),
+                            ),
+                        )
+                        .child(ui::divider())
+                        .child(setting_row(
+                            tr!("Saved history"),
+                            None,
+                            ui::btn("clear-history", tr!("Clear saved history…"), ButtonKind::Secondary)
+                                .on_click(|_, window, cx| confirm_clear_history(window, cx)),
+                        ))
+                        .child(ui::divider())
+                        .child(div().w_full().min_w_0().px(px(14.)).py(px(11.)).child(
                                 ui::switch_row(
                                     "confirm-close",
                                     st.confirm_close,
@@ -1936,11 +1983,15 @@ impl SettingsDialog {
         };
         let active_count = active_tunnels.len();
         let task = self.vm_task;
+        let max_cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(8)
+            .clamp(1, 8);
         let cpus = stepper(
             "vm-cpus",
             st.vm_cpus.to_string(),
             |cx| change(|s| s.vm_cpus = s.vm_cpus.saturating_sub(1).max(1), cx),
-            |cx| change(|s| s.vm_cpus = (s.vm_cpus + 1).min(8), cx),
+            move |cx| change(|s| s.vm_cpus = (s.vm_cpus + 1).min(max_cpus), cx),
         );
         let memory = stepper(
             "vm-mem",
