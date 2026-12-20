@@ -555,9 +555,7 @@ impl Question {
             .into_iter()
             .rev()
             .collect();
-        let lower = prompt.to_lowercase();
-        let ctx_lower = context.join(" ").to_lowercase();
-        let secret = [
+        const SECRET: [&str; 13] = [
             "password",
             "passcode",
             "passphrase",
@@ -571,9 +569,15 @@ impl Question {
             "secret",
             "mfa",
             "2fa",
-        ]
-        .iter()
-        .any(|w| lower.contains(w) || ctx_lower.contains(w));
+        ];
+        let secret_in = |text: &str| SECRET.iter().any(|w| text.contains(w));
+        let lower = prompt.to_lowercase();
+        // The log only decides when the question itself does not say: "Please
+        // enter your username and password" comes before "Username:" too.
+        let asks_who = ["username", "user name", "login", "usuario", "email", "e-mail"]
+            .iter()
+            .any(|w| lower.contains(w));
+        let secret = secret_in(&lower) || (!asks_who && secret_in(&context.join(" ").to_lowercase()));
         Question {
             prompt,
             context,
@@ -1431,6 +1435,18 @@ pub fn tunnel_log(gw_id: &str) -> Option<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_question_hides_only_secrets() {
+        let log = ["Please enter your username and password.".to_string()];
+        assert!(!Question::new("Username:", &log).secret);
+        assert!(Question::new("Password:", &log).secret);
+        assert!(Question::new("Password:", &[]).secret);
+        // It says nothing by itself: the log does.
+        assert!(Question::new("Response:", &[]).secret);
+        assert!(Question::new(">", &["Enter your OTP code".to_string()]).secret);
+        assert!(!Question::new(">", &["Choose a group".to_string()]).secret);
+    }
 
     #[test]
     fn gateways_to_reconnect() {

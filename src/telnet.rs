@@ -265,13 +265,11 @@ pub fn encode(input: &[u8]) -> Vec<u8> {
 
 /// Bytes for the wire: Return as chosen, IAC escaped unless raw.
 pub fn encode_with(input: &[u8], enter: Enter, raw: bool) -> Vec<u8> {
-    if raw {
-        return input.to_vec();
-    }
     let mut v = Vec::with_capacity(input.len());
     for (i, &b) in input.iter().enumerate() {
         if b == b'\r' && input.get(i + 1) != Some(&b'\n') {
             v.extend_from_slice(match enter {
+                Enter::CrNul if raw => b"\r",
                 Enter::CrNul => b"\r\0",
                 Enter::CrLf => b"\r\n",
                 Enter::Lf => b"\n",
@@ -280,8 +278,26 @@ pub fn encode_with(input: &[u8], enter: Enter, raw: bool) -> Vec<u8> {
             continue;
         }
         v.push(b);
-        if b == IAC {
+        if b == IAC && !raw {
             v.push(IAC);
+        }
+    }
+    v
+}
+
+/// Bytes of a file transfer for the wire. They are not text, so only what the
+/// protocol itself asks for applies, not what Return sends.
+fn encode_binary(input: &[u8], enter: Enter, raw: bool) -> Vec<u8> {
+    if raw {
+        return input.to_vec();
+    }
+    let mut v = Vec::with_capacity(input.len());
+    for &b in input {
+        v.push(b);
+        match b {
+            IAC => v.push(IAC),
+            b'\r' if enter != Enter::Cr => v.push(0),
+            _ => {}
         }
     }
     v
@@ -378,6 +394,7 @@ pub fn connect_session_with_snapshot(
     // growing without limit.
     let (screen_tx, screen_rx) = flume::bounded::<Vec<u8>>(256);
     let (keys_tx, keys_rx) = flume::unbounded::<Vec<u8>>();
+    let (binary_tx, binary_rx) = flume::unbounded::<Vec<u8>>();
     let (resize_tx, resize_rx) = flume::unbounded::<GridSize>();
     let mut session = Session::from_streams_with_snapshot(
         GridSize { cols: 80, rows: 24 },
@@ -395,6 +412,7 @@ pub fn connect_session_with_snapshot(
         options: opts.clone(),
         gateway: gateway.clone(),
     });
+    session.set_binary_out(binary_tx);
 
     let link = session.link.clone();
     let down = session.down.clone();
@@ -415,6 +433,7 @@ pub fn connect_session_with_snapshot(
                 gateway.as_ref(),
                 &screen_tx,
                 &keys_rx,
+                &binary_rx,
                 &resize_rx,
                 size.clone(),
                 &link,
@@ -468,6 +487,7 @@ fn run_once(
     gateway: Option<&crate::gateway::Gateway>,
     screen_tx: &flume::Sender<Vec<u8>>,
     keys_rx: &flume::Receiver<Vec<u8>>,
+    binary_rx: &flume::Receiver<Vec<u8>>,
     resize_rx: &flume::Receiver<GridSize>,
     size: Arc<Mutex<GridSize>>,
     link: &crate::session::Link,
@@ -538,9 +558,17 @@ fn run_once(
     // Keys and resizes -> server.
     let keys_thread = {
         let (writer, size, naws_on, server_echo) = (writer.clone(), size.clone(), naws_on.clone(), server_echo.clone());
-        let (keys_rx, resize_rx) = (keys_rx.clone(), resize_rx.clone());
+        let (keys_rx, binary_rx, resize_rx) = (keys_rx.clone(), binary_rx.clone(), resize_rx.clone());
+        // What is left of a transfer cut by a disconnection.
+        while binary_rx.try_recv().is_ok() {}
         let (o, echo_tx) = (opts.clone(), screen_tx.clone());
         std::thread::spawn(move || {
+            let send = |wire: &[u8]| {
+                let mut w = writer.lock().unwrap_or_else(|e| e.into_inner());
+                w.write_all(wire)
+                    .err()
+                    .map(|e| Some(tr!("Connection lost: {e}", e = e)))
+            };
             let write_err: Option<String>;
             loop {
                 let stop: Option<Option<String>> = flume::Selector::new()
@@ -555,24 +583,23 @@ fn run_once(
                             if echo {
                                 let _ = echo_tx.send(echo_bytes(&bytes));
                             }
-                            match writer
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .write_all(&encode_with(&bytes, o.enter, o.raw))
-                            {
-                                Ok(()) => None,
-                                Err(e) => Some(Some(tr!("Connection lost: {e}", e = e))),
-                            }
+                            // A transfer that just ended goes out whole before what is typed next.
+                            let rest: Vec<u8> = binary_rx.try_iter().flatten().collect();
+                            let mut wire = encode_binary(&rest, o.enter, o.raw);
+                            wire.extend(encode_with(&bytes, o.enter, o.raw));
+                            send(&wire)
                         }
+                        Err(_) => Some(None),
+                    })
+                    .recv(&binary_rx, |b| match b {
+                        Ok(bytes) => send(&encode_binary(&bytes, o.enter, o.raw)),
                         Err(_) => Some(None),
                     })
                     .recv(&resize_rx, |r| match r {
                         Ok(s) => {
                             *size.lock().unwrap_or_else(|e| e.into_inner()) = s;
-                            if naws_on.load(std::sync::atomic::Ordering::Relaxed)
-                                && let Err(e) = writer.lock().unwrap_or_else(|e| e.into_inner()).write_all(&naws(s))
-                            {
-                                return Some(Some(tr!("Connection lost: {e}", e = e)));
+                            if naws_on.load(std::sync::atomic::Ordering::Relaxed) {
+                                return send(&naws(s));
                             }
                             None
                         }
@@ -673,6 +700,15 @@ mod tests {
         assert_eq!(encode_with(b"ls\r", Enter::CrLf, false), b"ls\r\n");
         assert_eq!(encode_with(b"ls\r", Enter::Lf, false), b"ls\n");
         assert_eq!(encode_with(&[b'\r', 255], Enter::CrNul, true), vec![b'\r', 255]);
+        assert_eq!(encode_with(b"ls\r", Enter::CrLf, true), b"ls\r\n");
+        assert_eq!(encode_with(b"ls\r", Enter::Lf, true), b"ls\n");
+        // A file keeps its bytes whatever Return sends.
+        let file = [b'\r', b'\n', 255, b'\n'];
+        assert_eq!(encode_binary(&file, Enter::Lf, true), file);
+        assert_eq!(
+            encode_binary(&file, Enter::Lf, false),
+            [b'\r', 0, b'\n', 255, 255, b'\n']
+        );
     }
 
     #[test]

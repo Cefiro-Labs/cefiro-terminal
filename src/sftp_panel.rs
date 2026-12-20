@@ -423,7 +423,9 @@ pub async fn download_file(
             received += n as u64;
             on_bytes(n as u64);
         }
-        if attrs.as_ref().and_then(|a| a.size).is_some_and(|size| size != received) {
+        // More than announced is fine: a log that grows, or a file that says
+        // it is empty (/proc). Less means that part of it is missing.
+        if attrs.as_ref().and_then(|a| a.size).is_some_and(|size| received < size) {
             return Err(tr!("Remote file changed during download.").into());
         }
         dst.flush().await.map_err(|e| e.to_string())?;
@@ -595,12 +597,15 @@ pub async fn upload_file(
     let tmp = remote
         .rsplit_once('/')
         .map_or_else(|| tmp_name.clone(), |(dir, _)| format!("{dir}/{tmp_name}"));
+    // Private until it gets its final mode. A new file that keeps none gets
+    // the server's default, and nothing would widen it later.
+    let sets_mode = keep.is_some() || existing.as_ref().is_some_and(|m| m.permissions.is_some());
     let mut dst = sftp
         .open_with_flags_and_attributes(
             tmp.clone(),
             OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE,
             FileAttributes {
-                permissions: Some(0o600),
+                permissions: sets_mode.then_some(0o600),
                 ..FileAttributes::empty()
             },
         )
@@ -2988,6 +2993,84 @@ impl Render for SftpPanel {
 #[cfg(test)]
 mod tests {
     use super::{dir_from_title, human_size, join_remote, mode_string, parent_remote};
+
+    #[tokio::test]
+    async fn new_uploads_keep_the_server_mode_and_growing_files_download() {
+        use super::{OnExists, SftpSession, XferOpts, download_file, upload_file};
+        use std::{fs, io::Write, os::fd::OwnedFd, os::unix::fs::PermissionsExt, os::unix::net::UnixStream};
+
+        let root = std::env::temp_dir().join(crate::profiles::new_id("sftp-modes"));
+        fs::create_dir(&root).unwrap();
+        let (client, server) = UnixStream::pair().unwrap();
+        client.set_nonblocking(true).unwrap();
+        let _child = tokio::process::Command::new("/usr/libexec/sftp-server")
+            .args(["-u", "022"])
+            .kill_on_drop(true)
+            .current_dir(&root)
+            .stdin(OwnedFd::from(server.try_clone().unwrap()))
+            .stdout(OwnedFd::from(server))
+            .spawn()
+            .unwrap();
+        let sftp = SftpSession::new(tokio::net::UnixStream::from_std(client).unwrap())
+            .await
+            .unwrap();
+        let cancel = Default::default();
+        let mut x = XferOpts {
+            on_exists: OnExists::Overwrite,
+            ..Default::default()
+        };
+        let local = root.join("page.html");
+        fs::write(&local, b"hello").unwrap();
+        fs::set_permissions(&local, fs::Permissions::from_mode(0o640)).unwrap();
+        let mode = |name: &str| fs::metadata(root.join(name)).unwrap().permissions().mode() & 0o777;
+
+        // A new file gets the server's default, or the local mode when asked.
+        upload_file(&sftp, &local, "new.html".into(), &cancel, &x, |_| {})
+            .await
+            .unwrap();
+        assert_eq!(mode("new.html"), 0o644);
+        // Replacing keeps the mode of what was there.
+        fs::set_permissions(root.join("new.html"), fs::Permissions::from_mode(0o604)).unwrap();
+        upload_file(&sftp, &local, "new.html".into(), &cancel, &x, |_| {})
+            .await
+            .unwrap();
+        assert_eq!(mode("new.html"), 0o604);
+        x.preserve = true;
+        upload_file(&sftp, &local, "kept.html".into(), &cancel, &x, |_| {})
+            .await
+            .unwrap();
+        assert_eq!(mode("kept.html"), 0o640);
+        x.preserve = false;
+
+        // A log that grows meanwhile is copied; one cut short is an error.
+        let log = root.join("log");
+        let mut touched = false;
+        fs::write(&log, vec![b'x'; 300_000]).unwrap();
+        download_file(&sftp, "log".into(), &root.join("copy"), &cancel, &x, |_| {
+            if !std::mem::replace(&mut touched, true) {
+                let mut f = fs::OpenOptions::new().append(true).open(&log).unwrap();
+                f.write_all(b"one more line").unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        assert!(fs::metadata(root.join("copy")).unwrap().len() >= 300_000);
+        touched = false;
+        fs::write(&log, vec![b'x'; 20_000_000]).unwrap();
+        let cut = download_file(&sftp, "log".into(), &root.join("cut"), &cancel, &x, |_| {
+            if !std::mem::replace(&mut touched, true) {
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open(&log)
+                    .unwrap()
+                    .set_len(10)
+                    .unwrap();
+            }
+        })
+        .await;
+        assert!(cut.is_err() && !root.join("cut").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
 
     /// The macOS OpenSSH subsystem speaks SFTP over stdio. No sshd, login,
     /// network listener, user configuration or Keychain access is needed.

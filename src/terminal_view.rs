@@ -250,6 +250,9 @@ pub struct TerminalView {
     /// The remote pointer image, uploaded (by its generation).
     cursor_img: Option<(u64, Arc<RenderImage>)>,
     remote_buttons: u8,
+    /// Where the remote desktop last saw the pointer, to let go of the buttons
+    /// there when the window or the pane stops being active.
+    remote_pointer: Option<(u16, u16)>,
     remote_mods: Modifiers,
     /// Keys sent as key-down, to send their key-up.
     remote_keys: HashSet<String>,
@@ -811,6 +814,7 @@ impl TerminalView {
             video_rect: None,
             cursor_img: None,
             remote_buttons: 0,
+            remote_pointer: None,
             remote_mods: Modifiers::default(),
             remote_keys: Default::default(),
             remote_hovered: false,
@@ -1140,12 +1144,6 @@ impl TerminalView {
                 Self::send_remote(r, RemoteInput::CancelType);
             }
             self.release_remote_input();
-            if self.remote_buttons != 0 {
-                self.remote_buttons = 0;
-                if let Some((x, y)) = self.remote_point_opt(r, window.mouse_position(), true) {
-                    Self::send_remote(r, RemoteInput::Mouse { x, y, buttons: 0 });
-                }
-            }
         }
         self.sync_remote_cursor(r, window.mouse_position(), window.is_window_active(), cx);
         self.sync_status(cx);
@@ -1405,6 +1403,7 @@ impl TerminalView {
 
     fn remote_mouse(&mut self, r: &Remote, pos: Point<Pixels>) {
         if let Some((x, y)) = self.remote_point(r, pos) {
+            self.remote_pointer = Some((x, y));
             Self::send_remote(
                 r,
                 RemoteInput::Mouse {
@@ -1745,7 +1744,9 @@ impl TerminalView {
         self.remote_mods = Modifiers::default();
         if self.remote_buttons != 0 {
             self.remote_buttons = 0;
-            Self::send_remote(&r, RemoteInput::Mouse { x: 0, y: 0, buttons: 0 });
+            if let Some((x, y)) = self.remote_pointer {
+                Self::send_remote(&r, RemoteInput::Mouse { x, y, buttons: 0 });
+            }
         }
     }
 
@@ -3029,6 +3030,7 @@ impl TerminalView {
                 return;
             }
             if let Some((x, y)) = self.remote_point_opt(&r, ev.position, true) {
+                self.remote_pointer = Some((x, y));
                 Self::send_remote(
                     &r,
                     RemoteInput::Mouse {

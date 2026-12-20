@@ -139,29 +139,17 @@ impl SerialOptions {
 
 pub const DATA_BITS: [u8; 4] = [5, 6, 7, 8];
 
-/// Bytes typed by the user, ready for the wire: Return/newline pairs become
-/// the chosen line break once each.
+/// Bytes typed by the user, ready for the wire: Return (and a CR+LF pair)
+/// becomes the chosen line break. A lone LF is ⌃J and stays as it is.
 pub fn encode_keys(o: &SerialOptions, bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\r' => {
-                out.extend_from_slice(o.send_newline.bytes());
-                if bytes.get(i + 1) == Some(&b'\n') {
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            b'\n' => {
-                out.extend_from_slice(o.send_newline.bytes());
-                i += 1;
-            }
-            b => {
-                out.push(b);
-                i += 1;
-            }
+    let mut bytes = bytes.iter().copied().peekable();
+    while let Some(b) = bytes.next() {
+        if b == b'\r' {
+            out.extend_from_slice(o.send_newline.bytes());
+            bytes.next_if_eq(&b'\n');
+        } else {
+            out.push(b);
         }
     }
     out
@@ -403,6 +391,7 @@ pub fn connect_session_with_snapshot(
 ) -> Session {
     let (screen_tx, screen_rx) = flume::bounded::<Vec<u8>>(256);
     let (keys_tx, keys_rx) = flume::unbounded::<Vec<u8>>();
+    let (binary_tx, binary_rx) = flume::unbounded::<Vec<u8>>();
     let (break_tx, break_rx) = flume::unbounded::<()>();
     let mut session = Session::from_streams_with_snapshot(
         GridSize { cols: 80, rows: 24 },
@@ -420,6 +409,7 @@ pub fn connect_session_with_snapshot(
         options: opts.clone(),
     });
     session.serial_break = Some(break_tx);
+    session.set_binary_out(binary_tx);
 
     let link = session.link.clone();
     let down = session.down.clone();
@@ -431,7 +421,9 @@ pub fn connect_session_with_snapshot(
         loop {
             set_link(&link, LINK_CONNECTING);
             set_down(&down, None);
-            let Some(e) = run_once(&device, baud, &opts, &screen_tx, &keys_rx, &break_rx, &link, &say) else {
+            let Some(e) = run_once(
+                &device, baud, &opts, &screen_tx, &keys_rx, &binary_rx, &break_rx, &link, &say,
+            ) else {
                 break;
             };
             if keys_rx.is_disconnected() {
@@ -523,17 +515,16 @@ fn write_polled(w: &mut File, mut data: &[u8], stopped: &impl Fn() -> bool) -> s
     Ok(())
 }
 
-/// Write typed bytes, pausing after each character or line when asked.
-fn send_keys(w: &mut File, o: &SerialOptions, bytes: &[u8], stopped: impl Fn() -> bool) -> std::io::Result<()> {
+/// Write bytes ready for the wire, pausing after each character or line when asked.
+fn send_paced(w: &mut File, o: &SerialOptions, wire: &[u8], stopped: impl Fn() -> bool) -> std::io::Result<()> {
     if stopped() {
         return Ok(());
     }
-    let wire = encode_keys(o, bytes);
     if o.char_delay_ms == 0 && o.line_delay_ms == 0 {
-        return write_polled(w, &wire, &stopped);
+        return write_polled(w, wire, &stopped);
     }
     let last = o.send_newline.bytes().last().copied().unwrap_or(b'\r');
-    for &b in &wire {
+    for &b in wire {
         if stopped() {
             unsafe { libc::tcflush(w.as_raw_fd(), libc::TCOFLUSH) };
             break;
@@ -578,6 +569,7 @@ fn run_once(
     opts: &SerialOptions,
     screen_tx: &flume::Sender<Vec<u8>>,
     keys_rx: &flume::Receiver<Vec<u8>>,
+    binary_rx: &flume::Receiver<Vec<u8>>,
     break_rx: &flume::Receiver<()>,
     link: &crate::session::Link,
     say: &dyn Fn(String),
@@ -602,6 +594,8 @@ fn run_once(
         return Some(tr!("Couldn't duplicate the serial descriptor.").into());
     };
     while break_rx.try_recv().is_ok() {}
+    // What is left of a transfer cut by a disconnection.
+    while binary_rx.try_recv().is_ok() {}
     // Set when the tab is closed (the key channel disconnects).
     let closed = Arc::new(AtomicBool::new(false));
     // Set when this session ends, so the key thread stops taking keys that
@@ -609,6 +603,7 @@ fn run_once(
     let done = Arc::new(AtomicBool::new(false));
     let writer_thread = {
         let (closed, done, keys_rx, break_rx) = (closed.clone(), done.clone(), keys_rx.clone(), break_rx.clone());
+        let binary_rx = binary_rx.clone();
         let (o, echo_tx) = (opts.clone(), screen_tx.clone());
         std::thread::spawn(move || {
             loop {
@@ -620,24 +615,26 @@ fn run_once(
                     // SAFETY: tcsendbreak on a descriptor we own (0 = the default ~0.25-0.5 s).
                     unsafe { libc::tcsendbreak(writer.as_raw_fd(), 0) };
                 }
-                match keys_rx.recv_timeout(std::time::Duration::from_millis(100)) {
-                    Ok(bytes) => {
-                        if o.local_echo {
-                            let _ = echo_tx.send(echo_bytes(&bytes));
-                        }
-                        if let Err(e) = send_keys(&mut writer, &o, &bytes, || {
-                            keys_rx.is_disconnected() || done.load(Ordering::Relaxed)
-                        }) {
-                            closed.store(true, Ordering::Relaxed);
-                            return Some(e.to_string());
-                        }
+                let (mut wire, typed) = flume::Selector::new()
+                    .recv(&binary_rx, |b| (b.unwrap_or_default(), None))
+                    .recv(&keys_rx, |k| (Vec::new(), k.ok()))
+                    .wait_timeout(std::time::Duration::from_millis(100))
+                    .unwrap_or_default();
+                if let Some(bytes) = typed {
+                    // A transfer that just ended goes out whole before what is typed next.
+                    wire.extend(binary_rx.try_iter().flatten());
+                    wire.extend(encode_keys(&o, &bytes));
+                    if o.local_echo {
+                        let _ = echo_tx.send(echo_bytes(&bytes));
                     }
-                    Err(flume::RecvTimeoutError::Timeout) => {}
-                    Err(flume::RecvTimeoutError::Disconnected) => break,
+                }
+                if let Err(e) = send_paced(&mut writer, &o, &wire, || {
+                    keys_rx.is_disconnected() || done.load(Ordering::Relaxed)
+                }) {
+                    closed.store(true, Ordering::Relaxed);
+                    return Some(e.to_string());
                 }
             }
-            closed.store(true, Ordering::Relaxed);
-            None
         })
     };
     // Poll so a closed tab ends the loop.
@@ -747,6 +744,82 @@ mod tests {
         unsafe { libc::close(slave) };
     }
 
+    /// A file sent with Zmodem arrives as it is whatever Return sends.
+    #[test]
+    fn zmodem_keeps_line_breaks_in_files() {
+        use crate::session::SessionEvent;
+        let (mut master, mut slave) = (0, 0);
+        // SAFETY: openpty fills two fds; ttyname returns a static buffer.
+        let slave_path = unsafe {
+            let null = std::ptr::null_mut();
+            assert_eq!(
+                libc::openpty(&mut master, &mut slave, null, null.cast(), null.cast()),
+                0
+            );
+            std::ffi::CStr::from_ptr(libc::ttyname(slave))
+                .to_string_lossy()
+                .to_string()
+        };
+        let mut master = unsafe { std::fs::File::from_raw_fd(master) };
+        let base = std::env::temp_dir().join(crate::profiles::new_id("serial-rz"));
+        std::fs::create_dir(&base).unwrap();
+        let data: Vec<u8> = (0..=255u8).chain(*b"\r\n\n\r\r\n").cycle().take(30_000).collect();
+        let file = base.join("firmware.bin");
+        std::fs::write(&file, &data).unwrap();
+
+        let opts = super::SerialOptions {
+            send_newline: super::NewLine::CrLf,
+            ..Default::default()
+        };
+        let s = super::connect_session(slave_path, 9600, opts);
+        let wait = |what: &str| {
+            let start = Instant::now();
+            while !s.screen_text().contains(what) {
+                assert!(start.elapsed() < Duration::from_secs(20), "{}", s.screen_text());
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        wait("Connected");
+        let remote = {
+            let (mut input, mut output, dir) = (
+                master.try_clone().unwrap(),
+                master.try_clone().unwrap(),
+                base.join("got"),
+            );
+            std::fs::create_dir(&dir).unwrap();
+            std::thread::spawn(move || {
+                let mut io = crate::zmodem::Io {
+                    read: &mut |b| input.read(b),
+                    write: &mut |b| output.write_all(b).unwrap(),
+                    status: &mut |_| {},
+                    cancelled: &|| false,
+                };
+                crate::zmodem::receive(&[], &mut io, &dir).map(|(files, _)| files)
+            })
+        };
+        let start = Instant::now();
+        while !matches!(
+            s.events.recv_timeout(Duration::from_millis(100)),
+            Ok(SessionEvent::ZmodemPick)
+        ) {
+            assert!(start.elapsed() < Duration::from_secs(20), "{}", s.screen_text());
+        }
+        s.zmodem_answer(Some(vec![file]));
+        wait("file(s) sent");
+        let got = remote.join().unwrap().unwrap();
+        assert!(std::fs::read(&got[0]).unwrap() == data);
+        // And Return is still what the port asks for.
+        s.write(b"\r".to_vec());
+        let mut b = [0u8; 64];
+        let mut typed = Vec::new();
+        while !typed.ends_with(b"\r\n") {
+            let n = master.read(&mut b).unwrap();
+            typed.extend_from_slice(&b[..n]);
+        }
+        unsafe { libc::close(slave) };
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
     #[test]
     fn missing_device_shows_error() {
         let s = super::connect_session("/dev/cu.no-existe".into(), 9600, Default::default());
@@ -768,8 +841,11 @@ mod tests {
         assert_eq!(encode_keys(&o, b"ls\r"), b"ls\r");
         o.send_newline = NewLine::CrLf;
         assert_eq!(encode_keys(&o, b"ls\r"), b"ls\r\n");
+        assert_eq!(encode_keys(&o, b"a\r\nb"), b"a\r\nb");
         o.send_newline = NewLine::Lf;
         assert_eq!(encode_keys(&o, b"a\rb"), b"a\nb");
+        // ⌃J sends LF whatever Return sends.
+        assert_eq!(encode_keys(&SerialOptions::default(), b"\n"), b"\n");
     }
 
     #[test]

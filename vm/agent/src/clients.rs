@@ -1285,7 +1285,7 @@ mod tests {
     #[test]
     fn validates_swanctl_conf_strictly() {
         let allowed = "/usr/sbin/cefiro-terminal-vm-agent ipsec-updown";
-        let ok = "connections {\n  cefiro-terminal {\n    version = 2\n    remote_addrs = vpn.example\n    children {\n      cefiro-terminal {\n        remote_ts = 0.0.0.0/0\n        updown = /usr/sbin/cefiro-terminal-vm-agent ipsec-updown\n      }\n    }\n  }\n}\nsecrets {\n  pkcs12-cefiro-terminal {\n    file = client.p12\n    secret = \"0sAAA\"\n  }\n}\n";
+        let ok = "connections {\n  cefiro-terminal {\n    version = 2\n    remote_addrs = vpn.example\n    children {\n      cefiro-terminal {\n        remote_ts = 0.0.0.0/0\n        updown = /usr/sbin/cefiro-terminal-vm-agent ipsec-updown\n      }\n    }\n  }\n}\nsecrets {\n  pkcs12-cefiro-terminal {\n    file = client.p12\n    secret = \"0sMHhzZWNyZXQ=\"\n  }\n}\n";
         assert!(validate_swanctl_conf(ok, allowed).is_ok());
         assert!(validate_swanctl_conf("connections { c { children { x { updown = /bin/sh } } } }", allowed).is_err());
         assert!(validate_swanctl_conf("secrets { s { secret = \"a#b\" updown = /bin/sh } }", allowed).is_err());

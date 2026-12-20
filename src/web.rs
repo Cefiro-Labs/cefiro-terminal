@@ -746,6 +746,20 @@ impl std::fmt::Display for UpgradeRefused {
 
 impl std::error::Error for UpgradeRefused {}
 
+/// The server ended the stream between messages, without a close frame. Over
+/// TLS it did say goodbye (a cut connection is an I/O error). pveproxy always
+/// ends its consoles like this; whoever reads decides what it means.
+#[derive(Debug)]
+pub struct ClosedWithoutFrame;
+
+impl std::fmt::Display for ClosedWithoutFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WebSocket closed unexpectedly without a close frame")
+    }
+}
+
+impl std::error::Error for ClosedWithoutFrame {}
+
 /// A client WebSocket over `stream`.
 pub struct WsConn<S> {
     pub(crate) stream: S,
@@ -961,7 +975,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsConn<S> {
             let mut tmp = [0u8; 8192];
             let r = self.stream.read(&mut tmp).await?;
             if r == 0 {
-                bail!("WebSocket closed unexpectedly without a close frame");
+                if self.buf.is_empty() && self.frag.is_none() {
+                    return Err(ClosedWithoutFrame.into());
+                }
+                bail!("WebSocket closed in the middle of a message");
             }
             self.buf.extend_from_slice(&tmp[..r]);
         }
@@ -1152,7 +1169,13 @@ pub(crate) mod tests {
                 pending_close: None,
             };
             drop(server2);
-            assert!(ws2.read_msg().await.is_err());
+            assert!(ws2.read_msg().await.err().unwrap().is::<ClosedWithoutFrame>());
+            // Halfway through a message it is a cut, not an end.
+            let (client3, mut server3) = tokio::io::duplex(64);
+            ws2.stream = client3;
+            server3.write_all(&[0x02, 1, b'a']).await.unwrap();
+            drop(server3);
+            assert!(!ws2.read_msg().await.err().unwrap().is::<ClosedWithoutFrame>());
         });
     }
 

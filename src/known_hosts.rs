@@ -3,6 +3,7 @@
 //! Unlike `russh::keys::check_known_hosts_path`, this verifier:
 //! - Reports `Verify::Changed` when *any* recorded key for the host differs,
 //!   even if the server switched host-key algorithms (e.g. Ed25519 -> ECDSA).
+//!   A server with several keys is asked for the recorded one (`recorded_first`).
 //! - Evaluates every matching line so key rotations still match later entries.
 //! - Enforces `@revoked` entries across both gateway and user `known_hosts`,
 //!   failing closed on I/O errors other than `NotFound`.
@@ -17,7 +18,7 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use base64::Engine;
-use russh::keys::PublicKey;
+use russh::keys::{Algorithm, PublicKey};
 use sha1::Digest as _;
 
 static KH_LOCK: Mutex<()> = Mutex::new(());
@@ -255,6 +256,30 @@ fn check_text(text: &str, host: &str, port: u16, key: &PublicKey) -> Verify {
     }
 }
 
+/// `algorithms` with those of the keys recorded for `host:port` first, so a
+/// server that has several keys presents the one we know. Any other would look
+/// like a changed identity.
+pub fn recorded_first(path: &Path, host: &str, port: u16, algorithms: &[Algorithm]) -> Vec<Algorithm> {
+    let text = read_known_hosts(path).ok().flatten().unwrap_or_default();
+    let recorded: Vec<Algorithm> = text
+        .lines()
+        .filter_map(|line| {
+            let mut f = line.split_whitespace();
+            let (patterns, _alg, b64) = (f.next()?, f.next()?, f.next()?);
+            if patterns.starts_with(['#', '@']) || !matches_patterns(patterns, host, port) {
+                return None;
+            }
+            Some(russh::keys::parse_public_key_base64(b64).ok()?.algorithm())
+        })
+        .collect();
+    // An RSA key is the same one whatever hash signs with it.
+    let rsa = |a: &Algorithm| matches!(a, Algorithm::Rsa { .. });
+    let known = |a: &Algorithm| recorded.iter().any(|r| r == a || (rsa(r) && rsa(a)));
+    let (mut first, rest): (Vec<_>, Vec<_>) = algorithms.iter().cloned().partition(known);
+    first.extend(rest);
+    first
+}
+
 /// Checks `key` against `primary_path`, enforcing `@revoked` entries from both
 /// `primary_path` and `extra_revocation_path` (e.g. `~/.ssh/known_hosts` when
 /// connecting through a gateway).
@@ -390,6 +415,32 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("cefiro-kh-{tag}-{}", crate::profiles::new_id("t")));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn recorded_algorithms_are_asked_for_first() {
+        let dir = temp_dir("prefer");
+        let path = dir.join("known_hosts");
+        let all = russh::Preferred::default().key.to_vec();
+        assert_eq!(recorded_first(&path, "server.example", 22, &all), all);
+        // Throwaway test-only RSA public key (no private key is retained).
+        std::fs::write(
+            &path,
+            "# server.example\nrsa.example ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQDydCSU7Yb6dMBHDb/dJmYHishdd24pjDvuJi7poRLaabiWODgMXUc8Obo3TX8tNsZ9hWv4emQpM3pctTbwMl1WhW7n6NKOaUDo0w68RRKOFMWW/FzG1P2oCUk7YJhugxJgqdOXyknpM8YwYfOD2nCCexoke5HoR+wFKEvHj9TUdcGAsWeph7Rn1/Fy0i8hw3P0c1hE8EeSDZJ78wiaI3+RKdNzxgMrrhBZphcTNGNtLSgsqxzCFHpaA1hYhOhu5JV6j3gKvpQC/0+vOWsexKkrtZpS6NrDC6/cw1uXAQdCFkGx3Lp4w2g2xl2YqkWn3ShneJgiMmj+ilNk3BCw/B43\n",
+        )
+        .unwrap();
+        learn_host_key(&path, "server.example", 22, &gen_ecdsa()).unwrap();
+        let order = recorded_first(&path, "server.example", 22, &all);
+        assert_eq!(order[0], gen_ecdsa().algorithm());
+        assert_eq!(order[1], Algorithm::Ed25519);
+        let order = recorded_first(&path, "rsa.example", 22, &all);
+        assert!(
+            order[..2].iter().all(|a| matches!(a, Algorithm::Rsa { .. })),
+            "{order:?}"
+        );
+        assert_eq!(order.len(), all.len());
+        assert_eq!(recorded_first(&path, "other.example", 22, &all), all);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

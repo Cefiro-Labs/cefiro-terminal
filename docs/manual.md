@@ -232,7 +232,8 @@ Cefiro Terminal updates itself from the [GitHub releases](https://github.com/Cef
   working directories. **Save terminal history** separately controls screen contents
   and scrollback saved to `~/.config/cefiro-terminal/snapshots/`. You can also exclude
   an individual profile in its terminal settings. A restart for an update respects
-  both history controls even though it always restores the window layout.
+  both history controls even though it always restores the window layout. A terminal whose
+  history takes more than 16 MiB comes back without it.
   **Clear saved history…** deletes the snapshots after confirmation. Open terminals,
   named layouts and text logs remain. Turn saving off to prevent new snapshots at quit.
 - If an SSH, Telnet, serial, RDP, VNC, Proxmox or TrueNAS connection drops (or never gets to connect), the
@@ -600,8 +601,9 @@ Tabs, splits and session restore work the same as with a terminal.
     font smoothing, composition, drag with contents, animations, visual
     styles, pointer shadow and compression.
   - **Keyboard**: Windows keyboard layout, swap mouse buttons,
-    reconnect only if it drops (Esc cancels it), and **Allow TLS without NLA (legacy servers)**
-    (off by default; enable only for servers that do not support CredSSP/NLA).
+    reconnect only if it drops (Esc cancels it; signing out of Windows or another client taking
+    the session is not a drop), and **Allow TLS without NLA (legacy servers)**
+    (off by default; enable only for servers that do not support CredSSP/NLA, such as xrdp).
 - **VNC**: VNC password, or macOS user and password for another Mac's "Screen Sharing"
   (ARD authentication). Tight (JPEG), ZRLE, CopyRect and Raw encodings.
   - **Display** lets you fit the image to the window, use actual size (the image
@@ -715,7 +717,8 @@ server and gateway. Each connection still checks the TLS certificate.
   - **VM**: in `Auto`, the **VNC** screen if the VM has one (TrueNAS 25.10 and later;
     before that there was only SPICE) and otherwise the **serial console** (`virsh console`, exit with `Ctrl+]`).
     VNC opens in Cefiro Terminal's viewer (clipboard, view only, OCR, typed paste)
-    directly on the port TrueNAS provides; if the display listens only on `127.0.0.1` (what
+    directly on the port TrueNAS provides, at the address the display listens on if it is a
+    single one, or else the server's; if the display listens only on `127.0.0.1` (what
     TrueNAS sets by default), Cefiro Terminal explains it and in `Auto` opens the serial console. If the
     user cannot see the VNC password, Cefiro Terminal asks for it.
   - **Containers** (Incus in 25.04/25.10, LXC from 27), **apps** (Docker; a specific

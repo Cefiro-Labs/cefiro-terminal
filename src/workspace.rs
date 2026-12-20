@@ -1721,19 +1721,25 @@ impl Workspace {
                                     ..
                                 })
                         );
-                    let snapshot =
-                        if include_snapshots && !is_remote_or_browser && !v.session().terminal.exclude_history {
-                            let snap = v.session().encode_snapshot().and_then(|bytes| {
-                                let id = crate::profiles::new_id("snap");
-                                let saved_id = crate::state::write_snapshot(&id, &bytes)?;
-                                kept_snapshots.insert(saved_id.clone());
-                                Some(saved_id)
-                            });
-                            *failed |= snap.is_none();
-                            snap
-                        } else {
-                            None
-                        };
+                    let keep_history =
+                        include_snapshots && !is_remote_or_browser && !v.session().terminal.exclude_history;
+                    // A history that can't be encoded or is too big only costs
+                    // this pane its own. One that can't be written to disk
+                    // stops the save, so the previous session is kept.
+                    let snapshot = keep_history
+                        .then(|| v.session().encode_snapshot())
+                        .flatten()
+                        .filter(|bytes| crate::state::snapshot_fits(bytes))
+                        .and_then(|bytes| {
+                            let saved = crate::state::write_snapshot(&crate::profiles::new_id("snap"), &bytes);
+                            match &saved {
+                                Some(id) => {
+                                    kept_snapshots.insert(id.clone());
+                                }
+                                None => *failed = true,
+                            }
+                            saved
+                        });
                     let c = colors.get(&term.entity_id()).copied().unwrap_or(theme().muted);
                     Some(SavedPane::Leaf {
                         title: v.title.to_string(),

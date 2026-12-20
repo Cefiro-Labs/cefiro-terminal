@@ -579,9 +579,17 @@ fn pause(d: Duration, cancel: &AtomicBool) -> bool {
 
 const MAX_DMG_SIZE: u64 = 512 * 1024 * 1024;
 
+/// Whether a resumed download failed because the server won't continue it: no
+/// byte ranges (33, or 416), or the whole file instead of the rest. Before
+/// 8.14, curl checks that answer against `--max-filesize` first (63).
+fn resume_refused(exit: Option<i32>, http: u16) -> bool {
+    matches!(exit, Some(33 | 63)) || http == 416
+}
+
 /// Downloads `url` to `dest` through `dest.part` (resumed when it is there,
 /// and after a transient failure), reporting the bytes so far every ~200 ms.
-/// Setting `cancel` kills curl; the `.part` stays for next time. A `.part`
+/// Setting `cancel` kills curl. The `.part` stays for next time, also when
+/// every attempt fails. A `.part`
 /// that ends up another size than `total` (a server that ignored the range)
 /// is thrown away and the download starts over.
 fn download_file(
@@ -685,16 +693,14 @@ fn download_file(
             }
             continue;
         };
-        if attempt == ATTEMPTS {
-            let _ = std::fs::remove_file(&part);
-            return Err(curl_error(exit, http));
-        }
-        if resume && (exit == Some(33) || http == 416) {
-            // The server won't resume: start over.
+        if resume && resume_refused(exit, http) {
+            // Start over, now or next time.
             let _ = std::fs::remove_file(&part);
             can_resume = false;
-        } else if !transient(exit, http) {
-            let _ = std::fs::remove_file(&part);
+            if attempt == ATTEMPTS {
+                return Err(curl_error(exit, http));
+            }
+        } else if attempt == ATTEMPTS || !transient(exit, http) {
             return Err(curl_error(exit, http));
         } else if !pause(Duration::from_secs(attempt.into()), cancel) {
             return Err(cancelled_message());
@@ -3330,6 +3336,14 @@ mod tests {
 
     /// Check, download, verification, staging and install against a local
     /// server, with real disk images and signatures.
+    #[test]
+    fn a_server_that_will_not_resume_is_recognized() {
+        assert!(resume_refused(Some(33), 200) && resume_refused(Some(22), 416));
+        // curl before 8.14 (macOS 15 and older).
+        assert!(resume_refused(Some(63), 200));
+        assert!(!resume_refused(Some(22), 404) && !resume_refused(Some(56), 206));
+    }
+
     #[test]
     fn updates_end_to_end_from_a_local_server() {
         assert!(

@@ -154,9 +154,15 @@ fn atomic_write_bytes_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> 
     result
 }
 
+/// Whether a snapshot can be saved. One that is too big is left out, and its
+/// pane comes back without history.
+pub fn snapshot_fits(bytes: &[u8]) -> bool {
+    !bytes.is_empty() && bytes.len() <= MAX_SNAPSHOT_BYTES
+}
+
 /// Persist a binary terminal snapshot under `~/.config/cefiro-terminal/snapshots/<id>.bin`.
 pub fn write_snapshot(id: &str, bytes: &[u8]) -> Option<String> {
-    if bytes.is_empty() || bytes.len() > MAX_SNAPSHOT_BYTES || !is_valid_snapshot_id(id) {
+    if !snapshot_fits(bytes) || !is_valid_snapshot_id(id) {
         return None;
     }
     let dir = snapshots_dir()?;

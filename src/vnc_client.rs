@@ -436,7 +436,8 @@ async fn run_vnc_loop(
     // Paced clipboard-typing queue so QEMU's PS/2 buffer doesn't drop characters.
     let mut type_queue: VecDeque<char> = VecDeque::new();
     let mut type_next: Option<tokio::time::Instant> = None;
-    let mut last_sent_clip: Option<String> = None;
+    // The text the remote clipboard has, as far as we know.
+    let mut remote_clip: Option<String> = None;
 
     let res = loop {
         tokio::select! {
@@ -448,7 +449,14 @@ async fn run_vnc_loop(
                 let pixels = |ev: &VncEvent| {
                     matches!(ev, VncEvent::RawImage(..) | VncEvent::Copy(..) | VncEvent::JpegImage(..))
                 };
+                // A pointer alone also answers the pending request: the server
+                // sends no pixels until the next one.
+                let answers = |ev: &VncEvent| pixels(ev) || matches!(ev, VncEvent::SetCursor(..));
                 let mut dirty = pixels(&ev);
+                let mut answered = answers(&ev);
+                if let VncEvent::Text(t) = &ev {
+                    remote_clip = Some(t.clone());
+                }
                 let mut need_full_refresh = match handle_event(ev, remote, clipboard_ok(last_input), pf) {
                     Ok(resized) => resized,
                     Err(e) => break Err(e),
@@ -456,6 +464,10 @@ async fn run_vnc_loop(
                 // Drain what is already there before repainting.
                 while let Ok(Some(ev)) = vnc.poll_event().await {
                     dirty |= pixels(&ev);
+                    answered |= answers(&ev);
+                    if let VncEvent::Text(t) = &ev {
+                        remote_clip = Some(t.clone());
+                    }
                     match handle_event(ev, remote, clipboard_ok(last_input), pf) {
                         Ok(resized) => need_full_refresh |= resized,
                         Err(e) => {
@@ -471,6 +483,8 @@ async fn run_vnc_loop(
                 }
                 if dirty || need_full_refresh {
                     remote.changed();
+                }
+                if answered || need_full_refresh {
                     refresh = (last_request + Duration::from_millis(33)).max(Instant::now());
                 }
             }
@@ -628,10 +642,10 @@ async fn run_vnc_loop(
                     ],
                     Input::Clipboard(t) if o.clipboard.to_remote() => {
                         let text = latin1(&t);
-                        if text.len() > MAX_COPY_TEXT || last_sent_clip.as_deref() == Some(text.as_str()) {
+                        if text.len() > MAX_COPY_TEXT || remote_clip.as_deref() == Some(text.as_str()) {
                             Vec::new()
                         } else {
-                            last_sent_clip = Some(text.clone());
+                            remote_clip = Some(text.clone());
                             vec![X11Event::CopyText(text)]
                         }
                     }

@@ -121,6 +121,22 @@ struct Shared {
     zmodem_confirm: std::sync::atomic::AtomicBool,
     /// Session log on disk, when the profile asks for one.
     log: std::sync::Mutex<Option<crate::term_options::SessionLog>>,
+    /// Where file transfers write (see [`Session::set_binary_out`]).
+    binary_out: std::sync::OnceLock<flume::Sender<Vec<u8>>>,
+}
+
+impl Shared {
+    /// Bytes of a file transfer, to send exactly as they are.
+    fn send_binary(&self, to_backend: &flume::Sender<BackendMsg>, bytes: &[u8]) {
+        match self.binary_out.get() {
+            Some(tx) => {
+                let _ = tx.send(bytes.to_vec());
+            }
+            None => {
+                let _ = to_backend.send(BackendMsg::Data(bytes.to_vec()));
+            }
+        }
+    }
 }
 
 /// Size of the terminal grid in cells.
@@ -933,6 +949,12 @@ impl Session {
             .vt_write(text.as_ref());
     }
 
+    /// A backend that rewrites what is typed (Return on a serial port or in
+    /// Telnet) takes the bytes of file transfers here instead, untouched.
+    pub fn set_binary_out(&self, tx: flume::Sender<Vec<u8>>) {
+        let _ = self.shared.binary_out.set(tx);
+    }
+
     pub fn transferring(&self) -> bool {
         self.shared.zmodem_active.load(std::sync::atomic::Ordering::Relaxed)
     }
@@ -968,7 +990,7 @@ impl Session {
                     .zmodem_cancel
                     .store(true, std::sync::atomic::Ordering::Relaxed);
                 self.resizer.wake();
-                let _ = self.to_backend.send(BackendMsg::Data(crate::zmodem::CANCEL.to_vec()));
+                self.shared.send_binary(&self.to_backend, &crate::zmodem::CANCEL);
             }
             return;
         }
@@ -1273,9 +1295,7 @@ fn run_zmodem(
     shared.zmodem_cancel.store(false, Relaxed);
     shared.zmodem_active.store(true, Relaxed);
     let mut read = |b: &mut [u8]| reader.read(b);
-    let mut write = |b: &[u8]| {
-        let _ = to_backend.send(BackendMsg::Data(b.to_vec()));
-    };
+    let mut write = |b: &[u8]| shared.send_binary(to_backend, b);
     let cancelled = || shared.zmodem_cancel.load(Relaxed);
     let result = match kind {
         crate::zmodem::Detect::Receive(_) if !confirm_receive(shared, pick, show) => {

@@ -624,7 +624,7 @@ fn swan_secret(what: &str, v: &str) -> Result<String, String> {
     let low = v.to_ascii_lowercase();
     if low.starts_with("0x") || low.starts_with("0s") {
         Ok(format!(
-            "0s{}",
+            "\"0s{}\"",
             base64::engine::general_purpose::STANDARD.encode(v.as_bytes())
         ))
     } else {
@@ -1850,7 +1850,12 @@ mod tests {
             None,
         )
         .unwrap();
-        assert!(r0x["config"].as_str().unwrap().contains("secret = 0s"));
+        assert!(
+            r0x["config"]
+                .as_str()
+                .unwrap()
+                .contains("secret = \"0sMHhkZWFkYmVlZg==\"\n")
+        );
         let bundle = "-----BEGIN CERTIFICATE-----\nA\n-----END CERTIFICATE-----\n-----BEGIN CERTIFICATE-----\nB\n-----END CERTIFICATE-----\n";
         let r = ipsec_request(
             "1.2.3.4",
@@ -2172,7 +2177,10 @@ mod tests {
         let c = r["config"].as_str().unwrap();
         assert!(c.contains("local {\n      auth = psk\n    }\n"), "{c}");
         assert!(c.contains("remote {\n      auth = psk\n      id = \"%any\"\n"), "{c}");
-        assert!(c.contains("ike-cefiro-terminal {\n    secret = 0s"), "{c}");
+        assert!(
+            c.contains("ike-cefiro-terminal {\n    secret = \"0sMHhzZWNyZXQ=\"\n"),
+            "{c}"
+        );
         assert!(
             ipsec_request_with(
                 "vpn",

@@ -1786,6 +1786,21 @@ fn is_loopback(addr: &str) -> bool {
     a.eq_ignore_ascii_case("localhost") || a.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
+/// Where to look for a VNC display: the IP address it listens on, when it is a
+/// single one, and then the server's (the only one that works behind NAT).
+fn display_hosts(bind: Option<&str>, host: &str) -> Vec<String> {
+    let host = host.trim();
+    bind.map(str::trim)
+        .filter(|b| {
+            let ip = b.trim_start_matches('[').trim_end_matches(']');
+            ip.parse::<std::net::IpAddr>().is_ok() && !b.eq_ignore_ascii_case(host)
+        })
+        .into_iter()
+        .chain([host])
+        .map(String::from)
+        .collect()
+}
+
 /// One machine session: signs in, finds the machine, offers to start it,
 /// and opens its VNC display or a text console.
 #[allow(clippy::too_many_arguments)]
@@ -1905,17 +1920,8 @@ async fn run_machine(
                     )
                 );
             }
-            if let Some(b) = bind.as_deref()
-                && b != target.host.trim()
-                && !b.eq_ignore_ascii_case(target.host.trim())
-            {
-                tty.info(&tr!(
-                    "Note: TrueNAS reported VNC bind “{bind}”; connecting to “{host}” instead.",
-                    bind = b,
-                    host = target.host
-                ));
-            }
-            let host = target.host.clone();
+            let mut hosts = display_hosts(bind.as_deref(), &target.host).into_iter();
+            let mut host = hosts.next().unwrap_or_default();
             if gw.is_none()
                 && !matches!(
                     host.trim().to_ascii_lowercase().as_str(),
@@ -1939,8 +1945,21 @@ async fn run_machine(
                 }
                 None => None,
             };
-            tty.info(&tr!("Opening the VNC display of “{}” ({}:{})…", r.name, host, port));
-            let stream = crate::web::connect_tcp(gw, &host, port, &target.user, Some(tty)).await?;
+            let stream = loop {
+                tty.info(&tr!("Opening the VNC display of “{}” ({}:{})…", r.name, host, port));
+                let opened = tokio::select! {
+                    s = crate::web::connect_tcp(gw, &host, port, &target.user, Some(tty)) => s,
+                    _ = crate::remote::until_closed(input) => return Ok(()),
+                };
+                match (opened, hosts.next()) {
+                    (Ok(s), _) => break s,
+                    (Err(e), None) => return Err(e),
+                    (Err(e), Some(next)) => {
+                        tty.info(&tr!("Couldn't connect to {}: {}", host, format!("{e:#}")));
+                        host = next;
+                    }
+                }
+            };
             crate::vnc_client::run_rfb_stream(stream, password, &target.vnc_options, tty, remote, input).await
         }
         ResolvedConsole::Text => {
@@ -2342,6 +2361,16 @@ mod tests {
         assert_eq!(major_version("TrueNAS-13.3-U1.2"), Some(13));
         assert_eq!(major_version(""), None);
         assert_eq!(short_version("TrueNAS-SCALE-24.10.2"), "24.10.2");
+    }
+
+    #[test]
+    fn a_display_on_one_address_is_tried_there_first() {
+        assert_eq!(display_hosts(Some("10.0.5.2"), "nas.lan"), ["10.0.5.2", "nas.lan"]);
+        assert_eq!(display_hosts(Some("10.0.5.2"), " 10.0.5.2 "), ["10.0.5.2"]);
+        assert_eq!(display_hosts(Some("fd00::2"), "nas.lan"), ["fd00::2", "nas.lan"]);
+        assert_eq!(display_hosts(None, "nas.lan"), ["nas.lan"]);
+        // Only an address: the server does not get to name another host.
+        assert_eq!(display_hosts(Some("evil.example"), "nas.lan"), ["nas.lan"]);
     }
 
     #[test]

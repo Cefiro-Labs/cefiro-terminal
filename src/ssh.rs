@@ -915,6 +915,15 @@ fn client_config(target: &SshTarget) -> Arc<client::Config> {
             },
         ]);
     }
+    // The file this host's key is checked against.
+    if let Some(p) = gw_kh.as_deref().or(user_kh.as_deref()) {
+        preferred.key = std::borrow::Cow::Owned(crate::known_hosts::recorded_first(
+            p,
+            &target.host,
+            target.port,
+            &preferred.key,
+        ));
+    }
     let o = &target.options;
     if o.compression {
         preferred.compression = std::borrow::Cow::Borrowed(&[
@@ -953,6 +962,40 @@ fn client_config(target: &SshTarget) -> Arc<client::Config> {
         preferred,
         ..Default::default()
     })
+}
+
+/// Whether a server prompt asks for a one-time code and not the password.
+/// Whole words only, and not those of who signs in where: FreeBSD asks
+/// "Password for alice@shopping:", which has "pin" inside.
+fn asks_second_factor(prompt: &str, user: &str, host: &str) -> bool {
+    const WORDS: [&str; 16] = [
+        "passcode",
+        "passcodes",
+        "otp",
+        "totp",
+        "hotp",
+        "oath",
+        "token",
+        "tokencode",
+        "securid",
+        "duo",
+        "code",
+        "codes",
+        "pin",
+        "pincode",
+        "authenticator",
+        "2fa",
+    ];
+    let short_host = host.split('.').next().unwrap_or(host);
+    prompt
+        .to_lowercase()
+        .split_whitespace()
+        .filter(|w| {
+            let w = w.trim_matches(|c: char| !c.is_alphanumeric());
+            !w.contains('@') && ![user, host, short_host].iter().any(|n| w == n.to_lowercase())
+        })
+        .flat_map(|w| w.split(|c: char| !c.is_alphanumeric()))
+        .any(|w| WORDS.contains(&w))
 }
 
 type ConnectFut<'a> =
@@ -1502,9 +1545,7 @@ async fn authenticate(handle: &mut Handle<Client>, target: &SshTarget, tty: &Tty
                         break;
                     }
                     let low = prompts[0].prompt.to_ascii_lowercase();
-                    let is_second_factor = ["passcode", "otp", "token", "duo", "code", "pin"]
-                        .iter()
-                        .any(|w| low.contains(w));
+                    let is_second_factor = asks_second_factor(&prompts[0].prompt, &user, &target.host);
                     let looks_like_password = prompts.len() == 1
                         && !prompts[0].echo
                         && !is_second_factor
@@ -1916,7 +1957,7 @@ fn handle_alive(handle: &SshHandle) -> bool {
 
 #[cfg(test)]
 mod options_tests {
-    use super::{SshOptions, SshTarget, client_config};
+    use super::{SshOptions, SshTarget, asks_second_factor, client_config};
 
     #[test]
     fn identity_settings_survive_session_restore_without_expanding_variables() {
@@ -1933,6 +1974,37 @@ mod options_tests {
         assert_eq!(restored.agent_socket(), dirs::home_dir());
         let plain = SshTarget::resolve("plain", &config);
         assert!(!toml::to_string(&plain).unwrap().contains("[identity]"));
+    }
+
+    #[test]
+    fn second_factor_prompts_are_told_from_passwords() {
+        let code = |p: &str| asks_second_factor(p, "alice", "shopping.example.com");
+        for p in [
+            "Password:",
+            "Password for alice@shopping:",
+            "(alice@shopping.example.com) Password for shopping:",
+            "Enter passphrase",
+            "",
+        ] {
+            assert!(!code(p), "{p}");
+        }
+        for p in [
+            "Passcode or option (1-3): ",
+            "Verification code: ",
+            "Password + OTP:",
+            "One-time password (OATH) for `alice': ",
+            "Enter PIN: ",
+            "Duo password:",
+        ] {
+            assert!(code(p), "{p}");
+        }
+        // Who signs in may be called like one of those words.
+        assert!(!asks_second_factor("Password for pin:", "pin", "duo.example.com"));
+        assert!(!asks_second_factor(
+            "duo.example.com password:",
+            "pin",
+            "duo.example.com"
+        ));
     }
 
     #[test]

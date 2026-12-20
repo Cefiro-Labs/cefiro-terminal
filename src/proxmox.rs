@@ -1563,6 +1563,10 @@ async fn run_termproxy_ws<S: AsyncRead + AsyncWrite + Unpin>(
     loop {
         tokio::select! {
             msg = ws.read_msg() => {
+                // The shell ended: pveproxy sends no close frame.
+                if msg.as_ref().is_err_and(|e| e.is::<crate::web::ClosedWithoutFrame>()) {
+                    return Ok(());
+                }
                 match msg? {
                     Some(WsMsg::Binary(data) | WsMsg::Text(data)) => {
                         if !data.is_empty() && screen_tx.send_async(data).await.is_err() {
@@ -2015,6 +2019,12 @@ pub async fn discover_cluster(
     })
 }
 
+/// Whether a finished task did its job: `OK`, or `WARNINGS: N` (done, with
+/// something to look at in its log).
+fn task_succeeded(exitstatus: &str) -> bool {
+    exitstatus == "OK" || exitstatus.starts_with("WARNINGS:")
+}
+
 /// Trigger a power action and poll its UPID task (reusing a single HTTP/1.1 connection),
 /// falling back to `status/current` on `403` or an empty UPID.
 #[allow(clippy::too_many_arguments)]
@@ -2065,7 +2075,7 @@ pub async fn power_action_and_wait(
             let tdata = parse_pve_json(&tresp).map_err(|e| ListError::Other(format!("{e:#}")))?;
             if tdata.get("status").and_then(|v| v.as_str()) == Some("stopped") {
                 if let Some(exit) = tdata.get("exitstatus").and_then(|v| v.as_str())
-                    && exit != "OK"
+                    && !task_succeeded(exit)
                 {
                     return Err(ListError::Other(exit.to_string()));
                 }
@@ -2105,6 +2115,12 @@ pub async fn power_action_and_wait(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tasks_with_warnings_succeeded() {
+        assert!(task_succeeded("OK") && task_succeeded("WARNINGS: 2"));
+        assert!(!task_succeeded("unable to find configuration file") && !task_succeeded("unexpected status"));
+    }
 
     #[test]
     fn dashboard_probes_expire_and_do_not_follow_host_or_node_changes() {
@@ -2317,10 +2333,12 @@ mod tests {
             keys_tx.send(b"ls\r".to_vec()).unwrap();
             let second = screen_rx.recv_async().await.unwrap();
             assert_eq!(second, b"file1.txt\r\n");
-            drop(keys_tx);
 
+            // Typing `exit` ends the console as pveproxy does: the stream
+            // closes with no close frame, and that is not an error.
             server.await.unwrap();
             client.await.unwrap();
+            drop(keys_tx);
         });
     }
 

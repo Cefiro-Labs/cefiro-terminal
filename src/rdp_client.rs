@@ -385,17 +385,32 @@ impl CliprdrBackend for ClipBackend {
     fn on_unlock(&mut self, _: LockDataId) {}
 }
 
-/// Marker error for a user-initiated disconnect from the remote desktop.
+/// Marker error for a session the server ended in an orderly way (sign-out,
+/// another client took it, an administrator closed it…). It is not a dropped
+/// connection: coming back on its own would undo what was asked for.
 #[derive(Debug)]
-struct UserDisconnect(String);
+struct SessionEnded(String);
 
-impl std::fmt::Display for UserDisconnect {
+impl std::fmt::Display for SessionEnded {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
     }
 }
 
-impl std::error::Error for UserDisconnect {}
+impl std::error::Error for SessionEnded {}
+
+/// Whether the negotiation failed because the server would not do NLA, the
+/// only security offered unless the profile allows plain TLS (xrdp, say).
+fn lacks_nla(kind: &ironrdp_connector::ConnectorErrorKind) -> bool {
+    use ironrdp_connector::ConnectorErrorKind as Kind;
+    match kind {
+        Kind::Negotiation(f) => f.code() == ironrdp_pdu::nego::FailureCode::SSL_REQUIRED_BY_SERVER,
+        // The connector gives no other sign that the server picked something
+        // that was not offered.
+        Kind::Reason(r) => r.contains("but server selected"),
+        _ => false,
+    }
+}
 
 /// Largest clipboard text passed either way.
 const MAX_CLIP: usize = 4 * 1024 * 1024;
@@ -440,7 +455,7 @@ pub fn connect_session(target: RdpTarget) -> Session {
             };
             remote.set_active(false);
             let was_up = remote.link.load(std::sync::atomic::Ordering::Relaxed) == crate::session::LINK_UP;
-            let user_ended = r.as_ref().is_err_and(|e| e.downcast_ref::<UserDisconnect>().is_some());
+            let ended = r.as_ref().is_err_and(|e| e.downcast_ref::<SessionEnded>().is_some());
             let why = match r {
                 Ok(()) => {
                     crate::session::set_link(&remote.link, crate::session::LINK_DOWN);
@@ -449,7 +464,7 @@ pub fn connect_session(target: RdpTarget) -> Session {
                 Err(e) => format!("{e:#}"),
             };
             crate::session::set_link(&remote.link, crate::session::LINK_DOWN);
-            let auto = was_up && target.options.auto_reconnect && !user_ended;
+            let auto = was_up && target.options.auto_reconnect && !ended;
             let wait = if auto { DownWait::AutoRetry } else { DownWait::Choice };
             set_down(&down, Some(DownInfo::new(&why, was_up, wait)));
             tty.error(&format!("\n{why}"));
@@ -937,7 +952,13 @@ async fn run(target: &RdpTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
         let should_upgrade = tokio::time::timeout(step, ironrdp_tokio::connect_begin(&mut framed, &mut connector))
             .await
             .map_err(|_| late())?
-            .map_err(|e| anyhow!("{e}"))?;
+            .map_err(|e| {
+                if !target.options.allow_tls_without_nla && lacks_nla(e.kind()) {
+                    anyhow!("{e}\n{}", tr!("This server doesn't seem to support NLA. To connect without it, turn on “Allow TLS without NLA (legacy servers)” in the Keyboard section of the connection."))
+                } else {
+                    anyhow!("{e}")
+                }
+            })?;
         let (stream, leftover) = framed.into_inner();
         let (tls, key) = tokio::time::timeout(step, upgrade_tls(stream, &target.host))
             .await
@@ -1164,10 +1185,7 @@ async fn run(target: &RdpTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
                         tty.info(&msg);
                         return Ok(());
                     }
-                    if matches!(reason, ironrdp_session::GracefulDisconnectReason::UserInitiated) {
-                        return Err(anyhow::Error::new(UserDisconnect(msg)));
-                    }
-                    return Err(anyhow!("{msg}"));
+                    return Err(anyhow::Error::new(SessionEnded(msg)));
                 }
                 ActiveStageOutput::DeactivateAll => {
                     // Deactivation-Reactivation: the server renegotiates the
@@ -1742,6 +1760,37 @@ mod tests {
             assert_eq!(cfg.support_dyn_vc_gfx_protocol, color_depth == 32);
             assert!(cfg.enable_server_pointer && !cfg.pointer_software_rendering);
         }
+    }
+
+    #[test]
+    fn a_server_without_nla_is_recognized() {
+        use ironrdp_connector::ConnectorErrorKind as Kind;
+        use ironrdp_pdu::nego::FailureCode;
+        assert!(lacks_nla(&Kind::Negotiation(
+            FailureCode::SSL_REQUIRED_BY_SERVER.into()
+        )));
+        assert!(!lacks_nla(&Kind::Negotiation(
+            FailureCode::SSL_CERT_NOT_ON_SERVER.into()
+        )));
+        assert!(!lacks_nla(&Kind::AccessDenied));
+        // The connector's own answer to a server that picks another protocol,
+        // so a change in its wording does not go unnoticed.
+        use ironrdp_connector::{ClientConnector, ClientConnectorState, Sequence as _};
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 0));
+        let cfg = config("u".into(), "p".into(), None, (1280, 720, 100), &RdpOptions::default());
+        let mut connector = ClientConnector::new(cfg, addr);
+        connector.state = ClientConnectorState::ConnectionInitiationWaitConfirm {
+            requested_protocol: ironrdp_pdu::nego::SecurityProtocol::HYBRID,
+        };
+        let confirm = ironrdp_pdu::ironrdp_core::encode_vec(&ironrdp_pdu::x224::X224(
+            ironrdp_pdu::nego::ConnectionConfirm::Response {
+                flags: ironrdp_pdu::nego::ResponseFlags::empty(),
+                protocol: ironrdp_pdu::nego::SecurityProtocol::empty(),
+            },
+        ))
+        .unwrap();
+        let err = connector.step(&confirm, None, &mut Default::default()).unwrap_err();
+        assert!(lacks_nla(err.kind()), "{err}");
     }
 
     #[test]
