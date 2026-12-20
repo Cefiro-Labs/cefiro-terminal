@@ -1,10 +1,11 @@
 //! Minimal ~/.ssh/config reader: Host blocks, wildcards, Include, and the
-//! options Cefiro Terminal uses (HostName, User, Port, IdentityFile, ProxyJump).
+//! options Cefiro Terminal uses (HostName, User, Port, IdentityFile, IdentityAgent, CertificateFile, ProxyJump).
 
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Default)]
 struct Block {
+    parents: Vec<Vec<String>>,
     patterns: Vec<String>,
     options: Vec<(String, String)>,
 }
@@ -12,6 +13,9 @@ struct Block {
 #[derive(Debug, Clone, Default)]
 pub struct SshConfig {
     blocks: Vec<Block>,
+    aliases: Vec<String>,
+    exact: std::collections::HashMap<String, Vec<usize>>,
+    patterns: Vec<usize>,
     /// Files and wildcard-include directories consulted when loading.
     sources: Vec<PathBuf>,
 }
@@ -22,6 +26,8 @@ pub struct Resolved {
     pub user: Option<String>,
     pub port: Option<u16>,
     pub identity_files: Vec<PathBuf>,
+    pub identity_agent: Option<String>,
+    pub certificate_files: Vec<PathBuf>,
     pub proxy_jump: Option<String>,
     pub proxy_command: Option<String>,
     pub forward_agent: Option<bool>,
@@ -42,6 +48,12 @@ pub fn expand_tilde(p: &str) -> PathBuf {
 
 /// Shell-style glob with `*` and `?`.
 pub fn glob_match(pat: &str, s: &str) -> bool {
+    if pat == "*" {
+        return true;
+    }
+    if !pat.contains(['*', '?']) {
+        return pat.eq_ignore_ascii_case(s);
+    }
     let (p, s): (Vec<char>, Vec<char>) = (pat.chars().collect(), s.chars().collect());
     let (mut pi, mut si, mut star, mut mark) = (0, 0, None, 0);
     while si < s.len() {
@@ -87,11 +99,70 @@ fn split_line(line: &str) -> Option<(String, String)> {
     }
     let idx = line.find(|c: char| c.is_whitespace() || c == '=')?;
     let key = line[..idx].to_ascii_lowercase();
-    let value = line[idx..]
-        .trim_start_matches(|c: char| c.is_whitespace() || c == '=')
-        .trim();
-    let value = value.trim_matches('"').to_string();
+    let rest = line[idx..].trim_start();
+    // OpenSSH allows at most one `=` separator between keyword and arguments.
+    let raw = rest.strip_prefix('=').map_or(rest, str::trim_start).trim();
+    let value = if matches!(
+        key.as_str(),
+        "host" | "include" | "localforward" | "remoteforward" | "dynamicforward"
+    ) {
+        raw.to_string()
+    } else if let Some(inner) = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+        && !inner.contains('"')
+    {
+        inner.to_string()
+    } else {
+        raw.to_string()
+    };
     Some((key, value))
+}
+
+fn tokenize_quoted(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_tok = false;
+    let mut quote = false;
+    for c in s.chars() {
+        if c == '"' {
+            quote = !quote;
+            in_tok = true;
+            continue;
+        }
+        if !quote && c.is_whitespace() {
+            if in_tok {
+                out.push(std::mem::take(&mut cur));
+                in_tok = false;
+            }
+            continue;
+        }
+        in_tok = true;
+        cur.push(c);
+    }
+    if in_tok {
+        out.push(cur);
+    }
+    out
+}
+
+fn expand_percent_h(v: &str, host: &str) -> String {
+    let mut out = String::with_capacity(v.len());
+    let mut chars = v.chars();
+    while let Some(c) = chars.next() {
+        if c == '%' {
+            match chars.next() {
+                Some('%') => out.push('%'),
+                Some('h') => out.push_str(host),
+                Some(o) => {
+                    out.push('%');
+                    out.push(o);
+                }
+                None => out.push('%'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 impl SshConfig {
@@ -119,24 +190,54 @@ impl SshConfig {
     #[cfg(test)]
     pub fn parse(text: &str) -> Self {
         let mut cfg = SshConfig::default();
-        cfg.parse_into(text, Path::new("."), 0);
+        let mut ancestors = std::collections::HashSet::new();
+        let mut loaded = 0usize;
+        cfg.parse_into(text, Path::new("."), 0, &mut ancestors, &mut loaded);
         cfg
     }
 
     fn load_file(&mut self, path: &Path, depth: usize) {
-        if depth > 8 {
-            return;
-        }
-        self.push_source(path.to_path_buf());
-        if let Ok(text) = std::fs::read_to_string(path) {
-            let base = path.parent().unwrap_or(Path::new(".")).to_path_buf();
-            self.parse_into(&text, &base, depth);
-        }
+        let root_base = path.parent().unwrap_or(Path::new(".")).to_path_buf();
+        let mut ancestors = std::collections::HashSet::new();
+        let mut loaded = 0usize;
+        self.load_file_inner(path, &root_base, depth, &mut ancestors, &mut loaded);
     }
 
-    fn parse_into(&mut self, text: &str, base: &Path, depth: usize) {
+    fn load_file_inner(
+        &mut self,
+        path: &Path,
+        root_base: &Path,
+        depth: usize,
+        ancestors: &mut std::collections::HashSet<PathBuf>,
+        loaded: &mut usize,
+    ) {
+        const MAX_FILES: usize = 256;
+        if depth > 8 || *loaded >= MAX_FILES {
+            return;
+        }
+        let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        if !ancestors.insert(canon.clone()) {
+            return;
+        }
+        *loaded += 1;
+        self.push_source(path.to_path_buf());
+        if let Ok(text) = std::fs::read_to_string(path) {
+            self.parse_into(&text, root_base, depth, ancestors, loaded);
+        }
+        ancestors.remove(&canon);
+    }
+
+    fn parse_into(
+        &mut self,
+        text: &str,
+        root_base: &Path,
+        depth: usize,
+        ancestors: &mut std::collections::HashSet<PathBuf>,
+        loaded: &mut usize,
+    ) {
         // Options before the first Host apply to everyone.
         self.blocks.push(Block {
+            parents: Vec::new(),
             patterns: vec!["*".into()],
             options: vec![],
         });
@@ -144,11 +245,13 @@ impl SshConfig {
             let Some((key, value)) = split_line(line) else { continue };
             match key.as_str() {
                 "host" => self.blocks.push(Block {
-                    patterns: value.split_whitespace().map(String::from).collect(),
+                    parents: Vec::new(),
+                    patterns: tokenize_quoted(&value),
                     options: vec![],
                 }),
                 // Match blocks are not supported: skip their options.
                 "match" => self.blocks.push(Block {
+                    parents: Vec::new(),
                     patterns: vec![],
                     options: vec![],
                 }),
@@ -156,21 +259,27 @@ impl SshConfig {
                     // The block the Include line sits in; options that follow
                     // the include belong to it, not to the included file's last Host.
                     let enclosing = self.blocks.last().map(|b| b.patterns.clone());
-                    for inc in value.split_whitespace() {
-                        let p = expand_tilde(inc);
-                        let p = if p.is_relative() { base.join(p) } else { p };
-                        if p.to_string_lossy().contains(['*', '?'])
-                            && let Some(dir) = p.parent()
-                        {
-                            self.push_source(dir.to_path_buf());
+                    for inc in tokenize_quoted(&value) {
+                        let p = expand_tilde(&inc);
+                        let p = if p.is_relative() { root_base.join(p) } else { p };
+                        let (files, dirs) = expand_include(&p);
+                        for dir in dirs {
+                            self.push_source(dir);
                         }
-                        for file in expand_include(&p) {
-                            self.load_file(&file, depth + 1);
+                        for file in files {
+                            let start = self.blocks.len();
+                            self.load_file_inner(&file, root_base, depth + 1, ancestors, loaded);
+                            if let Some(parent) = &enclosing {
+                                for block in &mut self.blocks[start..] {
+                                    block.parents.push(parent.clone());
+                                }
+                            }
                         }
                     }
                     // Continue the enclosing block after the include.
                     if let Some(patterns) = enclosing {
                         self.blocks.push(Block {
+                            parents: Vec::new(),
                             patterns,
                             options: vec![],
                         });
@@ -183,19 +292,45 @@ impl SshConfig {
                 }
             }
         }
+        if depth == 0 {
+            self.index_aliases();
+        }
     }
 
-    /// Concrete host aliases (no wildcards), in file order.
-    pub fn hosts(&self) -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
-        for b in &self.blocks {
+    fn index_aliases(&mut self) {
+        self.aliases.clear();
+        self.patterns.clear();
+        self.exact.clear();
+        for (i, b) in self.blocks.iter().enumerate() {
+            let wildcard = b.patterns.iter().any(|p| p.contains(['*', '?', '!']));
+            if wildcard {
+                self.patterns.push(i);
+            }
             for p in &b.patterns {
-                if !p.contains(['*', '?', '!']) && !out.contains(p) {
-                    out.push(p.clone());
+                if p.contains(['*', '?', '!'])
+                    || (wildcard && !block_matches(&b.patterns, p))
+                    || !b.parents.iter().all(|parent| block_matches(parent, p))
+                {
+                    continue;
+                }
+                let list = self.exact.entry(p.to_ascii_lowercase()).or_insert_with(|| {
+                    self.aliases.push(p.clone());
+                    Vec::new()
+                });
+                if !wildcard && list.last() != Some(&i) {
+                    list.push(i);
                 }
             }
         }
-        out
+    }
+
+    pub fn has_alias(&self, name: &str) -> bool {
+        self.exact.contains_key(&name.to_ascii_lowercase())
+    }
+
+    /// Concrete aliases in source order.
+    pub fn hosts(&self) -> Vec<String> {
+        self.aliases.clone()
     }
 
     /// First value wins, like OpenSSH (IdentityFile accumulates).
@@ -204,16 +339,24 @@ impl SshConfig {
         // "none" is a real first value: it wins and blocks later ProxyJump /
         // ProxyCommand lines (e.g. a bastion opting out of a `Host *` jump).
         let (mut jump_set, mut command_set) = (false, false);
-        for b in &self.blocks {
-            if !block_matches(&b.patterns, host) {
+        let mut matches = self.patterns.clone();
+        if let Some(ids) = self.exact.get(&host.to_ascii_lowercase()) {
+            matches.extend_from_slice(ids);
+            matches.sort_unstable();
+        }
+        for i in matches {
+            let b = &self.blocks[i];
+            if !block_matches(&b.patterns, host) || !b.parents.iter().all(|p| block_matches(p, host)) {
                 continue;
             }
             for (k, v) in &b.options {
                 match k.as_str() {
-                    "hostname" if r.hostname.is_none() => r.hostname = Some(v.replace("%h", host)),
+                    "hostname" if r.hostname.is_none() => r.hostname = Some(expand_percent_h(v, host)),
                     "user" if r.user.is_none() => r.user = Some(v.clone()),
                     "port" if r.port.is_none() => r.port = v.parse().ok(),
                     "identityfile" => r.identity_files.push(expand_tilde(v)),
+                    "identityagent" if r.identity_agent.is_none() => r.identity_agent = Some(v.clone()),
+                    "certificatefile" => r.certificate_files.push(expand_tilde(v)),
                     "proxyjump" if !jump_set => {
                         jump_set = true;
                         if !v.eq_ignore_ascii_case("none") {
@@ -252,24 +395,42 @@ impl SshConfig {
     }
 }
 
-fn expand_include(p: &Path) -> Vec<PathBuf> {
+fn expand_include(p: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let s = p.to_string_lossy();
     if !s.contains(['*', '?']) {
-        return vec![p.to_path_buf()];
+        return (vec![p.to_path_buf()], Vec::new());
     }
-    let (Some(dir), Some(name)) = (p.parent(), p.file_name()) else {
-        return vec![];
-    };
-    let pat = name.to_string_lossy().to_string();
-    let mut out: Vec<PathBuf> = std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| glob_match(&pat, &e.file_name().to_string_lossy()))
-        .map(|e| e.path())
-        .collect();
-    out.sort();
-    out
+    let mut dirs = Vec::new();
+    let comps: Vec<std::path::Component<'_>> = p.components().collect();
+    let mut current = vec![PathBuf::new()];
+    for (idx, comp) in comps.iter().enumerate() {
+        let is_last = idx + 1 == comps.len();
+        let text = comp.as_os_str().to_string_lossy();
+        if text.contains(['*', '?']) {
+            let mut next = Vec::new();
+            for base in &current {
+                dirs.push(base.clone());
+                let Ok(entries) = std::fs::read_dir(base) else {
+                    continue;
+                };
+                let mut matched: Vec<PathBuf> = entries
+                    .flatten()
+                    .filter(|e| glob_match(&text, &e.file_name().to_string_lossy()))
+                    .map(|e| e.path())
+                    .filter(|path| if is_last { path.is_file() } else { path.is_dir() })
+                    .collect();
+                matched.sort();
+                next.extend(matched);
+            }
+            current = next;
+        } else {
+            for base in &mut current {
+                base.push(comp.as_os_str());
+            }
+        }
+    }
+    current.sort();
+    (current, dirs)
 }
 
 #[cfg(test)]
@@ -299,6 +460,30 @@ Host *
     User fallback
     IdentityFile ~/.ssh/id_ed25519
 ";
+
+    #[test]
+    fn agent_first_value_and_accumulated_certificates() {
+        let c = SshConfig::parse(
+            r#"Host off
+ IdentityAgent none
+Host example
+ IdentityAgent "~/Library/Group Containers/agent.sock"
+ CertificateFile first.pub
+Host *
+ IdentityAgent SSH_AUTH_SOCK
+ CertificateFile second.pub"#,
+        );
+        let host = c.resolve("example");
+        assert_eq!(
+            host.identity_agent.as_deref(),
+            Some("~/Library/Group Containers/agent.sock")
+        );
+        assert_eq!(
+            host.certificate_files,
+            [PathBuf::from("first.pub"), PathBuf::from("second.pub")]
+        );
+        assert_eq!(c.resolve("off").identity_agent.as_deref(), Some("none"));
+    }
 
     #[test]
     fn lists_concrete_hosts() {
@@ -382,5 +567,18 @@ Host *
         assert!(cfg.watch_paths().contains(&inc));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn exact_index_keeps_wildcard_order_and_exclusions() {
+        let cfg = SshConfig::parse(
+            "Host Prod-* !prod-hidden\n User inherited\n IdentityFile first\nHost prod-WEB\n User late\n IdentityFile second\nHost prod-hidden !prod-hidden\n Port 123\n",
+        );
+        assert!(cfg.has_alias("PROD-web"));
+        assert!(!cfg.has_alias("prod-hidden"));
+        let r = cfg.resolve("prod-web");
+        assert_eq!(r.user.as_deref(), Some("inherited"));
+        assert_eq!(r.identity_files, [PathBuf::from("first"), PathBuf::from("second")]);
+        assert_eq!(cfg.resolve("PROD-HIDDEN").port, None);
     }
 }

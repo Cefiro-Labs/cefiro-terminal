@@ -184,16 +184,22 @@ pub fn encode(
 
     let key = map_key(&k.key);
     let special = is_special_key(key);
-    let space_with_mod = key == sys::GHOSTTY_KEY_SPACE && (m.control || (option_as_meta && m.alt));
+    let space_with_mod = key == sys::GHOSTTY_KEY_SPACE && (m.control || m.shift || (option_as_meta && m.alt));
+    let is_dead_key = k.key_char.as_deref() == Some("")
+        && !special
+        && !m.control
+        && !(option_as_meta && m.alt)
+        && action != KeyAction::Release;
 
     // Decide whether this keystroke should be encoded directly or left to the
     // macOS text input system (so international layouts, dead keys and IME work).
-    let handle_directly = special
-        || space_with_mod
-        || m.control
-        || (option_as_meta && m.alt && (k.key.chars().count() == 1 || key != sys::GHOSTTY_KEY_UNIDENTIFIED))
-        || (kitty_flags & KITTY_REPORT_ALL) != 0
-        || (action == KeyAction::Release && (kitty_flags & KITTY_REPORT_EVENTS) != 0);
+    let handle_directly = !is_dead_key
+        && (special
+            || space_with_mod
+            || m.control
+            || (option_as_meta && m.alt && (k.key.chars().count() == 1 || key != sys::GHOSTTY_KEY_UNIDENTIFIED))
+            || (kitty_flags & KITTY_REPORT_ALL) != 0
+            || (action == KeyAction::Release && (kitty_flags & KITTY_REPORT_EVENTS) != 0));
 
     if !handle_directly {
         return None;
@@ -214,7 +220,12 @@ pub fn encode(
         && !m.control
         && !(option_as_meta && m.alt)
     {
-        kc
+        for c in kc.chars() {
+            if !c.is_control() && !('\u{F700}'..='\u{F8FF}').contains(&c) {
+                utf8_owned.push(c);
+            }
+        }
+        &utf8_owned
     } else if let Some(c) = single_char
         && !m.control
     {
@@ -226,7 +237,7 @@ pub fn encode(
     };
 
     let mods = gpui_mods(m);
-    let consumed_mods = if !utf8.is_empty() && m.shift && !m.control {
+    let consumed_mods = if !special && key != sys::GHOSTTY_KEY_SPACE && !utf8.is_empty() && m.shift && !m.control {
         sys::GHOSTTY_MODS_SHIFT
     } else {
         0
@@ -235,6 +246,7 @@ pub fn encode(
     encoder.sync_from_terminal(term, option_as_meta, backspace_ctrl_h);
     let mut encoded = encoder.encode(action.to_c(), key, mods, consumed_mods, false, utf8, unshifted_cp);
     if backspace_ctrl_h
+        && key == sys::GHOSTTY_KEY_BACKSPACE
         && let Some(bytes) = &mut encoded
         && matches!(bytes.as_slice(), [0x7f] | [0x1b, 0x7f])
     {
@@ -298,6 +310,7 @@ mod tests {
                 on_render_hold: Box::new(|_| {}),
                 on_notify: Box::new(|_, _| {}),
                 on_progress: Box::new(|_| {}),
+                on_status: Box::new(|_| {}),
                 on_semantic_prompt: Box::new(|_| {}),
             },
         )
@@ -316,6 +329,38 @@ mod tests {
         assert_eq!(
             encode(&mut enc, &term, &ks("alt-b"), KeyAction::Press, true, false),
             Some(b"\x1bb".to_vec())
+        );
+        // Realistic macOS key_char values: control chars / PUA stripped, dead keys left to IME.
+        let mut term_k = make_term();
+        term_k.vt_write(b"\x1b[>11u");
+        let mut dead = ks("`");
+        dead.key_char = Some(String::new());
+        assert_eq!(encode(&mut enc, &term_k, &dead, KeyAction::Press, false, false), None);
+        let mut enter = ks("shift-enter");
+        enter.key_char = Some("\r".into());
+        assert_eq!(
+            encode(&mut enc, &term_k, &enter, KeyAction::Press, false, false),
+            Some(b"\x1b[13;2u".to_vec())
+        );
+        let mut space = ks("shift-space");
+        space.key_char = Some(" ".into());
+        assert_eq!(
+            encode(&mut enc, &term, &space, KeyAction::Press, false, false),
+            Some(b" ".to_vec())
+        );
+        assert_eq!(
+            encode(&mut enc, &term_k, &space, KeyAction::Press, false, false),
+            Some(b"\x1b[32;2u".to_vec())
+        );
+        let mut arrow = ks("up");
+        arrow.key_char = Some("\u{F700}".into());
+        assert_eq!(
+            encode(&mut enc, &term_k, &arrow, KeyAction::Press, false, false),
+            Some(b"\x1b[1;1:1A".to_vec())
+        );
+        assert_eq!(
+            encode(&mut enc, &term, &arrow, KeyAction::Press, false, false),
+            Some(b"\x1b[A".to_vec())
         );
         assert_eq!(
             encode(&mut enc, &term, &ks("alt-shift-b"), KeyAction::Press, true, false),

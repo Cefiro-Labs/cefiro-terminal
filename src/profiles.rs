@@ -18,6 +18,9 @@ use crate::ssh_config::{SshConfig, expand_tilde};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Store {
+    /// Opaque Keychain revisions only. No secret material belongs here.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub credential_slots: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     pub groups: Vec<Group>,
     #[serde(default)]
@@ -310,6 +313,28 @@ impl KindTag {
 }
 
 impl ProfileKind {
+    pub fn keeps_password(&self) -> bool {
+        matches!(
+            self,
+            Self::Ssh {
+                save_password: true,
+                ..
+            } | Self::Vnc {
+                save_password: true,
+                ..
+            } | Self::Rdp {
+                save_password: true,
+                ..
+            } | Self::Proxmox {
+                save_password: true,
+                ..
+            } | Self::TrueNas {
+                save_password: true,
+                ..
+            }
+        )
+    }
+
     pub fn tag(&self) -> KindTag {
         match self {
             ProfileKind::Local { .. } => KindTag::Local,
@@ -802,7 +827,9 @@ impl Profile {
                 options,
             } => {
                 let mut t = SshTarget::resolve(host, ssh);
+                let identities_only = t.options.identities_only;
                 t.options = options.clone();
+                t.options.identities_only |= identities_only;
                 t.alias = Some(self.name.clone());
                 if !user.is_empty() {
                     t.user = user.clone();
@@ -944,6 +971,7 @@ impl Profile {
                 keychain_id: save_password.then(|| self.id.clone()),
                 name: Some(self.name.clone()),
                 vnc_options: vnc_options.clone(),
+                api: None,
                 gateway: None,
             }),
         }
@@ -952,9 +980,15 @@ impl Profile {
 
 /// How a profile opens, with its gateway, reading the profiles and
 /// `~/.ssh/config` from disk.
-pub fn launch_of(p: &Profile) -> Launch {
-    let store = Store::load().unwrap_or_default();
-    store.launch(p, &SshConfig::load_default())
+pub fn launch_of(p: &Profile) -> Result<(Profile, Launch), String> {
+    let store = Store::load()?;
+    let current = store
+        .profiles
+        .iter()
+        .find(|x| x.id == p.id)
+        .ok_or_else(|| tr!("The connection no longer exists.").to_string())?;
+    let launch = store.launch(current, &SshConfig::load_default());
+    Ok((current.clone(), launch))
 }
 
 /// Gateway ids start with `gw` (folders with `g` and a hex digit), so an id
@@ -977,44 +1011,46 @@ pub fn nesting_problem(kind: &crate::gateway::GatewayKind, outer: Option<&Gatewa
     }
 }
 
+pub(crate) static WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub fn new_id(prefix: &str) -> String {
     use std::sync::atomic::{AtomicU32, Ordering};
     static N: AtomicU32 = AtomicU32::new(0);
     let t = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
-    format!("{prefix}{:x}{:x}", t.as_millis(), N.fetch_add(1, Ordering::Relaxed))
+    if prefix.ends_with('-') {
+        format!("{prefix}{:x}-{:x}", t.as_millis(), N.fetch_add(1, Ordering::Relaxed))
+    } else {
+        format!("{prefix}-{:x}-{:x}", t.as_millis(), N.fetch_add(1, Ordering::Relaxed))
+    }
 }
 
 /// Atomically write a config file with private (`0o600`) permissions and `sync_all()`.
 pub(crate) fn atomic_write_private(path: &std::path::Path, content: &str) -> Result<(), String> {
     // A config kept as a symlink (dotfiles repo) must stay one: write to
     // what it points at instead of replacing the link with a regular file.
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     let resolved = if path.is_symlink() {
-        std::fs::canonicalize(path).ok()
+        Some(std::fs::canonicalize(path).map_err(|e| e.to_string())?)
     } else {
         None
     };
     let path = resolved.as_deref().unwrap_or(path);
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
-        }
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .map_err(|e| e.to_string())?;
     }
     let tmp = path.with_extension(format!("tmp-{}", new_id("w")));
     let mut f = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
+        .mode(0o600)
         .open(&tmp)
         .map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
-    }
     use std::io::Write;
     if let Err(e) = f.write_all(content.as_bytes()).and_then(|()| f.sync_all()) {
         let _ = std::fs::remove_file(&tmp);
@@ -1040,19 +1076,129 @@ pub fn path() -> PathBuf {
 /// reads it and the profile editor doesn't drop it. `Ok(true)` when the
 /// profiles changed.
 pub fn keep_server_secret(keychain_id: &str, profile_id: Option<&str>, secret: &str) -> Result<bool, String> {
-    crate::keychain::try_set(keychain_id, secret)?;
-    let Some(pid) = profile_id else {
-        return Ok(false);
-    };
-    let mut store = Store::load()?;
-    if !store.enable_save_password(pid) {
-        return Ok(false);
+    Store::edit_credentials(|store, changes| {
+        let changed = if let Some(pid) = profile_id {
+            if !store.profiles.iter().any(|p| p.id == pid) {
+                return Err(tr!("The connection no longer exists.").into());
+            }
+            store.enable_save_password(pid)
+        } else {
+            false
+        };
+        changes.insert(keychain_id.to_owned(), Some(secret.to_owned()));
+        Ok(changed)
+    })
+}
+
+pub(crate) type SecretChanges = std::collections::BTreeMap<String, Option<String>>;
+pub(crate) fn clear_vpn_credentials(id: &str, changes: &mut SecretChanges) {
+    use crate::vmd::{config_account, password_account, secrets_account};
+    for account in [config_account(id), password_account(id), secrets_account(id)] {
+        changes.insert(account, None);
     }
-    store.save()?;
-    Ok(true)
 }
 
 impl Store {
+    pub fn edit<T>(f: impl FnOnce(&mut Store) -> Result<T, String>) -> Result<T, String> {
+        Self::edit_credentials(|store, _| f(store))
+    }
+
+    /// Serialize writers. Stage new credentials, switch references atomically,
+    /// then retire the previous slots. Aborted edits leave the old slots live.
+    pub fn edit_credentials<T>(
+        f: impl FnOnce(&mut Store, &mut SecretChanges) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let _guard = WRITER.lock().unwrap_or_else(|e| e.into_inner());
+        let before = Self::load()?;
+        let mut next = before.clone();
+        let mut changes = SecretChanges::new();
+        let result = f(&mut next, &mut changes)?;
+        if next == before && changes.is_empty() {
+            return Ok(result);
+        }
+        Self::commit_edits(
+            &before,
+            next,
+            changes,
+            crate::keychain::write_slot,
+            crate::keychain::remove_slot,
+            |next| {
+                if Self::load()? != before {
+                    return Err(tr!("Connections changed on disk. Reload and try again.").into());
+                }
+                next.save()
+            },
+        )?;
+        Ok(result)
+    }
+
+    /// Keep the commit boundary injectable so error paths never touch a developer's Keychain.
+    fn commit_edits(
+        before: &Self,
+        mut next: Self,
+        changes: SecretChanges,
+        mut stage: impl FnMut(&str, &str) -> Result<(), String>,
+        mut remove: impl FnMut(&str),
+        save: impl FnOnce(&Self) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let mut staged = Vec::new();
+        let mut retired = Vec::new();
+        let commit = (|| {
+            for (id, new) in changes {
+                retired.push(crate::keychain::slot(&id, before.credential_slots.get(&id)));
+                let revision = new_id("k");
+                let target = crate::keychain::slot(&id, Some(&revision));
+                if let Some(value) = new {
+                    stage(&target, &value)?;
+                    staged.push(target);
+                    next.credential_slots.insert(id, revision);
+                } else if next.profiles.iter().any(|p| p.id == id)
+                    || next.gateways.iter().any(|g| {
+                        g.kind.in_vm()
+                            && (id == crate::vmd::password_account(&g.id)
+                                || id == crate::vmd::config_account(&g.id)
+                                || id == crate::vmd::secrets_account(&g.id))
+                    })
+                {
+                    next.credential_slots.insert(id, revision);
+                } else {
+                    next.credential_slots.remove(&id);
+                }
+            }
+            save(&next)
+        })();
+        for account in if commit.is_ok() { retired } else { staged } {
+            remove(&account);
+        }
+        commit
+    }
+
+    pub fn delete_detail(id: &str) -> String {
+        let linked=Self::load().ok().map_or(0,|s|s.profiles.iter().filter(|p|
+            matches!(&p.kind,ProfileKind::Proxmox{server_id:Some(s),..}|ProfileKind::TrueNas{server_id:Some(s),..} if s==id)
+        ).count());
+        if linked == 0 {
+            tr!("This can't be undone.").into()
+        } else {
+            tr!(
+                "{} linked machine(s) will keep their connection settings. You may need to enter credentials again.",
+                linked
+            )
+        }
+    }
+
+    pub fn delete_profile(id: &str) -> Result<(), String> {
+        let res = Self::edit_credentials(|s, changes| {
+            s.remove_profile(id);
+            changes.insert(id.to_owned(), None);
+            Ok(())
+        });
+        if res.is_ok() {
+            crate::sftp_panel::delete_profile_checkouts(id);
+        }
+        res
+    }
+
     /// Load profiles.toml; on first run (NotFound only), import hosts from the old config.toml.
     pub fn load() -> Result<Store, String> {
         match std::fs::read_to_string(path()) {
@@ -1129,14 +1275,28 @@ impl Store {
             .collect()
     }
 
-    /// Update learned cluster failover hosts on a saved Proxmox Server profile.
+    /// Update learned cluster failover hosts on a saved Proxmox Server profile,
+    /// keeping existing manual entries ahead of newly discovered ones.
     pub fn update_proxmox_fallbacks(&mut self, profile_id: &str, fallbacks: Vec<String>) -> bool {
         if let Some(p) = self.profiles.iter_mut().find(|p| p.id == profile_id)
-            && let ProfileKind::Proxmox { fallback_hosts, .. } = &mut p.kind
-            && *fallback_hosts != fallbacks
+            && let ProfileKind::Proxmox {
+                host, fallback_hosts, ..
+            } = &mut p.kind
         {
-            *fallback_hosts = fallbacks;
-            return true;
+            let mut merged: Vec<String> = Vec::new();
+            for h in fallback_hosts.iter().chain(fallbacks.iter()) {
+                let h = h.trim();
+                if !h.is_empty()
+                    && !h.eq_ignore_ascii_case(host.trim())
+                    && !merged.iter().any(|x| x.eq_ignore_ascii_case(h))
+                {
+                    merged.push(h.to_string());
+                }
+            }
+            if *fallback_hosts != merged {
+                *fallback_hosts = merged;
+                return true;
+            }
         }
         false
     }
@@ -1352,7 +1512,7 @@ impl Store {
         while let Some(id) = cur {
             hops += 1;
             if hops > self.groups.len() + self.gateways.len() + 1 {
-                break;
+                return Some(Gateway::missing(&id));
             }
             if let Some(g) = self.gateways.iter().find(|g| g.id == id) {
                 chain.push(Gateway { via: None, ..g.clone() });
@@ -1360,9 +1520,7 @@ impl Store {
             } else if let Some(f) = self.groups.iter().find(|g| g.id == id) {
                 cur = f.parent.clone();
             } else {
-                if is_gateway_id(&id) {
-                    chain.push(Gateway::missing(&id));
-                }
+                chain.push(Gateway::missing(&id));
                 break;
             }
         }
@@ -1464,6 +1622,13 @@ impl Store {
     pub fn remove_gateway(&mut self, id: &str) {
         let parent = self.gateways.iter().find(|g| g.id == id).and_then(|g| g.group.clone());
         self.gateways.retain(|g| g.id != id);
+        for account in [
+            crate::vmd::config_account(id),
+            crate::vmd::password_account(id),
+            crate::vmd::secrets_account(id),
+        ] {
+            self.credential_slots.remove(&account);
+        }
         for p in &mut self.profiles {
             if p.gateway.as_deref() == Some(id) {
                 p.gateway = None;
@@ -1586,7 +1751,12 @@ impl Store {
 
     /// Move a profile into the folder or gateway `target` (or the root when `None`).
     pub fn move_profile(&mut self, profile_id: &str, target: Option<String>) -> Result<bool, String> {
-        let valid_target = target.filter(|t| self.container_exists(t));
+        if let Some(t) = &target
+            && !self.container_exists(t)
+        {
+            return Err(tr!("The destination folder or gateway no longer exists.").into());
+        }
+        let valid_target = target;
         let through_gateway = self.gateway_chain(valid_target.as_deref()).is_some();
         let Some(p) = self.profiles.iter_mut().find(|p| p.id == profile_id) else {
             return Ok(false);
@@ -1606,21 +1776,44 @@ impl Store {
 
     /// Move a gateway into the folder or gateway `target` (or the root when `None`).
     pub fn move_gateway(&mut self, gateway_id: &str, target: Option<String>) -> Result<bool, String> {
-        let valid_target = target.filter(|t| self.container_exists(t));
+        if let Some(t) = &target
+            && !self.container_exists(t)
+        {
+            return Err(tr!("The destination folder or gateway no longer exists.").into());
+        }
+        let valid_target = target;
         if let Some(t) = &valid_target
             && self.is_descendant(t, gateway_id)
         {
             return Err(tr!("You can't move a gateway into itself.").into());
         }
         let outer = self.gateway_chain(valid_target.as_deref());
+        let Some(g_kind) = self
+            .gateways
+            .iter()
+            .find(|g| g.id == gateway_id)
+            .map(|g| g.kind.clone())
+        else {
+            return Ok(false);
+        };
+        if let Some(why) = nesting_problem(&g_kind, outer.as_ref()) {
+            return Err(why);
+        }
+        if let Some(outer) = outer.as_ref() {
+            for desc in &self.gateways {
+                if desc.id != gateway_id
+                    && desc.group.as_deref().is_some_and(|p| self.is_descendant(p, gateway_id))
+                    && let Some(why) = nesting_problem(&desc.kind, Some(outer))
+                {
+                    return Err(why);
+                }
+            }
+        }
         let Some(g) = self.gateways.iter_mut().find(|g| g.id == gateway_id) else {
             return Ok(false);
         };
         if g.group == valid_target {
             return Ok(false);
-        }
-        if let Some(why) = nesting_problem(&g.kind, outer.as_ref()) {
-            return Err(why);
         }
         g.group = valid_target;
         Ok(true)
@@ -1629,7 +1822,12 @@ impl Store {
     /// Move a folder under the folder or gateway `target_parent` (or the
     /// root when `None`), guarding against cycles.
     pub fn move_folder(&mut self, folder_id: &str, target_parent: Option<String>) -> Result<bool, String> {
-        let valid_parent = target_parent.filter(|pid| self.container_exists(pid));
+        if let Some(pid) = &target_parent
+            && !self.container_exists(pid)
+        {
+            return Err(tr!("The destination folder or gateway no longer exists.").into());
+        }
+        let valid_parent = target_parent;
         if let Some(ref pid) = valid_parent
             && self.is_descendant(pid, folder_id)
         {
@@ -1646,15 +1844,23 @@ impl Store {
             return Err(tr!("There is already a folder “{name}” there.", name = name));
         }
         if valid_parent.is_some()
-            && self.gateway_chain(valid_parent.as_deref()).is_some()
-            && let Some(p) = self.profiles.iter().find(|p| {
-                !p.kind.tag().uses_gateway() && p.group.as_deref().is_some_and(|g| self.is_descendant(g, folder_id))
-            })
+            && let Some(outer) = self.gateway_chain(valid_parent.as_deref())
         {
-            return Err(tr!(
-                "“{}” can't go inside a gateway: it isn't a remote connection.",
-                p.name
-            ));
+            if let Some(p) = self.profiles.iter().find(|p| {
+                !p.kind.tag().uses_gateway() && p.group.as_deref().is_some_and(|g| self.is_descendant(g, folder_id))
+            }) {
+                return Err(tr!(
+                    "“{}” can't go inside a gateway: it isn't a remote connection.",
+                    p.name
+                ));
+            }
+            for gw in &self.gateways {
+                if gw.group.as_deref().is_some_and(|g| self.is_descendant(g, folder_id))
+                    && let Some(why) = nesting_problem(&gw.kind, Some(&outer))
+                {
+                    return Err(why);
+                }
+            }
         }
         if let Some(g) = self.groups.iter_mut().find(|g| g.id == folder_id) {
             if g.parent == valid_parent {
@@ -1674,10 +1880,20 @@ impl Store {
     }
 
     pub fn remove_profile(&mut self, id: &str) {
+        let parent = self.profiles.iter().find(|x| x.id == id).and_then(|x| x.group.clone());
+        if self.gateway_chain(parent.as_deref()).is_some() {
+            for i in 0..self.profiles.len() {
+                let p = &self.profiles[i];
+                if matches!(&p.kind,ProfileKind::Proxmox{server_id:Some(s),..}|ProfileKind::TrueNas{server_id:Some(s),..} if s==id)
+                    && self.gateway_chain(p.group.as_deref()).is_none()
+                {
+                    self.profiles[i].group = parent.clone();
+                }
+            }
+        }
         self.detach_proxmox_machines(id);
         self.detach_truenas_machines(id);
         self.profiles.retain(|p| p.id != id);
-        crate::keychain::forget(id);
     }
 
     /// Delete a folder; its direct profiles, gateways and subfolders move up to its parent folder.
@@ -2569,5 +2785,68 @@ resource = "host"
             (TrueNasMode::Machine, 443, ResourceKind::Host)
         );
         assert_eq!(parsed.profiles[0].subtitle(), "truenas 10.0.0.5 · shell");
+    }
+
+    #[test]
+    fn credentials_retire_only_after_commit() {
+        for stop in 0..=3 {
+            let before = Store::default();
+            let mut staged = vec![];
+            let mut removed = vec![];
+            let changes = ["alpha", "beta"]
+                .map(|id| (id.to_owned(), Some("spaces  ".to_string())))
+                .into_iter()
+                .collect();
+            let result = Store::commit_edits(
+                &before,
+                before.clone(),
+                changes,
+                |slot, secret| {
+                    assert_eq!(secret, "spaces  ");
+                    if staged.len() == stop {
+                        return Err("cancel".to_owned());
+                    }
+                    staged.push(slot.to_owned());
+                    Ok(())
+                },
+                |slot| removed.push(slot.to_owned()),
+                |s| {
+                    let data = toml::to_string(s).unwrap();
+                    assert!(!data.contains("spaces"));
+                    assert_eq!(s.credential_slots.len(), 2);
+                    if stop == 2 {
+                        return Err("disk".into());
+                    }
+                    Ok(())
+                },
+            );
+            assert_eq!(result.is_ok(), stop == 3);
+            if result.is_err() {
+                assert_eq!(removed, staged);
+            } else {
+                assert_eq!(removed, ["alpha", "beta"]);
+            }
+        }
+    }
+
+    #[test]
+    fn unresolved_containers_never_fall_back_to_direct() {
+        let mut store = Store::default();
+        let p = telnet("t", Some("folder".into()), None);
+        for parent in [None, Some("folder")] {
+            if let Some(id) = parent {
+                store.groups.push(Group {
+                    id: id.into(),
+                    name: "loop".into(),
+                    parent: Some(id.into()),
+                    gateway: None,
+                });
+            }
+            let l = store.launch(&p, &Default::default());
+            assert!(matches!(
+                l.gateway().map(|g| &g.kind),
+                Some(crate::gateway::GatewayKind::Missing)
+            ));
+        }
     }
 }

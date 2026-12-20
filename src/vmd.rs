@@ -76,16 +76,6 @@ pub fn load_secrets(id: &str) -> vpn::VpnSecrets {
         .unwrap_or_default()
 }
 
-pub fn save_secrets(id: &str, secrets: &vpn::VpnSecrets) -> Result<(), String> {
-    if secrets.is_empty() {
-        crate::keychain::forget(&secrets_account(id));
-        Ok(())
-    } else {
-        let s = serde_json::to_string(secrets).map_err(|e| e.to_string())?;
-        crate::keychain::try_set(&secrets_account(id), &s)
-    }
-}
-
 /// Entry point of `cefiro-terminal --vmd`: runs the daemon and exits.
 pub fn run_daemon() -> ! {
     let s = crate::settings::get();
@@ -331,27 +321,30 @@ fn ensure_running_cancelable(progress: &dyn Fn(&str), cancelled: &dyn Fn() -> bo
         return Ok(());
     }
     progress(tr!("Starting the gateway VM…"));
-    std::fs::create_dir_all(base()).map_err(|e| format!("{}: {e}", base().display()))?;
+    daemon::ensure_private_dir(&base())?;
     let initial_log_offset = log_size();
-    let log = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(log_path())
-        .map_err(|e| format!("{}: {e}", log_path().display()))?;
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let mut cmd = std::process::Command::new(exe);
-    cmd.arg("--vmd")
-        .stdin(std::process::Stdio::null())
-        .stdout(log.try_clone().map_err(|e| e.to_string())?)
-        .stderr(log);
-    // Its own session: it must outlive Cefiro Terminal and ignore its terminal.
-    unsafe {
-        std::os::unix::process::CommandExt::pre_exec(&mut cmd, || {
-            libc::setsid();
-            Ok(())
-        });
-    }
-    let mut child = {
+    let spawn_daemon = || -> Result<Spawned, String> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(log_path())
+            .map_err(|e| format!("{}: {e}", log_path().display()))?;
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let mut cmd = std::process::Command::new(exe);
+        cmd.arg("--vmd")
+            .stdin(std::process::Stdio::null())
+            .stdout(log.try_clone().map_err(|e| e.to_string())?)
+            .stderr(log);
+        // Its own session: it must outlive Cefiro Terminal and ignore its terminal.
+        unsafe {
+            std::os::unix::process::CommandExt::pre_exec(&mut cmd, || {
+                libc::setsid();
+                Ok(())
+            });
+        }
         // Checked and spawned at once: `stop_for_update` can't miss it.
         let _spawn = SPAWN.lock().unwrap_or_else(|e| e.into_inner());
         if updating() {
@@ -359,8 +352,10 @@ fn ensure_running_cancelable(progress: &dyn Fn(&str), cancelled: &dyn Fn() -> bo
         }
         let c = cmd.spawn().map_err(|e| tr!("can't start the VM: {e}", e = e))?;
         SPAWNED.store(i32::try_from(c.id()).unwrap_or(0), Ordering::Release);
-        Spawned(Some(c))
+        Ok(Spawned(Some(c)))
     };
+    let mut child = spawn_daemon()?;
+    let mut respawns = 0u8;
     let start = Instant::now();
     let mut shown = String::new();
     loop {
@@ -379,11 +374,15 @@ fn ensure_running_cancelable(progress: &dyn Fn(&str), cancelled: &dyn Fn() -> bo
                 refresh_states();
                 return Ok(());
             }
-            // Exit status 0 means another daemon already holds `vmd.lock` and is
-            // still starting up; keep waiting until START_TIMEOUT instead of failing.
             if !status.success() {
                 let why = last_log_line_since(initial_log_offset).unwrap_or_else(|| status.to_string());
                 return Err(tr!("the gateway VM doesn't start: {why}", why = why));
+            }
+            // Exit status 0 means another daemon held `vmd.lock` when this one started.
+            // If that lock is now free, re-spawn instead of sleeping for START_TIMEOUT.
+            if daemon::lock_holder(&base()) == daemon::LockHolder::Free && respawns < 3 {
+                respawns += 1;
+                child = spawn_daemon()?;
             }
         }
         if start.elapsed() > START_TIMEOUT {
@@ -416,34 +415,23 @@ impl IpsecFiles {
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default()
     }
-
-    pub fn save(&self, id: &str) -> Result<(), String> {
-        if self.ca.is_empty() && self.p12.is_empty() {
-            crate::keychain::forget(&config_account(id));
-            Ok(())
-        } else {
-            let s = serde_json::to_string(self).map_err(|e| e.to_string())?;
-            crate::keychain::try_set(&config_account(id), &s)
-        }
-    }
 }
 
 /// The `gw_up` request for a gateway, from its Keychain entries.
 fn vpn_request(gw: &Gateway) -> Result<Value, String> {
-    let password = || crate::keychain::get(&password_account(&gw.id)).unwrap_or_default();
-    let config = || {
-        crate::keychain::get(&config_account(&gw.id)).ok_or_else(|| {
-            tr!(
-                "the gateway “{}” has no configuration: import it in the gateway",
-                gw.name
-            )
-        })
+    let password = || crate::keychain::try_get(&password_account(&gw.id)).map(|o| o.unwrap_or_default());
+    let config = || match crate::keychain::try_get(&config_account(&gw.id))? {
+        Some(c) => Ok(c),
+        None => Err(tr!(
+            "the gateway “{}” has no configuration: import it in the gateway",
+            gw.name
+        )),
     };
     let secrets = || load_secrets(&gw.id);
     match &gw.kind {
         GatewayKind::Wireguard {} => Ok(vpn::wireguard_request(&config()?)),
         GatewayKind::Openvpn { user, options } => {
-            vpn::openvpn_request_with(&config()?, user, &password(), options, &secrets())
+            vpn::openvpn_request_with(&config()?, user, &password()?, options, &secrets())
         }
         GatewayKind::Openconnect {
             protocol,
@@ -453,7 +441,7 @@ fn vpn_request(gw: &Gateway) -> Result<Value, String> {
             saml,
             options,
         } => {
-            let mut req = vpn::openconnect_request(protocol, server, user, &password(), authgroup)?;
+            let mut req = vpn::openconnect_request(protocol, server, user, &password()?, authgroup)?;
             vpn::openconnect_options(&mut req, options, &secrets())?;
             if *saml { vpn::openconnect_saml(req) } else { Ok(req) }
         }
@@ -467,7 +455,7 @@ fn vpn_request(gw: &Gateway) -> Result<Value, String> {
             let mut req = if *saml {
                 vpn::openfortivpn_request(server, "", "", trusted_cert)?
             } else {
-                vpn::openfortivpn_request(server, user, &password(), trusted_cert)?
+                vpn::openfortivpn_request(server, user, &password()?, trusted_cert)?
             };
             vpn::openfortivpn_options(&mut req, options, &secrets())?;
             Ok(req)
@@ -481,7 +469,7 @@ fn vpn_request(gw: &Gateway) -> Result<Value, String> {
         } => {
             use base64::Engine;
             let files = IpsecFiles::load(&gw.id);
-            let password = password();
+            let password = password()?;
             let secrets = secrets();
             let p12 = base64::engine::general_purpose::STANDARD
                 .decode(files.p12.as_bytes())
@@ -556,12 +544,8 @@ pub struct Question {
 impl Question {
     fn new(prompt: &str, log: &[String]) -> Question {
         let prompt = sanitize_server_text(prompt);
-        let lower = prompt.to_lowercase();
-        let secret = ["password", "passcode", "contraseña", "pin"]
-            .iter()
-            .any(|w| lower.contains(w));
         // The last few log lines that are not the agent noting old answers.
-        let context = log
+        let context: Vec<String> = log
             .iter()
             .rev()
             .filter(|l| !l.ends_with("(answered)") && !l.trim().is_empty())
@@ -571,6 +555,29 @@ impl Question {
             .into_iter()
             .rev()
             .collect();
+        const SECRET: [&str; 13] = [
+            "password",
+            "passcode",
+            "passphrase",
+            "contraseña",
+            "pin",
+            "otp",
+            "token",
+            "code",
+            "challenge",
+            "response",
+            "secret",
+            "mfa",
+            "2fa",
+        ];
+        let secret_in = |text: &str| SECRET.iter().any(|w| text.contains(w));
+        let lower = prompt.to_lowercase();
+        // The log only decides when the question itself does not say: "Please
+        // enter your username and password" comes before "Username:" too.
+        let asks_who = ["username", "user name", "login", "usuario", "email", "e-mail"]
+            .iter()
+            .any(|w| lower.contains(w));
+        let secret = secret_in(&lower) || (!asks_who && secret_in(&context.join(" ").to_lowercase()));
         Question {
             prompt,
             context,
@@ -597,15 +604,56 @@ fn gateway_log(id: &str) -> Vec<String> {
 enum FlightState {
     Running {
         waiters: usize,
+        owned: bool,
     },
     /// The leader's tab closed while other waiters remained; waiters re-elect.
-    Handoff,
+    Handoff {
+        owned: bool,
+    },
     Done(Result<String, String>),
 }
 
 struct InFlight {
     state: Mutex<FlightState>,
     cv: Condvar,
+}
+
+struct FlightCleanup<'a> {
+    gw_id: &'a str,
+    flight: &'a Arc<InFlight>,
+    finished: bool,
+}
+
+impl Drop for FlightCleanup<'_> {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        {
+            let mut map = in_flight_map().lock().unwrap_or_else(|e| e.into_inner());
+            if map.get(self.gw_id).is_some_and(|cur| Arc::ptr_eq(cur, self.flight)) {
+                map.remove(self.gw_id);
+            }
+        }
+        let mut st = self.flight.state.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(*st, FlightState::Running { .. }) {
+            *st = FlightState::Done(Err(tr!("internal error while connecting").into()));
+            self.flight.cv.notify_all();
+        }
+    }
+}
+
+/// Atomically decides whether to hand off leadership to another waiter or tear down.
+fn try_handoff(flight: &InFlight, owned: bool) -> bool {
+    let mut st = flight.state.lock().unwrap_or_else(|e| e.into_inner());
+    match *st {
+        FlightState::Running { waiters, .. } if waiters > 1 => {
+            *st = FlightState::Handoff { owned };
+            flight.cv.notify_all();
+            true
+        }
+        _ => false,
+    }
 }
 
 fn in_flight_map() -> &'static Mutex<HashMap<String, Arc<InFlight>>> {
@@ -622,20 +670,24 @@ fn gateway_up_cancelable(
     ask: &dyn Fn(&Question) -> Option<String>,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<String, String> {
+    let mut inherited_owned = false;
     'outer: loop {
         // Check if another tab is already bringing up this gateway.
         let (flight, is_leader) = {
             let mut map = in_flight_map().lock().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = map.get(&gw.id).cloned() {
                 let mut st = existing.state.lock().unwrap_or_else(|e| e.into_inner());
-                if let FlightState::Running { waiters } = &mut *st {
+                if let FlightState::Running { waiters, .. } = &mut *st {
                     *waiters += 1;
                     drop(st);
                     (existing, false)
                 } else {
                     drop(st);
                     let fresh = Arc::new(InFlight {
-                        state: Mutex::new(FlightState::Running { waiters: 1 }),
+                        state: Mutex::new(FlightState::Running {
+                            waiters: 1,
+                            owned: inherited_owned,
+                        }),
                         cv: Condvar::new(),
                     });
                     map.insert(gw.id.clone(), fresh.clone());
@@ -643,7 +695,10 @@ fn gateway_up_cancelable(
                 }
             } else {
                 let fresh = Arc::new(InFlight {
-                    state: Mutex::new(FlightState::Running { waiters: 1 }),
+                    state: Mutex::new(FlightState::Running {
+                        waiters: 1,
+                        owned: inherited_owned,
+                    }),
                     cv: Condvar::new(),
                 });
                 map.insert(gw.id.clone(), fresh.clone());
@@ -657,13 +712,14 @@ fn gateway_up_cancelable(
             loop {
                 match &*st {
                     FlightState::Done(res) => return res.clone(),
-                    FlightState::Handoff => {
+                    FlightState::Handoff { owned } => {
+                        inherited_owned = *owned;
                         drop(st);
                         continue 'outer;
                     }
                     FlightState::Running { .. } => {
                         if cancelled() {
-                            if let FlightState::Running { waiters } = &mut *st {
+                            if let FlightState::Running { waiters, .. } = &mut *st {
                                 *waiters = waiters.saturating_sub(1);
                             }
                             return Err(tr!("connection to the VPN “{}” cancelled", gw.name));
@@ -678,7 +734,13 @@ fn gateway_up_cancelable(
             }
         }
 
-        let (result, handoff) = gateway_up_leader(gw, progress, ask, cancelled, &flight);
+        let mut cleanup = FlightCleanup {
+            gw_id: &gw.id,
+            flight: &flight,
+            finished: false,
+        };
+        let (result, handoff) = gateway_up_leader(gw, progress, ask, cancelled, &flight, inherited_owned);
+        cleanup.finished = true;
         {
             let mut map = in_flight_map().lock().unwrap_or_else(|e| e.into_inner());
             if map.get(&gw.id).is_some_and(|cur| Arc::ptr_eq(cur, &flight)) {
@@ -687,11 +749,9 @@ fn gateway_up_cancelable(
         }
         {
             let mut st = flight.state.lock().unwrap_or_else(|e| e.into_inner());
-            *st = if handoff {
-                FlightState::Handoff
-            } else {
-                FlightState::Done(result.clone())
-            };
+            if !handoff {
+                *st = FlightState::Done(result.clone());
+            }
             flight.cv.notify_all();
         }
         refresh_states();
@@ -705,6 +765,7 @@ fn gateway_up_leader(
     ask: &dyn Fn(&Question) -> Option<String>,
     cancelled: &dyn Fn() -> bool,
     flight: &InFlight,
+    inherited_owned: bool,
 ) -> (Result<String, String>, bool) {
     let req = match vpn_request(gw) {
         Ok(r) => r,
@@ -721,7 +782,10 @@ fn gateway_up_leader(
             let _ = request(&json!({ "op": "gw_down", "id": gid }));
         }
     }
-    let we_started = !present;
+    let we_started = !present || inherited_owned;
+    if let FlightState::Running { owned, .. } = &mut *flight.state.lock().unwrap_or_else(|e| e.into_inner()) {
+        *owned = we_started;
+    }
     if !present {
         let mut up_req = req;
         // FortiGate SAML: log in in the browser first; openfortivpn only
@@ -730,12 +794,32 @@ fn gateway_up_leader(
             server,
             trusted_cert,
             saml: true,
+            options,
             ..
         } = &gw.kind
         {
-            match crate::saml::fortinet_cookie(server, trusted_cert, progress, cancelled) {
+            use base64::Engine;
+            let secrets = load_secrets(&gw.id);
+            let client_pem = if options.cert {
+                let c = base64::engine::general_purpose::STANDARD
+                    .decode(secrets.cert.trim())
+                    .ok();
+                let k = base64::engine::general_purpose::STANDARD
+                    .decode(secrets.key.trim())
+                    .ok();
+                c.zip(k)
+            } else {
+                None
+            };
+            let pem_refs = client_pem.as_ref().map(|(c, k)| (c.as_slice(), k.as_slice()));
+            match crate::saml::fortinet_cookie(server, trusted_cert, &options.realm, pem_refs, progress, cancelled) {
                 Ok(cookie) => up_req["cookie"] = Value::String(cookie),
-                Err(e) => return (Err(tr!("VPN “{}”: {e}", gw.name, e = e)), false),
+                Err(e) => {
+                    if cancelled() && try_handoff(flight, we_started) {
+                        return (Err(tr!("VPN “{}”: {e}", gw.name, e = e)), true);
+                    }
+                    return (Err(tr!("VPN “{}”: {e}", gw.name, e = e)), false);
+                }
             }
         }
         progress(&tr!("Connecting the VPN “{}”…", gw.name));
@@ -750,14 +834,13 @@ fn gateway_up_leader(
     let mut last_saml_url: Option<String> = None;
     loop {
         if cancelled() {
-            let other_waiters = matches!(
-                *flight.state.lock().unwrap_or_else(|e| e.into_inner()),
-                FlightState::Running { waiters } if waiters > 1
-            );
-            if we_started && !other_waiters {
+            if try_handoff(flight, we_started) {
+                return (Err(tr!("connection to the VPN “{}” cancelled", gw.name)), true);
+            }
+            if we_started {
                 let _ = request(&json!({ "op": "gw_down", "id": id }));
             }
-            return (Err(tr!("connection to the VPN “{}” cancelled", gw.name)), other_waiters);
+            return (Err(tr!("connection to the VPN “{}” cancelled", gw.name)), false);
         }
         let g = vm_gateways().into_iter().find(|g| g["id"] == id.as_str());
         let state = g
@@ -767,7 +850,12 @@ fn gateway_up_leader(
         if state == "up" {
             // The daemon brings it down after this long without streams.
             let idle_s = u64::from(gw.idle_minutes) * 60;
-            let _ = request_timeout(&json!({ "op": "vmd_idle", "id": id, "idle_s": idle_s }), FAST_TIMEOUT);
+            let policy = json!({"op":"vmd_idle","id":id,"idle_s":idle_s});
+            if request_timeout(&policy, FAST_TIMEOUT).is_err()
+                && let Err(e) = request_timeout(&policy, FAST_TIMEOUT)
+            {
+                progress(&tr!("Could not set VPN idle timeout: {}", e));
+            }
             return (Ok(id), false);
         }
         // AnyConnect SAML: openconnect gave a login URL for the browser.
@@ -776,14 +864,13 @@ fn gateway_up_leader(
         {
             last_saml_url = Some(url.to_string());
             if let Err(e) = crate::saml::anyconnect_login(&id, url, progress, cancelled) {
-                let other_waiters = matches!(
-                    *flight.state.lock().unwrap_or_else(|e| e.into_inner()),
-                    FlightState::Running { waiters } if waiters > 1
-                );
-                if we_started && !other_waiters {
+                if cancelled() && try_handoff(flight, we_started) {
+                    return (Err(tr!("VPN “{}”: {e}", gw.name, e = e)), true);
+                }
+                if we_started {
                     let _ = request(&json!({ "op": "gw_down", "id": id }));
                 }
-                return (Err(tr!("VPN “{}”: {e}", gw.name, e = e)), other_waiters);
+                return (Err(tr!("VPN “{}”: {e}", gw.name, e = e)), false);
             }
             start = Instant::now(); // the user's time does not count
             continue;
@@ -811,17 +898,16 @@ fn gateway_up_leader(
                         continue;
                     }
                     None => {
-                        let other_waiters = matches!(
-                            *flight.state.lock().unwrap_or_else(|e| e.into_inner()),
-                            FlightState::Running { waiters } if waiters > 1
-                        );
-                        if we_started && !other_waiters {
-                            let _ = request(&json!({ "op": "gw_down", "id": id }));
-                        }
                         // Other tabs still wait for this VPN: hand the question
                         // over to one of them instead of failing them all with
                         // the tunnel left waiting for an answer.
-                        return (Err(tr!("connection to the VPN “{}” cancelled", gw.name)), other_waiters);
+                        if try_handoff(flight, we_started) {
+                            return (Err(tr!("connection to the VPN “{}” cancelled", gw.name)), true);
+                        }
+                        if we_started {
+                            let _ = request(&json!({ "op": "gw_down", "id": id }));
+                        }
+                        return (Err(tr!("connection to the VPN “{}” cancelled", gw.name)), false);
                     }
                 }
             }
@@ -858,14 +944,6 @@ fn gateway_up_leader(
         }
         std::thread::sleep(Duration::from_millis(500));
     }
-}
-
-/// Stops a gateway in the VM and forgets its secrets (it was deleted).
-pub fn forget(gw: &Gateway) {
-    crate::keychain::forget(&config_account(&gw.id));
-    crate::keychain::forget(&password_account(&gw.id));
-    crate::keychain::forget(&secrets_account(&gw.id));
-    forget_vm_copy(&gw.id);
 }
 
 /// Disconnects a gateway's VPN (it reconnects on the next connection).
@@ -1336,21 +1414,39 @@ pub fn tunnel_log(gw_id: &str) -> Option<Vec<String>> {
     if !control().exists() {
         return None;
     }
-    let id = vm_gateways()
+    let gateway = vm_gateways()
         .into_iter()
-        .filter_map(|g| g["id"].as_str().map(str::to_string))
-        .find(|gid| vm_id_matches(gid, gw_id))?;
-    Some(
-        gateway_log(&id)
-            .iter()
-            .map(|l| crate::vm_text::translate_line(l))
-            .collect(),
-    )
+        .find(|g| g["id"].as_str().is_some_and(|id| vm_id_matches(id, gw_id)))?;
+    let id = gateway["id"].as_str()?;
+    let mut lines: Vec<_> = gateway_log(id)
+        .iter()
+        .map(|l| crate::vm_text::translate_line(l))
+        .collect();
+    if let (Some(rx), Some(tx)) = (gateway["rx_bytes"].as_u64(), gateway["tx_bytes"].as_u64()) {
+        let mib = |n: u64| format!("{:.2}", n as f64 / 1048576.);
+        lines.push(tr!("Gateway traffic · received {} MiB · sent {} MiB", mib(rx), mib(tx)));
+    }
+    if let Some(age) = gateway["handshake_age_secs"].as_u64() {
+        lines.push(tr!("WireGuard · oldest peer handshake {} s ago", age));
+    }
+    Some(lines)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_question_hides_only_secrets() {
+        let log = ["Please enter your username and password.".to_string()];
+        assert!(!Question::new("Username:", &log).secret);
+        assert!(Question::new("Password:", &log).secret);
+        assert!(Question::new("Password:", &[]).secret);
+        // It says nothing by itself: the log does.
+        assert!(Question::new("Response:", &[]).secret);
+        assert!(Question::new(">", &["Enter your OTP code".to_string()]).secret);
+        assert!(!Question::new(">", &["Choose a group".to_string()]).secret);
+    }
 
     #[test]
     fn gateways_to_reconnect() {

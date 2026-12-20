@@ -2,8 +2,12 @@
 #[macro_use]
 mod i18n;
 
+#[cfg(test)]
+mod audit_tests;
 mod cert_store;
 mod config;
+mod dashboard;
+mod draft;
 mod forward;
 mod forwards_dialog;
 mod gateway;
@@ -12,10 +16,12 @@ mod gradients;
 mod icons;
 mod keychain;
 mod keys;
+mod known_hosts;
 mod logs_dialog;
 mod menu;
 mod profile_editor;
 mod profiles;
+mod program_status;
 mod proxmox;
 mod proxmox_view;
 mod proxy;
@@ -63,9 +69,10 @@ use terminal_view::{
     ToggleReadOnly, ZoomIn, ZoomOut, ZoomReset,
 };
 use workspace::{
-    About, CheckForUpdates, CloseActive, ConnectGateway, DisconnectGateway, EqualizeSplits, Hide, HideOthers, Minimize,
-    NewTab, NewWindow, NextTab, OpenSettings, OpenVmSettings, PrevTab, QuickConnect, Quit, ShowAll, ShowSessionDetails,
-    SplitDown, SplitRight, ToggleSftp, ToggleSidebar, ToggleSplitZoom, ToggleStatusBar, Zoom,
+    About, CheckForUpdates, CloseActive, ConnectGateway, DisconnectGateway, EqualizeSplits, FindInPanes, Hide,
+    HideOthers, Minimize, NewTab, NewWindow, NextTab, OpenSettings, OpenVmSettings, PrevTab, QuickConnect, Quit,
+    SavedLayouts, ShowAll, ShowSessionDetails, SplitDown, SplitRight, ToggleSftp, ToggleSidebar, ToggleSplitZoom,
+    ToggleStatusBar, Zoom,
 };
 
 fn load_system_mono_fonts(cx: &App) {
@@ -109,6 +116,7 @@ fn install_menus(gateways: &[gateway::Gateway], cx: &mut App) {
                 MenuItem::action(tr!("New Tab"), NewTab),
                 MenuItem::action(tr!("New Window"), NewWindow),
                 MenuItem::action(tr!("Quick Connect"), QuickConnect),
+                MenuItem::action(tr!("Saved Layouts…"), SavedLayouts),
                 MenuItem::separator(),
                 MenuItem::action(tr!("Split Right"), SplitRight),
                 MenuItem::action(tr!("Split Down"), SplitDown),
@@ -125,6 +133,7 @@ fn install_menus(gateways: &[gateway::Gateway], cx: &mut App) {
                 MenuItem::action(tr!("Select Command Output"), SelectLastOutput),
                 MenuItem::separator(),
                 MenuItem::action(tr!("Find…"), Find),
+                MenuItem::action(tr!("Find in All Panes…"), FindInPanes),
                 MenuItem::action(tr!("Clear Buffer"), ClearBuffer),
                 MenuItem::separator(),
                 MenuItem::action(tr!("Read-Only Mode"), ToggleReadOnly),
@@ -245,6 +254,17 @@ fn watch_gateways_menu(cx: &mut App) {
 }
 
 fn main() {
+    // CI runs the signed binary with no user settings, network or VM startup.
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--check-bundled-vm")
+    {
+        if !cefiro_terminal_vmm::image::check_bundle() {
+            eprintln!("{}", tr!("Missing or unreadable bundled VM resources."));
+            std::process::exit(1);
+        }
+        return;
+    }
     settings::load();
     // `cefiro-terminal --vmd`: the background process that owns the gateway micro-VM.
     if std::env::args().nth(1).as_deref() == Some("--vmd") {
@@ -262,6 +282,7 @@ fn main() {
         let _ = settings::set_system_dark(dark);
         load_system_mono_fonts(cx);
         workspace::bind_keys(cx);
+        program_status::install(cx);
         menu::install_keyboard(cx);
         let initial_gws = load_vm_gateways();
         install_menus(&initial_gws, cx);
@@ -312,8 +333,7 @@ fn main() {
         // ⌘N also works with no window open (standard macOS terminal behavior).
         cx.on_action(|_: &NewWindow, cx| workspace::open_window(workspace::Initial::Default, cx));
         cx.on_action(|_: &Quit, cx| {
-            workspace::save_session(cx);
-            cx.quit();
+            workspace::save_and_quit(cx);
         });
         workspace::open_initial_windows(cx);
         cx.activate(true);

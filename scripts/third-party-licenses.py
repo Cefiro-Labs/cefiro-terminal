@@ -12,10 +12,26 @@ Usage: scripts/third-party-licenses.py > THIRD_PARTY_LICENSES.txt
 
 import json
 import os
+import platform
 import subprocess
 import sys
 
-TARGET = os.environ.get("TARGET_TRIPLE", "aarch64-apple-darwin")
+
+def _detect_target() -> str:
+    if env := os.environ.get("TARGET_TRIPLE"):
+        return env
+    try:
+        out = subprocess.check_output(["rustc", "-vV"], text=True)
+        for line in out.splitlines():
+            if line.startswith("host: "):
+                return line.removeprefix("host: ").strip()
+    except (OSError, subprocess.CalledProcessError):
+        pass
+    machine = platform.machine()
+    return "x86_64-apple-darwin" if machine == "x86_64" else "aarch64-apple-darwin"
+
+
+TARGET = _detect_target()
 LICENSE_PREFIXES = ("license", "licence", "copying", "notice", "copyright", "unlicense")
 
 # Statically linked, but not a crate (downloaded by build.rs).

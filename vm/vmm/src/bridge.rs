@@ -71,6 +71,71 @@ pub fn same_user(s: &UnixStream) -> bool {
     r == 0 && cred.uid == unsafe { libc::getuid() }
 }
 
+#[cfg(target_os = "macos")]
+fn peer_executable_path(s: &UnixStream) -> Option<std::path::PathBuf> {
+    use std::ffi::CStr;
+    let fd = std::os::fd::AsRawFd::as_raw_fd(s);
+    let mut pid: libc::pid_t = 0;
+    let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+    let r = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_LOCAL,
+            libc::LOCAL_PEERPID,
+            (&mut pid as *mut libc::pid_t).cast(),
+            &mut len,
+        )
+    };
+    if r != 0 || pid <= 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    let n = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
+    if n <= 0 {
+        return None;
+    }
+    let cstr = CStr::from_bytes_until_nul(&buf[..=n as usize]).ok()?;
+    let path = std::path::PathBuf::from(cstr.to_str().ok()?);
+    std::fs::canonicalize(&path).ok().or(Some(path))
+}
+
+/// Whether the peer of a Unix control socket is authorized to talk to the daemon:
+/// same UID everywhere, and on macOS also the same executable (or, for a
+/// dev-resigned daemon copy, a peer matching the stamped SHA-256).
+pub fn authorized_peer(s: &UnixStream) -> bool {
+    if !same_user(s) {
+        return false;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let (Ok(me), Some(peer)) = (
+            std::env::current_exe().and_then(std::fs::canonicalize),
+            peer_executable_path(s),
+        ) else {
+            return false;
+        };
+        if peer == me {
+            return true;
+        }
+        if std::env::var_os("CEFIRO_TERMINAL_VM_RESIGNED").is_some()
+            && let Some(name) = me.file_name().and_then(|n| n.to_str())
+            && let Some(dir) = me.parent()
+        {
+            let stamp = dir.join(format!("{name}.sha256"));
+            if let (Ok(expected), Ok(actual)) = (std::fs::read_to_string(stamp), crate::image::sha256_file(&peer))
+                && actual.eq_ignore_ascii_case(expected.trim())
+            {
+                return true;
+            }
+        }
+        false
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        true
+    }
+}
+
 /// Reads one line without buffering past it (the rest of the stream may be
 /// a raw pipe).
 pub fn read_line_unbuffered(s: &mut impl Read) -> io::Result<String> {

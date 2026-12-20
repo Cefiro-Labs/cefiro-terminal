@@ -31,9 +31,38 @@ pub const LOGIN_TIMEOUT: Duration = Duration::from_secs(180);
 const MAX_HEAD: usize = 16 * 1024;
 
 /// Where the browser starts a FortiGate SAML login (`server` is `host` or
+/// `host:port`, as for openfortivpn), optionally with a `realm`.
+pub fn fortinet_login_url_with_realm(server: &str, realm: &str) -> Result<String, String> {
+    let s = server.trim();
+    if s.is_empty()
+        || s.bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'/' | b'?' | b'#' | b'@' | b'\\'))
+    {
+        return Err("servidor VPN no válido".into());
+    }
+    let authority = if s.contains(':') && !s.starts_with('[') && s.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("[{s}]")
+    } else {
+        s.to_string()
+    };
+    let r = realm.trim();
+    if !r.is_empty() {
+        if !r
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        {
+            return Err("realm de FortiGate no válido".into());
+        }
+        Ok(format!("https://{authority}/remote/saml/start?redirect=1&realm={r}"))
+    } else {
+        Ok(format!("https://{authority}/remote/saml/start?redirect=1"))
+    }
+}
+
+/// Where the browser starts a FortiGate SAML login (`server` is `host` or
 /// `host:port`, as for openfortivpn).
 pub fn fortinet_login_url(server: &str) -> String {
-    format!("https://{}/remote/saml/start?redirect=1", server.trim())
+    fortinet_login_url_with_realm(server, "").unwrap_or_default()
 }
 
 /// The session id of a FortiGate redirect (`GET /?id=… HTTP/1.1`): letters,
@@ -109,14 +138,23 @@ impl Waiter {
 
     /// The first request whose line `wanted` accepts, within `timeout`.
     /// Other requests (a favicon, a stray tab) get a 404. `cancelled` is
-    /// polled a few times a second.
+    /// polled frequently, and idle browser preconnect sockets never stall the loop.
     pub fn wait(
         &self,
         timeout: Duration,
         wanted: &dyn Fn(&str) -> bool,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Redirect, String> {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+
+        const MAX_READERS: usize = 16;
         let start = Instant::now();
+        let active = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = mpsc::channel::<(TcpStream, Vec<u8>, String)>();
+        let port = self.port;
+        let bound_port = self.listener.local_addr().map_or(port, |a| a.port());
         loop {
             if cancelled() {
                 return Err("inicio de sesión cancelado".into());
@@ -127,47 +165,99 @@ impl Waiter {
                     timeout.as_secs() / 60
                 ));
             }
-            let mut stream = match self.listener.accept() {
-                Ok((s, peer)) if peer.ip().is_loopback() => s,
-                Ok(_) => continue,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(200));
+            while let Ok((mut stream, bytes, request_line)) = rx.try_recv() {
+                if !is_valid_saml_request(&bytes, bound_port) {
+                    let _ = reply(
+                        &mut stream,
+                        "403 Forbidden",
+                        "Solicitud no válida para el inicio de sesión de Cefiro Terminal.",
+                    );
                     continue;
                 }
-                Err(e) => return Err(format!("127.0.0.1:{}: {e}", self.port)),
-            };
-            let Ok(bytes) = read_head(&mut stream) else {
-                continue;
-            };
-            let request_line = String::from_utf8_lossy(&bytes)
-                .lines()
-                .next()
-                .unwrap_or_default()
-                .to_string();
-            if wanted(&request_line) {
-                return Ok(Redirect {
-                    stream,
-                    request_line,
-                    bytes,
-                });
+                if wanted(&request_line) {
+                    return Ok(Redirect {
+                        stream,
+                        request_line,
+                        bytes,
+                    });
+                }
+                let _ = reply(
+                    &mut stream,
+                    "404 Not Found",
+                    "No es la respuesta del inicio de sesión que espera Cefiro Terminal.",
+                );
             }
-            let _ = reply(
-                &mut stream,
-                "404 Not Found",
-                "No es la respuesta del inicio de sesión que espera Cefiro Terminal.",
-            );
+            match self.listener.accept() {
+                Ok((mut s, peer)) if peer.ip().is_loopback() => {
+                    if active.load(Ordering::Relaxed) >= MAX_READERS {
+                        continue;
+                    }
+                    active.fetch_add(1, Ordering::Relaxed);
+                    let active = active.clone();
+                    let tx = tx.clone();
+                    std::thread::spawn(move || {
+                        if let Ok(bytes) = read_head(&mut s) {
+                            let request_line = String::from_utf8_lossy(&bytes)
+                                .lines()
+                                .next()
+                                .unwrap_or_default()
+                                .to_string();
+                            let _ = tx.send((s, bytes, request_line));
+                        }
+                        active.fetch_sub(1, Ordering::Relaxed);
+                    });
+                }
+                Ok(_) => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(e) => return Err(format!("127.0.0.1:{}: {e}", self.port)),
+            }
         }
     }
 }
 
-/// Reads a request head (up to the blank line) from a fresh connection.
+fn is_valid_saml_request(bytes: &[u8], port: u16) -> bool {
+    let head = String::from_utf8_lossy(bytes);
+    let mut host_ok = false;
+    let mut host_count = 0usize;
+    let mut sec_fetch_ok = true;
+    for line in head.lines().skip(1) {
+        if line.is_empty() {
+            break;
+        }
+        let Some((k, v)) = line.split_once(':') else { continue };
+        let name = k.trim();
+        let val = v.trim();
+        if name.eq_ignore_ascii_case("host") {
+            host_count += 1;
+            let low = val.to_ascii_lowercase();
+            host_ok = low == "127.0.0.1"
+                || low == format!("127.0.0.1:{port}")
+                || low == "localhost"
+                || low == format!("localhost:{port}")
+                || low == "[::1]"
+                || low == format!("[::1]:{port}");
+        } else if name.eq_ignore_ascii_case("sec-fetch-mode") {
+            sec_fetch_ok = val.eq_ignore_ascii_case("navigate");
+        }
+    }
+    host_count == 1 && host_ok && sec_fetch_ok
+}
+
+/// Reads a request head (up to the blank line) from a fresh connection within
+/// a fixed total deadline so idle preconnects cannot stall the listener.
 fn read_head(stream: &mut TcpStream) -> io::Result<Vec<u8>> {
     stream.set_nonblocking(false)?;
-    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    stream.set_write_timeout(Some(Duration::from_secs(3)))?;
     let mut buf = Vec::new();
     let mut chunk = [0u8; 2048];
     while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+        let rem = deadline
+            .checked_duration_since(Instant::now())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "cabecera agotada"))?;
+        stream.set_read_timeout(Some(rem.max(Duration::from_millis(50))))?;
         let n = stream.read(&mut chunk)?;
         if n == 0 {
             return Err(io::ErrorKind::UnexpectedEof.into());
@@ -306,5 +396,45 @@ mod tests {
                 .unwrap_err()
                 .contains("cancelado")
         );
+    }
+
+    #[test]
+    fn rejects_bad_host_and_sec_fetch_and_handles_preconnect() {
+        let w = Waiter::bind(0).unwrap();
+        let port = w.listener.local_addr().unwrap().port();
+        // Idle preconnect socket held open for the duration of the test.
+        let _idle = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let browser = std::thread::spawn(move || {
+            let send = |raw: &str| {
+                let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+                s.write_all(raw.as_bytes()).unwrap();
+                let mut out = String::new();
+                s.read_to_string(&mut out).unwrap();
+                out
+            };
+            let rebind = send("GET /api/sso/evil HTTP/1.1\r\nHost: evil.example\r\n\r\n");
+            let csrf = send(&format!(
+                "GET /api/sso/csrf HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nSec-Fetch-Mode: no-cors\r\n\r\n"
+            ));
+            let mut good = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            write!(
+                good,
+                "GET /api/sso/good HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nSec-Fetch-Mode: navigate\r\n\r\n"
+            )
+            .unwrap();
+            (rebind, csrf)
+        });
+        let r = w
+            .wait(Duration::from_secs(2), &is_anyconnect_redirect, &|| false)
+            .unwrap();
+        assert_eq!(r.request_line, "GET /api/sso/good HTTP/1.1");
+        let (rebind, csrf) = browser.join().unwrap();
+        assert!(rebind.starts_with("HTTP/1.1 403"), "{rebind}");
+        assert!(csrf.starts_with("HTTP/1.1 403"), "{csrf}");
+        assert_eq!(
+            fortinet_login_url_with_realm("2001:db8::1", "corp").unwrap(),
+            "https://[2001:db8::1]/remote/saml/start?redirect=1&realm=corp"
+        );
+        assert!(fortinet_login_url_with_realm("vpn.example/evil", "").is_err());
     }
 }

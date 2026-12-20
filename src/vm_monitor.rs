@@ -53,10 +53,9 @@ impl VmMonitor {
     fn push(&mut self, s: VmStats) {
         self.unsupported = false;
         // Counters that go back: the VM restarted, its history is another one.
-        if self
-            .last
-            .is_some_and(|p| s.cpu_total < p.cpu_total || s.cpu_idle < p.cpu_idle)
-        {
+        // Only treat `cpu_total` going backwards as a reset (`iowait` can dip by
+        // 1-2 ticks under `CONFIG_NO_HZ_IDLE=y`).
+        if self.last.is_some_and(|p| s.cpu_total < p.cpu_total) {
             self.clear();
         }
         if let Some(p) = self.last {
@@ -65,7 +64,7 @@ impl VmMonitor {
                 // Asked again before a tick went by: nothing to measure yet.
                 return;
             }
-            let idle = (s.cpu_idle - p.cpu_idle).min(total);
+            let idle = s.cpu_idle.saturating_sub(p.cpu_idle).min(total);
             push_capped(&mut self.cpu, 1. - idle as f32 / total as f32);
         }
         if s.mem_total_kib > 0 {
@@ -275,5 +274,17 @@ mod tests {
         assert!(!m.unsupported);
         m.clear();
         assert!(m.is_empty());
+    }
+
+    #[test]
+    fn iowait_dip_does_not_clear_history() {
+        let mut m = VmMonitor::default();
+        m.record(Ok(s(1000, 500, 1024, 512)));
+        m.record(Ok(s(1100, 550, 1024, 512)));
+        assert_eq!(m.cpu.len(), 1);
+        // `cpu_total` advances while `cpu_idle` dips slightly (NO_HZ_IDLE iowait jitter).
+        m.record(Ok(s(1200, 548, 1024, 512)));
+        assert_eq!(m.cpu.len(), 2);
+        assert_eq!(m.cpu[1], 1.0);
     }
 }

@@ -786,6 +786,8 @@ pub struct ProfileEditor {
     proxmox_resource: crate::proxmox::ResourceKind,
     proxmox_console: crate::proxmox::ConsoleKind,
     proxmox_auth: crate::proxmox::ProxmoxAuth,
+    orig_kind: KindTag,
+    orig_has_saved_secret: bool,
     api_has_saved_secret: bool,
     proxmox_auto_name: Option<String>,
     proxmox_detected_probe: Option<crate::proxmox::ConsoleProbe>,
@@ -846,7 +848,7 @@ pub struct ProfileEditor {
     /// Bounds of the protocol selector in the last frame, to open its menu under it.
     kind_anchor: Rc<Cell<Bounds<Pixels>>>,
     /// Snapshot of the form when it opened, to warn about unsaved edits.
-    initial: String,
+    initial: crate::draft::Baseline,
     _subs: Vec<Subscription>,
 }
 
@@ -1179,6 +1181,8 @@ impl ProfileEditor {
             proxmox_resource: pve_resource,
             proxmox_console: pve_console,
             proxmox_auth: pve_auth,
+            orig_kind: profile.kind.tag(),
+            orig_has_saved_secret: false,
             api_has_saved_secret: false,
             proxmox_auto_name: None,
             proxmox_detected_probe: None,
@@ -1271,7 +1275,7 @@ impl ProfileEditor {
             folder_picker: None,
             kind_menu: None,
             kind_anchor: Rc::default(),
-            initial: String::new(),
+            initial: Default::default(),
             _subs: Vec::new(),
         };
         let mut this = this;
@@ -1288,7 +1292,8 @@ impl ProfileEditor {
                     .spawn(async move { crate::keychain::get(&pid).is_some() })
                     .await;
                 let _ = ed.update(cx, |ed, cx| {
-                    ed.api_has_saved_secret = has;
+                    ed.orig_has_saved_secret = has;
+                    ed.api_has_saved_secret = has && ed.kind == ed.orig_kind;
                     ed.update_port_placeholder(cx);
                     cx.notify();
                 });
@@ -1421,8 +1426,8 @@ impl ProfileEditor {
         })
     }
 
-    /// Everything the form holds, as text, to tell whether it was edited.
-    fn fingerprint(&self, cx: &App) -> String {
+    /// Compare the profile options and every text field with the opening draft.
+    fn fingerprint(&self, cx: &App) -> crate::draft::Baseline {
         let mut out = format!(
             "{:?}|{:?}|{:?}|{:?}|{}|{}|{}|{:?}|",
             self.kind,
@@ -1462,15 +1467,20 @@ impl ProfileEditor {
             self.truenas_auth,
             self.truenas_auto_start,
         ));
+        let mut draft = crate::draft::Draft::default();
+        draft.field(&out);
         for input in self.inputs() {
-            out.push('\u{1f}');
-            out.push_str(input.read(cx).text());
+            draft.field(input.read(cx).text());
         }
-        out
+        draft.finish()
+    }
+
+    pub(crate) fn is_dirty(&self, cx: &App) -> bool {
+        self.fingerprint(cx) != self.initial
     }
 
     /// Cancel / Esc: asks before throwing away unsaved edits.
-    fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.fingerprint(cx) == self.initial {
             close_modal(&self.workspace, window, cx);
             return;
@@ -1495,6 +1505,15 @@ impl ProfileEditor {
     fn set_kind(&mut self, k: KindTag, window: &mut Window, cx: &mut Context<Self>) {
         if self.kind != k {
             self.kind = k;
+            self.proxmox_req_seq = self.proxmox_req_seq.wrapping_add(1);
+            self.truenas_req_seq = self.truenas_req_seq.wrapping_add(1);
+            self.proxmox_test = None;
+            self.proxmox_detected_probe = None;
+            self.proxmox_picker = None;
+            self.truenas_test = None;
+            self.truenas_detected_probe = None;
+            self.truenas_picker = None;
+            self.api_has_saved_secret = self.orig_has_saved_secret && self.kind == self.orig_kind;
             if !self.existing && matches!(k, KindTag::Proxmox | KindTag::TrueNas) {
                 self.save_password = true;
             }
@@ -1960,19 +1979,21 @@ impl ProfileEditor {
             };
         }
         let mut login_script: Vec<Step> = Vec::new();
-        for (e, s) in &self.script {
-            let step = Step {
-                expect: e.read(cx).text().to_string(),
-                send: s.read(cx).text().to_string(),
-            };
-            if step.expect.is_empty() && step.send.is_empty() {
-                continue;
+        if EditorTab::for_kind(self.kind, self.opens()).contains(&EditorTab::Login) {
+            for (e, s) in &self.script {
+                let step = Step {
+                    expect: e.read(cx).text().to_string(),
+                    send: s.read(cx).text().to_string(),
+                };
+                if step.expect.is_empty() && step.send.is_empty() {
+                    continue;
+                }
+                // Step by step, to point at the row that fails.
+                crate::script::Runner::new(std::slice::from_ref(&step))
+                    .map_err(|err| tr!("Login script: {e}", e = err))
+                    .map_err(Invalid::at(Tab::Login, e))?;
+                login_script.push(step);
             }
-            // Step by step, to point at the row that fails.
-            crate::script::Runner::new(std::slice::from_ref(&step))
-                .map_err(|err| tr!("Login script: {e}", e = err))
-                .map_err(Invalid::at(Tab::Login, e))?;
-            login_script.push(step);
         }
         Ok(Profile {
             id: self.id.clone(),
@@ -2075,55 +2096,32 @@ impl ProfileEditor {
             _ => false,
         };
         let api_secret = if own_api {
-            self.api_secret.read(cx).text().trim().to_string()
+            self.api_secret.read(cx).text().to_string()
         } else {
             String::new()
         };
-        let keep_password = matches!(
-            profile.kind,
-            ProfileKind::Ssh {
-                save_password: true,
-                ..
-            } | ProfileKind::Vnc {
-                save_password: true,
-                ..
-            } | ProfileKind::Rdp {
-                save_password: true,
-                ..
-            } | ProfileKind::Proxmox {
-                save_password: true,
-                ..
-            } | ProfileKind::TrueNas {
-                save_password: true,
-                ..
-            }
-        );
-        if keep_password
-            && !api_secret.is_empty()
-            && let Err(e) = crate::keychain::try_set(&profile.id, &api_secret)
-        {
-            self.error = Some(tr!("Couldn't save: {e}", e = e));
-            cx.notify();
-            return;
-        }
-        let mut target_changed = false;
-        let res = Store::load().and_then(|mut s| {
+        let keep_password = profile.kind.keeps_password();
+        let res = Store::edit_credentials(|s, changes| {
+            let mut target_changed = false;
             if let Some(prev) = s.profiles.iter().find(|p| p.id == profile.id) {
                 let exit = |group: &Option<String>| s.gateway_chain(group.as_deref()).map(|g| g.id);
                 target_changed =
                     auth_target(&prev.kind) != auth_target(&profile.kind) || exit(&prev.group) != exit(&profile.group);
             }
+            if keep_password && !api_secret.is_empty() {
+                changes.insert(profile.id.clone(), Some(api_secret.clone()));
+            } else if (!keep_password || target_changed)
+                && s.profiles.iter().any(|x| x.id == profile.id && x.kind.keeps_password())
+            {
+                changes.insert(profile.id.clone(), None);
+            }
             s.upsert(profile.clone());
-            s.save()
+            Ok(())
         });
         if let Err(e) = res {
             self.error = Some(tr!("Couldn't save: {e}", e = e));
             cx.notify();
             return;
-        }
-        // Forget stored password if disabled OR if protocol/host/user changed without a fresh secret.
-        if !keep_password || (target_changed && api_secret.is_empty()) {
-            crate::keychain::forget(&profile.id);
         }
         let ws = self.workspace.clone();
         if let Some(ws) = ws.upgrade() {
@@ -2142,12 +2140,39 @@ impl ProfileEditor {
             Ok(p) => p,
             Err(e) => return self.invalid(e, window, cx),
         };
+        let orig_id = self.id.clone();
         p.id = new_id("p");
         p.name = tr!("{} (copy)", p.name);
+        let own_api = match self.kind {
+            KindTag::Proxmox => {
+                self.proxmox_mode == crate::proxmox::ProxmoxMode::Server || self.proxmox_server_id.is_none()
+            }
+            KindTag::TrueNas => self.linked_truenas_server().is_none(),
+            _ => false,
+        };
+        let typed_secret = if own_api {
+            self.api_secret.read(cx).text().to_string()
+        } else {
+            String::new()
+        };
+        let copy_secret = if p.kind.keeps_password() && own_api {
+            if !typed_secret.is_empty() {
+                Some(typed_secret)
+            } else if self.api_has_saved_secret {
+                crate::keychain::get(&orig_id)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let ws = self.workspace.clone();
-        let res = Store::load().and_then(|mut s| {
+        let res = Store::edit_credentials(|s, changes| {
+            if let Some(secret) = copy_secret {
+                changes.insert(p.id.clone(), Some(secret));
+            }
             s.upsert(p.clone());
-            s.save()
+            Ok(())
         });
         if let Err(e) = res {
             self.error = Some(tr!("Couldn't save: {e}", e = e));
@@ -2167,7 +2192,7 @@ impl ProfileEditor {
         let answer = window.prompt(
             PromptLevel::Warning,
             &tr!("Delete the connection “{name}”?", name = name),
-            Some(tr!("This can't be undone.")),
+            Some(&Store::delete_detail(&self.id)),
             &[tr!("Delete connection"), tr!("Cancel")],
             cx,
         );
@@ -2177,10 +2202,7 @@ impl ProfileEditor {
             if answer.await != Ok(0) {
                 return;
             }
-            let res = Store::load().and_then(|mut s| {
-                s.remove_profile(&id);
-                s.save()
-            });
+            let res = Store::delete_profile(&id);
             if let Err(e) = res {
                 // Still in the file: keep the editor open and say why.
                 let _ = ed.update(cx, |ed, cx| {
@@ -2646,7 +2668,15 @@ impl ProfileEditor {
                     tr!("Reconnect only if the connection drops"),
                     cx,
                     |o| o.auto_reconnect = !o.auto_reconnect,
-                )),
+                ))
+                .child(check(
+                    "rdp-require-nla",
+                    o.require_nla,
+                    tr!("Require NLA"),
+                    cx,
+                    |o| o.require_nla = !o.require_nla,
+                ))
+                .child(hint(tr!("If off, servers without NLA (like xrdp) are tried over TLS only, after checking their key."))),
             _ => return col,
         };
         page.child(crate::ui::divider()).child(div().flex().child(reset))
@@ -2691,6 +2721,7 @@ impl ProfileEditor {
                 o.keyboard_layout = d.keyboard_layout;
                 o.swap_mouse_buttons = d.swap_mouse_buttons;
                 o.auto_reconnect = d.auto_reconnect;
+                o.require_nla = d.require_nla;
             }
             _ => {}
         }
@@ -3092,12 +3123,30 @@ impl ProfileEditor {
         }
         if tab == EditorTab::Display {
             let scale = row()
-                .child(pick("vnc-fit", tr!("Fit the window"), !o.actual_size, cx, |o| {
-                    o.actual_size = false
-                }))
+                .child(pick(
+                    "vnc-fit",
+                    tr!("Fit the window"),
+                    !o.actual_size && !o.follow_resize,
+                    cx,
+                    |o| {
+                        o.follow_resize = false;
+                        o.actual_size = false
+                    },
+                ))
                 .child(pick("vnc-real", tr!("Actual size"), o.actual_size, cx, |o| {
+                    o.follow_resize = false;
                     o.actual_size = true
-                }));
+                }))
+                .child(pick(
+                    "vnc-resize",
+                    tr!("Resize desktop"),
+                    o.follow_resize && !o.actual_size,
+                    cx,
+                    |o| {
+                        o.actual_size = false;
+                        o.follow_resize = true;
+                    },
+                ));
             let quality = VncQuality::ALL.iter().copied().enumerate().fold(row(), |d, (i, q)| {
                 d.child(pick(("vnc-quality", i), q.label(), o.quality == q, cx, move |o| {
                     o.quality = q
@@ -3108,6 +3157,11 @@ impl ProfileEditor {
                 .child(hint(tr!(
                     "At actual size, the image scrolls when the pointer nears an edge."
                 )))
+                .when(o.follow_resize, |d| {
+                    d.child(hint(tr!(
+                        "Resizing affects other viewers. If unsupported or view only, the image fits the pane."
+                    )))
+                })
                 .child(field(tr!("Quality"), quality))
                 .child(check(
                     "vnc-cursor",
@@ -3365,6 +3419,13 @@ impl ProfileEditor {
             .child(field(tr!("Bell"), bell))
             .child(field(tr!("Scrollback"), scroll))
             .child(check(
+                "term-no-history",
+                o.exclude_history,
+                tr!("Exclude this profile from saved terminal history"),
+                cx,
+                |o| o.exclude_history = !o.exclude_history,
+            ))
+            .child(check(
                 "term-bs",
                 o.backspace_ctrl_h,
                 tr!("Backspace sends ^H (for old systems)"),
@@ -3477,7 +3538,9 @@ impl ProfileEditor {
                 let d = crate::vnc_client::VncOptions::default();
                 let o = &self.vnc;
                 if tab == EditorTab::Display {
-                    n(o.actual_size != d.actual_size) + n(o.quality != d.quality) + n(o.local_cursor != d.local_cursor)
+                    n(o.actual_size != d.actual_size || o.follow_resize != d.follow_resize)
+                        + n(o.quality != d.quality)
+                        + n(o.local_cursor != d.local_cursor)
                 } else {
                     n(o.view_only != d.view_only)
                         + n(o.clipboard != d.clipboard)
@@ -3555,6 +3618,7 @@ impl ProfileEditor {
                     + n(!self.font.read(cx).text().trim().is_empty())
                     + n(o.font_size != d.font_size)
                     + n(o.scrollback != d.scrollback)
+                    + n(o.exclude_history)
                     + n(o.log != d.log)
                     + n(o.backspace_ctrl_h != d.backspace_ctrl_h)
                     + n(!self.words.read(cx).text().trim().is_empty())
@@ -3590,6 +3654,7 @@ impl ProfileEditor {
                 n(o.keyboard_layout != d.keyboard_layout)
                     + n(o.swap_mouse_buttons != d.swap_mouse_buttons)
                     + n(o.auto_reconnect != d.auto_reconnect)
+                    + n(o.require_nla != d.require_nla)
             }
         }
     }
@@ -3741,7 +3806,7 @@ impl ProfileEditor {
     }
 
     /// The protocol menu, open under its selector.
-    fn render_kind_menu(&self, position: Point<Pixels>, cx: &mut Context<Self>) -> AnyElement {
+    fn render_kind_menu(&self, position: Point<Pixels>, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let weak = cx.entity().downgrade();
         let w = weak.clone();
         let on_close: crate::menu::Callback = Rc::new(move |_: &mut Window, cx: &mut App| {
@@ -3764,7 +3829,7 @@ impl ProfileEditor {
                 .checked(k == self.kind)
             })
             .collect();
-        crate::menu::context_menu_at(position, Corner::TopLeft, entries, on_close).into_any_element()
+        crate::menu::context_menu_at(window, position, Corner::TopLeft, entries, on_close).into_any_element()
     }
 
     /// Under Location: where its traffic goes out, which it inherits from
@@ -4619,9 +4684,18 @@ impl ProfileEditor {
                 )));
                 return;
             }
-            let res =
-                crate::proxmox::discover_cluster(&host, port, &fallbacks, auth, &user, &secret, gw.as_ref(), false)
-                    .await;
+            let res = crate::proxmox::discover_cluster(
+                &host,
+                port,
+                &fallbacks,
+                auth,
+                &user,
+                &secret,
+                gw.as_ref(),
+                false,
+                None,
+            )
+            .await;
             let _ = tx.send(res);
         });
 
@@ -4704,7 +4778,7 @@ impl ProfileEditor {
                         st.untrusted_cert = Some((host, key_id, fingerprint, changed));
                         ed.error = None;
                     }
-                    Err(crate::proxmox::ListError::Other(msg)) => {
+                    Err(crate::proxmox::ListError::Other(msg)|crate::proxmox::ListError::Rejected(msg)) => {
                         ed.proxmox_test = None;
                         ed.error = Some(msg);
                     }
@@ -4829,9 +4903,18 @@ impl ProfileEditor {
                 )));
                 return;
             }
-            let res =
-                crate::proxmox::discover_cluster(&host, port, &fallback_hosts, auth, &user, &secret, gw.as_ref(), true)
-                    .await;
+            let res = crate::proxmox::discover_cluster(
+                &host,
+                port,
+                &fallback_hosts,
+                auth,
+                &user,
+                &secret,
+                gw.as_ref(),
+                true,
+                None,
+            )
+            .await;
             let _ = tx.send(res);
         });
         cx.spawn_in(window, async move |ed, cx| {
@@ -4863,7 +4946,7 @@ impl ProfileEditor {
                         p.error = None;
                         p.untrusted_cert = Some((host, key_id, fingerprint, changed));
                     }
-                    Err(crate::proxmox::ListError::Other(msg)) => {
+                    Err(crate::proxmox::ListError::Other(msg) | crate::proxmox::ListError::Rejected(msg)) => {
                         p.untrusted_cert = None;
                         p.error = Some(msg);
                     }
@@ -5524,7 +5607,7 @@ impl ProfileEditor {
                         st.untrusted_cert = Some((host, key_id, fingerprint, changed));
                         ed.error = None;
                     }
-                    Err(crate::truenas::ListError::Other(msg)) => {
+                    Err(crate::truenas::ListError::Other(msg) | crate::truenas::ListError::Rejected(msg)) => {
                         ed.truenas_test = None;
                         ed.error = Some(msg);
                     }
@@ -5631,7 +5714,7 @@ impl ProfileEditor {
                         p.error = None;
                         p.untrusted_cert = Some((host, key_id, fingerprint, changed));
                     }
-                    Err(crate::truenas::ListError::Other(msg)) => {
+                    Err(crate::truenas::ListError::Other(msg) | crate::truenas::ListError::Rejected(msg)) => {
                         p.untrusted_cert = None;
                         p.error = Some(msg);
                     }
@@ -6397,7 +6480,7 @@ impl Focusable for ProfileEditor {
 }
 
 impl Render for ProfileEditor {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme();
         // The sections this protocol needs; a counter shows on those with changes.
         let tabs = EditorTab::for_kind(self.kind, self.opens());
@@ -6516,7 +6599,7 @@ impl Render for ProfileEditor {
             .as_ref()
             .map(|picker| self.render_truenas_picker(picker, cx));
 
-        let kind_menu = self.kind_menu.map(|pos| self.render_kind_menu(pos, cx));
+        let kind_menu = self.kind_menu.map(|pos| self.render_kind_menu(pos, window, cx));
 
         // As tall on every section, so the rail doesn't move under the pointer.
         let main_dialog = crate::ui::sheet_frame(740.)
@@ -6677,7 +6760,7 @@ impl GroupDialog {
         }
         let id = self.id.clone();
         let parent = self.parent.clone();
-        let res = Store::load().and_then(|mut s| {
+        let res = Store::edit(|s| {
             let valid_parent = parent.filter(|pid| s.container_exists(pid));
             if s.groups
                 .iter()
@@ -6697,7 +6780,7 @@ impl GroupDialog {
                     s.create_folder(&name, valid_parent);
                 }
             }
-            s.save()
+            Ok(())
         });
         match res {
             Ok(()) => {

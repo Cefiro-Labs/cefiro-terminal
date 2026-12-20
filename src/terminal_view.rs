@@ -187,6 +187,7 @@ enum SelectionKind {
 /// Short bottom pill about the clipboard: a copy, or a paste that did not go.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ClipboardNotice {
+    TooLong,
     /// Triggered by the user (e.g. right-click on a selection or OCR copy).
     Copied,
     /// Triggered by the program inside the terminal via OSC 52.
@@ -212,6 +213,7 @@ struct StatusSig {
 
 pub struct TerminalView {
     session: Session,
+    pub(crate) sftp_panel: Option<Entity<crate::sftp_panel::SftpPanel>>,
     focus: FocusHandle,
     scroll_accum: f32,
     pub title: SharedString,
@@ -232,6 +234,9 @@ pub struct TerminalView {
     /// Grid refs are untracked and go stale on the next write, so only the
     /// coordinates are kept between mouse events.
     sel_anchor: Option<(u16, u32)>,
+    /// Initial word/line selection span in screen coordinates so dragging keeps
+    /// the original double/triple-clicked span anchored.
+    sel_init_span: Option<((u16, u32), (u16, u32))>,
     sel_kind: SelectionKind,
     sel_dragged: bool,
     search: Option<Search>,
@@ -245,6 +250,9 @@ pub struct TerminalView {
     /// The remote pointer image, uploaded (by its generation).
     cursor_img: Option<(u64, Arc<RenderImage>)>,
     remote_buttons: u8,
+    /// Where the remote desktop last saw the pointer, to let go of the buttons
+    /// there when the window or the pane stops being active.
+    remote_pointer: Option<(u16, u16)>,
     remote_mods: Modifiers,
     /// Keys sent as key-down, to send their key-up.
     remote_keys: HashSet<String>,
@@ -277,6 +285,7 @@ pub struct TerminalView {
     row_cache: Vec<CachedRow>,
     cached_cols: usize,
     cached_cursor: Option<RenderCursor>,
+    cached_password_input: bool,
     cached_bg: Rgb,
     cached_cursor_color: Rgb,
     cached_font_sig: FontSig,
@@ -292,8 +301,10 @@ pub struct TerminalView {
     font_size_delta: f32,
     /// Active OSC 9;4 progress bar reported by the running program.
     progress: Option<ProgressReport>,
+    pub(crate) programs: crate::program_status::Records,
     /// Clipboard paste awaiting user confirmation (multiline or escape injection).
     pending_paste: Option<PendingPaste>,
+    broadcast: std::rc::Weak<Broadcast>,
     /// Pointer shape requested by the running program (OSC 22).
     mouse_shape: MouseShape,
     /// Pointer hidden while typing (when `mouse_hide_while_typing` is enabled).
@@ -315,7 +326,8 @@ pub struct TerminalView {
     truenas_browser: Option<Entity<crate::truenas_view::TrueNasView>>,
     /// Last status sent with [`TerminalEvent::StatusChanged`].
     last_status: Option<StatusSig>,
-    _focus_subs: Vec<Subscription>,
+    _window_subs: Vec<Subscription>,
+    _entity_subs: Vec<Subscription>,
     _events: Task<()>,
     _compress: Task<()>,
 }
@@ -329,7 +341,55 @@ impl Drop for TerminalView {
     }
 }
 
+/// Only the owning tab holds a strong reference. Removing, splitting or
+/// detaching panes invalidates the group without touching any other tab.
+pub(crate) struct Broadcast {
+    members: Vec<(WeakEntity<TerminalView>, u64)>,
+    stopped: std::cell::Cell<bool>,
+    /// Only relay releases for presses sent to this group. In particular,
+    /// Return or Escape used to dismiss a paste preview belong to the UI.
+    pressed: std::cell::RefCell<HashSet<(EntityId, String)>>,
+}
+
+impl Broadcast {
+    pub fn start(leaves: Vec<Entity<TerminalView>>, cx: &mut App) -> Option<std::rc::Rc<Self>> {
+        let eligible: Vec<_> = leaves.into_iter().filter(|v| v.read(cx).can_broadcast()).collect();
+        if eligible.len() < 2 {
+            return None;
+        }
+        let group = std::rc::Rc::new(Self {
+            members: eligible
+                .iter()
+                .map(|t| (t.downgrade(), t.read(cx).session.link.epoch()))
+                .collect(),
+            stopped: std::cell::Cell::new(false),
+            pressed: Default::default(),
+        });
+        for pane in eligible {
+            pane.update(cx, |v, _| v.broadcast = std::rc::Rc::downgrade(&group));
+        }
+        Some(group)
+    }
+
+    pub fn active(&self) -> bool {
+        !self.stopped.get()
+    }
+    pub fn count(&self) -> usize {
+        self.members.len()
+    }
+}
+
+#[derive(PartialEq)]
+struct PastePeer {
+    id: EntityId,
+    epoch: u64,
+    bracketed: bool,
+    destination: (SharedString, String),
+}
+
 struct PendingPaste {
+    peers: Vec<PastePeer>,
+    epoch: u64,
     text: String,
     bracketed: bool,
     has_escape: bool,
@@ -342,9 +402,12 @@ struct PendingPaste {
 
 impl PendingPaste {
     fn new(text: String, bracketed: bool, (dest_name, dest_address): (SharedString, String)) -> Self {
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
         PendingPaste {
-            has_escape: text.contains("\x1b[201~"),
-            line_count: text.lines().count().max(1),
+            peers: Vec::new(),
+            epoch: 0,
+            has_escape: text.contains("\x1b[201~") || text.contains("\u{009b}201~"),
+            line_count: normalized.lines().count().max(1),
             text,
             bracketed,
             dest_name,
@@ -402,6 +465,8 @@ pub struct Link {
 pub struct Metrics {
     pub cell_w: Pixels,
     pub line_h: Pixels,
+    /// GPUI lays out points. Kitty and terminal pixel reports use device pixels.
+    scale: f32,
 }
 
 fn metrics(window: &Window, opts: &TermOptions, delta: f32) -> Metrics {
@@ -418,6 +483,7 @@ fn metrics(window: &Window, opts: &TermOptions, delta: f32) -> Metrics {
         .map(|s| s.width)
         .unwrap_or(px(font_size * 0.6));
     Metrics {
+        scale: window.scale_factor(),
         cell_w,
         line_h: px((font_size * st.line_height).round()),
     }
@@ -425,8 +491,19 @@ fn metrics(window: &Window, opts: &TermOptions, delta: f32) -> Metrics {
 
 /// Only allow safe web/mail URI schemes to be launched via macOS LaunchServices.
 pub fn is_safe_url(uri: &str) -> bool {
-    let lower = uri.trim().to_ascii_lowercase();
-    lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("mailto:")
+    let trimmed = uri.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("https://").or_else(|| lower.strip_prefix("http://")) {
+        let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+        !host.is_empty()
+    } else if let Some(rest) = lower.strip_prefix("mailto:") {
+        !rest.is_empty()
+    } else {
+        false
+    }
 }
 
 /// URL around column `col` of a row of `(col, char)` pairs (wide-char safe).
@@ -473,6 +550,7 @@ pub fn find_url(row: &[char], col: usize) -> Option<(usize, usize, String)> {
 
 impl TerminalView {
     pub fn new(session: Session, title: impl Into<SharedString>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        cx.on_release(|view, cx| view.release_images(cx, None)).detach();
         let events = session.events.clone();
         let words = session
             .terminal
@@ -483,8 +561,29 @@ impl TerminalView {
             while let Ok(first) = events.recv_async().await {
                 // Coalesce bursts of output into a single repaint.
                 let mut batch = vec![first];
-                batch.extend(events.try_iter());
+                batch.extend(events.try_iter().take(255));
+                // EOF can precede waitpid by a few milliseconds. Yield between
+                // checks so an exiting shell never blocks other windows.
+                if batch.iter().any(|e| matches!(e, SessionEvent::Exited)) {
+                    for _ in 0..25 {
+                        let waiting = this.read_with(cx, |v, _| {
+                            matches!(&v.session.launch, Some(Launch::Local(o)) if o.on_exit != crate::profiles::OnExit::Close)
+                                && v.session.exit_code().is_none()
+                        });
+                        if !matches!(waiting, Ok(true)) {
+                            break;
+                        }
+                        cx.background_executor().timer(std::time::Duration::from_millis(10)).await;
+                    }
+                }
                 let keep_going = this.update(cx, |view, cx| {
+                    if view
+                        .pending_paste
+                        .as_ref()
+                        .is_some_and(|p| p.epoch != view.session.link.epoch())
+                    {
+                        view.pending_paste = None;
+                    }
                     for ev in batch {
                         match ev {
                             SessionEvent::Wakeup => {}
@@ -504,6 +603,12 @@ impl TerminalView {
                                     title.as_str()
                                 };
                                 crate::term_options::desktop_notify(heading, &body);
+                            }
+                            SessionEvent::ProgramStatus(report) => {
+                                if view.programs.update(report) && !view.is_pane_focused {
+                                    view.programs.notify(cx.entity_id(), &view.origin);
+                                }
+                                cx.emit(TerminalEvent::ProgressChanged);
                             }
                             SessionEvent::Progress(report) => {
                                 let next = (report.state != ProgressState::Remove).then_some(report);
@@ -539,14 +644,18 @@ impl TerminalView {
                                 }
                                 SemanticPromptEvent::PromptStart => {
                                     view.running_cmd = None;
+                                    if view.programs.finish(view.is_pane_focused) {
+                                        cx.emit(TerminalEvent::ProgressChanged);
+                                    }
                                 }
                                 SemanticPromptEvent::InputStart => {}
                             },
                             SessionEvent::ZmodemPick => view.pick_zmodem_files(cx),
                             SessionEvent::Exited => {
+                                view.pending_paste = None;
                                 view.running_cmd = None;
                                 view.sync_secure_input(false);
-                                if view.progress.take().is_some() {
+                                if view.programs.finish(view.is_pane_focused) | view.progress.take().is_some() {
                                     cx.emit(TerminalEvent::ProgressChanged);
                                 }
                                 if !view.exited {
@@ -559,6 +668,14 @@ impl TerminalView {
                                 }
                             }
                         }
+                    }
+                    // Background tabs may not render for hours. Release desktop
+                    // textures on the disconnect event even when the pane is hidden.
+                    if (view.video.is_some() || view.cursor_img.is_some()) && view.active_remote().is_none() {
+                        for (_, image) in view.video.take().into_iter().chain(view.cursor_img.take()) {
+                            cx.drop_image(image, None);
+                        }
+                        view.video_rect = None;
                     }
                     view.sync_status(cx);
                     cx.notify();
@@ -617,46 +734,8 @@ impl TerminalView {
         });
         let focus = cx.focus_handle();
         let secure_id = cx.entity_id().as_u64();
-        let mut focus_subs = vec![
-            cx.on_focus(&focus, window, |view, window, cx| {
-                let active = window.is_window_active();
-                view.is_pane_focused = active;
-                view.send_focus(true);
-                view.sync_secure_input(active);
-                view.sync_status(cx);
-                cx.notify();
-            }),
-            cx.on_blur(&focus, window, |view, _, cx| {
-                view.is_pane_focused = false;
-                view.mouse_hidden = false;
-                view.ocr_drag = None;
-                view.release_remote_input();
-                view.send_focus(false);
-                view.sync_secure_input(false);
-                view.sync_status(cx);
-                cx.notify();
-            }),
-            cx.observe_window_activation(window, |view, window, cx| {
-                let active = window.is_window_active();
-                if !active {
-                    view.ocr_drag = None;
-                    view.remote_toolbar_hovered = false;
-                    view.release_remote_input();
-                    if view.remote_over_video {
-                        view.remote_over_video = false;
-                        crate::remote::restore_local_cursor();
-                    }
-                }
-                let focused_here = active && view.focus.is_focused(window);
-                view.is_pane_focused = focused_here;
-                if view.focus.is_focused(window) {
-                    view.send_focus(active);
-                }
-                view.sync_secure_input(focused_here);
-                view.sync_status(cx);
-                cx.notify();
-            }),
-        ];
+        let window_subs = Self::bind_window_subs(&focus, window, cx);
+        let mut entity_subs = Vec::new();
         let proxmox_browser = match &session.launch {
             Some(Launch::Proxmox(t)) if t.mode == crate::proxmox::ProxmoxMode::Server => {
                 let target = t.clone();
@@ -675,7 +754,7 @@ impl TerminalView {
                         cx.emit(TerminalEvent::ProfilesChanged);
                     }
                 });
-                focus_subs.push(sub);
+                entity_subs.push(sub);
                 Some(view)
             }
             _ => None,
@@ -698,7 +777,7 @@ impl TerminalView {
                         cx.emit(TerminalEvent::ProfilesChanged);
                     }
                 });
-                focus_subs.push(sub);
+                entity_subs.push(sub);
                 Some(view)
             }
             _ => None,
@@ -707,11 +786,13 @@ impl TerminalView {
         let title = title.into();
         Self {
             session,
+            sftp_panel: None,
             focus,
             proxmox_browser,
             truenas_browser,
             last_status: None,
-            _focus_subs: focus_subs,
+            _window_subs: window_subs,
+            _entity_subs: entity_subs,
             scroll_accum: 0.0,
             origin: title.clone(),
             title,
@@ -723,6 +804,7 @@ impl TerminalView {
             reporting_button: None,
             selecting: false,
             sel_anchor: None,
+            sel_init_span: None,
             sel_kind: SelectionKind::Simple,
             sel_dragged: false,
             search: None,
@@ -732,6 +814,7 @@ impl TerminalView {
             video_rect: None,
             cursor_img: None,
             remote_buttons: 0,
+            remote_pointer: None,
             remote_mods: Modifiers::default(),
             remote_keys: Default::default(),
             remote_hovered: false,
@@ -751,6 +834,7 @@ impl TerminalView {
             row_cache: Vec::new(),
             cached_cols: 0,
             cached_cursor: None,
+            cached_password_input: false,
             cached_bg: th.background,
             cached_cursor_color: th.cursor,
             cached_font_sig: FontSig::default(),
@@ -761,7 +845,9 @@ impl TerminalView {
             read_only: false,
             font_size_delta: 0.0,
             progress: None,
+            programs: Default::default(),
             pending_paste: None,
+            broadcast: Default::default(),
             mouse_shape: MouseShape::Text,
             mouse_hidden: false,
             running_cmd: None,
@@ -815,6 +901,7 @@ impl TerminalView {
         let d = match kind {
             ClipboardNotice::Copied => std::time::Duration::from_millis(1200),
             ClipboardNotice::ProgramCopied
+            | ClipboardNotice::TooLong
             | ClipboardNotice::OcrNoText
             | ClipboardNotice::PasteReadOnly
             | ClipboardNotice::PasteOffline => std::time::Duration::from_millis(1800),
@@ -891,6 +978,9 @@ impl TerminalView {
     pub fn toggle_read_only(&mut self, cx: &mut Context<Self>) {
         self.read_only = !self.read_only;
         if self.read_only {
+            if let Some(group) = self.broadcast.upgrade() {
+                group.stopped.set(true);
+            }
             self.pending_paste = None;
             self.marked = None;
         }
@@ -915,6 +1005,11 @@ impl TerminalView {
     fn sync_status(&mut self, cx: &mut Context<Self>) {
         let sig = self.status_sig();
         if self.last_status.as_ref() != Some(&sig) {
+            if (sig.secure_input || !matches!(sig.link, PaneLink::Local | PaneLink::Connected))
+                && let Some(group) = self.broadcast.upgrade()
+            {
+                group.stopped.set(true);
+            }
             self.last_status = Some(sig);
             cx.emit(TerminalEvent::StatusChanged);
         }
@@ -1049,12 +1144,6 @@ impl TerminalView {
                 Self::send_remote(r, RemoteInput::CancelType);
             }
             self.release_remote_input();
-            if self.remote_buttons != 0 {
-                self.remote_buttons = 0;
-                if let Some((x, y)) = self.remote_point_opt(r, window.mouse_position(), true) {
-                    Self::send_remote(r, RemoteInput::Mouse { x, y, buttons: 0 });
-                }
-            }
         }
         self.sync_remote_cursor(r, window.mouse_position(), window.is_window_active(), cx);
         self.sync_status(cx);
@@ -1076,7 +1165,11 @@ impl TerminalView {
             return;
         }
         let bracketed = self.bracketed_paste();
-        self.pending_paste = Some(PendingPaste::new(text, bracketed, self.paste_destination()));
+        self.pending_paste = Some(PendingPaste {
+            peers: self.paste_peers(cx),
+            epoch: self.session.link.epoch(),
+            ..PendingPaste::new(text, bracketed, self.paste_destination())
+        });
         cx.notify();
     }
 
@@ -1145,12 +1238,70 @@ impl TerminalView {
         &mut self.session
     }
 
+    fn bind_window_subs(focus: &FocusHandle, window: &mut Window, cx: &mut Context<Self>) -> Vec<Subscription> {
+        vec![
+            cx.on_focus(focus, window, |view, window, cx| {
+                let active = window.is_window_active();
+                view.is_pane_focused = active;
+                if active && view.programs.seen() {
+                    cx.emit(TerminalEvent::ProgressChanged);
+                }
+                view.send_focus(true);
+                view.sync_secure_input(active);
+                view.sync_status(cx);
+                cx.notify();
+            }),
+            cx.on_blur(focus, window, |view, _, cx| {
+                view.is_pane_focused = false;
+                view.mouse_hidden = false;
+                view.ocr_drag = None;
+                view.release_remote_input();
+                view.send_focus(false);
+                view.sync_secure_input(false);
+                view.sync_status(cx);
+                cx.notify();
+            }),
+            cx.observe_window_activation(window, |view, window, cx| {
+                let active = window.is_window_active();
+                if !active {
+                    view.ocr_drag = None;
+                    view.remote_toolbar_hovered = false;
+                    view.release_remote_input();
+                    if view.remote_over_video {
+                        view.remote_over_video = false;
+                        crate::remote::restore_local_cursor();
+                    }
+                }
+                let focused_here = active && view.focus.is_focused(window);
+                view.is_pane_focused = focused_here;
+                if focused_here && view.programs.seen() {
+                    cx.emit(TerminalEvent::ProgressChanged);
+                }
+                if view.focus.is_focused(window) {
+                    view.send_focus(active);
+                }
+                view.sync_secure_input(focused_here);
+                view.sync_status(cx);
+                cx.notify();
+            }),
+        ]
+    }
+
+    /// Rebind focus/activation subscriptions when this pane moves to another window.
+    pub fn rebind_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.release_images(cx, Some(window));
+        self._window_subs = Self::bind_window_subs(&self.focus, window, cx);
+        let active = window.is_window_active() && self.focus.is_focused(window);
+        self.is_pane_focused = active;
+        self.sync_secure_input(active);
+    }
+
     /// Hold macOS Secure Keyboard Input while this pane, focused in the
     /// active window, is at a password prompt. `true` if that changed.
     fn sync_secure_input(&mut self, focused_and_active: bool) -> bool {
         let password = !self.exited
             && self.active_remote().is_none()
-            && (self.session.is_password_prompt() || self.cached_cursor.is_some_and(|c| c.password_input));
+            && (self.session.is_password_prompt() || self.cached_password_input);
         let want = focused_and_active && password;
         if want == self.secure_input_on {
             return false;
@@ -1252,6 +1403,7 @@ impl TerminalView {
 
     fn remote_mouse(&mut self, r: &Remote, pos: Point<Pixels>) {
         if let Some((x, y)) = self.remote_point(r, pos) {
+            self.remote_pointer = Some((x, y));
             Self::send_remote(
                 r,
                 RemoteInput::Mouse {
@@ -1270,6 +1422,7 @@ impl TerminalView {
             && !self.ocr_mode
             && self.ocr_drag.is_none()
             && !r.view_only.load(std::sync::atomic::Ordering::Relaxed)
+            && !r.default_pointer.load(std::sync::atomic::Ordering::Relaxed)
             && self.video_rect.is_some_and(|rect| rect.contains(&pos))
     }
 
@@ -1302,7 +1455,10 @@ impl TerminalView {
         if t.is_empty() {
             return;
         }
-        let t: String = t.chars().take(10_000).collect();
+        if t.chars().nth(10_000).is_some() {
+            self.show_clipboard_notice(ClipboardNotice::TooLong, cx);
+            return;
+        }
         Self::send_remote(r, RemoteInput::TypeText(t));
         cx.notify();
     }
@@ -1370,6 +1526,11 @@ impl TerminalView {
         let (icon_name, icon_color, text) = match kind {
             ClipboardNotice::Copied => ("check", to_hsla(th.ansi[2]), tr!("Copied to clipboard")),
             ClipboardNotice::ProgramCopied => ("check", to_hsla(th.ansi[2]), tr!("Copied to clipboard by the program")),
+            ClipboardNotice::TooLong => (
+                "alert",
+                to_hsla(th.ansi[3]),
+                tr!("Paste up to 10,000 characters at a time."),
+            ),
             ClipboardNotice::OcrNoText => ("scan-text", to_hsla(th.muted), tr!("No text found")),
             ClipboardNotice::PasteReadOnly => ("lock", to_hsla(th.ansi[3]), tr!("Read-only: paste blocked")),
             ClipboardNotice::PasteOffline => ("alert", to_hsla(th.ansi[1]), tr!("Disconnected: paste blocked")),
@@ -1455,7 +1616,8 @@ impl TerminalView {
         }
         if m.platform && r.cmd_as_ctrl.load(std::sync::atomic::Ordering::Relaxed) && !cefiro_terminal_shortcut(k) {
             if k.key == "v"
-                && r.offer_clipboard.load(std::sync::atomic::Ordering::Relaxed)
+                && (r.offer_clipboard.load(std::sync::atomic::Ordering::Relaxed)
+                    || r.clipboard_sync.load(std::sync::atomic::Ordering::Relaxed))
                 && let Some(t) = cx.read_from_clipboard().and_then(|c| c.text())
             {
                 Self::send_remote(r, RemoteInput::Clipboard(t.to_string()));
@@ -1516,6 +1678,12 @@ impl TerminalView {
             }
             return;
         }
+        if self.marked.is_some() {
+            return;
+        }
+        if !m.control && !m.alt && k.key == "space" {
+            return;
+        }
         let special = k.key.chars().count() > 1;
         if !special && !m.control {
             return;
@@ -1574,6 +1742,12 @@ impl TerminalView {
             }
         }
         self.remote_mods = Modifiers::default();
+        if self.remote_buttons != 0 {
+            self.remote_buttons = 0;
+            if let Some((x, y)) = self.remote_pointer {
+                Self::send_remote(&r, RemoteInput::Mouse { x, y, buttons: 0 });
+            }
+        }
     }
 
     fn on_key_up(&mut self, ev: &KeyUpEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -1604,6 +1778,7 @@ impl TerminalView {
                 self.session.terminal.backspace_ctrl_h,
             )
         };
+        self.broadcast_key(&ev.keystroke, KeyAction::Release, cx);
         if let Some(bytes) = encoded {
             self.session.write(bytes);
             cx.stop_propagation();
@@ -1677,6 +1852,24 @@ impl TerminalView {
         cx.notify();
     }
 
+    pub fn find_query(&mut self, query: &str, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_search(window, cx);
+        if let Some(s) = &self.search {
+            s.input.update(cx, |i, cx| {
+                i.set_text(query.to_owned());
+                i.select_all();
+                cx.notify();
+            });
+        }
+        // Restart even if a pane already had this exact search open.
+        self.set_query("");
+        self.set_query(query);
+        for _ in 0..index {
+            self.search_step(true);
+        }
+        cx.notify();
+    }
+
     fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search = None;
         self.invalidate_all_rows();
@@ -1732,7 +1925,7 @@ impl TerminalView {
 
     // ---- context menu --------------------------------------------------------
 
-    fn render_menu(&self, pos: Point<Pixels>, cx: &mut Context<Self>) -> AnyElement {
+    fn render_menu(&self, pos: Point<Pixels>, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         use crate::workspace::{CloseActive, EqualizeSplits, SplitDown, SplitRight, ToggleSftp, ToggleSplitZoom};
         let weak = cx.entity().downgrade();
         let has_selection = self
@@ -1841,7 +2034,7 @@ impl TerminalView {
                 .shortcut("⌘W")
                 .danger(),
         ]);
-        context_menu(pos, entries, on_close).into_any_element()
+        context_menu(window, pos, entries, on_close).into_any_element()
     }
 
     /// Edit actions act on the terminal only when it has the focus; in the
@@ -1860,7 +2053,7 @@ impl TerminalView {
     }
 
     fn clear(&mut self, cx: &mut Context<Self>) {
-        if self.read_only {
+        if self.read_only || self.pending_paste.is_some() {
             return;
         }
         self.session
@@ -1874,6 +2067,95 @@ impl TerminalView {
 
     pub fn session(&self) -> &Session {
         &self.session
+    }
+
+    pub(crate) fn can_broadcast(&self) -> bool {
+        matches!(
+            self.session.launch,
+            Some(Launch::Local(_) | Launch::Ssh(_) | Launch::Serial { .. } | Launch::Telnet { .. })
+        ) && !self.read_only
+            && self.pending_paste.is_none()
+            && self.marked.is_none()
+            && matches!(self.pane_link(), PaneLink::Local | PaneLink::Connected)
+            && !self.cached_password_input
+            && !self.session.is_password_prompt()
+            && !self.session.transferring()
+    }
+
+    fn broadcast_peers(&self, cx: &mut Context<Self>) -> Vec<Entity<Self>> {
+        let Some(group) = self.broadcast.upgrade().filter(|g| g.active()) else {
+            return Vec::new();
+        };
+        let mut peers = Vec::new();
+        for (weak, epoch) in &group.members {
+            if let Some(pane) = weak.upgrade() {
+                let source = pane.entity_id() == cx.entity_id();
+                let view = if source { self } else { pane.read(cx) };
+                if view.can_broadcast() && view.session.link.epoch() == *epoch {
+                    if !source {
+                        peers.push(pane);
+                    }
+                    continue;
+                }
+            }
+            group.stopped.set(true);
+            cx.emit(TerminalEvent::ProgressChanged);
+            return Vec::new();
+        }
+        peers
+    }
+
+    fn paste_peers(&self, cx: &mut Context<Self>) -> Vec<PastePeer> {
+        self.broadcast_peers(cx)
+            .into_iter()
+            .map(|pane| {
+                let view = pane.read(cx);
+                PastePeer {
+                    id: pane.entity_id(),
+                    epoch: view.session.link.epoch(),
+                    bracketed: view.bracketed_paste(),
+                    destination: view.paste_destination(),
+                }
+            })
+            .collect()
+    }
+
+    fn broadcast_key(&self, key: &Keystroke, action: KeyAction, cx: &mut Context<Self>) {
+        let Some(group) = self.broadcast.upgrade().filter(|g| g.active()) else {
+            return;
+        };
+        let id = (cx.entity_id(), key.key.clone());
+        match action {
+            KeyAction::Press => {
+                group.pressed.borrow_mut().insert(id);
+            }
+            KeyAction::Repeat if !group.pressed.borrow().contains(&id) => return,
+            KeyAction::Release if !group.pressed.borrow_mut().remove(&id) => return,
+            _ => {}
+        }
+        for peer in self.broadcast_peers(cx) {
+            peer.update(cx, |v, cx| {
+                let encoded = {
+                    let term = v.session.term.lock().unwrap_or_else(|e| e.into_inner());
+                    keys::encode(
+                        &mut v.key_encoder,
+                        &term,
+                        key,
+                        action,
+                        crate::settings::get().option_as_meta,
+                        v.session.terminal.backspace_ctrl_h,
+                    )
+                };
+                if let Some(bytes) = encoded {
+                    if action == KeyAction::Release {
+                        v.session.write(bytes);
+                    } else {
+                        v.input(bytes);
+                    }
+                    cx.notify();
+                }
+            });
+        }
     }
 
     /// Send user input: jump to the bottom and drop any selection first.
@@ -1918,11 +2200,14 @@ impl TerminalView {
             return;
         }
         if k.modifiers.platform {
+            if k.modifiers.alt || k.modifiers.control {
+                return;
+            }
             match k.key.as_str() {
                 "v" if !k.modifiers.shift => self.paste(cx),
                 "c" if !k.modifiers.shift => self.copy(cx),
-                "a" => self.select_all(cx),
-                "k" => self.clear(cx),
+                "a" if !k.modifiers.shift => self.select_all(cx),
+                "k" if !k.modifiers.shift => self.clear(cx),
                 "f" if !k.modifiers.shift => self.open_search(window, cx),
                 _ => return,
             }
@@ -1972,13 +2257,14 @@ impl TerminalView {
         };
         if let Some(bytes) = encoded {
             self.hide_mouse_while_typing(cx);
+            self.broadcast_key(k, action, cx);
             self.input(bytes);
             cx.stop_propagation();
         }
     }
 
     fn paste(&mut self, cx: &mut Context<Self>) {
-        if self.paste_blocked(cx) {
+        if self.pending_paste.is_some() || self.paste_blocked(cx) {
             return;
         }
         let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) else {
@@ -1988,8 +2274,13 @@ impl TerminalView {
             return;
         }
         let bracketed = self.bracketed_paste();
-        if crate::vt::paste_needs_confirm(&text, bracketed) {
-            self.pending_paste = Some(PendingPaste::new(text, bracketed, self.paste_destination()));
+        let peers = self.paste_peers(cx);
+        if !peers.is_empty() || crate::vt::paste_needs_confirm(&text, bracketed) {
+            self.pending_paste = Some(PendingPaste {
+                peers,
+                epoch: self.session.link.epoch(),
+                ..PendingPaste::new(text, bracketed, self.paste_destination())
+            });
             cx.notify();
             return;
         }
@@ -2033,7 +2324,36 @@ impl TerminalView {
 
     fn confirm_pending_paste(&mut self, cx: &mut Context<Self>) {
         if let Some(p) = self.pending_paste.take() {
-            self.commit_paste(&p.text, p.bracketed);
+            if self.paste_blocked(cx) || self.session.link.epoch() != p.epoch || self.exited || self.exit_hold {
+                cx.notify();
+                return;
+            }
+            // Reject the whole operation if a recipient, connection,
+            // destination or bracketed-paste mode changed during preview.
+            if self.paste_peers(cx) != p.peers {
+                cx.notify();
+                return;
+            }
+            if self.bracketed_paste() != p.bracketed
+                || self.paste_destination() != (p.dest_name.clone(), p.dest_address.clone())
+            {
+                self.pending_paste = Some(PendingPaste {
+                    peers: p.peers,
+                    epoch: p.epoch,
+                    ..PendingPaste::new(p.text, self.bracketed_paste(), self.paste_destination())
+                });
+            } else {
+                let peers = self.broadcast_peers(cx);
+                if peers.len() == p.peers.len() {
+                    for (peer, snapshot) in peers.into_iter().zip(&p.peers) {
+                        peer.update(cx, |v, cx| {
+                            v.commit_paste(&p.text, snapshot.bracketed);
+                            cx.notify();
+                        });
+                    }
+                    self.commit_paste(&p.text, p.bracketed);
+                }
+            }
             cx.notify();
         }
     }
@@ -2063,12 +2383,28 @@ impl TerminalView {
         } else {
             (
                 tr!("Paste {} lines?", p.line_count),
-                if p.bracketed {
+                if p.bracketed && p.peers.iter().all(|peer| peer.bracketed) {
                     tr!("Check it before it is sent to the terminal.").into()
                 } else {
                     tr!("The commands could run immediately.").into()
                 },
             )
+        };
+        let title = if p.peers.is_empty() {
+            title
+        } else {
+            tr!("Paste to {} panes?", p.peers.len() + 1)
+        };
+        let subtitle = if p.peers.is_empty() {
+            subtitle
+        } else {
+            let others = p
+                .peers
+                .iter()
+                .map(|peer| format!("{} {}", peer.destination.0, peer.destination.1))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{} · {}", tr!("Also sending to {}", others), subtitle)
         };
         let preview = format_paste_preview(&p.text);
         let kind = self
@@ -2437,15 +2773,24 @@ impl TerminalView {
         mods: &Modifiers,
     ) {
         let Some(m) = self.metrics else { return };
-        let screen_w = f32::from(self.grid_size_px.width).round().max(1.0) as u32;
-        let screen_h = f32::from(self.grid_size_px.height).round().max(1.0) as u32;
-        let cell_w = f32::from(m.cell_w).round().max(1.0) as u32;
-        let cell_h = f32::from(m.line_h).round().max(1.0) as u32;
-        let rel_x = f32::from(pos.x - self.grid_origin.x).max(0.0);
-        let rel_y = f32::from(pos.y - self.grid_origin.y).max(0.0);
+        let screen_w = (f32::from(self.grid_size_px.width) * m.scale).round().max(1.0) as u32;
+        let screen_h = (f32::from(self.grid_size_px.height) * m.scale).round().max(1.0) as u32;
+        let exact_w = f32::from(m.cell_w).max(1.0);
+        let exact_h = f32::from(m.line_h).max(1.0);
+        let cell_w = (exact_w * m.scale).round().max(1.0) as u32;
+        let cell_h = (exact_h * m.scale).round().max(1.0) as u32;
+        let raw_x = f32::from(pos.x - self.grid_origin.x).max(0.0);
+        let raw_y = f32::from(pos.y - self.grid_origin.y).max(0.0);
         let any_pressed = self.reporting_button.is_some();
         let encoded = {
             let t = self.session.term.lock().unwrap_or_else(|e| e.into_inner());
+            let sgr_pixels = t.mode(sys::ghostty_mode_new(1016, false));
+            let (rel_x, rel_y) = if sgr_pixels {
+                (raw_x * m.scale, raw_y * m.scale)
+            } else {
+                // Compensate for rounding `cell_w`/`cell_h` to u32 so cell coordinates match hit-testing.
+                (raw_x * (cell_w as f32 / exact_w), raw_y * (cell_h as f32 / exact_h))
+            };
             self.mouse_encoder.encode(
                 &t,
                 screen_w,
@@ -2562,17 +2907,18 @@ impl TerminalView {
         self.sel_anchor = t
             .viewport_grid_ref(col as u16, row as u16)
             .and_then(|r| t.grid_ref_to_screen(&r));
-        match kind {
-            SelectionKind::Word => {
-                t.select_word(col as u16, row as u16);
-            }
-            SelectionKind::Line => {
-                t.select_line(col as u16, row as u16);
-            }
+        self.sel_init_span = match kind {
+            SelectionKind::Word => t
+                .select_word(col as u16, row as u16)
+                .and_then(|sel| Some((t.grid_ref_to_screen(&sel.0.start)?, t.grid_ref_to_screen(&sel.0.end)?))),
+            SelectionKind::Line => t
+                .select_line(col as u16, row as u16)
+                .and_then(|sel| Some((t.grid_ref_to_screen(&sel.0.start)?, t.grid_ref_to_screen(&sel.0.end)?))),
             SelectionKind::Simple | SelectionKind::Block => {
                 t.set_selection(None);
+                None
             }
-        }
+        };
         drop(t);
         self.selecting = true;
         cx.notify();
@@ -2628,18 +2974,32 @@ impl TerminalView {
         }
         if self.selecting && ev.pressed_button == Some(MouseButton::Left) {
             let mut t = self.session.term.lock().unwrap_or_else(|e| e.into_inner());
-            let anchor = self.sel_anchor.and_then(|(x, y)| t.screen_grid_ref(x, y));
-            if let (Some(anchor), Some(end)) = (anchor, t.viewport_grid_ref(col as u16, row as u16)) {
-                if anchor != end {
-                    self.sel_dragged = true;
-                }
-                if self.sel_dragged {
-                    let sel = Selection(sys::GhosttySelection {
-                        start: anchor,
-                        end,
-                        rectangle: self.sel_kind == SelectionKind::Block,
-                    });
-                    t.set_selection(Some(&sel));
+            if let Some(end_ref) = t.viewport_grid_ref(col as u16, row as u16) {
+                let end_screen = t.grid_ref_to_screen(&end_ref);
+                let anchor_coords = match (self.sel_init_span, end_screen) {
+                    (Some((s0, e0)), Some(cur))
+                        if matches!(self.sel_kind, SelectionKind::Word | SelectionKind::Line) =>
+                    {
+                        if (cur.1, cur.0) < (s0.1, s0.0) {
+                            Some(e0)
+                        } else {
+                            Some(s0)
+                        }
+                    }
+                    _ => self.sel_anchor,
+                };
+                if let Some(anchor) = anchor_coords.and_then(|(x, y)| t.screen_grid_ref(x, y)) {
+                    if anchor != end_ref {
+                        self.sel_dragged = true;
+                    }
+                    if self.sel_dragged {
+                        let sel = Selection(sys::GhosttySelection {
+                            start: anchor,
+                            end: end_ref,
+                            rectangle: self.sel_kind == SelectionKind::Block,
+                        });
+                        t.set_selection(Some(&sel));
+                    }
                 }
             }
             drop(t);
@@ -2670,6 +3030,7 @@ impl TerminalView {
                 return;
             }
             if let Some((x, y)) = self.remote_point_opt(&r, ev.position, true) {
+                self.remote_pointer = Some((x, y));
                 Self::send_remote(
                     &r,
                     RemoteInput::Mouse {
@@ -2692,6 +3053,7 @@ impl TerminalView {
         if self.selecting {
             self.selecting = false;
             self.sel_anchor = None;
+            self.sel_init_span = None;
             let has_sel = self
                 .session
                 .term
@@ -2849,6 +3211,12 @@ impl EntityInputHandler for TerminalView {
                 Some(r) => Self::send_remote(&r, RemoteInput::Text(text.to_string())),
                 None if !self.read_only && self.pending_paste.is_none() => {
                     self.hide_mouse_while_typing(cx);
+                    for peer in self.broadcast_peers(cx) {
+                        peer.update(cx, |v, cx| {
+                            v.input(text.as_bytes().to_vec());
+                            cx.notify();
+                        });
+                    }
                     self.input(text.as_bytes().to_vec());
                 }
                 None => {}
@@ -2990,13 +3358,25 @@ fn format_paste_preview(text: &str) -> String {
     let mut lines = 0usize;
     let mut chars = 0usize;
     let mut truncated = false;
-    for ch in text.chars() {
+    let mut chars_it = text.chars().peekable();
+    while let Some(ch) = chars_it.next() {
         if chars >= MAX_CHARS {
             truncated = true;
             break;
         }
         match ch {
-            '\r' => {}
+            '\r' => {
+                if chars_it.peek() == Some(&'\n') {
+                    continue;
+                }
+                lines += 1;
+                if lines >= MAX_LINES {
+                    truncated = true;
+                    break;
+                }
+                out.push_str("^M\n");
+                chars += 3;
+            }
             '\n' => {
                 lines += 1;
                 if lines >= MAX_LINES {
@@ -3100,6 +3480,21 @@ fn compute_word_spans(regex: &Regex, rows: &[CachedRow]) -> Vec<ViewportSpan> {
 }
 
 impl TerminalView {
+    fn release_images(&mut self, cx: &mut App, mut window: Option<&mut Window>) {
+        for (_, img) in self
+            .video
+            .take()
+            .into_iter()
+            .chain(self.cursor_img.take())
+            .chain(self.kitty_images.drain().map(|(_, value)| value))
+        {
+            cx.drop_image(img, window.as_deref_mut());
+        }
+        // A moved pane can retain the same placements generation.
+        self.kitty_placements_gen = 0;
+        self.kitty_placements.clear();
+    }
+
     /// Uploads new or changed Kitty Graphics textures for the current placements
     /// and drops cached textures that no placement references any more.
     fn sync_kitty_textures(&mut self, window: &mut Window) {
@@ -3110,34 +3505,57 @@ impl TerminalView {
             sw: p.source_width,
             sh: p.source_height,
         };
-        let mut seen = HashSet::new();
-        let needed: Vec<(KittyImageKey, u32)> = self
-            .kitty_placements
-            .iter()
-            .filter_map(|p| {
-                let key = key_of(p);
-                (self.kitty_images.get(&key).is_none_or(|(g, _)| *g != p.generation) && seen.insert(key))
-                    .then_some((key, p.image_id))
-            })
-            .collect();
-        if !needed.is_empty() {
-            // Decoding needs the terminal; take the lock again only for that.
-            let pending: Vec<_> = {
-                let term = self.session.term.lock().unwrap_or_else(|e| e.into_inner());
-                needed
-                    .into_iter()
-                    .filter_map(|(key, id)| term.kitty_image_rgba(id).map(|(w, h, g, rgba)| (key, g, w, h, rgba)))
-                    .collect()
+        let mut active = HashSet::new();
+        let mut needed = HashMap::<u32, Vec<KittyImageKey>>::new();
+        for p in &self.kitty_placements {
+            let key = key_of(p);
+            if active.insert(key) && self.kitty_images.get(&key).is_none_or(|(g, _)| *g != p.generation) {
+                needed.entry(p.image_id).or_default().push(key);
+            }
+        }
+        // Virtual placements can span hundreds of rows. Copy and swizzle
+        // one source at a time, cropping outside the terminal lock.
+        for (id, keys) in needed {
+            let pixels = self
+                .session
+                .term
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .kitty_image_rgba(id);
+            let Some((iw, ih, generation, mut rgba)) = pixels else {
+                continue;
             };
-            for (key, generation, iw, ih, rgba) in pending {
-                if let Some(img) = build_kitty_render_image(iw, ih, rgba, key)
+            for px in rgba.as_chunks_mut::<4>().0 {
+                px.swap(0, 2);
+            }
+            let Some(full) = image::RgbaImage::from_raw(iw, ih, rgba) else {
+                continue;
+            };
+            let mut uncropped = None;
+            for key in keys {
+                if key.sx == 0
+                    && key.sy == 0
+                    && (key.sw == 0 || key.sw == iw)
+                    && (key.sh == 0 || key.sh == ih)
+                    && uncropped.is_none()
+                {
+                    uncropped = Some(key);
+                    continue;
+                }
+                if let Some(img) = build_kitty_render_image(&full, key)
                     && let Some((_, old)) = self.kitty_images.insert(key, (generation, img))
                 {
                     let _ = window.drop_image(old);
                 }
             }
+            // The common single, full-image placement owns the original pixels.
+            if let Some(key) = uncropped {
+                let img = Arc::new(RenderImage::new(vec![image::Frame::new(full)]));
+                if let Some((_, old)) = self.kitty_images.insert(key, (generation, img)) {
+                    let _ = window.drop_image(old);
+                }
+            }
         }
-        let active: HashSet<KittyImageKey> = self.kitty_placements.iter().map(key_of).collect();
         let stale: Vec<KittyImageKey> = self
             .kitty_images
             .keys()
@@ -3179,8 +3597,8 @@ impl TerminalView {
 
         let cols = (f32::from(bounds.size.width) / f32::from(m.cell_w)).floor().max(2.0) as u16;
         let rows = (f32::from(bounds.size.height) / f32::from(m.line_h)).floor().max(1.0) as u16;
-        let cell_w_px = f32::from(m.cell_w).round().max(1.0) as u16;
-        let cell_h_px = f32::from(m.line_h).round().max(1.0) as u16;
+        let cell_w_px = (f32::from(m.cell_w) * m.scale).round().max(1.0) as u16;
+        let cell_h_px = (f32::from(m.line_h) * m.scale).round().max(1.0) as u16;
         self.session.resize(GridSize { cols, rows }, cell_w_px, cell_h_px);
 
         // Synchronized output (DEC mode 2026): keep showing the previous complete frame.
@@ -3228,6 +3646,7 @@ impl TerminalView {
         self.cached_bg = colors.background;
         self.cached_cursor_color = colors.cursor.unwrap_or(th.cursor);
         self.cached_cursor = self.render_state.cursor();
+        self.cached_password_input = self.render_state.password_input();
 
         let resized = rrows != self.row_cache.len() || rcols != self.cached_cols;
         let full = dirty == RenderDirty::Full || resized || font_or_theme_changed;
@@ -3357,12 +3776,8 @@ impl TerminalView {
     }
 }
 
-fn build_kitty_render_image(iw: u32, ih: u32, mut rgba: Vec<u8>, key: KittyImageKey) -> Option<Arc<RenderImage>> {
-    // Convert RGBA -> BGRA for GPUI Metal texture upload.
-    for px in rgba.as_chunks_mut::<4>().0 {
-        px.swap(0, 2);
-    }
-    let full = image::RgbaImage::from_raw(iw, ih, rgba)?;
+fn build_kitty_render_image(full: &image::RgbaImage, key: KittyImageKey) -> Option<Arc<RenderImage>> {
+    let (iw, ih) = full.dimensions();
     let sx = key.sx.min(iw);
     let sy = key.sy.min(ih);
     let sw = if key.sw == 0 {
@@ -3378,11 +3793,7 @@ fn build_kitty_render_image(iw: u32, ih: u32, mut rgba: Vec<u8>, key: KittyImage
     if sw == 0 || sh == 0 {
         return None;
     }
-    let final_img = if sx == 0 && sy == 0 && sw == iw && sh == ih {
-        full
-    } else {
-        image::imageops::crop_imm(&full, sx, sy, sw, sh).to_image()
-    };
+    let final_img = image::imageops::crop_imm(full, sx, sy, sw, sh).to_image();
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(final_img)])))
 }
 
@@ -3412,6 +3823,7 @@ fn rebuild_cached_row(
     let mut eff_bg: Vec<Rgb> = Vec::with_capacity(n);
     let mut eff_fg: Vec<Rgb> = Vec::with_capacity(n);
     for (c, cell) in row.cells.iter().enumerate() {
+        let orig_bg = cell.bg;
         let mut bg = cell.bg;
         let mut fg = cell.fg;
         if cell.selected {
@@ -3429,7 +3841,9 @@ fn rebuild_cached_row(
         }
         if cursor_inv == Some(c) {
             fg = default_bg;
-        } else {
+        } else if cell.selected {
+            fg = crate::theme::ensure_min_contrast(fg, bg, min_contrast.max(3.0));
+        } else if fg != orig_bg {
             fg = crate::theme::ensure_min_contrast(fg, bg, min_contrast);
         }
         eff_bg.push(bg);
@@ -3644,15 +4058,15 @@ fn paint_kitty_layer(
             let Some((_, img)) = images.iter().find(|(k, _)| *k == key) else {
                 continue;
             };
-            let x = origin.x + px(p.viewport_col as f32 * cw + p.cell_offset_x as f32);
-            let y = origin.y + px(p.viewport_row as f32 * lh + p.cell_offset_y as f32);
+            let x = origin.x + px(p.viewport_col as f32 * cw + p.cell_offset_x as f32 / m.scale);
+            let y = origin.y + px(p.viewport_row as f32 * lh + p.cell_offset_y as f32 / m.scale);
             let w = if p.pixel_width > 0 {
-                px(p.pixel_width as f32)
+                px(p.pixel_width as f32 / m.scale)
             } else {
                 px(p.grid_cols as f32 * cw)
             };
             let h = if p.pixel_height > 0 {
-                px(p.pixel_height as f32)
+                px(p.pixel_height as f32 / m.scale)
             } else {
                 px(p.grid_rows as f32 * lh)
             };
@@ -3869,7 +4283,13 @@ impl Render for TerminalView {
                 .into_any_element();
         }
         if let Some(r) = self.active_remote() {
+            if self.sync_secure_input(false) {
+                cx.defer_in(window, |v, _, cx| v.sync_status(cx));
+            }
             return self.render_remote(r, window, cx).into_any_element();
+        }
+        for (_, image) in self.video.take().into_iter().chain(self.cursor_img.take()) {
+            let _ = window.drop_image(image);
         }
         if self.remote_over_video
             || self.remote_hovered
@@ -4136,7 +4556,25 @@ impl Render for TerminalView {
                     cx.notify();
                 }))
         });
-        let menu = self.menu.map(|pos| self.render_menu(pos, cx));
+        let menu = self.menu.map(|pos| self.render_menu(pos, window, cx));
+        let hover_uri_pill = self.hover_link.as_ref().filter(|l| is_safe_url(&l.uri)).map(|l| {
+            let uri = l.uri.clone();
+            div()
+                .absolute()
+                .bottom(px(8.))
+                .left(px(10.))
+                .max_w(px(520.))
+                .px(px(8.))
+                .py(px(3.))
+                .rounded(px(6.))
+                .bg(crate::theme::surface_elevated(th))
+                .border_1()
+                .border_color(crate::theme::hairline_strong(th))
+                .text_size(px(11.5))
+                .text_color(to_hsla(th.foreground))
+                .truncate()
+                .child(uri)
+        });
         let incident_band = self.render_incident_band(th, cx);
 
         div()
@@ -4162,6 +4600,7 @@ impl Render for TerminalView {
             .on_action(cx.listener(|v, _: &Find, window, cx| v.open_search(window, cx)))
             .on_action(cx.listener(|v, _: &SendBreak, _, _| {
                 if !v.read_only
+                    && v.pending_paste.is_none()
                     && let Some(tx) = &v.session.serial_break
                 {
                     let _ = tx.send(());
@@ -4188,6 +4627,9 @@ impl Render for TerminalView {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up(MouseButton::Right, cx.listener(Self::on_mouse_up))
             .on_mouse_up(MouseButton::Middle, cx.listener(Self::on_mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_mouse_up_out(MouseButton::Right, cx.listener(Self::on_mouse_up))
+            .on_mouse_up_out(MouseButton::Middle, cx.listener(Self::on_mouse_up))
             .on_modifiers_changed(cx.listener(|v, ev: &ModifiersChangedEvent, _, cx| {
                 if let Some(r) = v.active_remote() {
                     v.remote_modifiers(ev.modifiers, &r);
@@ -4275,7 +4717,8 @@ impl Render for TerminalView {
                     .children(font_zoom_pill)
                     .children(clipboard_notice)
                     .children(search_bar)
-                    .children(scroll_bottom_pill),
+                    .children(scroll_bottom_pill)
+                    .children(hover_uri_pill),
             )
             .children(incident_band)
             .children(paste_modal)
@@ -4616,6 +5059,9 @@ impl TerminalView {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up(MouseButton::Right, cx.listener(Self::on_mouse_up))
             .on_mouse_up(MouseButton::Middle, cx.listener(Self::on_mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_mouse_up_out(MouseButton::Right, cx.listener(Self::on_mouse_up))
+            .on_mouse_up_out(MouseButton::Middle, cx.listener(Self::on_mouse_up))
             .size_full()
             .flex()
             .flex_col()
@@ -4724,6 +5170,11 @@ impl TerminalView {
                                 });
                                 // The remote pointer, where the mouse is.
                                 let cursor = rp.cursor.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                                if cursor.is_none()
+                                    && let Some((_, img)) = entity.update(cx, |v, _| v.cursor_img.take())
+                                {
+                                    let _ = window.drop_image(img);
+                                }
                                 if !hide_remote_pointer
                                     && !rp.view_only.load(std::sync::atomic::Ordering::Relaxed)
                                     && let Some(c) = cursor

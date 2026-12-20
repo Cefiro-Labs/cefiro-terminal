@@ -16,13 +16,14 @@ use std::time::Duration;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 
+use crate::dashboard::{Outcome, Refresh, UntrustedPrompt};
 use crate::menu::{Entry, context_menu_at};
 use crate::profiles::{Profile, ProfileKind, Store, new_id};
 use crate::proxmox::{
     ClusterSnapshot, ClusterTopology, ConsoleKind, ListError, PowerAction, ProxmoxAuth, ProxmoxMode, ProxmoxResource,
     ProxmoxTarget, ResolvedConsole, ResourceKind, VideoTag,
 };
-use crate::session::{LINK_CONNECTING, LINK_DOWN, LINK_UP, Link};
+use crate::session::Link;
 use crate::text_input::{InputEvent, TextInput};
 use crate::theme::{
     Rgb, accent_text, ensure_min_contrast, hairline, hairline_strong, mono_font, surface_elevated, theme, to_hsla,
@@ -41,13 +42,6 @@ enum StatusFilter {
     All,
     Running,
     Stopped,
-}
-
-struct UntrustedPrompt {
-    host: String,
-    key_id: String,
-    fingerprint: String,
-    changed: bool,
 }
 
 /// The open ⋯ / right-click menu of a machine.
@@ -69,18 +63,11 @@ const MORE_BTN: f32 = 28.;
 pub struct ProxmoxView {
     target: ProxmoxTarget,
     link: Link,
-    loading: bool,
+    dashboard: Refresh,
     snapshot: Option<ClusterSnapshot>,
-    error: Option<String>,
     notice: Option<(std::time::Instant, String)>,
-    untrusted: Option<UntrustedPrompt>,
-    /// Shown when no secret is stored in Keychain (or stored secret was rejected).
-    needs_secret: bool,
     secret_input: Entity<TextInput>,
     save_secret: bool,
-    session_secret: Option<String>,
-    /// Typed with “Save in the macOS Keychain”: saved once it signs in.
-    pending_save: Option<String>,
     /// Filters.
     search: Entity<TextInput>,
     node_filter: Option<String>,
@@ -91,7 +78,6 @@ pub struct ProxmoxView {
     /// Saved machine profile VMIDs already linked to this server (for visual feedback).
     saved_vmids: HashSet<(String, u32)>,
     menu: Option<VmMenu>,
-    req_seq: u64,
     _subs: Vec<Subscription>,
 }
 
@@ -200,7 +186,7 @@ impl ProxmoxView {
             cx.subscribe_in(&secret_input, window, |v, _, ev: &InputEvent, window, cx| {
                 if matches!(ev, InputEvent::Submit) {
                     v.submit_secret(window, cx);
-                } else if matches!(ev, InputEvent::Changed) && v.error.take().is_some() {
+                } else if matches!(ev, InputEvent::Changed) && v.dashboard.error.take().is_some() {
                     cx.notify();
                 }
             }),
@@ -209,16 +195,11 @@ impl ProxmoxView {
         let mut this = Self {
             target,
             link,
-            loading: false,
+            dashboard: Refresh::default(),
             snapshot: None,
-            error: None,
             notice: None,
-            untrusted: None,
-            needs_secret: false,
             secret_input,
             save_secret: true,
-            session_secret: None,
-            pending_save: None,
             search,
             node_filter: None,
             status_filter: StatusFilter::All,
@@ -226,7 +207,6 @@ impl ProxmoxView {
             busy_vms: HashMap::new(),
             saved_vmids: HashSet::new(),
             menu: None,
-            req_seq: 0,
             _subs: subs,
         };
         this.refresh_saved_vmids();
@@ -274,17 +254,19 @@ impl ProxmoxView {
     }
 
     fn submit_secret(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let s = self.secret_input.read(cx).text().trim().to_string();
+        let text = self.secret_input.read(cx).text();
+        let s = match self.target.auth {
+            ProxmoxAuth::ApiToken => text.trim(),
+            _ => text,
+        }
+        .to_owned();
         if s.is_empty() {
-            self.error = Some(tr!("Enter the API token secret or password.").into());
+            self.dashboard.error = Some(tr!("Enter the API token secret or password.").into());
             cx.notify();
             return;
         }
-        self.session_secret = Some(s.clone());
-        // Into the Keychain only once it proves right (`keep_pending_secret`).
-        self.pending_save = (self.save_secret && self.keychain_target().is_some()).then_some(s);
-        self.needs_secret = false;
-        self.error = None;
+        let remember = self.save_secret && self.keychain_target().is_some();
+        self.dashboard.submit(s, remember);
         self.refresh(window, cx);
     }
 
@@ -300,7 +282,7 @@ impl ProxmoxView {
     /// Save the secret typed with “Save in the macOS Keychain” now that
     /// `used` signed in, and have the profile keep it from now on.
     fn keep_pending_secret(&mut self, used: &str, cx: &mut Context<Self>) {
-        let Some(secret) = self.pending_save.take_if(|s| s.as_str() == used) else {
+        let Some(secret) = self.dashboard.pending_save.take_if(|s| s.as_str() == used) else {
             return;
         };
         let Some(id) = self.keychain_target() else { return };
@@ -311,21 +293,17 @@ impl ProxmoxView {
                     cx.emit(ProxmoxViewEvent::ProfilesChanged);
                 }
             }
-            Err(e) => self.error = Some(tr!("Couldn't save: {e}", e = e)),
+            Err(e) => self.dashboard.error = Some(tr!("Couldn't save: {e}", e = e)),
         }
     }
 
     fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.req_seq = self.req_seq.wrapping_add(1);
-        let req_id = self.req_seq;
-        self.loading = true;
-        self.error = None;
-        self.untrusted = None;
-        crate::session::set_link(&self.link, LINK_CONNECTING);
+        let req_id = self.dashboard.start(&self.link);
         cx.notify();
 
         let target = self.target.clone();
-        let cached_secret = self.session_secret.clone();
+        let cached_secret = self.dashboard.session_secret.clone();
+        let probes = self.snapshot.as_ref().map(|s| s.probes.clone());
         let (tx, rx) = flume::bounded(1);
         crate::ssh::runtime().spawn(async move {
             let secret = match cached_secret {
@@ -347,6 +325,7 @@ impl ProxmoxView {
                 &secret,
                 target.gateway.as_ref(),
                 true,
+                probes.as_ref(),
             )
             .await;
             let _ = tx.send(res.map(|s| (s, secret)).map_err(Some));
@@ -355,18 +334,10 @@ impl ProxmoxView {
         cx.spawn_in(window, async move |this, cx| {
             let Ok(res) = rx.recv_async().await else { return };
             let _ = this.update_in(cx, |v, window, cx| {
-                if v.req_seq != req_id {
-                    return;
-                }
-                v.loading = false;
-                match res {
-                    Ok((snap, used_secret)) => {
-                        v.needs_secret = false;
-                        v.error = None;
-                        v.untrusted = None;
+                match v.dashboard.finish(req_id, &v.link, v.snapshot.is_some(), res) {
+                    Outcome::Obsolete => return,
+                    Outcome::Ready(snap, used_secret) => {
                         v.keep_pending_secret(&used_secret, cx);
-                        v.session_secret = Some(used_secret);
-                        crate::session::set_link(&v.link, LINK_UP);
                         // Persist discovered cluster failover node IPs if this is a saved Server profile.
                         if !snap.fallback_hosts.is_empty() {
                             v.target.fallback_hosts = snap.fallback_hosts.clone();
@@ -374,40 +345,24 @@ impl ProxmoxView {
                                 let fbs = snap.fallback_hosts.clone();
                                 cx.background_executor()
                                     .spawn(async move {
-                                        if let Ok(mut st) = Store::load()
-                                            && st.update_proxmox_fallbacks(&sid, fbs)
-                                        {
-                                            let _ = st.save();
-                                        }
+                                        let _ = Store::edit(|st| {
+                                            st.update_proxmox_fallbacks(&sid, fbs);
+                                            Ok(())
+                                        });
                                     })
                                     .detach();
                             }
                         }
                         v.snapshot = Some(snap);
                     }
-                    Err(None) => {
-                        v.needs_secret = true;
-                        crate::session::set_link(&v.link, LINK_DOWN);
+                    Outcome::SignIn => {
+                        v.secret_input.update(cx, |i, cx| {
+                            i.select_all();
+                            cx.notify();
+                        });
                         v.secret_input.read(cx).focus(window);
                     }
-                    Err(Some(ListError::UntrustedCert {
-                        host,
-                        key_id,
-                        fingerprint,
-                        changed,
-                    })) => {
-                        crate::session::set_link(&v.link, LINK_DOWN);
-                        v.untrusted = Some(UntrustedPrompt {
-                            host,
-                            key_id,
-                            fingerprint,
-                            changed,
-                        });
-                    }
-                    Err(Some(ListError::Other(msg))) => {
-                        crate::session::set_link(&v.link, LINK_DOWN);
-                        v.error = Some(msg);
-                    }
+                    Outcome::Failed => {}
                 }
                 cx.notify();
             });
@@ -416,14 +371,16 @@ impl ProxmoxView {
     }
 
     fn trust_cert_and_retry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(u) = self.untrusted.take() else { return };
+        let Some(u) = self.dashboard.untrusted.take() else {
+            return;
+        };
         if let Err(e) = crate::proxmox::trust_host_fingerprint(
             self.target.gateway.as_ref(),
             &u.host,
             self.target.port,
             &u.fingerprint,
         ) {
-            self.error = Some(format!("{e:#}"));
+            self.dashboard.error = Some(format!("{e:#}"));
             cx.notify();
             return;
         }
@@ -473,11 +430,11 @@ impl ProxmoxView {
             return;
         }
         self.busy_vms.insert(key.clone(), action);
-        self.error = None;
+        self.dashboard.error = None;
         cx.notify();
 
         let target = self.target.clone();
-        let cached_secret = self.session_secret.clone();
+        let cached_secret = self.dashboard.session_secret.clone();
         let node = res.node.clone();
         let kind = res.resource;
         let (tx, rx) = flume::bounded(1);
@@ -488,7 +445,7 @@ impl ProxmoxView {
                     .await
                     .unwrap_or_default(),
             };
-            let act = crate::proxmox::power_action(
+            let res = crate::proxmox::power_action_and_wait(
                 &target.host,
                 target.port,
                 &target.fallback_hosts,
@@ -500,31 +457,10 @@ impl ProxmoxView {
                 &node,
                 vmid,
                 action,
+                Duration::from_secs(45),
             )
             .await;
-            if let Err(e) = act {
-                let _ = tx.send(Err(e));
-                return;
-            }
-            if matches!(action, PowerAction::Start | PowerAction::Resume) {
-                let wait = crate::proxmox::wait_until_running(
-                    &target.host,
-                    target.port,
-                    &target.fallback_hosts,
-                    target.auth,
-                    &target.user,
-                    &secret,
-                    target.gateway.as_ref(),
-                    kind,
-                    &node,
-                    vmid,
-                    Duration::from_secs(45),
-                )
-                .await;
-                let _ = tx.send(wait);
-            } else {
-                let _ = tx.send(Ok(()));
-            }
+            let _ = tx.send(res);
         });
 
         cx.spawn_in(window, async move |this, cx| {
@@ -557,8 +493,8 @@ impl ProxmoxView {
                             v.refresh(window, cx);
                         }
                     },
-                    Err(ListError::Other(e)) => {
-                        v.error = Some(e);
+                    Err(ListError::Other(e) | ListError::Rejected(e)) => {
+                        v.dashboard.error = Some(e);
                     }
                     Err(ListError::UntrustedCert {
                         host,
@@ -566,7 +502,7 @@ impl ProxmoxView {
                         fingerprint,
                         changed,
                     }) => {
-                        v.untrusted = Some(UntrustedPrompt {
+                        v.dashboard.untrusted = Some(UntrustedPrompt {
                             host,
                             key_id,
                             fingerprint,
@@ -672,9 +608,9 @@ impl ProxmoxView {
                 vnc_options: self.target.vnc_options.clone(),
             },
         };
-        let save_res = Store::load().and_then(|mut s| {
+        let save_res = Store::edit(|s| {
             s.upsert(profile.clone());
-            s.save()
+            Ok(())
         });
         match save_res {
             Ok(()) => {
@@ -683,7 +619,7 @@ impl ProxmoxView {
                 self.show_notice(tr!("Saved profile “{}”.", res.name), cx);
             }
             Err(e) => {
-                self.error = Some(tr!("Couldn't save: {e}", e = e));
+                self.dashboard.error = Some(tr!("Couldn't save: {e}", e = e));
                 cx.notify();
             }
         }
@@ -880,7 +816,13 @@ impl ProxmoxView {
     }
 
     /// The ⋯ / right-click menu of machine `res`: every action on it.
-    fn render_vm_menu(&self, res: &ProxmoxResource, menu: &VmMenu, cx: &mut Context<Self>) -> AnyElement {
+    fn render_vm_menu(
+        &self,
+        res: &ProxmoxResource,
+        menu: &VmMenu,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let vmid = res.vmid.unwrap_or(0);
         let busy = self.busy_vms.contains_key(&menu.key);
         let running = res.status == "running";
@@ -1000,12 +942,12 @@ impl ProxmoxView {
                 .enabled(!busy),
             ]);
         }
-        context_menu_at(menu.position, menu.corner, items, on_close).into_any_element()
+        context_menu_at(window, menu.position, menu.corner, items, on_close).into_any_element()
     }
 }
 
 impl Render for ProxmoxView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme();
         let accent = to_hsla(t.accent);
         let muted = to_hsla(t.muted);
@@ -1066,7 +1008,7 @@ impl Render for ProxmoxView {
                     )
                 }
             },
-            None if self.loading => (
+            None if self.dashboard.loading => (
                 tr!("Connecting…").to_string(),
                 Some(to_hsla(t.ansi[3])),
                 None,
@@ -1152,16 +1094,16 @@ impl Render for ProxmoxView {
                         crate::ui::btn_icon(
                             "pve-refresh",
                             "refresh",
-                            if self.loading {
+                            if self.dashboard.loading {
                                 tr!("Loading…")
                             } else {
                                 tr!("Refresh")
                             },
                             ButtonKind::Ghost,
                         )
-                        .when(self.loading, |d| d.opacity(0.55).cursor_default())
+                        .when(self.dashboard.loading, |d| d.opacity(0.55).cursor_default())
                         .on_click(cx.listener(|v, _, window, cx| {
-                            if !v.loading {
+                            if !v.dashboard.loading {
                                 v.refresh(window, cx);
                             }
                         })),
@@ -1181,7 +1123,7 @@ impl Render for ProxmoxView {
             );
 
         // The menu of a machine that is still listed (it closes otherwise).
-        let list_shown = self.untrusted.is_none() && !self.needs_secret;
+        let list_shown = self.dashboard.untrusted.is_none() && !self.dashboard.needs_secret;
         let menu_target = self
             .menu
             .as_ref()
@@ -1200,10 +1142,10 @@ impl Render for ProxmoxView {
         }
         let menu = menu_target
             .zip(self.menu.as_ref())
-            .map(|(res, m)| self.render_vm_menu(&res, m, cx));
+            .map(|(res, m)| self.render_vm_menu(&res, m, window, cx));
 
         // Body: Untrusted cert prompt, secret prompt, loading spinner, or live machine list.
-        let body: AnyElement = if let Some(u) = &self.untrusted {
+        let body: AnyElement = if let Some(u) = &self.dashboard.untrusted {
             let warn_col = to_hsla(if u.changed { t.ansi[1] } else { t.ansi[3] });
             div()
                 .flex_1()
@@ -1272,7 +1214,7 @@ impl Render for ProxmoxView {
                         ),
                 )
                 .into_any_element()
-        } else if self.needs_secret {
+        } else if self.dashboard.needs_secret {
             let label = match self.target.auth {
                 ProxmoxAuth::ApiToken => tr!("API token secret"),
                 ProxmoxAuth::Password => tr!("Password"),
@@ -1343,7 +1285,7 @@ impl Render for ProxmoxView {
                         ),
                 )
                 .into_any_element()
-        } else if self.snapshot.is_none() && self.loading {
+        } else if self.snapshot.is_none() && self.dashboard.loading {
             div()
                 .flex_1()
                 .flex()
@@ -1593,6 +1535,15 @@ impl Render for ProxmoxView {
                     crate::ui::btn("pve-retry-empty", tr!("Retry"), ButtonKind::Primary)
                         .on_click(cx.listener(|v, _, window, cx| v.refresh(window, cx))),
                 )
+                .child(
+                    crate::ui::btn("pve-sign-in", tr!("Sign in again"), ButtonKind::Secondary).on_click(cx.listener(
+                        |v, _, window, cx| {
+                            v.dashboard.sign_in_again();
+                            v.secret_input.read(cx).focus(window);
+                            cx.notify();
+                        },
+                    )),
+                )
                 .into_any_element()
         };
 
@@ -1613,7 +1564,7 @@ impl Render for ProxmoxView {
             .text_color(to_hsla(t.foreground))
             .child(header)
             .child(body)
-            .when_some(self.error.clone(), |d, e| d.child(crate::ui::error_bar(e)))
+            .when_some(self.dashboard.error.clone(), |d, e| d.child(crate::ui::error_bar(e)))
             .children(notice_pill)
             .children(menu)
     }

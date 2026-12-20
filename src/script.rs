@@ -33,9 +33,12 @@ enum Ansi {
     #[default]
     Text,
     Esc,
+    EscSkip1,
     Csi,
     Osc,
     OscEsc,
+    Str,
+    StrEsc,
 }
 
 /// "\n", "\t", "\e" and friends.
@@ -131,22 +134,24 @@ impl Runner {
                 }
                 (Ansi::Esc, '[') => Ansi::Csi,
                 (Ansi::Esc, ']') => Ansi::Osc,
+                (Ansi::Esc, 'P' | 'X' | '^' | '_') => Ansi::Str,
+                (Ansi::Esc, '(' | ')' | '*' | '+' | '#' | '%') => Ansi::EscSkip1,
                 (Ansi::Esc, _) => Ansi::Text,
+                (Ansi::EscSkip1, _) => Ansi::Text,
                 (Ansi::Csi, c) if ('@'..='~').contains(&c) => Ansi::Text,
                 (Ansi::Csi, _) => Ansi::Csi,
                 (Ansi::Osc, '\x07') => Ansi::Text,
                 (Ansi::Osc, '\x1b') => Ansi::OscEsc,
                 (Ansi::Osc, _) => Ansi::Osc,
-                (Ansi::OscEsc, _) => Ansi::Text,
+                (Ansi::OscEsc, '\\') => Ansi::Text,
+                (Ansi::OscEsc, '\x1b') => Ansi::OscEsc,
+                (Ansi::OscEsc, _) => Ansi::Osc,
+                (Ansi::Str, '\x1b') => Ansi::StrEsc,
+                (Ansi::Str, _) => Ansi::Str,
+                (Ansi::StrEsc, '\\') => Ansi::Text,
+                (Ansi::StrEsc, '\x1b') => Ansi::StrEsc,
+                (Ansi::StrEsc, _) => Ansi::Str,
             };
-        }
-        // Keep the tail only.
-        if self.buf.len() > 16 * 1024 {
-            let cut = self.buf.len() - 8 * 1024;
-            let cut = (cut..self.buf.len())
-                .find(|i| self.buf.is_char_boundary(*i))
-                .unwrap_or(0);
-            self.buf.drain(..cut);
         }
     }
 
@@ -164,6 +169,14 @@ impl Runner {
             out.push(send.clone());
             self.buf.drain(..end);
             self.next += 1;
+        }
+        // Keep the tail only.
+        if self.buf.len() > 16 * 1024 {
+            let cut = self.buf.len() - 8 * 1024;
+            let cut = (cut..self.buf.len())
+                .find(|i| self.buf.is_char_boundary(*i))
+                .unwrap_or(0);
+            self.buf.drain(..cut);
         }
         out
     }

@@ -223,12 +223,19 @@ mod tests {
     fn every_text_is_translated() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut texts = std::collections::BTreeSet::new();
-        for entry in std::fs::read_dir(&dir).unwrap() {
-            let path = entry.unwrap().path();
-            // This file's examples are not texts of the interface.
-            if path.extension().is_some_and(|e| e == "rs") && !path.ends_with("i18n.rs") {
-                let src = std::fs::read_to_string(&path).unwrap();
-                texts.extend(tr_literals(&src));
+        let mut dirs = vec![dir];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                    continue;
+                }
+                // This file's examples are not texts of the interface.
+                if path.extension().is_some_and(|e| e == "rs") && !path.ends_with("i18n.rs") {
+                    let src = std::fs::read_to_string(&path).unwrap();
+                    texts.extend(tr_literals(&src));
+                }
             }
         }
         assert!(texts.len() > 100, "found only {} texts", texts.len());

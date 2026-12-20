@@ -139,13 +139,15 @@ impl SerialOptions {
 
 pub const DATA_BITS: [u8; 4] = [5, 6, 7, 8];
 
-/// Bytes typed by the user, ready for the wire: Return becomes the chosen
-/// line break.
+/// Bytes typed by the user, ready for the wire: Return (and a CR+LF pair)
+/// becomes the chosen line break. A lone LF is ⌃J and stays as it is.
 pub fn encode_keys(o: &SerialOptions, bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len());
-    for &b in bytes {
+    let mut bytes = bytes.iter().copied().peekable();
+    while let Some(b) = bytes.next() {
         if b == b'\r' {
             out.extend_from_slice(o.send_newline.bytes());
+            bytes.next_if_eq(&b'\n');
         } else {
             out.push(b);
         }
@@ -247,23 +249,37 @@ fn local_time() -> String {
     )
 }
 
-/// Raise or lower DTR and RTS.
-fn set_modem_lines(fd: libc::c_int, dtr: bool, rts: bool) {
+/// Raise or lower DTR (and RTS when hardware flow control is off) in a single
+/// `TIOCMSET` ioctl to avoid transient glitches that reset MCU boards.
+fn set_modem_lines(fd: libc::c_int, dtr: bool, rts: bool, hw_flow: bool) {
     #[cfg(target_os = "macos")]
     {
-        const TIOCMBIS: libc::c_ulong = 0x8004_746c;
-        const TIOCMBIC: libc::c_ulong = 0x8004_746b;
+        const TIOCMGET: libc::c_ulong = 0x4004_746a;
+        const TIOCMSET: libc::c_ulong = 0x8004_746d;
         const TIOCM_DTR: libc::c_int = 0x2;
         const TIOCM_RTS: libc::c_int = 0x4;
-        for (bit, on) in [(TIOCM_DTR, dtr), (TIOCM_RTS, rts)] {
-            // SAFETY: plain ioctl on a descriptor we own, with an int argument.
-            unsafe {
-                libc::ioctl(fd, if on { TIOCMBIS } else { TIOCMBIC }, &bit);
+        let mut bits: libc::c_int = 0;
+        // SAFETY: plain ioctl on a descriptor we own, with an int pointer.
+        unsafe {
+            if libc::ioctl(fd, TIOCMGET, &mut bits) == 0 {
+                if dtr {
+                    bits |= TIOCM_DTR;
+                } else {
+                    bits &= !TIOCM_DTR;
+                }
+                if !hw_flow {
+                    if rts {
+                        bits |= TIOCM_RTS;
+                    } else {
+                        bits &= !TIOCM_RTS;
+                    }
+                }
+                libc::ioctl(fd, TIOCMSET, &bits);
             }
         }
     }
     #[cfg(not(target_os = "macos"))]
-    let _ = (fd, dtr, rts);
+    let _ = (fd, dtr, rts, hw_flow);
 }
 use crate::session::{GridSize, Resizer, Session};
 use crate::ssh::{ChanReader, ChanWriter};
@@ -282,12 +298,8 @@ fn open_port(device: &str, baud: u32, o: &SerialOptions) -> std::io::Result<File
             return Err(std::io::Error::last_os_error());
         }
         let file = File::from_raw_fd(fd);
-        // Clear O_NONBLOCK after opening so blocking write_all doesn't fail with EAGAIN on paste.
-        let flags = libc::fcntl(fd, libc::F_GETFL);
-        if flags >= 0 {
-            let _ = libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK);
-        }
-        // Best-effort exclusive access (ignored on pseudo-terminals).
+        // Keep O_NONBLOCK enabled so writes under stalled CTS/XOFF can be polled
+        // and cancelled cleanly without deadlocking tab close.
         let _ = libc::ioctl(fd, libc::TIOCEXCL as libc::c_ulong);
 
         let mut tio: libc::termios = std::mem::zeroed();
@@ -297,6 +309,11 @@ fn open_port(device: &str, baud: u32, o: &SerialOptions) -> std::io::Result<File
         libc::cfmakeraw(&mut tio);
         tio.c_cflag &= !(libc::CSIZE | libc::PARENB | libc::PARODD | libc::CSTOPB | libc::CRTSCTS);
         tio.c_cflag |= libc::CLOCAL | libc::CREAD;
+        if o.dtr {
+            tio.c_cflag |= libc::HUPCL;
+        } else {
+            tio.c_cflag &= !libc::HUPCL;
+        }
         tio.c_cflag |= match o.data_bits {
             5 => libc::CS5,
             6 => libc::CS6,
@@ -305,8 +322,14 @@ fn open_port(device: &str, baud: u32, o: &SerialOptions) -> std::io::Result<File
         };
         match o.parity {
             Parity::None => {}
-            Parity::Even => tio.c_cflag |= libc::PARENB,
-            Parity::Odd => tio.c_cflag |= libc::PARENB | libc::PARODD,
+            Parity::Even => {
+                tio.c_cflag |= libc::PARENB;
+                tio.c_iflag |= libc::INPCK;
+            }
+            Parity::Odd => {
+                tio.c_cflag |= libc::PARENB | libc::PARODD;
+                tio.c_iflag |= libc::INPCK;
+            }
         }
         if o.stop_bits == 2 {
             tio.c_cflag |= libc::CSTOPB;
@@ -336,10 +359,10 @@ fn open_port(device: &str, baud: u32, o: &SerialOptions) -> std::io::Result<File
             return Err(std::io::Error::last_os_error());
         }
         if !speed_ok {
-            // macOS IOSSIOSPEED ioctl for non-standard / high baud rates (>230400).
+            // macOS IOSSIOSPEED ioctl (`_IOW('T', 2, speed_t)` with 64-bit `speed_t`).
             #[cfg(target_os = "macos")]
             {
-                const IOSSIOSPEED: libc::c_ulong = 0x8004_5402;
+                const IOSSIOSPEED: libc::c_ulong = 0x8008_5402;
                 let speed = baud as libc::speed_t;
                 if libc::ioctl(fd, IOSSIOSPEED, &speed) != 0 {
                     return Err(std::io::Error::last_os_error());
@@ -348,7 +371,7 @@ fn open_port(device: &str, baud: u32, o: &SerialOptions) -> std::io::Result<File
             #[cfg(not(target_os = "macos"))]
             return Err(std::io::Error::last_os_error());
         }
-        set_modem_lines(fd, o.dtr, o.rts);
+        set_modem_lines(fd, o.dtr, o.rts, o.flow == FlowControl::RtsCts);
         Ok(file)
     }
 }
@@ -368,6 +391,7 @@ pub fn connect_session_with_snapshot(
 ) -> Session {
     let (screen_tx, screen_rx) = flume::bounded::<Vec<u8>>(256);
     let (keys_tx, keys_rx) = flume::unbounded::<Vec<u8>>();
+    let (binary_tx, binary_rx) = flume::unbounded::<Vec<u8>>();
     let (break_tx, break_rx) = flume::unbounded::<()>();
     let mut session = Session::from_streams_with_snapshot(
         GridSize { cols: 80, rows: 24 },
@@ -385,6 +409,7 @@ pub fn connect_session_with_snapshot(
         options: opts.clone(),
     });
     session.serial_break = Some(break_tx);
+    session.set_binary_out(binary_tx);
 
     let link = session.link.clone();
     let down = session.down.clone();
@@ -396,7 +421,9 @@ pub fn connect_session_with_snapshot(
         loop {
             set_link(&link, LINK_CONNECTING);
             set_down(&down, None);
-            let Some(e) = run_once(&device, baud, &opts, &screen_tx, &keys_rx, &break_rx, &link, &say) else {
+            let Some(e) = run_once(
+                &device, baud, &opts, &screen_tx, &keys_rx, &binary_rx, &break_rx, &link, &say,
+            ) else {
                 break;
             };
             if keys_rx.is_disconnected() {
@@ -457,22 +484,64 @@ fn wait_for_device(device: &str, keys_rx: &flume::Receiver<Vec<u8>>) -> Option<b
     }
 }
 
-/// Write typed bytes, pausing after each character or line when asked.
-fn send_keys(w: &mut File, o: &SerialOptions, bytes: &[u8]) -> std::io::Result<()> {
-    let wire = encode_keys(o, bytes);
+/// Non-blocking write loop that polls `POLLOUT` so a stalled serial line
+/// (CTS low / XOFF) never deadlocks tab close.
+fn write_polled(w: &mut File, mut data: &[u8], stopped: &impl Fn() -> bool) -> std::io::Result<()> {
+    let fd = w.as_raw_fd();
+    while !data.is_empty() {
+        if stopped() {
+            // Flush unsent bytes so closing the descriptor won't block draining.
+            unsafe { libc::tcflush(fd, libc::TCOFLUSH) };
+            return Ok(());
+        }
+        match w.write(data) {
+            Ok(0) => return Err(std::io::Error::from(std::io::ErrorKind::WriteZero)),
+            Ok(n) => data = &data[n..],
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                let mut pfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                let r = unsafe { libc::poll(&mut pfd, 1, 50) };
+                if r > 0 && pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+                    return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Write bytes ready for the wire, pausing after each character or line when asked.
+fn send_paced(w: &mut File, o: &SerialOptions, wire: &[u8], stopped: impl Fn() -> bool) -> std::io::Result<()> {
+    if stopped() {
+        return Ok(());
+    }
     if o.char_delay_ms == 0 && o.line_delay_ms == 0 {
-        return w.write_all(&wire);
+        return write_polled(w, wire, &stopped);
     }
     let last = o.send_newline.bytes().last().copied().unwrap_or(b'\r');
-    for &b in &wire {
-        w.write_all(&[b])?;
+    for &b in wire {
+        if stopped() {
+            unsafe { libc::tcflush(w.as_raw_fd(), libc::TCOFLUSH) };
+            break;
+        }
+        write_polled(w, &[b], &stopped)?;
         let pause = if b == last {
             o.line_delay_ms.max(o.char_delay_ms)
         } else {
             o.char_delay_ms
         };
-        if pause > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(u64::from(pause)));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(u64::from(pause));
+        while let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) {
+            if stopped() {
+                unsafe { libc::tcflush(w.as_raw_fd(), libc::TCOFLUSH) };
+                return Ok(());
+            }
+            std::thread::sleep(left.min(std::time::Duration::from_millis(10)));
         }
     }
     Ok(())
@@ -500,6 +569,7 @@ fn run_once(
     opts: &SerialOptions,
     screen_tx: &flume::Sender<Vec<u8>>,
     keys_rx: &flume::Receiver<Vec<u8>>,
+    binary_rx: &flume::Receiver<Vec<u8>>,
     break_rx: &flume::Receiver<()>,
     link: &crate::session::Link,
     say: &dyn Fn(String),
@@ -524,6 +594,8 @@ fn run_once(
         return Some(tr!("Couldn't duplicate the serial descriptor.").into());
     };
     while break_rx.try_recv().is_ok() {}
+    // What is left of a transfer cut by a disconnection.
+    while binary_rx.try_recv().is_ok() {}
     // Set when the tab is closed (the key channel disconnects).
     let closed = Arc::new(AtomicBool::new(false));
     // Set when this session ends, so the key thread stops taking keys that
@@ -531,30 +603,38 @@ fn run_once(
     let done = Arc::new(AtomicBool::new(false));
     let writer_thread = {
         let (closed, done, keys_rx, break_rx) = (closed.clone(), done.clone(), keys_rx.clone(), break_rx.clone());
+        let binary_rx = binary_rx.clone();
         let (o, echo_tx) = (opts.clone(), screen_tx.clone());
         std::thread::spawn(move || {
             loop {
-                if done.load(Ordering::Relaxed) {
-                    return;
+                if done.load(Ordering::Relaxed) || keys_rx.is_disconnected() {
+                    closed.store(true, Ordering::Relaxed);
+                    return None;
                 }
                 if break_rx.try_recv().is_ok() {
                     // SAFETY: tcsendbreak on a descriptor we own (0 = the default ~0.25-0.5 s).
                     unsafe { libc::tcsendbreak(writer.as_raw_fd(), 0) };
                 }
-                match keys_rx.recv_timeout(std::time::Duration::from_millis(100)) {
-                    Ok(bytes) => {
-                        if o.local_echo {
-                            let _ = echo_tx.send(echo_bytes(&bytes));
-                        }
-                        if send_keys(&mut writer, &o, &bytes).is_err() {
-                            return;
-                        }
+                let (mut wire, typed) = flume::Selector::new()
+                    .recv(&binary_rx, |b| (b.unwrap_or_default(), None))
+                    .recv(&keys_rx, |k| (Vec::new(), k.ok()))
+                    .wait_timeout(std::time::Duration::from_millis(100))
+                    .unwrap_or_default();
+                if let Some(bytes) = typed {
+                    // A transfer that just ended goes out whole before what is typed next.
+                    wire.extend(binary_rx.try_iter().flatten());
+                    wire.extend(encode_keys(&o, &bytes));
+                    if o.local_echo {
+                        let _ = echo_tx.send(echo_bytes(&bytes));
                     }
-                    Err(flume::RecvTimeoutError::Timeout) => {}
-                    Err(flume::RecvTimeoutError::Disconnected) => break,
+                }
+                if let Err(e) = send_paced(&mut writer, &o, &wire, || {
+                    keys_rx.is_disconnected() || done.load(Ordering::Relaxed)
+                }) {
+                    closed.store(true, Ordering::Relaxed);
+                    return Some(e.to_string());
                 }
             }
-            closed.store(true, Ordering::Relaxed);
         })
     };
     // Poll so a closed tab ends the loop.
@@ -612,8 +692,7 @@ fn run_once(
         }
     }
     done.store(true, Ordering::Relaxed);
-    let _ = writer_thread.join();
-    failure
+    failure.or(writer_thread.join().ok().flatten())
 }
 
 #[cfg(test)]
@@ -665,6 +744,82 @@ mod tests {
         unsafe { libc::close(slave) };
     }
 
+    /// A file sent with Zmodem arrives as it is whatever Return sends.
+    #[test]
+    fn zmodem_keeps_line_breaks_in_files() {
+        use crate::session::SessionEvent;
+        let (mut master, mut slave) = (0, 0);
+        // SAFETY: openpty fills two fds; ttyname returns a static buffer.
+        let slave_path = unsafe {
+            let null = std::ptr::null_mut();
+            assert_eq!(
+                libc::openpty(&mut master, &mut slave, null, null.cast(), null.cast()),
+                0
+            );
+            std::ffi::CStr::from_ptr(libc::ttyname(slave))
+                .to_string_lossy()
+                .to_string()
+        };
+        let mut master = unsafe { std::fs::File::from_raw_fd(master) };
+        let base = std::env::temp_dir().join(crate::profiles::new_id("serial-rz"));
+        std::fs::create_dir(&base).unwrap();
+        let data: Vec<u8> = (0..=255u8).chain(*b"\r\n\n\r\r\n").cycle().take(30_000).collect();
+        let file = base.join("firmware.bin");
+        std::fs::write(&file, &data).unwrap();
+
+        let opts = super::SerialOptions {
+            send_newline: super::NewLine::CrLf,
+            ..Default::default()
+        };
+        let s = super::connect_session(slave_path, 9600, opts);
+        let wait = |what: &str| {
+            let start = Instant::now();
+            while !s.screen_text().contains(what) {
+                assert!(start.elapsed() < Duration::from_secs(20), "{}", s.screen_text());
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        wait("Connected");
+        let remote = {
+            let (mut input, mut output, dir) = (
+                master.try_clone().unwrap(),
+                master.try_clone().unwrap(),
+                base.join("got"),
+            );
+            std::fs::create_dir(&dir).unwrap();
+            std::thread::spawn(move || {
+                let mut io = crate::zmodem::Io {
+                    read: &mut |b| input.read(b),
+                    write: &mut |b| output.write_all(b).unwrap(),
+                    status: &mut |_| {},
+                    cancelled: &|| false,
+                };
+                crate::zmodem::receive(&[], &mut io, &dir).map(|(files, _)| files)
+            })
+        };
+        let start = Instant::now();
+        while !matches!(
+            s.events.recv_timeout(Duration::from_millis(100)),
+            Ok(SessionEvent::ZmodemPick)
+        ) {
+            assert!(start.elapsed() < Duration::from_secs(20), "{}", s.screen_text());
+        }
+        s.zmodem_answer(Some(vec![file]));
+        wait("file(s) sent");
+        let got = remote.join().unwrap().unwrap();
+        assert!(std::fs::read(&got[0]).unwrap() == data);
+        // And Return is still what the port asks for.
+        s.write(b"\r".to_vec());
+        let mut b = [0u8; 64];
+        let mut typed = Vec::new();
+        while !typed.ends_with(b"\r\n") {
+            let n = master.read(&mut b).unwrap();
+            typed.extend_from_slice(&b[..n]);
+        }
+        unsafe { libc::close(slave) };
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
     #[test]
     fn missing_device_shows_error() {
         let s = super::connect_session("/dev/cu.no-existe".into(), 9600, Default::default());
@@ -686,8 +841,11 @@ mod tests {
         assert_eq!(encode_keys(&o, b"ls\r"), b"ls\r");
         o.send_newline = NewLine::CrLf;
         assert_eq!(encode_keys(&o, b"ls\r"), b"ls\r\n");
+        assert_eq!(encode_keys(&o, b"a\r\nb"), b"a\r\nb");
         o.send_newline = NewLine::Lf;
         assert_eq!(encode_keys(&o, b"a\rb"), b"a\nb");
+        // ⌃J sends LF whatever Return sends.
+        assert_eq!(encode_keys(&SerialOptions::default(), b"\n"), b"\n");
     }
 
     #[test]

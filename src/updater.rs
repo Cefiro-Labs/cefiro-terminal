@@ -340,7 +340,7 @@ fn find_asset(release: &Value, version: &str, arch: &str) -> Option<Asset> {
     };
     let dmg = assets.iter().find(|a| a["name"].as_str() == Some(name.as_str()))?;
     let url = url_of(dmg)?;
-    let size = dmg["size"].as_u64().filter(|s| *s > 0)?;
+    let size = dmg["size"].as_u64().filter(|s| *s > 0 && *s <= MAX_DMG_SIZE)?;
     let sha256 = dmg["digest"]
         .as_str()
         .and_then(|d| d.strip_prefix("sha256:"))
@@ -577,9 +577,19 @@ fn pause(d: Duration, cancel: &AtomicBool) -> bool {
     !cancel.load(Ordering::Relaxed)
 }
 
+const MAX_DMG_SIZE: u64 = 512 * 1024 * 1024;
+
+/// Whether a resumed download failed because the server won't continue it: no
+/// byte ranges (33, or 416), or the whole file instead of the rest. Before
+/// 8.14, curl checks that answer against `--max-filesize` first (63).
+fn resume_refused(exit: Option<i32>, http: u16) -> bool {
+    matches!(exit, Some(33 | 63)) || http == 416
+}
+
 /// Downloads `url` to `dest` through `dest.part` (resumed when it is there,
 /// and after a transient failure), reporting the bytes so far every ~200 ms.
-/// Setting `cancel` kills curl; the `.part` stays for next time. A `.part`
+/// Setting `cancel` kills curl. The `.part` stays for next time, also when
+/// every attempt fails. A `.part`
 /// that ends up another size than `total` (a server that ignored the range)
 /// is thrown away and the download starts over.
 fn download_file(
@@ -590,6 +600,9 @@ fn download_file(
     cancel: &AtomicBool,
     progress: &dyn Fn(u64),
 ) -> Result<(), String> {
+    if total == 0 || total > MAX_DMG_SIZE {
+        return Err(damaged_message());
+    }
     let part = part_path(dest);
     let size_of = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len());
     let mut can_resume = true;
@@ -602,8 +615,19 @@ fn download_file(
             return std::fs::rename(&part, dest).map_err(|e| save_error(&e));
         }
         let resume = can_resume && have > 0 && have < total;
+        let max_bytes = total.saturating_sub(if resume { have } else { 0 }).min(MAX_DMG_SIZE);
+        let max_bytes_str = max_bytes.to_string();
         let mut cmd = ep.curl();
-        cmd.args(["-fL", "-sS", "--speed-limit", "1024", "--speed-time", "60"]);
+        cmd.args([
+            "-fL",
+            "-sS",
+            "--speed-limit",
+            "1024",
+            "--speed-time",
+            "60",
+            "--max-filesize",
+            &max_bytes_str,
+        ]);
         if resume {
             cmd.args(["-C", "-"]);
         }
@@ -615,6 +639,7 @@ fn download_file(
             .spawn()
             .map_err(|e| tr!("Can't run curl: {e}", e = e))?;
         CURL_PID.store(i32::try_from(child.id()).unwrap_or(0), Ordering::Release);
+        let mut oversized = false;
         let status = loop {
             if cancel.load(Ordering::Relaxed) {
                 let _ = child.kill();
@@ -622,8 +647,17 @@ fn download_file(
                 CURL_PID.store(0, Ordering::Release);
                 return Err(cancelled_message());
             }
+            let cur_size = size_of(&part);
+            if cur_size > total || cur_size > MAX_DMG_SIZE {
+                let _ = child.kill();
+                let _ = child.wait();
+                CURL_PID.store(0, Ordering::Release);
+                let _ = std::fs::remove_file(&part);
+                oversized = true;
+                break None;
+            }
             match child.try_wait() {
-                Ok(Some(status)) => break status,
+                Ok(Some(status)) => break Some(status),
                 Ok(None) => {}
                 Err(e) => {
                     let _ = child.kill();
@@ -632,10 +666,14 @@ fn download_file(
                     return Err(tr!("The download was interrupted: {e}", e = e));
                 }
             }
-            progress(size_of(&part));
+            progress(cur_size);
             std::thread::sleep(POLL);
         };
         CURL_PID.store(0, Ordering::Release);
+        if oversized {
+            return Err(damaged_message());
+        }
+        let status = status.expect("status present when not oversized");
         let mut out = Vec::new();
         if let Some(mut stdout) = child.stdout.take() {
             let _ = stdout.read_to_end(&mut out);
@@ -655,14 +693,14 @@ fn download_file(
             }
             continue;
         };
-        if attempt == ATTEMPTS {
-            return Err(curl_error(exit, http));
-        }
-        if resume && (exit == Some(33) || http == 416) {
-            // The server won't resume: start over.
+        if resume && resume_refused(exit, http) {
+            // Start over, now or next time.
             let _ = std::fs::remove_file(&part);
             can_resume = false;
-        } else if !transient(exit, http) {
+            if attempt == ATTEMPTS {
+                return Err(curl_error(exit, http));
+            }
+        } else if attempt == ATTEMPTS || !transient(exit, http) {
             return Err(curl_error(exit, http));
         } else if !pause(Duration::from_secs(attempt.into()), cancel) {
             return Err(cancelled_message());
@@ -867,9 +905,11 @@ fn valid_team(team: &str) -> bool {
 }
 
 /// What an update of a copy signed by `team` must satisfy: a certificate
-/// chain up to Apple's CA, issued to that team, and Cefiro Terminal's identifier.
+/// chain up to Apple's Developer ID CA, issued to that team, and Cefiro Terminal's identifier.
 fn team_requirement(team: &str) -> String {
-    format!("anchor apple generic and identifier \"{BUNDLE_ID}\" and certificate leaf[subject.OU] = \"{team}\"")
+    format!(
+        "anchor apple generic and identifier \"{BUNDLE_ID}\" and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13] and certificate leaf[subject.OU] = \"{team}\""
+    )
 }
 
 /// A string value of an `Info.plist`.
@@ -927,13 +967,33 @@ fn has_entitlement(app: &Path, key: &str) -> bool {
         .is_ok_and(|o| o.status.success() && entitlement_enabled(&String::from_utf8_lossy(&o.stdout), key))
 }
 
-/// Whether an entitlements plist (XML) sets `key` to true. Keys have dots,
-/// which `plutil -extract` would take as a key path, so this reads the XML.
+/// Whether an entitlements plist (XML) sets `key` to true, parsed structurally
+/// via `plutil -convert json` (avoiding XML comment/nesting spoofing and dotted key paths).
 fn entitlement_enabled(xml: &str, key: &str) -> bool {
-    let tag = format!("<key>{key}</key>");
-    xml.split(&tag)
-        .skip(1)
-        .any(|rest| rest.trim_start().starts_with("<true/>"))
+    use std::io::Write;
+    let Ok(mut child) = Command::new(PLUTIL)
+        .args(["-convert", "json", "-o", "-", "--", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    if let Some(mut stdin) = child.stdin.take()
+        && stdin.write_all(xml.as_bytes()).is_err()
+    {
+        let _ = child.wait();
+        return false;
+    }
+    let Ok(out) = child.wait_with_output() else {
+        return false;
+    };
+    out.status.success()
+        && serde_json::from_slice::<Value>(&out.stdout)
+            .ok()
+            .and_then(|v| v.as_object()?.get(key)?.as_bool())
+            == Some(true)
 }
 
 /// Everything a staged update must be before it replaces the app; `team`
@@ -996,14 +1056,28 @@ fn entry_version(name: &str) -> Option<String> {
     (!version.starts_with('v') && Version::parse(version).is_some()).then(|| version.to_string())
 }
 
+fn pid_is_alive(pid: i32) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    let r = unsafe { libc::kill(pid, 0) };
+    r == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
 /// Empties the update folder except what is for version `keep`. Mount
-/// points left by a crash are detached, never deleted with their contents.
+/// points left by a crash are detached, never deleted with their contents;
+/// mounts owned by another live process are left alone.
 fn retain_version(dir: &Path, keep: Option<&str>) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with("mnt-") {
+        if let Some(pid_str) = name.strip_prefix("mnt-") {
+            if let Ok(pid) = pid_str.parse::<i32>()
+                && pid_is_alive(pid)
+            {
+                continue;
+            }
             detach(&path);
             let _ = std::fs::remove_dir(&path);
             continue;
@@ -1119,19 +1193,20 @@ fn prepare(
     let asset = &release.asset;
     let staged = staged_path(dir, &release.version);
     let dmg = dir.join(&asset.name);
-    // Staged by an earlier run: check it again, it lives in a temporary folder.
-    if is_real_dir(&staged) {
+    // Always verify the DMG against the release's SHA-256; never reuse an
+    // unverified staged `.app` from `$TMPDIR` on ad-hoc builds (`team == None`).
+    let sha256 = expected_sha256(ep, asset)?;
+    let have = dmg.is_file() && {
+        phase(Phase::Verifying);
+        verify_download(&dmg, asset.size, &sha256).is_ok()
+    };
+    if have && team.is_some() && is_real_dir(&staged) {
         phase(Phase::Verifying);
         if verify_bundle(&staged, &release.version, team).is_ok() {
             return Ok(Prepared { staged, dmg });
         }
     }
     remove_path(&staged);
-    let sha256 = expected_sha256(ep, asset)?;
-    let have = dmg.is_file() && {
-        phase(Phase::Verifying);
-        verify_download(&dmg, asset.size, &sha256).is_ok()
-    };
     if !have {
         let total = asset.size;
         phase(Phase::Downloading { done: 0, total });
@@ -1477,6 +1552,16 @@ fn relaunch_command(pid: u32, app: &Path) -> Command {
 /// `Ok`. On `Err` the update is installed all the same, but Cefiro Terminal must be
 /// reopened by hand: the state is `Failed`, says so, and keeps
 /// [`State::installed`]; nothing else runs until then.
+pub fn fail_install_if_stuck(msg: String) {
+    set(|s| {
+        if s.phase == Phase::Installing {
+            s.phase = Phase::Failed;
+            s.error = Some(msg);
+            s.checking = false;
+        }
+    });
+}
+
 pub fn relaunch(app: &Path) -> Result<(), String> {
     match relaunch_command(std::process::id(), app).spawn() {
         // Reaped by launchd once this process is gone.
@@ -2077,6 +2162,7 @@ pub fn install_blocking() -> Result<(), String> {
     });
     let result = install_target().map_err(|b| b.message()).and_then(|target| {
         let team = running_team(&target)?;
+        crate::state::mark_restore_once()?;
         install_into(
             &staged,
             &target,
@@ -2094,7 +2180,7 @@ pub fn install_blocking() -> Result<(), String> {
     match result {
         Ok(target) => {
             INSTALLED.store(true, Ordering::Release);
-            crate::state::mark_restore_once();
+
             set(|s| {
                 s.staged = None;
                 s.installed = Some(target);
@@ -2102,6 +2188,7 @@ pub fn install_blocking() -> Result<(), String> {
             Ok(())
         }
         Err(e) => {
+            crate::state::take_restore_once();
             // The VM may start again: this app stays.
             crate::vmd::release_update_hold();
             set(|s| {
@@ -2557,16 +2644,21 @@ mod tests {
         }
         assert_eq!(
             team_requirement("ABCDE12345"),
-            "anchor apple generic and identifier \"io.cefiro.terminal\" and certificate leaf[subject.OU] = \"ABCDE12345\""
+            "anchor apple generic and identifier \"io.cefiro.terminal\" and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13] and certificate leaf[subject.OU] = \"ABCDE12345\""
         );
 
         let key = VIRTUALIZATION;
-        let compact = format!("<plist><dict><key>{key}</key><true/></dict></plist>");
-        let pretty = format!("<dict>\n\t<key>{key}</key>\n\t<true/>\n</dict>");
+        let compact = format!("<plist version=\"1.0\"><dict><key>{key}</key><true/></dict></plist>");
+        let pretty = format!("<plist version=\"1.0\"><dict>\n\t<key>{key}</key>\n\t<true />\n</dict></plist>");
+        let spoofed = format!("<plist version=\"1.0\"><dict><!-- <key>{key}</key><true/> --></dict></plist>");
         assert!(entitlement_enabled(&compact, key) && entitlement_enabled(&pretty, key));
-        assert!(!entitlement_enabled(&format!("<key>{key}</key><false/>"), key));
+        assert!(!entitlement_enabled(&spoofed, key));
         assert!(!entitlement_enabled(
-            "<key>com.apple.security.app-sandbox</key><true/>",
+            &format!("<plist version=\"1.0\"><dict><key>{key}</key><false/></dict></plist>"),
+            key
+        ));
+        assert!(!entitlement_enabled(
+            "<plist version=\"1.0\"><dict><key>com.apple.security.app-sandbox</key><true/></dict></plist>",
             key
         ));
         assert!(!entitlement_enabled("", key));
@@ -2649,7 +2741,7 @@ mod tests {
             touch(&dir.join("Cefiro-Terminal-0.4.0-arm64.dmg"));
             touch(&dir.join("Cefiro-Terminal-0.4.0.app/Contents/Info.plist"));
             touch(&dir.join("stray.txt"));
-            std::fs::create_dir_all(dir.join("mnt-1")).unwrap();
+            std::fs::create_dir_all(dir.join("mnt-99999999")).unwrap();
         };
         fill();
         clean_update_dir(&dir, "0.2.0");
@@ -3245,6 +3337,14 @@ mod tests {
     /// Check, download, verification, staging and install against a local
     /// server, with real disk images and signatures.
     #[test]
+    fn a_server_that_will_not_resume_is_recognized() {
+        assert!(resume_refused(Some(33), 200) && resume_refused(Some(22), 416));
+        // curl before 8.14 (macOS 15 and older).
+        assert!(resume_refused(Some(63), 200));
+        assert!(!resume_refused(Some(22), 404) && !resume_refused(Some(56), 206));
+    }
+
+    #[test]
     fn updates_end_to_end_from_a_local_server() {
         assert!(
             Path::new(HDIUTIL).exists() && Path::new(CODESIGN).exists(),
@@ -3390,8 +3490,8 @@ mod tests {
             [dmg_name.clone(), "Cefiro-Terminal-9.9.9.app".into()],
             "detached and clean"
         );
-        // Staged already: reused after checking it again, without downloading.
-        let again = prepare(&ep, &release, &dir, None, &AtomicBool::new(true), &no_phase).unwrap();
+        // Ad-hoc staged copy is re-verified against the release SHA-256 and re-staged (not blindly reused).
+        let again = prepare(&ep, &release, &dir, None, &AtomicBool::new(false), &no_phase).unwrap();
         assert_eq!(again.staged, prepared.staged);
 
         // What the staged copy must be.

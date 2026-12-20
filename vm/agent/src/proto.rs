@@ -189,6 +189,13 @@ pub struct GatewayInfo {
     /// `up`, `starting` or `down` (the VPN client exited).
     pub state: String,
     pub dns: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rx_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tx_bytes: Option<u64>,
+    /// Age of the oldest peer's last WireGuard handshake.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub handshake_age_secs: Option<u64>,
     /// What the VPN client is waiting for the user to type, if anything.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,

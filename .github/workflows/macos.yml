@@ -1,0 +1,29 @@
+name: macOS application checks
+
+on:
+  pull_request:
+  push:
+    branches: ["**"]
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  app:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/Cefiro Terminal
+          key: libghostty-vt-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build.rs') }}
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --release --all-targets -- -D warnings
+      - run: cargo test --locked

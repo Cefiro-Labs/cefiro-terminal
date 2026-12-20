@@ -42,7 +42,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
     util::enter_netns(netns)?;
     check(
-        unsafe { libc::unshare(libc::CLONE_NEWNS | libc::CLONE_NEWPID) },
+        unsafe { libc::unshare(libc::CLONE_NEWNS | libc::CLONE_NEWPID | libc::CLONE_NEWIPC | libc::CLONE_NEWUTS) },
         "unshare",
     )?;
     // Mounts made from now on must not propagate back to the VM.
@@ -57,7 +57,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         Some("mode=0755,size=8m"),
     )?;
     if let Some(dir) = gw_dir {
-        isolate_state_dirs(dir)?;
+        isolate_rootfs(dir)?;
     }
 
     let pid = unsafe { libc::fork() };
@@ -65,7 +65,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         return Err(format!("fork: {}", std::io::Error::last_os_error()));
     }
     if pid == 0 {
-        // PID 1 of the gateway: its own /proc, then the client.
+        // PID 1 of the gateway: its own /proc, drop dangerous capabilities, then the client.
         let r = (|| -> Result<(), String> {
             check(unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) }, "prctl")?;
             mount(
@@ -75,6 +75,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
                 None,
             )?;
+            if gw_dir.is_some() {
+                drop_capabilities()?;
+            }
             let c_args: Vec<_> = argv.iter().map(|a| cstr(a)).collect();
             let mut ptrs: Vec<*const libc::c_char> = c_args.iter().map(|a| a.as_ptr()).collect();
             ptrs.push(std::ptr::null());
@@ -133,46 +136,212 @@ fn private_etc() -> Result<(), String> {
     Ok(())
 }
 
-/// Gives the gateway private `/tmp`, `/var/tmp` and `/var/lib/cefiro-terminal` containing
-/// ONLY its own state directory `gw_dir`, hiding other gateways' credentials.
-fn isolate_state_dirs(gw_dir: &str) -> Result<(), String> {
+/// Pivots the gateway into a minimal private rootfs before `fork()` so the
+/// parent `nsrun` PID keeps `/proc/{pid}/root/{run,etc}` visible to the root
+/// agent while hiding the host root, `/sys`, `/dev/vda`, `/dev/vsock`, and
+/// every other gateway's state directory.
+fn isolate_rootfs(gw_dir: &str) -> Result<(), String> {
+    let newroot = "/mnt/newroot";
+    std::fs::create_dir_all(newroot).map_err(|e| format!("{newroot}: {e}"))?;
+    mount("tmpfs", newroot, "tmpfs", libc::MS_NOSUID, Some("mode=0755,size=4m"))?;
+    for sub in ["bin", "sbin", "lib", "lib64", "usr"] {
+        let src = format!("/{sub}");
+        let Ok(meta) = std::fs::symlink_metadata(&src) else {
+            continue;
+        };
+        let dst = format!("{newroot}/{sub}");
+        if meta.file_type().is_symlink() {
+            // Preserve Ubuntu usr-merge symlinks (`/bin -> usr/bin`, etc.).
+            let target = std::fs::read_link(&src).map_err(|e| format!("readlink {src}: {e}"))?;
+            std::os::unix::fs::symlink(&target, &dst).map_err(|e| format!("symlink {dst}: {e}"))?;
+        } else if meta.is_dir() {
+            std::fs::create_dir_all(&dst).map_err(|e| format!("{dst}: {e}"))?;
+            mount(&src, &dst, "", libc::MS_BIND | libc::MS_REC, None)?;
+            let _ = mount(
+                "",
+                &dst,
+                "",
+                libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY | libc::MS_REC,
+                None,
+            );
+        }
+    }
+    let root_home = format!("{newroot}/root");
+    std::fs::create_dir_all(&root_home).map_err(|e| format!("{root_home}: {e}"))?;
+    std::fs::set_permissions(&root_home, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+        .map_err(|e| format!("{root_home}: {e}"))?;
+    // Bind the gateway's private `/etc` overlay and `/run` tmpfs.
+    for sub in ["etc", "run"] {
+        let dst = format!("{newroot}/{sub}");
+        std::fs::create_dir_all(&dst).map_err(|e| format!("{dst}: {e}"))?;
+        mount(&format!("/{sub}"), &dst, "", libc::MS_BIND | libc::MS_REC, None)?;
+    }
+    let _ = std::fs::create_dir_all(format!("{newroot}/run/lock"));
+    // Empty `/proc` (child mounts its PID-ns proc after fork) and empty `/sys`.
+    for sub in ["proc", "sys"] {
+        let dst = format!("{newroot}/{sub}");
+        std::fs::create_dir_all(&dst).map_err(|e| format!("{dst}: {e}"))?;
+    }
+    // Private `/tmp` and `/var` containing ONLY this gateway's state directory.
+    let tmp_dst = format!("{newroot}/tmp");
+    std::fs::create_dir_all(&tmp_dst).map_err(|e| format!("{tmp_dst}: {e}"))?;
     mount(
         "tmpfs",
-        "/tmp",
+        &tmp_dst,
         "tmpfs",
         libc::MS_NOSUID | libc::MS_NODEV,
         Some("mode=1777,size=16m"),
     )?;
-    if Path::new("/var/tmp").exists() {
-        mount(
-            "tmpfs",
-            "/var/tmp",
-            "tmpfs",
-            libc::MS_NOSUID | libc::MS_NODEV,
-            Some("mode=1777,size=8m"),
-        )?;
+    let var_dst = format!("{newroot}/var");
+    std::fs::create_dir_all(&var_dst).map_err(|e| format!("{var_dst}: {e}"))?;
+    mount(
+        "tmpfs",
+        &var_dst,
+        "tmpfs",
+        libc::MS_NOSUID | libc::MS_NODEV,
+        Some("mode=0755,size=16m"),
+    )?;
+    let _ = std::os::unix::fs::symlink("/run", format!("{var_dst}/run"));
+    let _ = std::os::unix::fs::symlink("/run/lock", format!("{var_dst}/lock"));
+    let _ = std::fs::create_dir_all(format!("{var_dst}/log"));
+    let vtmp = format!("{var_dst}/tmp");
+    std::fs::create_dir_all(&vtmp).map_err(|e| format!("{vtmp}: {e}"))?;
+    std::fs::set_permissions(&vtmp, std::os::unix::fs::PermissionsExt::from_mode(0o1777))
+        .map_err(|e| format!("{vtmp}: {e}"))?;
+    let state_root = format!("{var_dst}/lib/cefiro-terminal");
+    std::fs::create_dir_all(&state_root).map_err(|e| format!("{state_root}: {e}"))?;
+    std::fs::set_permissions(&state_root, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+        .map_err(|e| format!("{state_root}: {e}"))?;
+    if Path::new(gw_dir).exists() {
+        let gw_dst = format!("{newroot}{gw_dir}");
+        std::fs::create_dir_all(&gw_dst).map_err(|e| format!("{gw_dst}: {e}"))?;
+        std::fs::set_permissions(&gw_dst, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .map_err(|e| format!("{gw_dst}: {e}"))?;
+        mount(gw_dir, &gw_dst, "", libc::MS_BIND, None)?;
     }
-    if Path::new("/var/lib/cefiro-terminal").exists() {
-        let has_dir = Path::new(gw_dir).exists();
-        if has_dir {
-            std::fs::create_dir_all("/mnt/gw").map_err(|e| format!("/mnt/gw: {e}"))?;
-            mount(gw_dir, "/mnt/gw", "", libc::MS_BIND, None)?;
-        }
-        mount(
-            "tmpfs",
-            "/var/lib/cefiro-terminal",
-            "tmpfs",
-            libc::MS_NOSUID | libc::MS_NODEV,
-            Some("mode=0700,size=4m"),
-        )?;
-        if has_dir {
-            std::fs::create_dir_all(gw_dir).map_err(|e| format!("{gw_dir}: {e}"))?;
-            std::fs::set_permissions(gw_dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))
-                .map_err(|e| format!("{gw_dir}: {e}"))?;
-            mount("/mnt/gw", gw_dir, "", libc::MS_BIND, None)?;
-            unsafe { libc::umount2(cstr("/mnt/gw").as_ptr(), libc::MNT_DETACH) };
+    // Minimal private `/dev` without `/dev/vda` or `/dev/vsock`.
+    let dev_dst = format!("{newroot}/dev");
+    std::fs::create_dir_all(&dev_dst).map_err(|e| format!("{dev_dst}: {e}"))?;
+    mount("tmpfs", &dev_dst, "tmpfs", libc::MS_NOSUID, Some("mode=0755,size=1m"))?;
+    let pts_dst = format!("{dev_dst}/pts");
+    std::fs::create_dir_all(&pts_dst).map_err(|e| format!("{pts_dst}: {e}"))?;
+    let _ = mount(
+        "devpts",
+        &pts_dst,
+        "devpts",
+        libc::MS_NOSUID | libc::MS_NOEXEC,
+        Some("gid=5,mode=620,ptmxmode=0666"),
+    );
+    let _ = std::fs::create_dir_all(format!("{dev_dst}/net"));
+    for dev in [
+        "/dev/null",
+        "/dev/zero",
+        "/dev/random",
+        "/dev/urandom",
+        "/dev/net/tun",
+        "/dev/ppp",
+        "/dev/ptmx",
+    ] {
+        if Path::new(dev).exists() {
+            let dst = format!("{newroot}{dev}");
+            std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(&dst)
+                .map_err(|e| format!("{dst}: {e}"))?;
+            mount(dev, &dst, "", libc::MS_BIND, None)?;
         }
     }
+    let _ = std::os::unix::fs::symlink("/proc/self/fd", format!("{dev_dst}/fd"));
+    let _ = std::os::unix::fs::symlink("/proc/self/fd/0", format!("{dev_dst}/stdin"));
+    let _ = std::os::unix::fs::symlink("/proc/self/fd/1", format!("{dev_dst}/stdout"));
+    let _ = std::os::unix::fs::symlink("/proc/self/fd/2", format!("{dev_dst}/stderr"));
+
+    // Pivot into the new root and detach the old root filesystem completely.
+    let oldroot = format!("{newroot}/oldroot");
+    std::fs::create_dir_all(&oldroot).map_err(|e| format!("{oldroot}: {e}"))?;
+    check(unsafe { libc::chdir(cstr(newroot).as_ptr()) }, "chdir newroot")?;
+    let dot = cstr(".");
+    let old = cstr("oldroot");
+    check(
+        unsafe { libc::syscall(libc::SYS_pivot_root, dot.as_ptr(), old.as_ptr()) as libc::c_int },
+        "pivot_root",
+    )?;
+    check(unsafe { libc::chdir(cstr("/").as_ptr()) }, "chdir /")?;
+    check(
+        unsafe { libc::umount2(cstr("/oldroot").as_ptr(), libc::MNT_DETACH) },
+        "umount2 /oldroot",
+    )?;
+    let _ = std::fs::remove_dir("/oldroot");
+    Ok(())
+}
+
+/// Drops all capabilities except `CAP_DAC_OVERRIDE`, `CAP_NET_BIND_SERVICE`,
+/// `CAP_NET_ADMIN`, and `CAP_NET_RAW` from bounding/permitted/effective sets,
+/// clears ambient capabilities, and sets `PR_SET_NO_NEW_PRIVS`.
+fn drop_capabilities() -> Result<(), String> {
+    const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+    const KEEP_CAPS: [u32; 4] = [
+        1,  // CAP_DAC_OVERRIDE
+        10, // CAP_NET_BIND_SERVICE
+        12, // CAP_NET_ADMIN
+        13, // CAP_NET_RAW
+    ];
+    #[repr(C)]
+    struct CapUserHeader {
+        version: u32,
+        pid: i32,
+    }
+    #[repr(C)]
+    struct CapUserData {
+        effective: u32,
+        permitted: u32,
+        inheritable: u32,
+    }
+    let last_cap: u32 = std::fs::read_to_string("/proc/sys/kernel/cap_last_cap")
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(63)
+        .min(63);
+    for cap in 0..=last_cap {
+        if KEEP_CAPS.contains(&cap) {
+            continue;
+        }
+        let r = unsafe { libc::prctl(libc::PR_CAPBSET_DROP, cap as libc::c_ulong, 0, 0, 0) };
+        if r < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINVAL) {
+            return Err(format!("PR_CAPBSET_DROP({cap}): {}", std::io::Error::last_os_error()));
+        }
+    }
+    let _ = unsafe { libc::prctl(libc::PR_CAP_AMBIENT, libc::PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0) };
+    let mut keep_mask: u32 = 0;
+    for cap in KEEP_CAPS {
+        keep_mask |= 1u32 << cap;
+    }
+    let hdr = CapUserHeader {
+        version: LINUX_CAPABILITY_VERSION_3,
+        pid: 0,
+    };
+    let data = [
+        CapUserData {
+            effective: keep_mask,
+            permitted: keep_mask,
+            inheritable: 0,
+        },
+        CapUserData {
+            effective: 0,
+            permitted: 0,
+            inheritable: 0,
+        },
+    ];
+    check(
+        unsafe { libc::syscall(libc::SYS_capset, &hdr, data.as_ptr()) as libc::c_int },
+        "capset",
+    )?;
+    check(
+        unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) },
+        "PR_SET_NO_NEW_PRIVS",
+    )?;
     Ok(())
 }
 

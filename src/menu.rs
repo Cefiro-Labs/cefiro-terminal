@@ -1,6 +1,7 @@
 //! Popup context menus and a one-field text prompt dialog.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 
 use gpui::prelude::FluentBuilder;
@@ -112,14 +113,14 @@ struct Nav {
 }
 
 thread_local! {
-    static NAV: RefCell<Option<Nav>> = const { RefCell::new(None) };
+    static NAV: RefCell<HashMap<WindowId, Nav>> = RefCell::new(HashMap::new());
 }
 
-/// Entry index under keyboard focus in the menu being drawn now.
-fn highlighted_entry() -> Option<usize> {
+/// Entry index under keyboard focus in the menu being drawn now in `window_id`.
+fn highlighted_entry(window_id: WindowId) -> Option<usize> {
     NAV.with(|n| {
-        let n = n.borrow();
-        let n = n.as_ref()?;
+        let map = n.borrow();
+        let n = map.get(&window_id)?;
         n.alive.upgrade()?;
         n.items.get(n.highlighted?).map(|(i, _)| *i)
     })
@@ -132,9 +133,10 @@ pub fn install_keyboard(cx: &mut App) {
         if !matches!(key, "up" | "down" | "enter" | "escape") || ev.keystroke.modifiers.modified() {
             return;
         }
+        let win_id = window.window_handle().window_id();
         let choice = NAV.with(|n| {
-            let mut n = n.borrow_mut();
-            let nav = n.as_mut()?;
+            let mut map = n.borrow_mut();
+            let nav = map.get_mut(&win_id)?;
             nav.alive.upgrade()?;
             let len = nav.items.len();
             match key {
@@ -161,7 +163,7 @@ pub fn install_keyboard(cx: &mut App) {
         match choice {
             None => window.refresh(),
             Some((close, action)) => {
-                NAV.with(|n| n.borrow_mut().take());
+                NAV.with(|n| n.borrow_mut().remove(&win_id));
                 close(window, cx);
                 if let Some(action) = action {
                     action(window, cx);
@@ -175,8 +177,13 @@ pub fn install_keyboard(cx: &mut App) {
 
 /// A menu at `position` (window coordinates). `on_close` runs after any
 /// choice and on a click outside.
-pub fn context_menu(position: Point<Pixels>, entries: Vec<Entry>, on_close: Callback) -> impl IntoElement {
-    context_menu_at(position, Corner::TopLeft, entries, on_close)
+pub fn context_menu(
+    window: &Window,
+    position: Point<Pixels>,
+    entries: Vec<Entry>,
+    on_close: Callback,
+) -> impl IntoElement {
+    context_menu_at(window, position, Corner::TopLeft, entries, on_close)
 }
 
 /// A menu with its `corner` at `position` (window coordinates): e.g.
@@ -184,17 +191,19 @@ pub fn context_menu(position: Point<Pixels>, entries: Vec<Entry>, on_close: Call
 /// the button. Like [`context_menu`] otherwise (it still moves to stay inside
 /// the window).
 pub fn context_menu_at(
+    window: &Window,
     position: Point<Pixels>,
     corner: Corner,
     entries: Vec<Entry>,
     on_close: Callback,
 ) -> impl IntoElement {
     let t = theme();
+    let win_id = window.window_handle().window_id();
     // Keep the keyboard highlight while the same menu is redrawn.
     let alive = Rc::new(());
     let highlighted = NAV.with(|n| {
         n.borrow()
-            .as_ref()
+            .get(&win_id)
             .filter(|n| n.alive.upgrade().is_some() && n.position == position)
             .and_then(|n| n.highlighted)
     });
@@ -210,15 +219,20 @@ pub fn context_menu_at(
         .collect();
     let highlighted = highlighted.filter(|h| *h < nav_items.len());
     NAV.with(|n| {
-        *n.borrow_mut() = Some(Nav {
-            alive: Rc::downgrade(&alive),
-            items: nav_items,
-            on_close: on_close.clone(),
-            highlighted,
-            position,
-        })
+        let mut map = n.borrow_mut();
+        map.retain(|_, v| v.alive.upgrade().is_some());
+        map.insert(
+            win_id,
+            Nav {
+                alive: Rc::downgrade(&alive),
+                items: nav_items,
+                on_close: on_close.clone(),
+                highlighted,
+                position,
+            },
+        );
     });
-    let current = highlighted_entry();
+    let current = highlighted_entry(win_id);
     let mut menu = div()
         .id("context-menu")
         .min_w(px(200.))

@@ -54,10 +54,14 @@ pub fn ensure_private_dir(dir: &Path) -> Result<(), String> {
 
 /// `~/Library/Application Support/Cefiro Terminal/vm`.
 pub fn default_base() -> PathBuf {
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp"));
-    home.join("Library/Application Support/Cefiro Terminal/vm")
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    match home {
+        Some(h) => h.join("Library/Application Support/Cefiro Terminal/vm"),
+        None => {
+            let uid = unsafe { libc::geteuid() };
+            PathBuf::from(format!("/tmp/cefiro-terminal-{uid}/vm"))
+        }
+    }
 }
 
 pub fn control_path(base: &Path) -> PathBuf {
@@ -83,6 +87,20 @@ struct Use {
     last: u64,
 }
 
+/// Only serialize transitions of the same tunnel. A stream reserves its
+/// usage before dialing, so idle expiry cannot slip between dial and registration.
+fn transition(id: &str) -> Arc<Mutex<()>> {
+    static LOCKS: Mutex<BTreeMap<String, std::sync::Weak<Mutex<()>>>> = Mutex::new(BTreeMap::new());
+    let mut locks = LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    locks.retain(|_, l| l.strong_count() > 0);
+    if let Some(lock) = locks.get(id).and_then(|l| l.upgrade()) {
+        return lock;
+    }
+    let lock = Arc::new(Mutex::new(()));
+    locks.insert(id.to_owned(), Arc::downgrade(&lock));
+    lock
+}
+
 static USES: Mutex<BTreeMap<String, Use>> = Mutex::new(BTreeMap::new());
 
 fn uses() -> std::sync::MutexGuard<'static, BTreeMap<String, Use>> {
@@ -102,6 +120,8 @@ struct Stream(String);
 
 impl Stream {
     fn open(gw: &str) -> Stream {
+        let gate = transition(gw);
+        let _guard = gate.lock().unwrap_or_else(|e| e.into_inner());
         let now = now_secs();
         LAST_USE.store(now, Ordering::Relaxed);
         let mut u = uses();
@@ -125,6 +145,28 @@ impl Drop for Stream {
 
 /// Serves the control socket: daemon requests here, everything else is piped
 /// to the agent.
+const MAX_DAEMON_CONNS: usize = 256;
+
+static ACTIVE_DAEMON_CONNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+struct DaemonConnGuard;
+impl DaemonConnGuard {
+    fn acquire() -> Option<Self> {
+        let prev = ACTIVE_DAEMON_CONNS.fetch_add(1, Ordering::Relaxed);
+        if prev >= MAX_DAEMON_CONNS {
+            ACTIVE_DAEMON_CONNS.fetch_sub(1, Ordering::Relaxed);
+            None
+        } else {
+            Some(Self)
+        }
+    }
+}
+impl Drop for DaemonConnGuard {
+    fn drop(&mut self) {
+        ACTIVE_DAEMON_CONNS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 pub fn serve(
     listener: std::os::unix::net::UnixListener,
     dial: Dial,
@@ -139,15 +181,21 @@ pub fn serve(
                 continue;
             }
         };
-        if !same_user(&client) {
+        if !bridge::authorized_peer(&client) {
             continue;
         }
+        let Some(guard) = DaemonConnGuard::acquire() else {
+            continue;
+        };
         let (dial, status) = (dial.clone(), status.clone());
         let _ = std::thread::Builder::new().spawn(move || {
+            let _guard = guard;
             let mut client = client;
+            let _ = client.set_read_timeout(Some(Duration::from_secs(30)));
             let Ok(line) = bridge::read_line_unbuffered(&mut client) else {
                 return;
             };
+            let _ = client.set_read_timeout(None);
             let req = serde_json::from_str::<serde_json::Value>(&line).unwrap_or_default();
             let op = req["op"].as_str().map(String::from);
             // Status polling (and Settings' Monitoring charts) must not keep an idle VM alive.
@@ -157,12 +205,14 @@ pub fn serve(
             ) {
                 LAST_USE.store(now_secs(), Ordering::Relaxed);
             }
-            // Clear stale idle bookkeeping whenever a gateway is created or torn down.
-            if matches!(op.as_deref(), Some("gw_up" | "gw_down"))
+            // Clear stale idle bookkeeping on explicit teardown (and on `gw_up` only after agent confirms ok).
+            if op.as_deref() == Some("gw_down")
                 && let Some(id) = req["id"].as_str()
             {
                 uses().remove(id);
             }
+            let _stream =
+                (op.as_deref() == Some("connect")).then(|| Stream::open(req["gw"].as_str().unwrap_or_default()));
             match op.as_deref() {
                 Some("vmd_status") => {
                     let mut v = status();
@@ -176,17 +226,41 @@ pub fn serve(
                 Some("vmd_idle") => {
                     let id = req["id"].as_str().unwrap_or_default().to_string();
                     let idle_s = req["idle_s"].as_u64().unwrap_or(0);
-                    let mut u = uses();
-                    let e = u.entry(id).or_default();
-                    e.idle_s = idle_s;
-                    e.last = now_secs();
+                    {
+                        let gate = transition(&id);
+                        let _guard = gate.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut u = uses();
+                        let e = u.entry(id).or_default();
+                        e.idle_s = idle_s;
+                        e.last = now_secs();
+                    }
                     let _ = writeln!(client, r#"{{"ok":true}}"#);
                 }
+                _ if op.as_deref() == Some("gw_up") => match dial() {
+                    Ok(mut agent) => {
+                        if writeln!(agent, "{line}").is_ok() {
+                            let _ = agent.set_read_timeout(Some(Duration::from_secs(60)));
+                            if let Ok(reply) = bridge::read_line_unbuffered(&mut agent) {
+                                if serde_json::from_str::<serde_json::Value>(&reply).is_ok_and(|v| v["ok"] == true)
+                                    && let Some(id) = req["id"].as_str()
+                                {
+                                    uses().remove(id);
+                                }
+                                let _ = writeln!(client, "{reply}");
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let _ = writeln!(
+                            client,
+                            "{}",
+                            serde_json::json!({"ok": false, "error": msg!("the VM doesn't answer: {e}")})
+                        );
+                    }
+                },
                 _ => match dial() {
                     Ok(mut agent) => {
                         if writeln!(agent, "{line}").is_ok() {
-                            let _stream = (op.as_deref() == Some("connect"))
-                                .then(|| Stream::open(req["gw"].as_str().unwrap_or_default()));
                             bridge::pipe(agent, client);
                         }
                     }
@@ -212,10 +286,13 @@ fn lock_path(base: &Path) -> PathBuf {
 /// its process group) before `control.sock` exists, while the VM boots.
 fn lock(base: &Path) -> Result<Option<std::fs::File>, String> {
     use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt;
     let mut f = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(lock_path(base))
         .map_err(|e| format!("vmd.lock: {e}"))?;
     let r = unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&f), libc::LOCK_EX | libc::LOCK_NB) };
@@ -352,6 +429,8 @@ fn expire_idle_gateways(dial: &Dial) {
     let now = now_secs();
     let expired = idle_expired(&uses(), now);
     for id in expired {
+        let gate = transition(&id);
+        let _guard = gate.lock().unwrap_or_else(|e| e.into_inner());
         // Re-check under the lock right before calling `gw_down` so a stream
         // that just opened is never torn down.
         let still_idle = uses()
@@ -559,8 +638,44 @@ mod tests {
         assert_eq!(idle_expired(&m, 170), vec!["old".to_string()]);
     }
 
+    // These two tests use the same process-wide daemon counters.
+    static DAEMON_TEST: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn idle_transition_serializes_only_the_affected_gateway() {
+        let _test = DAEMON_TEST.lock().unwrap();
+        const GW: &str = "idle-race";
+        let gate = transition(GW);
+        let closing = gate.lock().unwrap();
+        assert!(transition(GW).try_lock().is_err());
+        assert!(transition("other-gateway").try_lock().is_ok());
+        let (ready, waiting) = std::sync::mpsc::channel();
+        let opener = std::thread::spawn(move || {
+            ready.send(()).unwrap();
+            Stream::open(GW)
+        });
+        waiting.recv().unwrap();
+        assert!(!uses().contains_key(GW));
+        drop(closing);
+        let stream = opener.join().unwrap();
+        {
+            let mut u = uses();
+            let entry = u.get_mut(GW).unwrap();
+            entry.idle_s = 1;
+            entry.last = 0;
+            assert_eq!(entry.active, 1);
+            assert!(!idle_expired(&u, now_secs()).iter().any(|id| id == GW));
+        }
+        drop(stream);
+        let state = uses().remove(GW).unwrap();
+        assert_eq!(state.active, 0);
+        assert!(state.last > 0);
+    }
+
     #[test]
     fn daemon_requests_and_lock() {
+        let _test = DAEMON_TEST.lock().unwrap();
+        LAST_USE.store(0, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("cefiro-terminal-vmd-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let _ = std::fs::remove_file(lock_path(&dir));

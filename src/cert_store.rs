@@ -94,15 +94,18 @@ fn der_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
 
 /// Parses an ASN.1 `UTCTime` (`0x17`) or `GeneralizedTime` (`0x18`) into `(year, month, day)`.
 fn parse_x509_date(tag: u8, body: &[u8]) -> Option<(i32, u8, u8)> {
+    if !body.is_ascii() {
+        return None;
+    }
     let s = std::str::from_utf8(body).ok()?;
     let (year, rest) = match tag {
         0x17 if s.len() >= 6 => {
-            let yy: i32 = s[..2].parse().ok()?;
+            let yy: i32 = s.get(..2)?.parse().ok()?;
             // RFC 5280 §4.1.2.5.1: 50..=99 -> 1950..=1999, 00..=49 -> 2000..=2049.
             let y = if yy >= 50 { 1900 + yy } else { 2000 + yy };
-            (y, &s[2..])
+            (y, s.get(2..)?)
         }
-        0x18 if s.len() >= 8 => (s[..4].parse().ok()?, &s[4..]),
+        0x18 if s.len() >= 8 => (s.get(..4)?.parse().ok()?, s.get(4..)?),
         _ => return None,
     };
     let month: u8 = rest.get(0..2)?.parse().ok()?;
@@ -259,10 +262,14 @@ fn key_pem(id: &SecIdentity) -> Option<String> {
     if raw.first() == Some(&0x30) {
         return Some(pem("RSA PRIVATE KEY", &raw));
     }
-    // EC: 04 || X || Y || D
+    // EC: 04 || X || Y || D (P-256, P-384, P-521).
+    if raw.first() != Some(&0x04) {
+        return None;
+    }
     let (oid, n): (&[u8], usize) = match raw.len() {
         97 => (&[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07], 32),
         145 => (&[0x2b, 0x81, 0x04, 0x00, 0x22], 48),
+        199 => (&[0x2b, 0x81, 0x04, 0x00, 0x23], 66),
         _ => return None,
     };
     let (public, d) = raw.split_at(1 + 2 * n);
@@ -339,6 +346,8 @@ mod tests {
         assert_eq!(parse_x509_date(0x17, b"990105000000Z"), Some((1999, 1, 5)));
         assert_eq!(parse_x509_date(0x18, b"20520315120000Z"), Some((2052, 3, 15)));
         assert_eq!(parse_x509_date(0x17, b"bad"), None);
+        assert_eq!(parse_x509_date(0x17, "\u{00e9}\u{00e9}\u{00e9}".as_bytes()), None);
+        assert_eq!(parse_x509_date(0x18, "é20280615Z".as_bytes()), None);
 
         // Minimal synthetic X.509 DER containing a Validity SEQUENCE.
         let mut tbs = Vec::new();

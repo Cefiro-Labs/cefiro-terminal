@@ -223,6 +223,9 @@ pub struct TrueNasTarget {
     pub name: Option<String>,
     /// Display & input options for VNC sessions.
     pub vnc_options: crate::vnc_client::VncOptions,
+    /// API family (`vm`, `virt`, `container`, `app`) disambiguating resources with the same name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api: Option<Api>,
     /// Where the connection leaves from (see `gateway.rs`); `None` = from the Mac.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gateway: Option<crate::gateway::Gateway>,
@@ -245,6 +248,7 @@ impl Default for TrueNasTarget {
             keychain_id: None,
             name: None,
             vnc_options: crate::vnc_client::VncOptions::default(),
+            api: None,
             gateway: None,
         }
     }
@@ -274,6 +278,22 @@ impl TrueNasTarget {
     /// A console target for `res` (an app's `service`, or its first
     /// container) on this server.
     pub fn machine_target(&self, res: &TrueNasResource, console: ConsoleKind, service: Option<&str>) -> TrueNasTarget {
+        let short_service = service
+            .filter(|s| !s.is_empty() && res.containers.len() > 1)
+            .map(|s| {
+                res.containers
+                    .iter()
+                    .find(|c| c.id == s && !c.service.is_empty())
+                    .map(|c| c.service.as_str())
+                    .unwrap_or(s)
+            })
+            .map(|s| {
+                if s.len() > 20 && s.chars().all(|ch| ch.is_ascii_hexdigit()) {
+                    &s[..12]
+                } else {
+                    s
+                }
+            });
         TrueNasTarget {
             mode: TrueNasMode::Machine,
             resource: res.kind,
@@ -285,10 +305,11 @@ impl TrueNasTarget {
             service: service.unwrap_or_default().to_string(),
             console,
             auto_start: false,
-            name: Some(match service {
-                Some(s) if !s.is_empty() && res.containers.len() > 1 => format!("{} · {s}", res.name),
-                _ => res.name.clone(),
+            name: Some(match short_service {
+                Some(s) => format!("{} · {s}", res.name),
+                None => res.name.clone(),
             }),
+            api: Some(res.api),
             ..self.clone()
         }
     }
@@ -307,6 +328,7 @@ impl TrueNasTarget {
             } else {
                 hostname.to_string()
             }),
+            api: None,
             ..self.clone()
         }
     }
@@ -376,7 +398,7 @@ pub struct ConsoleProbe {
 }
 
 /// Which API lists and runs a VM, container or app.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Api {
     /// `vm.*`: libvirt VMs (all versions but 25.04.0 and 25.04.1).
     Vm,
@@ -446,12 +468,17 @@ impl TrueNasResource {
         })
     }
 
-    /// The container a shell in this app opens in: `service`, else the first
-    /// running one.
+    /// The container a shell in this app opens in: matching `id` first,
+    /// then `service` (preferring running ones), else the first running one.
     pub fn app_container(&self, service: &str) -> Option<&AppContainer> {
         let s = service.trim();
         if !s.is_empty() {
-            return self.containers.iter().find(|c| c.service == s);
+            return self
+                .containers
+                .iter()
+                .find(|c| c.id == s)
+                .or_else(|| self.containers.iter().find(|c| c.service == s && c.state == "running"))
+                .or_else(|| self.containers.iter().find(|c| c.service == s));
         }
         self.containers
             .iter()
@@ -536,6 +563,7 @@ pub struct SystemInfo {
 pub struct ServerSnapshot {
     pub info: SystemInfo,
     pub resources: Vec<TrueNasResource>,
+    pub unavailable: Vec<String>,
 }
 
 /// Power operation on a VM, container or app.
@@ -770,11 +798,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Rpc<S> {
             major: None,
         };
         if flavor == Flavor::Legacy {
+            let deadline = tokio::time::Instant::now() + CALL_TIMEOUT;
             rpc.ws
                 .write_text(&json!({"msg": "connect", "version": "1", "support": ["1"]}).to_string())
                 .await?;
             loop {
-                let v = rpc.next_json().await?;
+                let v = rpc.next_json_before(deadline).await?;
                 match v.get("msg").and_then(Value::as_str) {
                     Some("connected") => break,
                     Some("failed") => bail!("{}", tr!("TrueNAS refused the API connection.")),
@@ -802,10 +831,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Rpc<S> {
         v
     }
 
-    /// The next JSON message from the server.
-    async fn next_json(&mut self) -> Result<Value> {
+    /// The next JSON message from the server before `deadline`.
+    async fn next_json_before(&mut self, deadline: tokio::time::Instant) -> Result<Value> {
         loop {
-            let msg = tokio::time::timeout(CALL_TIMEOUT, self.ws.read_msg())
+            let msg = tokio::time::timeout_at(deadline, self.ws.read_msg())
                 .await
                 .map_err(|_| anyhow!("{}", tr!("TrueNAS didn't answer in time.")))??;
             match msg {
@@ -851,9 +880,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Rpc<S> {
 
     /// Call `method` and wait for its answer (other messages are skipped).
     async fn call(&mut self, method: &str, params: Value) -> Result<Value> {
+        let deadline = tokio::time::Instant::now() + CALL_TIMEOUT;
         let id = self.send(method, params).await?;
         loop {
-            let v = self.next_json().await?;
+            let v = self.next_json_before(deadline).await?;
             if let Some(r) = self.answer(&v, id) {
                 return r.map_err(anyhow::Error::from);
             }
@@ -869,12 +899,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Rpc<S> {
         };
         let deadline = std::time::Instant::now() + timeout;
         loop {
-            let jobs = self
-                .call("core.get_jobs", json!([[["id", "=", job]]]))
-                .await
-                .unwrap_or(Value::Null);
+            let jobs = match self.call("core.get_jobs", json!([[["id", "=", job]]])).await {
+                Ok(v) => v,
+                Err(e)
+                    if e.downcast_ref::<RpcError>()
+                        .is_some_and(|re| matches!(re.errname.as_deref(), Some("EACCES" | "EPERM"))) =>
+                {
+                    // Without permission to read jobs, assume it went through.
+                    return Ok(Value::Null);
+                }
+                Err(e) => return Err(e),
+            };
             let Some(j) = jobs.as_array().and_then(|a| a.first()) else {
-                // Without permission to read jobs, assume it went through.
+                // Job record unavailable (e.g. restricted visibility); assume submitted.
                 return Ok(Value::Null);
             };
             match j.get("state").and_then(Value::as_str).unwrap_or("") {
@@ -916,15 +953,48 @@ async fn open_api(
     tty: Option<&Tty>,
 ) -> std::result::Result<ApiConn, ListError> {
     let hh = host_header(host, port);
-    for (path, flavor) in [("/api/current", Flavor::JsonRpc), ("/websocket", Flavor::Legacy)] {
+    // A short-lived hint only changes which path we try first. Both
+    // attempts always repeat TLS and route-specific certificate checks.
+    static LEGACY: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>> =
+        std::sync::LazyLock::new(Default::default);
+    let id = crate::web::known_hosts_key(gateway, host, port);
+    let mut paths = [("/api/current", Flavor::JsonRpc), ("/websocket", Flavor::Legacy)];
+    if LEGACY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&id)
+        .is_some_and(|t| t.elapsed().as_secs() < 300)
+    {
+        paths.reverse();
+    }
+    for (index, (path, flavor)) in paths.into_iter().enumerate() {
         let (stream, obs) = connect_tls(&SERVICE, gateway, host, port, user, tty).await?;
         match tty {
             Some(t) => verify_tofu_interactive(&SERVICE, gateway, host, port, &obs, t).await?,
             None => verify_tofu_non_interactive(&SERVICE, gateway, host, port, &obs)?,
         }
         match WsConn::connect(stream, path, &hh, &[], None).await {
-            Ok(ws) => return Ok(Rpc::handshake(ws, flavor).await?),
-            Err(e) if flavor == Flavor::JsonRpc && e.downcast_ref::<UpgradeRefused>().is_some() => continue,
+            Ok(ws) => {
+                let api = Rpc::handshake(ws, flavor).await?;
+                let mut hints = LEGACY.lock().unwrap_or_else(|e| e.into_inner());
+                if flavor == Flavor::Legacy {
+                    if hints.len() >= 128 {
+                        hints.clear();
+                    }
+                    hints
+                        .entry(id)
+                        .and_modify(|t| {
+                            if t.elapsed().as_secs() >= 300 {
+                                *t = std::time::Instant::now()
+                            }
+                        })
+                        .or_insert_with(std::time::Instant::now);
+                } else {
+                    hints.remove(&id);
+                }
+                return Ok(api);
+            }
+            Err(e) if index == 0 && e.downcast_ref::<UpgradeRefused>().is_some() => continue,
             Err(e) => {
                 return Err(match e.downcast_ref::<UpgradeRefused>() {
                     Some(r) => ListError::Other(tr!(
@@ -1094,7 +1164,12 @@ async fn login_interactive(target: &TrueNasTarget, api: &mut ApiConn, tty: &Tty)
             s
         }
     };
-    let res = login(api, target.auth, user, secret.trim()).await;
+    let secret = if target.auth == TrueNasAuth::ApiKey {
+        secret.trim()
+    } else {
+        secret.as_str()
+    };
+    let res = login(api, target.auth, user, secret).await;
     // Only a secret TrueNAS turned down is forgotten: not one that met a
     // dropped connection, a timeout or an account without API access.
     if let Err(e) = &res
@@ -1106,7 +1181,7 @@ async fn login_interactive(target: &TrueNasTarget, api: &mut ApiConn, tty: &Tty)
     }
     if let Login::NeedsOtp = res? {
         let code = tty.read_line(tr!("TrueNAS one-time code (2FA): "), true).await?;
-        login_otp(api, user, secret.trim(), &code).await?;
+        login_otp(api, user, secret, &code).await?;
     }
     Ok(newly_typed)
 }
@@ -1123,7 +1198,12 @@ async fn open_quiet(
     if host.trim().is_empty() {
         return Err(ListError::Other(tr!("Host is required").into()));
     }
-    if secret.trim().is_empty() {
+    let secret = if auth == TrueNasAuth::ApiKey {
+        secret.trim()
+    } else {
+        secret
+    };
+    if secret.is_empty() {
         return Err(ListError::Other(match auth {
             TrueNasAuth::ApiKey => tr!("The API key is required.").into(),
             TrueNasAuth::Password => tr!("The password is required.").into(),
@@ -1133,11 +1213,14 @@ async fn open_quiet(
         return Err(ListError::Other(tr!("The TrueNAS user is missing.").into()));
     }
     let mut api = open_api(gateway, host.trim(), port, user, None).await?;
-    match login(&mut api, auth, user, secret.trim()).await? {
-        Login::Ok => {
-            api.learn_version().await;
-            Ok(api)
+    match login(&mut api, auth, user, secret).await.map_err(|e| {
+        if e.is::<Rejected>() {
+            ListError::Rejected(e.to_string())
+        } else {
+            ListError::from(e)
         }
+    })? {
+        Login::Ok => Ok(api),
         Login::NeedsOtp => Err(ListError::Other(
             tr!("This account asks for a one-time code (2FA); use an API key to list what the server runs.").into(),
         )),
@@ -1423,12 +1506,15 @@ fn parse_app(v: &Value) -> Option<TrueNasResource> {
     })
 }
 
-/// VMs, containers and apps, each list read with what this version offers:
-/// a missing API, a service not set up (no pool chosen) or a lack of
-/// permission just leaves its list empty.
-async fn list_resources<S: AsyncRead + AsyncWrite + Unpin>(api: &mut Rpc<S>) -> Result<Vec<TrueNasResource>> {
+/// Unsupported services are expected across releases. Report unavailable
+/// services separately from an empty list and abort on a lost API session.
+async fn list_resources<S: AsyncRead + AsyncWrite + Unpin>(
+    api: &mut Rpc<S>,
+) -> Result<(Vec<TrueNasResource>, Vec<String>)> {
     let mut out = Vec::new();
+    let mut unavailable = vec![];
     let mut first_error = None;
+    let mut answered = false;
     type Parse = fn(&Value) -> Option<TrueNasResource>;
     let lists: [(&str, Parse); 4] = [
         ("vm.query", parse_vm),
@@ -1438,17 +1524,26 @@ async fn list_resources<S: AsyncRead + AsyncWrite + Unpin>(api: &mut Rpc<S>) -> 
     ];
     for (method, parse) in lists {
         match api.call(method, json!([])).await {
-            Ok(v) => out.extend(v.as_array().into_iter().flatten().filter_map(parse)),
+            Ok(v) => {
+                out.extend(
+                    v.as_array()
+                        .ok_or_else(|| anyhow!("{}", tr!("Invalid inventory response.")))?
+                        .iter()
+                        .filter_map(parse),
+                );
+                answered = true;
+            }
             Err(e) if is_no_such_method(&e) => {}
             Err(e) => {
+                if e.downcast_ref::<RpcError>().is_none_or(RpcError::not_authenticated) {
+                    return Err(e);
+                }
+                unavailable.push(method.to_string());
                 first_error.get_or_insert(e);
             }
         }
     }
-    // A lost session is no empty server.
-    if let Some(e) = first_error
-        && e.downcast_ref::<RpcError>().is_some_and(RpcError::not_authenticated)
-    {
+    if !answered && let Some(e) = first_error {
         return Err(e);
     }
     out.sort_by(|a, b| {
@@ -1456,23 +1551,36 @@ async fn list_resources<S: AsyncRead + AsyncWrite + Unpin>(api: &mut Rpc<S>) -> 
             .cmp(&b.kind)
             .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
     });
-    Ok(out)
+    Ok((out, unavailable))
 }
 
-/// The resource a machine target names (by name, as profiles store it).
+/// The resource a machine target names (by name, as profiles store it),
+/// prioritizing exact `name` matches and optional `api_hint`.
 async fn find_resource<S: AsyncRead + AsyncWrite + Unpin>(
     api: &mut Rpc<S>,
     kind: ResourceKind,
     name: &str,
+    api_hint: Option<Api>,
 ) -> Result<TrueNasResource> {
     let name = name.trim();
     if name.is_empty() {
         bail!("{}", tr!("The name of the VM, container or app is missing."));
     }
-    let found = list_resources(api)
-        .await?
-        .into_iter()
-        .find(|r| r.kind == kind && (r.name == name || r.id == name));
+    let (list, missing) = list_resources(api).await?;
+    let matches_kind = |r: &TrueNasResource| r.kind == kind && api_hint.is_none_or(|a| r.api == a);
+    let found = list
+        .iter()
+        .find(|r| matches_kind(r) && r.name == name)
+        .or_else(|| list.iter().find(|r| matches_kind(r) && r.id == name))
+        .or_else(|| list.iter().find(|r| r.kind == kind && r.name == name))
+        .or_else(|| list.iter().find(|r| r.kind == kind && r.id == name))
+        .cloned();
+    if found.is_none() && !missing.is_empty() {
+        bail!(
+            "{}",
+            tr!("Incomplete inventory. Unavailable services: {}", missing.join(", "))
+        );
+    }
     found.ok_or_else(|| {
         anyhow!(
             "{}",
@@ -1483,6 +1591,27 @@ async fn find_resource<S: AsyncRead + AsyncWrite + Unpin>(
             )
         )
     })
+}
+
+/// Poll the single API endpoint corresponding to `target_api` for one resource.
+async fn poll_resource<S: AsyncRead + AsyncWrite + Unpin>(
+    api: &mut Rpc<S>,
+    res: &TrueNasResource,
+) -> Result<Option<TrueNasResource>> {
+    let (method, parse): (&str, fn(&Value) -> Option<TrueNasResource>) = match res.api {
+        Api::Vm => ("vm.query", parse_vm),
+        Api::Virt => ("virt.instance.query", parse_instance),
+        Api::Container => ("container.query", parse_container),
+        Api::App => ("app.query", parse_app),
+    };
+    let v = api.call(method, json!([])).await?;
+    let arr = v
+        .as_array()
+        .ok_or_else(|| anyhow!("{}", tr!("Invalid inventory response.")))?;
+    Ok(arr
+        .iter()
+        .filter_map(parse)
+        .find(|r| r.api == res.api && r.kind == res.kind && r.id == res.id))
 }
 
 /// Run a power action on `res`, waiting for it when it runs as a job.
@@ -1580,7 +1709,7 @@ async fn wait_until<S: AsyncRead + AsyncWrite + Unpin>(
 ) -> Result<Option<TrueNasResource>> {
     let deadline = std::time::Instant::now() + timeout;
     loop {
-        if let Ok(now) = find_resource(api, res.kind, &res.name).await
+        if let Some(now) = poll_resource(api, res).await?
             && done(&now)
         {
             return Ok(Some(now));
@@ -1657,6 +1786,21 @@ fn is_loopback(addr: &str) -> bool {
     a.eq_ignore_ascii_case("localhost") || a.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
+/// Where to look for a VNC display: the IP address it listens on, when it is a
+/// single one, and then the server's (the only one that works behind NAT).
+fn display_hosts(bind: Option<&str>, host: &str) -> Vec<String> {
+    let host = host.trim();
+    bind.map(str::trim)
+        .filter(|b| {
+            let ip = b.trim_start_matches('[').trim_end_matches(']');
+            ip.parse::<std::net::IpAddr>().is_ok() && !b.eq_ignore_ascii_case(host)
+        })
+        .into_iter()
+        .chain([host])
+        .map(String::from)
+        .collect()
+}
+
 /// One machine session: signs in, finds the machine, offers to start it,
 /// and opens its VNC display or a text console.
 #[allow(clippy::too_many_arguments)]
@@ -1679,7 +1823,7 @@ async fn run_machine(
     let gw = target.gateway.as_ref();
     let mut api = tokio::select! {
         r = open_api(gw, &target.host, target.port, &target.user, Some(tty)) => r.map_err(|e| match e {
-            ListError::Other(m) => anyhow!("{m}"),
+            ListError::Other(m)|ListError::Rejected(m) => anyhow!("{m}"),
             ListError::UntrustedCert { key_id, .. } => {
                 anyhow!("{}", tr!("TrueNAS TLS certificate mismatch ({id})", id = key_id))
             }
@@ -1691,14 +1835,14 @@ async fn run_machine(
         _ = crate::remote::until_closed(input) => return Ok(()),
     };
     if let (Some(id), Some(secret)) = (&target.keychain_id, newly_typed.take()) {
-        crate::keychain::set(id, secret.trim());
+        crate::keychain::set(id, &secret);
     }
     api.learn_version().await;
 
     // 1. Find the machine; offer to start it when it is stopped.
     let mut res = match target.resource {
         ResourceKind::Host => None,
-        kind => Some(find_resource(&mut api, kind, &target.machine).await?),
+        kind => Some(find_resource(&mut api, kind, &target.machine, target.api).await?),
     };
     // On its way down: wait until it has stopped, and go on from how it ended
     // up (a restart comes back up by itself).
@@ -1776,7 +1920,18 @@ async fn run_machine(
                     )
                 );
             }
-            let host = bind.unwrap_or_else(|| target.host.clone());
+            let mut hosts = display_hosts(bind.as_deref(), &target.host).into_iter();
+            let mut host = hosts.next().unwrap_or_default();
+            if gw.is_none()
+                && !matches!(
+                    host.trim().to_ascii_lowercase().as_str(),
+                    "localhost" | "127.0.0.1" | "::1"
+                )
+            {
+                tty.info(tr!(
+                    "Warning: VNC doesn't encrypt screen or keyboard traffic. Use an SSH tunnel on untrusted networks."
+                ));
+            }
             // Users who may not see the password type it.
             let password = match password {
                 Some(p) => Some(p),
@@ -1790,8 +1945,21 @@ async fn run_machine(
                 }
                 None => None,
             };
-            tty.info(&tr!("Opening the VNC display of “{}” ({}:{})…", r.name, host, port));
-            let stream = crate::web::connect_tcp(gw, &host, port, &target.user, Some(tty)).await?;
+            let stream = loop {
+                tty.info(&tr!("Opening the VNC display of “{}” ({}:{})…", r.name, host, port));
+                let opened = tokio::select! {
+                    s = crate::web::connect_tcp(gw, &host, port, &target.user, Some(tty)) => s,
+                    _ = crate::remote::until_closed(input) => return Ok(()),
+                };
+                match (opened, hosts.next()) {
+                    (Ok(s), _) => break s,
+                    (Err(e), None) => return Err(e),
+                    (Err(e), Some(next)) => {
+                        tty.info(&tr!("Couldn't connect to {}: {}", host, format!("{e:#}")));
+                        host = next;
+                    }
+                }
+            };
             crate::vnc_client::run_rfb_stream(stream, password, &target.vnc_options, tty, remote, input).await
         }
         ResolvedConsole::Text => {
@@ -1842,10 +2010,11 @@ async fn shell_handshake<S: AsyncRead + AsyncWrite + Unpin>(
     token: &str,
     options: Value,
 ) -> Result<(WsConn<S>, String)> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     ws.write_text(&json!({"token": token, "options": options}).to_string())
         .await?;
     loop {
-        let msg = tokio::time::timeout(Duration::from_secs(20), ws.read_msg())
+        let msg = tokio::time::timeout_at(deadline, ws.read_msg())
             .await
             .map_err(|_| anyhow!("{}", tr!("The TrueNAS shell didn't answer.")))??;
         let Some(WsMsg::Text(b) | WsMsg::Binary(b)) = msg else {
@@ -1895,16 +2064,46 @@ where
     while let Ok(sz) = resize_rx.try_recv() {
         *last_size = sz;
     }
-    let mut api_alive = shell_id.is_empty()
-        || api
-            .send("core.resize_shell", json!([shell_id, last_size.cols, last_size.rows]))
-            .await
-            .is_ok();
+    use crate::session::ShellSize;
+    let mut api_alive = true;
+    let mut pending = None;
+    let mut queued = (!shell_id.is_empty()).then_some(*last_size);
+    let mut deadline = tokio::time::Instant::now();
+    if shell_id.is_empty() {
+        link.set_shell(ShellSize::Unavailable);
+    }
     let mut keepalive = tokio::time::interval(Duration::from_secs(30));
     keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     keepalive.tick().await;
     loop {
+        if api_alive
+            && pending.is_none()
+            && let Some(size) = queued.take()
+        {
+            match tokio::time::timeout(
+                Duration::from_secs(5),
+                api.send("core.resize_shell", json!([shell_id, size.cols, size.rows])),
+            )
+            .await
+            {
+                Ok(Ok(id)) => {
+                    pending = Some((id, size));
+                    deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+                    link.set_shell(ShellSize::Pending);
+                }
+                _ => api_alive = false,
+            }
+        }
+        if !api_alive {
+            pending = None;
+            link.set_shell(ShellSize::Unavailable);
+        }
         tokio::select! {
+            _ = tokio::time::sleep_until(deadline), if pending.is_some() => {
+                pending = None;
+                link.set_shell(ShellSize::Unavailable);
+            }
+
             msg = ws.read_msg() => match msg? {
                 Some(WsMsg::Binary(data) | WsMsg::Text(data)) => {
                     if !data.is_empty() && screen_tx.send_async(data).await.is_err() {
@@ -1938,18 +2137,34 @@ where
                 }
                 *last_size = sz;
                 if api_alive && !shell_id.is_empty() {
-                    api_alive = api.send("core.resize_shell", json!([shell_id, sz.cols, sz.rows])).await.is_ok();
+                    queued = Some(sz);
                 }
             }
-            // Read (and drop) the API's answers so its buffers don't fill up.
             msg = api.ws.read_msg(), if api_alive => {
-                if !matches!(msg, Ok(Some(_))) {
-                    api_alive = false;
+                match msg {
+                    Ok(Some(WsMsg::Text(data) | WsMsg::Binary(data))) => {
+                        if let Some((id, size)) = pending
+                            && let Ok(v) = serde_json::from_slice::<Value>(&data)
+                            && let Some(result) = api.answer(&v, id)
+                        {
+                            pending = None;
+                            let accepted = v.get("result").is_some() && result.is_ok_and(|r| r != Value::Bool(false));
+                            link.set_shell(if accepted {
+                                ShellSize::Confirmed(size)
+                            } else {
+                                ShellSize::Unavailable
+                            });
+                        }
+                    }
+                    _ => api_alive = false,
                 }
             }
             _ = keepalive.tick() => {
                 if api_alive {
-                    api_alive = api.send("core.ping", json!([])).await.is_ok();
+                    api_alive = matches!(
+                        tokio::time::timeout(Duration::from_secs(5), api.send("core.ping", json!([]))).await,
+                        Ok(Ok(_))
+                    );
                 }
             }
         }
@@ -1978,8 +2193,12 @@ pub async fn discover(
             ..Default::default()
         },
     };
-    let resources = list_resources(&mut api).await?;
-    Ok(ServerSnapshot { info, resources })
+    let (resources, unavailable) = list_resources(&mut api).await?;
+    Ok(ServerSnapshot {
+        info,
+        resources,
+        unavailable,
+    })
 }
 
 /// Run a power action on `res` (and, for a start, wait until it runs).
@@ -2025,6 +2244,28 @@ pub async fn display_web_uri(
     web_uri_from(&v, &hh)
 }
 
+/// Extract the host portion (with brackets preserved for IPv6) from an authority string.
+fn authority_host(authority: &str) -> Option<String> {
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let (ip, tail) = rest.split_once(']')?;
+        if !tail.is_empty() && !tail.strip_prefix(':').is_some_and(|p| p.parse::<u16>().is_ok()) {
+            return None;
+        }
+        Some(format!("[{ip}]"))
+    } else {
+        let (h, port) = authority
+            .split_once(':')
+            .map_or((authority, None), |(h, p)| (h, Some(p)));
+        if h.is_empty() || port.is_some_and(|p| p.parse::<u16>().is_err()) {
+            return None;
+        }
+        Some(h.to_string())
+    }
+}
+
 /// The address in a `vm.get_display_web_uri` answer: `{uri, error}` (or,
 /// in older versions, a map of device id → `{uri, error}`).
 fn web_uri_from(v: &Value, host_header: &str) -> std::result::Result<String, ListError> {
@@ -2039,18 +2280,36 @@ fn web_uri_from(v: &Value, host_header: &str) -> std::result::Result<String, Lis
     let error = entries
         .iter()
         .find_map(|o| o.get("error").and_then(Value::as_str).filter(|e| !e.is_empty()));
-    match uri {
-        Some(u) if u.starts_with("http") => Ok(u.to_string()),
-        Some(u) => Ok(format!(
-            "https://{host_header}{}{u}",
-            if u.starts_with('/') { "" } else { "/" }
-        )),
-        None => {
-            Err(ListError::Other(error.map(String::from).unwrap_or_else(|| {
-                tr!("TrueNAS has no web display for this VM.").into()
-            })))
-        }
+    let Some(u) = uri else {
+        return Err(ListError::Other(
+            error
+                .map(String::from)
+                .unwrap_or_else(|| tr!("TrueNAS has no web display for this VM.").into()),
+        ));
+    };
+    if u.bytes().any(|b| b <= 0x20 || b == 0x7f) || u.contains('@') {
+        return Err(ListError::Other(
+            tr!("TrueNAS returned an untrusted display address.").into(),
+        ));
     }
+    if let Some(rest) = u.strip_prefix("https://") {
+        let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let auth = &rest[..end];
+        let want = authority_host(host_header);
+        let got = authority_host(auth);
+        if want.is_some() && got.zip(want).is_some_and(|(g, w)| g.eq_ignore_ascii_case(&w)) {
+            return Ok(u.to_string());
+        }
+        return Err(ListError::Other(
+            tr!("TrueNAS returned an untrusted display address.").into(),
+        ));
+    }
+    if u.starts_with('/') && !u.starts_with("//") {
+        return Ok(format!("https://{host_header}{u}"));
+    }
+    Err(ListError::Other(
+        tr!("TrueNAS returned an untrusted display address.").into(),
+    ))
 }
 
 /// Trust and save a TrueNAS server's SHA-256 certificate fingerprint (after
@@ -2102,6 +2361,16 @@ mod tests {
         assert_eq!(major_version("TrueNAS-13.3-U1.2"), Some(13));
         assert_eq!(major_version(""), None);
         assert_eq!(short_version("TrueNAS-SCALE-24.10.2"), "24.10.2");
+    }
+
+    #[test]
+    fn a_display_on_one_address_is_tried_there_first() {
+        assert_eq!(display_hosts(Some("10.0.5.2"), "nas.lan"), ["10.0.5.2", "nas.lan"]);
+        assert_eq!(display_hosts(Some("10.0.5.2"), " 10.0.5.2 "), ["10.0.5.2"]);
+        assert_eq!(display_hosts(Some("fd00::2"), "nas.lan"), ["fd00::2", "nas.lan"]);
+        assert_eq!(display_hosts(None, "nas.lan"), ["nas.lan"]);
+        // Only an address: the server does not get to name another host.
+        assert_eq!(display_hosts(Some("evil.example"), "nas.lan"), ["nas.lan"]);
     }
 
     #[test]
@@ -2363,6 +2632,160 @@ mod tests {
         }
     }
 
+    async fn audit_pair(path: &str) -> (WsConn<tokio::net::TcpStream>, WsConn<tokio::net::TcpStream>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (peer, _) = listener.accept().await.unwrap();
+        let host = addr.to_string();
+        let (client, (_, _, server)) = tokio::join!(WsConn::connect(sock, path, &host, &[], None), accept_ws(peer));
+        (client.unwrap(), server)
+    }
+
+    /// Drive the same resize, emulator and WebSocket path as a VM console.
+    /// The peer is local. It has no guest OS and cannot establish the guest's TTY size.
+    async fn audit_console(reject_second: bool) {
+        let (api_ws, mut control) = audit_pair("/api/current").await;
+        let (shell, mut peer) = audit_pair("/websocket/shell/").await;
+        let mut api = Rpc::handshake(api_ws, Flavor::JsonRpc).await.unwrap();
+        let (screen_tx, screen_rx) = flume::bounded(256);
+        let (keys_tx, keys_rx) = flume::unbounded();
+        let (resize_tx, resize_rx) = flume::unbounded();
+        let initial = GridSize { cols: 80, rows: 24 };
+        let mut session = Session::from_streams(
+            initial,
+            Box::new(ChanReader {
+                rx: screen_rx,
+                pending: Vec::new(),
+            }),
+            Box::new(ChanWriter(keys_tx)),
+            Box::new(TermResizer(resize_tx)),
+        );
+        let link = session.link.clone();
+        let client = tokio::spawn(async move {
+            let mut size = initial;
+            run_shell(
+                shell, "sh-1", false, &mut api, &screen_tx, &keys_rx, &resize_rx, &mut size, &link,
+            )
+            .await
+        });
+        for (i, (cols, rows)) in [(80, 24), (112, 35), (65, 18), (132, 43)].into_iter().enumerate() {
+            session.resize(GridSize { cols, rows }, 9, 18);
+            let Some(WsMsg::Text(b)) = control.read_msg().await.unwrap() else {
+                panic!("missing resize request")
+            };
+            let v: Value = serde_json::from_slice(&b).unwrap();
+            assert_eq!(v["method"], "core.resize_shell");
+            assert_eq!(v["params"], json!(["sh-1", cols, rows]));
+            println!("TrueNAS resize {:?}", v["params"]);
+            if reject_second && i == 1 {
+                let err = json!({"jsonrpc":"2.0","id":v["id"],"error":{"code":-32001,"message":"resize denied","data":{"error":1,"reason":"resize denied"}}});
+                server_send_ws(&mut control.stream, 0x01, err.to_string().as_bytes()).await;
+                let start = tokio::time::Instant::now();
+                while start.elapsed() < Duration::from_secs(1) {
+                    if session.link.shell() == crate::session::ShellSize::Unavailable || client.is_finished() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                let visible = session.link.shell() == crate::session::ShellSize::Unavailable;
+                peer.write_close().await;
+                let result = client.await.unwrap();
+                assert!(
+                    visible || result.is_err(),
+                    "resize RPC refusal disappeared, screen={:?}, result={result:?}",
+                    session.screen_text()
+                );
+                return;
+            }
+            let ok = json!({"jsonrpc":"2.0","id":v["id"],"result":null});
+            server_send_ws(&mut control.stream, 0x01, ok.to_string().as_bytes()).await;
+            // Ask for character dimensions, then move to the bottom right and request cursor position.
+            for (query, expected) in [
+                (b"\x1b[18t".as_slice(), format!("\x1b[8;{rows};{cols}t")),
+                (b"\x1b[999;999H\x1b[6n".as_slice(), format!("\x1b[{rows};{cols}R")),
+            ] {
+                server_send_ws_bin(&mut peer.stream, query).await;
+                let Some(WsMsg::Binary(answer)) = peer.read_msg().await.unwrap() else {
+                    panic!("missing terminal reply")
+                };
+                println!("VT response {:?}", String::from_utf8_lossy(&answer));
+                assert_eq!(answer, expected.as_bytes());
+            }
+            // The screen and API are independent sockets. Wait for the
+            // acknowledgement before asserting what Session details reports.
+            let expected = crate::session::ShellSize::Confirmed(GridSize { cols, rows });
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while session.link.shell() != expected {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+        peer.write_close().await;
+        client.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn audit_tests_console_size_roundtrip() {
+        tokio::time::timeout(Duration::from_secs(5), audit_console(false))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn audit_tests_resize_rejection_is_visible() {
+        tokio::time::timeout(Duration::from_secs(5), audit_console(true))
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn audit_tests_restored_grid_matches_initial_layout() {
+        let initial = GridSize { cols: 80, rows: 24 };
+        let (tx, _rx) = flume::unbounded();
+        let make = |snapshot: Option<&[u8]>| {
+            Session::from_streams_with_snapshot(
+                initial,
+                Box::new(std::io::empty()),
+                Box::new(std::io::sink()),
+                Box::new(TermResizer(tx.clone())),
+                snapshot,
+            )
+        };
+        let mut previous = make(None);
+        previous.resize(GridSize { cols: 48, rows: 12 }, 9, 18);
+        previous.write_to_screen("saved output");
+        let snapshot = previous.encode_snapshot().unwrap();
+        let mut restored = make(Some(&snapshot));
+        restored.resize(initial, 9, 18);
+        assert!(restored.screen_text().contains("saved output"));
+        assert_eq!(restored.size(), initial);
+        let term = restored.term.lock().unwrap();
+        assert_eq!((term.cols(), term.rows()), (initial.cols, initial.rows));
+    }
+
+    #[tokio::test]
+    async fn audit_tests_disconnected_inventory_is_an_error() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let (_, _, mut ws) = accept_ws(sock).await;
+            assert!(matches!(ws.read_msg().await.unwrap(), Some(WsMsg::Text(_))));
+            ws.write_close().await;
+        });
+        let sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let ws = WsConn::connect(sock, "/api/current", &addr.to_string(), &[], None)
+            .await
+            .unwrap();
+        let mut api = Rpc::handshake(ws, Flavor::JsonRpc).await.unwrap();
+        let inventory = list_resources(&mut api).await;
+        server.await.unwrap();
+        assert!(inventory.is_err(), "closed WebSocket returned {inventory:?}");
+    }
+
     #[test]
     fn json_rpc_and_legacy_api() {
         for legacy in [false, true] {
@@ -2381,7 +2804,7 @@ mod tests {
                         .unwrap(),
                     Login::Ok
                 ));
-                let list = list_resources(&mut api).await.unwrap();
+                let (list, _) = list_resources(&mut api).await.unwrap();
                 assert_eq!(list.len(), 2);
                 assert_eq!((list[0].kind, list[0].name.as_str()), (ResourceKind::Vm, "web"));
                 assert_eq!((list[1].kind, list[1].status.as_str()), (ResourceKind::App, "stopped"));
@@ -2433,7 +2856,8 @@ mod tests {
                 };
                 assert_eq!(typed, b"root\r");
                 server_send_ws_bin(&mut ws.stream, b"root\r\n# ").await;
-                // The shell ends: the session with it.
+                // Clean WebSocket close frame before dropping the socket.
+                server_send_ws(&mut ws.stream, 0x08, &[]).await;
                 tokio::time::sleep(Duration::from_millis(50)).await;
             });
             // The API, which gets the resize.

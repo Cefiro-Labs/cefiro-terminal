@@ -17,6 +17,10 @@ pub fn set_allow_exec(allow: bool) {
     ALLOW_EXEC.store(allow, Ordering::Relaxed);
 }
 
+pub fn allow_exec() -> bool {
+    ALLOW_EXEC.load(Ordering::Relaxed)
+}
+
 struct ConnGuard;
 impl ConnGuard {
     fn acquire() -> Option<Self> {

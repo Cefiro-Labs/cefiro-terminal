@@ -74,22 +74,26 @@ impl Display {
         if name != AUTH_PROTOCOL.as_bytes() || data != fake.as_slice() {
             return Err(tr!("the remote X11 client didn't present the expected cookie").into());
         }
-        // Without a real cookie the server either needs none or will refuse.
-        let real = match self.cookie.as_deref().and_then(unhex) {
-            Some(r) => r,
-            None => fake,
+        // Without a real cookie, send empty auth rather than leaking the fake cookie.
+        let (real_name, real_data) = match self.cookie.as_deref().and_then(unhex) {
+            Some(r) => (&body[..pad4(name_len)], r),
+            None => (&[][..], Vec::new()),
         };
-        let len = u16::try_from(real.len()).map_err(|_| tr!("X11 cookie too long"))?;
+        let n_len = if real_name.is_empty() { 0u16 } else { name_len as u16 };
+        let d_len = u16::try_from(real_data.len()).map_err(|_| tr!("X11 cookie too long"))?;
         let mut out = header.to_vec();
-        let len_bytes = if header[0] == b'B' {
-            len.to_be_bytes()
+        let (nb, db) = if header[0] == b'B' {
+            (n_len.to_be_bytes(), d_len.to_be_bytes())
         } else {
-            len.to_le_bytes()
+            (n_len.to_le_bytes(), d_len.to_le_bytes())
         };
-        out[8..10].copy_from_slice(&len_bytes);
-        out.extend_from_slice(&body[..pad4(name_len)]);
-        out.extend_from_slice(&real);
-        out.resize(SETUP_HEADER + pad4(name_len) + pad4(real.len()), 0);
+        out[6..8].copy_from_slice(&nb);
+        out[8..10].copy_from_slice(&db);
+        if !real_name.is_empty() {
+            out.extend_from_slice(real_name);
+            out.extend_from_slice(&real_data);
+            out.resize(SETUP_HEADER + real_name.len() + pad4(real_data.len()), 0);
+        }
         Ok(out)
     }
 }
@@ -102,12 +106,17 @@ pub fn parse_display(d: &str) -> Option<(Socket, u32)> {
         None => (tail.parse::<u16>().ok()?, 0),
     };
     let socket = if d.starts_with('/') {
-        // XQuartz: the socket file is the whole DISPLAY value.
-        Socket::Unix(PathBuf::from(d))
+        // XQuartz launchd socket: strip any optional `.screen` suffix.
+        Socket::Unix(PathBuf::from(format!("{head}:{num}")))
     } else if head.is_empty() || head == "unix" {
         Socket::Unix(PathBuf::from(format!("/tmp/.X11-unix/X{num}")))
     } else {
-        Socket::Tcp(head.to_string(), 6000u16.checked_add(num)?)
+        let host = if let Some(inner) = head.strip_prefix('[') {
+            inner.strip_suffix(']')?
+        } else {
+            head
+        };
+        Socket::Tcp(host.to_string(), 6000u16.checked_add(num)?)
     };
     Some((socket, screen))
 }
@@ -134,8 +143,32 @@ pub fn local_display() -> Result<Display, String> {
     }
     let (socket, screen) = parse_display(&d).ok_or_else(|| tr!("invalid DISPLAY: {d}", d = d))?;
     let cookie = ["/opt/X11/bin/xauth", "xauth"].iter().find_map(|bin| {
-        let out = std::process::Command::new(bin).args(["list", &d]).output().ok()?;
-        let text = String::from_utf8(out.stdout).ok()?;
+        let mut child = std::process::Command::new(bin)
+            .args(["list", &d])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .ok()?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            match child.try_wait().ok()? {
+                Some(status) => {
+                    if !status.success() {
+                        return None;
+                    }
+                    break;
+                }
+                None if std::time::Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                None => std::thread::sleep(std::time::Duration::from_millis(25)),
+            }
+        }
+        let mut stdout = child.stdout.take()?;
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut stdout, &mut text).ok()?;
         text.lines().find_map(|l| {
             let mut f = l.split_whitespace();
             let (_, proto, hex) = (f.next()?, f.next()?, f.next()?);

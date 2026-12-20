@@ -48,6 +48,9 @@ pub struct TermOptions {
     /// Lines kept above the screen; 0 = the app's setting.
     #[serde(skip_serializing_if = "is_zero_usize")]
     pub scrollback: usize,
+    /// Opt this profile out of binary terminal snapshots.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub exclude_history: bool,
     /// Save everything shown to a text file.
     #[serde(skip_serializing_if = "is_false")]
     pub log: bool,
@@ -156,6 +159,8 @@ enum Strip {
     #[default]
     Text,
     Esc,
+    /// Single-byte escape sequence operand (e.g. `ESC ( B`, `ESC # 8`).
+    EscSkip1,
     Csi,
     /// OSC, DCS and the like: until BEL or ESC \.
     Str,
@@ -163,15 +168,23 @@ enum Strip {
 }
 
 impl AnsiStripper {
+    #[cfg(test)]
     pub fn feed(&mut self, input: &[u8]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(input.len());
+        let mut out = Vec::new();
+        self.extend(input, &mut out);
+        out
+    }
+
+    fn extend(&mut self, input: &[u8], out: &mut Vec<u8>) {
         for &b in input {
             self.state = match (self.state, b) {
                 (Strip::Text, 0x1b) => Strip::Esc,
                 (Strip::Text, b'\r') => Strip::Text,
                 (Strip::Text, b'\n' | b'\t' | 0x08) => {
                     if b == 0x08 {
-                        out.pop();
+                        if out.last() != Some(&b'\n') {
+                            while out.pop().is_some_and(|b| b & 0xc0 == 0x80) {}
+                        }
                     } else {
                         out.push(b);
                     }
@@ -185,8 +198,9 @@ impl AnsiStripper {
                 (Strip::Esc, b'[') => Strip::Csi,
                 (Strip::Esc, b']' | b'P' | b'X' | b'^' | b'_') => Strip::Str,
                 // ESC ( B and friends: one more byte.
-                (Strip::Esc, b'(' | b')' | b'*' | b'+' | b'#' | b'%') => Strip::Csi,
+                (Strip::Esc, b'(' | b')' | b'*' | b'+' | b'#' | b'%') => Strip::EscSkip1,
                 (Strip::Esc, _) => Strip::Text,
+                (Strip::EscSkip1, _) => Strip::Text,
                 (Strip::Csi, 0x40..=0x7e) => Strip::Text,
                 (Strip::Csi, _) => Strip::Csi,
                 (Strip::Str, 0x07) => Strip::Text,
@@ -196,7 +210,6 @@ impl AnsiStripper {
                 (Strip::StrEsc, _) => Strip::Str,
             };
         }
-        out
     }
 }
 
@@ -204,6 +217,7 @@ impl AnsiStripper {
 pub struct SessionLog {
     file: std::fs::File,
     strip: AnsiStripper,
+    line: Vec<u8>,
     pub path: PathBuf,
 }
 
@@ -222,20 +236,51 @@ impl SessionLog {
             })
             .collect();
         let safe = if safe.is_empty() { "sesion".to_string() } else { safe };
-        let path = dir.join(format!("{safe}-{}.log", stamp()));
-        let file = std::fs::OpenOptions::new().create(true).append(true).open(&path)?;
+        use std::os::unix::fs::OpenOptionsExt;
+        let base = format!("{safe}-{}", stamp());
+        let mut suffix = String::new();
+        let (file, path) = loop {
+            let path = dir.join(format!("{base}{suffix}.log"));
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+            {
+                Ok(file) => break (file, path),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => suffix = crate::profiles::new_id("-"),
+                Err(e) => return Err(e),
+            }
+        };
         Ok(Self {
             file,
             strip: AnsiStripper::default(),
+            line: vec![],
             path,
         })
     }
 
-    pub fn write(&mut self, bytes: &[u8]) {
-        let text = self.strip.feed(bytes);
-        if !text.is_empty() {
-            let _ = self.file.write_all(&text);
+    pub fn write(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        self.strip.extend(bytes, &mut self.line);
+        let mut end = self.line.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+        // Keep only a bounded editable tail, split at a character boundary.
+        if self.line.len() - end > 65536 {
+            end = self.line.len() - 8192;
+            while end < self.line.len() && self.line[end] & 0xc0 == 0x80 {
+                end += 1;
+            }
         }
+        if end > 0 {
+            self.file
+                .write_all(String::from_utf8_lossy(&self.line[..end]).as_bytes())?;
+            self.line.drain(..end);
+        }
+        Ok(())
+    }
+}
+impl Drop for SessionLog {
+    fn drop(&mut self) {
+        let _ = self.file.write_all(String::from_utf8_lossy(&self.line).as_bytes());
     }
 }
 
@@ -270,7 +315,12 @@ pub fn beep() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64;
-    if now.saturating_sub(LAST.swap(now, Ordering::Relaxed)) < 300 {
+    let allowed = LAST
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |prev| {
+            (now.saturating_sub(prev) >= 300).then_some(now)
+        })
+        .is_ok();
+    if !allowed {
         return;
     }
     let _ = std::process::Command::new("/usr/bin/afplay")
@@ -286,13 +336,6 @@ pub fn beep() {
 pub fn desktop_notify(title: &str, body: &str) {
     use std::sync::atomic::{AtomicU64, Ordering};
     static LAST: AtomicU64 = AtomicU64::new(0);
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64;
-    if now.saturating_sub(LAST.swap(now, Ordering::Relaxed)) < 500 {
-        return;
-    }
     let clean = |s: &str, max: usize| -> String {
         s.chars()
             .filter(|&c| !c.is_control() || c == ' ')
@@ -309,6 +352,18 @@ pub fn desktop_notify(title: &str, body: &str) {
         (false, true) => ("Cefiro Terminal".to_string(), t),
         (false, false) => (t, b),
     };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let allowed = LAST
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |prev| {
+            (now.saturating_sub(prev) >= 500).then_some(now)
+        })
+        .is_ok();
+    if !allowed {
+        return;
+    }
     let _ = std::process::Command::new("/usr/bin/osascript")
         .args([
             "-e",
@@ -360,7 +415,7 @@ mod tests {
     fn log_file_gets_plain_text() {
         let dir = std::env::temp_dir().join(format!("cefiro-terminal-log-{}", std::process::id()));
         let mut log = SessionLog::create(&dir, "user@host:22").unwrap();
-        log.write(b"\x1b[32m$ \x1b[0mls\r\n");
+        log.write(b"\x1b[32m$ \x1b[0mls\r\n").unwrap();
         let path = log.path.clone();
         drop(log);
         assert!(path.file_name().unwrap().to_string_lossy().starts_with("user@host_22-"));

@@ -449,6 +449,19 @@ pub struct GhosttyTerminalProgressReport {
     pub progress: i8,
 }
 
+/// Frozen layout from ghostty/vt/terminal.h (OSC 7501).
+#[repr(C)]
+pub struct GhosttyTerminalProgramStatus {
+    pub state: c_int,
+    pub kind: c_int,
+    pub progress: i8,
+    pub id: GhosttyString,
+    pub app: GhosttyString,
+    pub title: GhosttyString,
+    pub message: GhosttyString,
+}
+const _: () = assert!(size_of::<GhosttyTerminalProgramStatus>() == 80);
+
 pub type GhosttyMouseShape = c_int;
 pub const GHOSTTY_MOUSE_SHAPE_DEFAULT: GhosttyMouseShape = 0;
 pub const GHOSTTY_MOUSE_SHAPE_POINTER: GhosttyMouseShape = 3;
@@ -489,6 +502,7 @@ pub struct GhosttyTerminalSemanticPrompt {
 
 pub type GhosttySnapshotDecoderOption = c_int;
 pub const GHOSTTY_SNAPSHOT_DECODER_OPT_COMPRESS_HISTORY: GhosttySnapshotDecoderOption = 3;
+pub const GHOSTTY_SNAPSHOT_DECODER_OPT_KITTY_IMAGE_STORAGE_LIMIT: GhosttySnapshotDecoderOption = 4;
 
 pub type GhosttyTerminalOption = c_int;
 pub const GHOSTTY_TERMINAL_OPT_USERDATA: GhosttyTerminalOption = 1;
@@ -513,10 +527,13 @@ pub const GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE: GhosttyTerminalOption = 27;
 pub const GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES: GhosttyTerminalOption = 28;
 pub const GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES: GhosttyTerminalOption = 29;
 pub const GHOSTTY_TERMINAL_OPT_DESKTOP_NOTIFICATION: GhosttyTerminalOption = 30;
+pub const GHOSTTY_TERMINAL_OPT_PROGRAM_STATUS: GhosttyTerminalOption = 47;
 pub const GHOSTTY_TERMINAL_OPT_PROGRESS_REPORT: GhosttyTerminalOption = 31;
+pub const GHOSTTY_TERMINAL_OPT_CONTINUATION_MAX_BYTES: GhosttyTerminalOption = 32;
 pub const GHOSTTY_TERMINAL_OPT_MODE_DEFAULT: GhosttyTerminalOption = 34;
 pub const GHOSTTY_TERMINAL_OPT_MODE: GhosttyTerminalOption = 35;
 pub const GHOSTTY_TERMINAL_OPT_CLIPBOARD_READ: GhosttyTerminalOption = 39;
+pub const GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE_MAX_BYTES: GhosttyTerminalOption = 40;
 pub const GHOSTTY_TERMINAL_OPT_RENDER_HOLD: GhosttyTerminalOption = 42;
 pub const GHOSTTY_TERMINAL_OPT_SEMANTIC_PROMPT: GhosttyTerminalOption = 43;
 
@@ -702,6 +719,7 @@ pub const GHOSTTY_SEARCH_DATA_STATUS: GhosttySearchData = 1;
 pub const GHOSTTY_SEARCH_DATA_TOTAL_MATCHES: GhosttySearchData = 3;
 pub const GHOSTTY_SEARCH_DATA_SELECTED_INDEX: GhosttySearchData = 4;
 pub const GHOSTTY_SEARCH_DATA_SELECTED_MATCH: GhosttySearchData = 5;
+pub const GHOSTTY_SEARCH_DATA_MATCHES: GhosttySearchData = 6;
 pub const GHOSTTY_SEARCH_DATA_VIEWPORT_MATCHES: GhosttySearchData = 7;
 
 pub type GhosttySearchOption = c_int;

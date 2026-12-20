@@ -29,7 +29,7 @@ jobs:
             erofs-utils busybox-static qemu-system-arm linux-source-6.8.0
           rustup target add aarch64-unknown-linux-musl
       - name: Agent and cefiro-terminal-vmm tests
-        run: cargo test
+        run: cargo test --locked
       - name: Build the image
         run: image/build-all.sh
       - name: Test image with the VPN servers (ocserv)

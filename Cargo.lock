@@ -902,6 +902,73 @@ dependencies = [
 ]
 
 [[package]]
+name = "cefiro-terminal"
+version = "0.4.1"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "cc",
+ "cefiro-terminal-vmm",
+ "core-foundation 0.10.0",
+ "dirs 7.0.0",
+ "flume 0.12.0",
+ "gpui",
+ "image",
+ "ironrdp-cliprdr",
+ "ironrdp-connector",
+ "ironrdp-displaycontrol",
+ "ironrdp-dvc",
+ "ironrdp-egfx",
+ "ironrdp-graphics",
+ "ironrdp-input",
+ "ironrdp-pdu",
+ "ironrdp-rdpdr",
+ "ironrdp-rdpdr-native",
+ "ironrdp-rdpeai",
+ "ironrdp-rdpsnd",
+ "ironrdp-rdpsnd-native",
+ "ironrdp-session",
+ "ironrdp-svc",
+ "ironrdp-tokio",
+ "libc",
+ "portable-pty",
+ "regex",
+ "russh",
+ "russh-sftp",
+ "rustls",
+ "rustls-native-certs",
+ "rustvncserver",
+ "security-framework",
+ "security-framework-sys",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2 0.10.9",
+ "tokio",
+ "tokio-rustls",
+ "toml 1.2.3+spec-1.1.0",
+ "vnc-rs",
+ "zmodem2",
+]
+
+[[package]]
+name = "cefiro-terminal-vmm"
+version = "0.2.0"
+dependencies = [
+ "base64 0.22.1",
+ "block2",
+ "curve25519-dalek",
+ "dispatch2",
+ "libc",
+ "objc2",
+ "objc2-foundation",
+ "objc2-virtualization",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "cesu8"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3592,18 +3659,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ironrdp-tls"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "63dcf5982519d8bd18eb102ffbba1933d25744f3e0f2c59f794b4b7fe0ef0f84"
-dependencies = [
- "rustls-native-certs",
- "tokio",
- "tokio-rustls",
- "x509-cert",
-]
-
-[[package]]
 name = "ironrdp-tokio"
 version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6107,72 +6162,6 @@ dependencies = [
  "rfb-encodings",
  "thiserror 1.0.69",
  "tokio",
-]
-
-[[package]]
-name = "cefiro-terminal"
-version = "0.4.1"
-dependencies = [
- "anyhow",
- "base64 0.22.1",
- "core-foundation 0.10.0",
- "dirs 7.0.0",
- "flume 0.12.0",
- "gpui",
- "image",
- "ironrdp-cliprdr",
- "ironrdp-connector",
- "ironrdp-displaycontrol",
- "ironrdp-dvc",
- "ironrdp-graphics",
- "ironrdp-input",
- "ironrdp-pdu",
- "ironrdp-rdpdr",
- "ironrdp-rdpdr-native",
- "ironrdp-rdpeai",
- "ironrdp-rdpsnd",
- "ironrdp-rdpsnd-native",
- "ironrdp-session",
- "ironrdp-svc",
- "ironrdp-tls",
- "ironrdp-tokio",
- "libc",
- "portable-pty",
- "regex",
- "russh",
- "russh-sftp",
- "rustls",
- "rustls-native-certs",
- "rustvncserver",
- "cefiro-terminal-vmm",
- "security-framework",
- "security-framework-sys",
- "serde",
- "serde_json",
- "sha1",
- "sha2 0.10.9",
- "tokio",
- "tokio-rustls",
- "toml 1.2.3+spec-1.1.0",
- "vnc-rs",
- "zmodem2",
-]
-
-[[package]]
-name = "cefiro-terminal-vmm"
-version = "0.2.0"
-dependencies = [
- "base64 0.22.1",
- "block2",
- "curve25519-dalek",
- "dispatch2",
- "libc",
- "objc2",
- "objc2-foundation",
- "objc2-virtualization",
- "serde",
- "serde_json",
- "sha2 0.10.9",
 ]
 
 [[package]]

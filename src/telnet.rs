@@ -102,7 +102,6 @@ enum St {
 
 /// Telnet stream decoder. Feed it bytes from the server; it returns the
 /// payload for the screen and the replies to send back.
-#[derive(Default)]
 pub struct Decoder {
     st: St,
     sb: Vec<u8>,
@@ -111,6 +110,23 @@ pub struct Decoder {
     pub server_echo: bool,
     /// TERM to announce; empty = xterm-256color.
     pub term: String,
+    /// RFC 1143 per-option negotiated states (`true` = enabled).
+    us: [bool; 256],
+    him: [bool; 256],
+}
+
+impl Default for Decoder {
+    fn default() -> Self {
+        Self {
+            st: St::Data,
+            sb: Vec::new(),
+            naws: false,
+            server_echo: false,
+            term: String::new(),
+            us: [false; 256],
+            him: [false; 256],
+        }
+    }
 }
 
 impl Decoder {
@@ -146,27 +162,48 @@ impl Decoder {
                 }
                 (St::Iac, _) => St::Data, // NOP, GA, etc.
                 (St::Cmd(cmd), opt) => {
+                    let idx = opt as usize;
                     match cmd {
                         DO if opt == NAWS => {
-                            if !self.naws {
-                                reply.extend([IAC, WILL, NAWS]);
+                            if !self.us[idx] {
+                                self.us[idx] = true;
                                 self.naws = true;
+                                reply.extend([IAC, WILL, NAWS]);
                                 reply.extend(naws(size));
                             }
                         }
-                        DO if opt == TTYPE => reply.extend([IAC, WILL, TTYPE]),
-                        DO => reply.extend([IAC, WONT, opt]),
-                        WILL if opt == ECHO || opt == SGA => {
-                            if opt == ECHO {
-                                self.server_echo = true;
+                        DO if opt == TTYPE => {
+                            if !self.us[idx] {
+                                self.us[idx] = true;
+                                reply.extend([IAC, WILL, TTYPE]);
                             }
-                            reply.extend([IAC, DO, opt])
                         }
-                        WONT if opt == ECHO => self.server_echo = false,
+                        DO => reply.extend([IAC, WONT, opt]),
+                        DONT => {
+                            if self.us[idx] {
+                                self.us[idx] = false;
+                                if opt == NAWS {
+                                    self.naws = false;
+                                }
+                                reply.extend([IAC, WONT, opt]);
+                            }
+                        }
+                        WILL if opt == ECHO || opt == SGA => {
+                            if !self.him[idx] {
+                                self.him[idx] = true;
+                                if opt == ECHO {
+                                    self.server_echo = true;
+                                }
+                                reply.extend([IAC, DO, opt]);
+                            }
+                        }
                         WILL => reply.extend([IAC, DONT, opt]),
-                        DONT if opt == NAWS && self.naws => {
-                            self.naws = false;
-                            reply.extend([IAC, WONT, NAWS]);
+                        WONT if self.him[idx] => {
+                            self.him[idx] = false;
+                            if opt == ECHO {
+                                self.server_echo = false;
+                            }
+                            reply.extend([IAC, DONT, opt]);
                         }
                         _ => {}
                     }
@@ -243,6 +280,24 @@ pub fn encode_with(input: &[u8], enter: Enter, raw: bool) -> Vec<u8> {
         v.push(b);
         if b == IAC && !raw {
             v.push(IAC);
+        }
+    }
+    v
+}
+
+/// Bytes of a file transfer for the wire. They are not text, so only what the
+/// protocol itself asks for applies, not what Return sends.
+fn encode_binary(input: &[u8], enter: Enter, raw: bool) -> Vec<u8> {
+    if raw {
+        return input.to_vec();
+    }
+    let mut v = Vec::with_capacity(input.len());
+    for &b in input {
+        v.push(b);
+        match b {
+            IAC => v.push(IAC),
+            b'\r' if enter != Enter::Cr => v.push(0),
+            _ => {}
         }
     }
     v
@@ -339,6 +394,7 @@ pub fn connect_session_with_snapshot(
     // growing without limit.
     let (screen_tx, screen_rx) = flume::bounded::<Vec<u8>>(256);
     let (keys_tx, keys_rx) = flume::unbounded::<Vec<u8>>();
+    let (binary_tx, binary_rx) = flume::unbounded::<Vec<u8>>();
     let (resize_tx, resize_rx) = flume::unbounded::<GridSize>();
     let mut session = Session::from_streams_with_snapshot(
         GridSize { cols: 80, rows: 24 },
@@ -356,14 +412,17 @@ pub fn connect_session_with_snapshot(
         options: opts.clone(),
         gateway: gateway.clone(),
     });
+    session.set_binary_out(binary_tx);
 
     let link = session.link.clone();
     let down = session.down.clone();
+    let secret_prompt = session.secret_prompt.clone();
     std::thread::spawn(move || {
         use crate::session::{DownInfo, DownWait, LINK_CONNECTING, LINK_DOWN, set_down, set_down_wait, set_link};
         let say = |s: String| {
             let _ = screen_tx.send(s.replace('\n', "\r\n").into_bytes());
         };
+        let size = Arc::new(Mutex::new(GridSize { cols: 80, rows: 24 }));
         loop {
             set_link(&link, LINK_CONNECTING);
             set_down(&down, None);
@@ -374,8 +433,11 @@ pub fn connect_session_with_snapshot(
                 gateway.as_ref(),
                 &screen_tx,
                 &keys_rx,
+                &binary_rx,
                 &resize_rx,
+                size.clone(),
                 &link,
+                &secret_prompt,
                 &say,
             );
             // A clean close ends the tab like a shell exit. A failure stays on
@@ -425,8 +487,11 @@ fn run_once(
     gateway: Option<&crate::gateway::Gateway>,
     screen_tx: &flume::Sender<Vec<u8>>,
     keys_rx: &flume::Receiver<Vec<u8>>,
+    binary_rx: &flume::Receiver<Vec<u8>>,
     resize_rx: &flume::Receiver<GridSize>,
+    size: Arc<Mutex<GridSize>>,
     link: &crate::session::Link,
+    secret_prompt: &Arc<std::sync::atomic::AtomicBool>,
     say: &dyn Fn(String),
 ) -> Option<String> {
     say(format!(
@@ -449,7 +514,8 @@ fn run_once(
                 tr!("Going through the gateway “{}”…", gw.name)
             ));
             // Prompts (an SSH gateway's password) use this tab's screen and keys.
-            let tty = crate::ssh::Tty::new(screen_tx.clone(), keys_rx.clone());
+            let mut tty = crate::ssh::Tty::new(screen_tx.clone(), keys_rx.clone());
+            tty.secret_prompt = secret_prompt.clone();
             crate::ssh::runtime()
                 .block_on(crate::gateway::connect(gw, host, port, "", &tty))
                 .and_then(|s| crate::gateway::blocking_socket(s).map_err(|e| e.to_string()))
@@ -478,7 +544,9 @@ fn run_once(
     if let Sock::Tcp(s) = &stream {
         let _ = s.set_nodelay(true);
     }
-    let size = Arc::new(Mutex::new(GridSize { cols: 80, rows: 24 }));
+    while let Ok(new) = resize_rx.try_recv() {
+        *size.lock().unwrap_or_else(|e| e.into_inner()) = new;
+    }
     let naws_on = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let server_echo = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (Ok(w_stream), Ok(s_stream)) = (stream.try_clone(), stream.try_clone()) else {
@@ -490,12 +558,21 @@ fn run_once(
     // Keys and resizes -> server.
     let keys_thread = {
         let (writer, size, naws_on, server_echo) = (writer.clone(), size.clone(), naws_on.clone(), server_echo.clone());
-        let (keys_rx, resize_rx) = (keys_rx.clone(), resize_rx.clone());
+        let (keys_rx, binary_rx, resize_rx) = (keys_rx.clone(), binary_rx.clone(), resize_rx.clone());
+        // What is left of a transfer cut by a disconnection.
+        while binary_rx.try_recv().is_ok() {}
         let (o, echo_tx) = (opts.clone(), screen_tx.clone());
         std::thread::spawn(move || {
+            let send = |wire: &[u8]| {
+                let mut w = writer.lock().unwrap_or_else(|e| e.into_inner());
+                w.write_all(wire)
+                    .err()
+                    .map(|e| Some(tr!("Connection lost: {e}", e = e)))
+            };
+            let write_err: Option<String>;
             loop {
-                let alive = flume::Selector::new()
-                    .recv(&stop_rx, |_| false)
+                let stop: Option<Option<String>> = flume::Selector::new()
+                    .recv(&stop_rx, |_| Some(None))
                     .recv(&keys_rx, |k| match k {
                         Ok(bytes) => {
                             let echo = match o.local_echo {
@@ -506,31 +583,37 @@ fn run_once(
                             if echo {
                                 let _ = echo_tx.send(echo_bytes(&bytes));
                             }
-                            writer
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .write_all(&encode_with(&bytes, o.enter, o.raw))
-                                .is_ok()
+                            // A transfer that just ended goes out whole before what is typed next.
+                            let rest: Vec<u8> = binary_rx.try_iter().flatten().collect();
+                            let mut wire = encode_binary(&rest, o.enter, o.raw);
+                            wire.extend(encode_with(&bytes, o.enter, o.raw));
+                            send(&wire)
                         }
-                        Err(_) => false,
+                        Err(_) => Some(None),
+                    })
+                    .recv(&binary_rx, |b| match b {
+                        Ok(bytes) => send(&encode_binary(&bytes, o.enter, o.raw)),
+                        Err(_) => Some(None),
                     })
                     .recv(&resize_rx, |r| match r {
                         Ok(s) => {
                             *size.lock().unwrap_or_else(|e| e.into_inner()) = s;
                             if naws_on.load(std::sync::atomic::Ordering::Relaxed) {
-                                let _ = writer.lock().unwrap_or_else(|e| e.into_inner()).write_all(&naws(s));
+                                return send(&naws(s));
                             }
-                            true
+                            None
                         }
-                        Err(_) => false,
+                        Err(_) => Some(None),
                     })
                     .wait();
-                if !alive {
+                if let Some(err) = stop {
+                    write_err = err;
                     // Tab closed or reader ended: unblock the reader too.
                     let _ = s_stream.shutdown(std::net::Shutdown::Both);
                     break;
                 }
             }
+            write_err
         })
     };
 
@@ -564,8 +647,11 @@ fn run_once(
                 let (out, reply) = dec.feed(&buf[..n], cur_size);
                 naws_on.store(dec.naws, std::sync::atomic::Ordering::Relaxed);
                 server_echo.store(dec.server_echo, std::sync::atomic::Ordering::Relaxed);
-                if !reply.is_empty() {
-                    let _ = writer.lock().unwrap_or_else(|e| e.into_inner()).write_all(&reply);
+                if !reply.is_empty()
+                    && let Err(e) = writer.lock().unwrap_or_else(|e| e.into_inner()).write_all(&reply)
+                {
+                    failure = Some(tr!("Connection lost: {e}", e = e));
+                    break;
                 }
                 if !out.is_empty() && screen_tx.send(out).is_err() {
                     break;
@@ -575,8 +661,7 @@ fn run_once(
     }
     let _ = stop_tx.try_send(());
     // The key thread must be gone before the reconnect prompt reads keys.
-    let _ = keys_thread.join();
-    failure
+    failure.or(keys_thread.join().ok().flatten())
 }
 
 #[cfg(test)]
@@ -615,6 +700,15 @@ mod tests {
         assert_eq!(encode_with(b"ls\r", Enter::CrLf, false), b"ls\r\n");
         assert_eq!(encode_with(b"ls\r", Enter::Lf, false), b"ls\n");
         assert_eq!(encode_with(&[b'\r', 255], Enter::CrNul, true), vec![b'\r', 255]);
+        assert_eq!(encode_with(b"ls\r", Enter::CrLf, true), b"ls\r\n");
+        assert_eq!(encode_with(b"ls\r", Enter::Lf, true), b"ls\n");
+        // A file keeps its bytes whatever Return sends.
+        let file = [b'\r', b'\n', 255, b'\n'];
+        assert_eq!(encode_binary(&file, Enter::Lf, true), file);
+        assert_eq!(
+            encode_binary(&file, Enter::Lf, false),
+            [b'\r', 0, b'\n', 255, 255, b'\n']
+        );
     }
 
     #[test]

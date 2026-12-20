@@ -353,6 +353,12 @@ const INPUTS: &[(&str, &str, bool)] = &[
     ("wg_port", "Empty: random", false),
 ];
 
+/// A validation failure identifies the input independently of the language.
+struct InvalidNumber {
+    key: &'static str,
+    message: String,
+}
+
 /// What the VPN pages hold, read when saving.
 struct VpnFields {
     protocol: &'static str,
@@ -508,7 +514,7 @@ pub struct GatewayDialog {
     clear_password: bool,
     loading_secrets: bool,
     saving: bool,
-    initial_fp: String,
+    initial_fp: crate::draft::Baseline,
     error: Option<String>,
     /// The tunnel's log on the Logs page: `None` until the first read, then
     /// `Some(None)` when the VPN isn't running in the VM.
@@ -729,6 +735,9 @@ impl GatewayDialog {
                     window.focus(&d.focus);
                     cx.notify();
                 }
+                InputEvent::Submit if !d.exporting => {
+                    d.select_single_keychain_cert(window, cx);
+                }
                 InputEvent::Changed => cx.notify(),
                 _ => {}
             }),
@@ -743,7 +752,9 @@ impl GatewayDialog {
             subs.push(cx.subscribe_in(&input, window, on_event));
             inputs.insert(key, input);
         }
-        name.read(cx).focus(window);
+        if !initial_was_vpn {
+            name.read(cx).focus(window);
+        }
 
         let loading_secrets = initial_was_vpn;
         if loading_secrets {
@@ -802,6 +813,7 @@ impl GatewayDialog {
                         });
                     }
                     d.initial_fp = d.fingerprint(cx);
+                    d.name.read(cx).focus(window);
                     cx.notify();
                 });
             })
@@ -874,7 +886,7 @@ impl GatewayDialog {
             clear_password: false,
             loading_secrets,
             saving: false,
-            initial_fp: String::new(),
+            initial_fp: Default::default(),
             error: None,
             log: None,
             log_scroll: ScrollHandle::new(),
@@ -885,6 +897,9 @@ impl GatewayDialog {
             _peer_subs: Vec::new(),
             _log_poll: log_poll,
         };
+        if loading_secrets {
+            window.focus(&this.focus);
+        }
         this.initial_fp = this.fingerprint(cx);
         this
     }
@@ -989,40 +1004,54 @@ impl GatewayDialog {
         }
     }
 
-    fn fingerprint(&self, cx: &App) -> String {
-        let inputs: Vec<&str> = self.inputs.values().map(|i| i.read(cx).text()).collect();
-        let peers: Vec<WgPeer> = self.peers.iter().map(|p| p.peer(cx)).collect();
-        format!(
-            "{:?}|{:?}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{:?}|{:?}|{}|{}|{:?}|{:?}",
-            self.kind,
-            self.color,
-            self.group,
-            self.protocol,
-            self.cert,
-            self.saml,
-            self.idle_minutes,
-            self.clear_password,
-            self.imported.is_some(),
-            self.ipsec_files.ca.len(),
-            self.ipsec_files.p12.len(),
-            self.name.read(cx).text(),
-            self.value.read(cx).text(),
-            self.password.read(cx).text(),
-            self.user.read(cx).text(),
-            self.extra.read(cx).text(),
-            inputs.join("\u{1}"),
-            self.ovpn,
-            self.oc,
-            self.forti,
-            self.ipsec,
-            self.secrets.cert.len(),
-            self.secrets.key.len(),
-            peers,
-            self.wg_extra,
-        )
+    fn fingerprint(&self, cx: &App) -> crate::draft::Baseline {
+        let mut draft = crate::draft::Draft::default();
+        draft.field(&format!(
+            "{:?}",
+            (
+                self.kind,
+                &self.color,
+                &self.group,
+                self.protocol,
+                self.cert,
+                self.saml,
+                self.idle_minutes,
+                self.clear_password,
+                self.imported.as_ref().map(|(kind, _)| kind)
+            )
+        ));
+        if let Some((_, config)) = &self.imported {
+            draft.field(config);
+        }
+        for field in [&self.name, &self.value, &self.password, &self.user, &self.extra]
+            .into_iter()
+            .chain(self.inputs.values())
+        {
+            draft.field(field.read(cx).text());
+        }
+        for value in [
+            &self.ipsec_files.ca,
+            &self.ipsec_files.p12,
+            &self.secrets.cert,
+            &self.secrets.key,
+        ] {
+            draft.field(value);
+        }
+        draft.field(&format!(
+            "{:?}",
+            (&self.ovpn, &self.oc, &self.forti, &self.ipsec, &self.wg_extra)
+        ));
+        for peer in &self.peers {
+            draft.field(&format!("{:?}", peer.peer(cx)));
+        }
+        draft.finish()
     }
 
-    fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn is_dirty(&self, cx: &App) -> bool {
+        self.fingerprint(cx) != self.initial_fp
+    }
+
+    pub(crate) fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.saving {
             return;
         }
@@ -1097,18 +1126,26 @@ impl GatewayDialog {
     }
 
     /// The VPN pages' fields, with their text fields read and checked.
-    fn vpn_fields(&self, cx: &App) -> Result<VpnFields, (Page, String)> {
+    fn vpn_fields(&self, cx: &App) -> Result<VpnFields, InvalidNumber> {
+        // Hidden inputs keep their drafts when switching protocols and must
+        // never block saving the newly selected one.
+        let numeric = |kind, key: &'static str, label| {
+            if self.kind != kind {
+                return Ok(0);
+            }
+            number(label, &self.text(key, cx)).map_err(|message| InvalidNumber { key, message })
+        };
         let mut ovpn = self.ovpn.clone();
         ovpn.server = self.text("ovpn_server", cx);
-        ovpn.timeout = number(tr!("The timeout"), &self.text("ovpn_timeout", cx)).map_err(|e| (Page::Advanced, e))?;
-        ovpn.mtu = number(tr!("The MTU"), &self.text("ovpn_mtu", cx)).map_err(|e| (Page::Advanced, e))?;
+        ovpn.timeout = numeric(Kind::Openvpn, "ovpn_timeout", tr!("The timeout"))?;
+        ovpn.mtu = numeric(Kind::Openvpn, "ovpn_mtu", tr!("The MTU"))?;
         let mut oc = self.oc.clone();
         oc.usergroup = self.text("usergroup", cx);
         oc.servercert = self.text("servercert", cx);
         oc.useragent = self.text("useragent", cx);
         oc.version_string = self.text("version_string", cx);
         oc.local_hostname = self.text("local_hostname", cx);
-        oc.mtu = number(tr!("The MTU"), &self.text("oc_mtu", cx)).map_err(|e| (Page::Advanced, e))?;
+        oc.mtu = numeric(Kind::Openconnect, "oc_mtu", tr!("The MTU"))?;
         let mut forti = self.forti.clone();
         forti.realm = self.text("realm", cx);
         let mut ipsec = self.ipsec.clone();
@@ -1116,7 +1153,7 @@ impl GatewayDialog {
         ipsec.local_id = self.text("local_id", cx);
         ipsec.ike = self.text("ike", cx);
         ipsec.esp = self.text("esp", cx);
-        ipsec.dpd = number(tr!("The DPD interval"), &self.text("dpd", cx)).map_err(|e| (Page::Advanced, e))?;
+        ipsec.dpd = numeric(Kind::Ipsec, "dpd", tr!("The DPD interval"))?;
         ipsec.routes = self.text("routes", cx);
         // Only the secrets this kind uses, so switching types leaves nothing behind.
         let raw = |k: &str| self.inputs[k].read(cx).text().to_string();
@@ -1251,9 +1288,11 @@ impl GatewayDialog {
         let name = self.name.read(cx).text().trim().to_string();
         let value = self.value.read(cx).text().trim().to_string();
         if name.is_empty() {
+            self.name.read(cx).focus(window);
             return self.fail(Page::General, tr!("Type a name for the gateway.").into(), cx);
         }
         if name == DIRECT {
+            self.name.read(cx).focus(window);
             return self.fail(Page::General, tr!("“{DIRECT}” is reserved.", DIRECT = DIRECT), cx);
         }
         if value.is_empty() && (!self.kind.is_vpn() || !self.kind.has_config()) {
@@ -1262,11 +1301,17 @@ impl GatewayDialog {
             } else {
                 Page::General
             };
-            return self.fail(page, tr!("Missing: {}.", self.kind.field().to_lowercase()), cx);
+            self.fail(page, tr!("Missing: {}.", self.kind.field().to_lowercase()), cx);
+            self.value.read(cx).focus(window);
+            return;
         }
         let fields = match self.vpn_fields(cx) {
             Ok(f) => f,
-            Err((page, e)) => return self.fail(page, e, cx),
+            Err(invalid) => {
+                self.fail(Page::Advanced, invalid.message, cx);
+                self.inputs[invalid.key].read(cx).focus(window);
+                return;
+            }
         };
         let password = self.password.read(cx).text().to_string();
         if let Some((page, e)) = self.check_vpn(&value, &password, &fields) {
@@ -1274,7 +1319,7 @@ impl GatewayDialog {
         }
         let kind = self.kind;
         // WireGuard: the configuration is whatever the pages show.
-        if kind == Kind::Wireguard {
+        let wg_imported = if kind == Kind::Wireguard {
             let doc = self.wireguard_doc(cx);
             if doc == WgDoc::default() {
                 return self.fail(
@@ -1284,16 +1329,23 @@ impl GatewayDialog {
                 );
             }
             if let Err(e) = doc.check() {
-                let page = if e.contains("par") { Page::Peers } else { Page::Server };
+                let page = if doc.check_interface().is_ok() {
+                    Page::Peers
+                } else {
+                    Page::Server
+                };
                 return self.fail(page, format!("{}.", capitalize(e)), cx);
             }
-            self.imported = Some((Kind::Wireguard, doc.to_config()));
-        }
-        let imported = self
-            .imported
-            .as_ref()
-            .filter(|(k, _)| *k == self.kind)
-            .map(|(_, c)| c.clone());
+            Some(doc.to_config())
+        } else {
+            None
+        };
+        let imported = wg_imported.or_else(|| {
+            self.imported
+                .as_ref()
+                .filter(|(k, _)| *k == self.kind)
+                .map(|(_, c)| c.clone())
+        });
         let has_saved_for_kind = self.saved_config.as_ref().is_some_and(|(k, _)| *k == kind);
         if kind.has_config() && imported.is_none() && !has_saved_for_kind {
             return self.fail(
@@ -1358,32 +1410,44 @@ impl GatewayDialog {
                             }
                         }
                     }
-                    // Write Keychain secrets first so a Keychain error never leaves
-                    // `profiles.toml` pointing to missing credentials.
-                    if kind.is_vpn() {
-                        if let Some(c) = &imported {
-                            crate::keychain::try_set(&crate::vmd::config_account(&gw.id), c)?;
-                        }
-                        if kind == Kind::Ipsec {
-                            ipsec_files.save(&gw.id)?;
-                        }
-                        if !password.is_empty() {
-                            crate::keychain::try_set(&crate::vmd::password_account(&gw.id), &password)?;
-                        } else if clear_password {
-                            crate::keychain::forget(&crate::vmd::password_account(&gw.id));
-                        }
-                        crate::vmd::save_secrets(&gw.id, &secrets)?;
-                    }
-                    Store::load().and_then(|mut s| {
+                    Store::edit_credentials(|s, changes| {
                         if s.gateways.iter().any(|g| g.name == name && g.id != gw.id) {
                             return Err(tr!("A gateway named “{name}” already exists.", name = name));
                         }
-
+                        if kind.is_vpn() {
+                            let config = crate::vmd::config_account(&gw.id);
+                            if let Some(c) = &imported {
+                                changes.insert(config.clone(), Some(c.clone()));
+                            }
+                            if kind == Kind::Ipsec {
+                                let data = if ipsec_files.ca.is_empty() && ipsec_files.p12.is_empty() {
+                                    None
+                                } else {
+                                    Some(serde_json::to_string(&ipsec_files).map_err(|e| e.to_string())?)
+                                };
+                                changes.insert(config, data);
+                            }
+                            if !password.is_empty() || clear_password {
+                                changes.insert(
+                                    crate::vmd::password_account(&gw.id),
+                                    (!password.is_empty()).then(|| password.clone()),
+                                );
+                            }
+                            let value = if secrets.is_empty() {
+                                None
+                            } else {
+                                Some(serde_json::to_string(&secrets).map_err(|e| e.to_string())?)
+                            };
+                            changes.insert(crate::vmd::secrets_account(&gw.id), value);
+                        }
+                        if forget_old_vpn {
+                            crate::profiles::clear_vpn_credentials(&gw.id, changes);
+                        }
                         s.upsert_gateway(gw.clone());
-                        s.save()
+                        Ok(())
                     })?;
                     if forget_old_vpn && let Some(old) = old_gw {
-                        crate::vmd::forget(&old);
+                        crate::vmd::disconnect(&old);
                     }
                     Ok(())
                 })
@@ -1529,7 +1593,7 @@ impl GatewayDialog {
                     vpn::IpsecAuth::Certificate {
                         id: &v.user,
                         p12: &p12,
-                        password,
+                        password: &v.secrets.key_password,
                     }
                 } else {
                     if v.user.is_empty() {
@@ -1659,6 +1723,7 @@ impl GatewayDialog {
         });
         self.keychain = Some(None);
         self.error = None;
+        window.focus(&self.focus);
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
             let list = cx
@@ -1671,12 +1736,39 @@ impl GatewayDialog {
                     d.keychain = Some(Some(list));
                     if focus_filter {
                         d.keychain_filter.read(cx).focus(window);
+                    } else {
+                        window.focus(&d.focus);
                     }
                     cx.notify();
                 }
             });
         })
         .detach();
+    }
+
+    fn select_single_keychain_cert(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.exporting {
+            return;
+        }
+        let query = self.keychain_filter.read(cx).text().trim().to_lowercase();
+        let der = match self.keychain.as_ref() {
+            Some(Some(Ok(ids))) => {
+                let mut matches = ids.iter().filter(|id| {
+                    query.is_empty()
+                        || id.label.to_lowercase().contains(&query)
+                        || id.detail.to_lowercase().contains(&query)
+                        || id.expires.contains(&query)
+                });
+                match (matches.next(), matches.next()) {
+                    (Some(only), None) => Some(only.der.clone()),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        if let Some(der) = der {
+            self.use_keychain_cert(der, window, cx);
+        }
     }
 
     /// Exports a Keychain certificate and takes it as this gateway's.
@@ -3714,6 +3806,24 @@ impl GatewayDialog {
 impl Render for GatewayDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme();
+        // Keep the draft inaccessible until the Keychain baseline is complete.
+        if self.loading_secrets {
+            return div().size_full().flex().items_center().justify_center().child(
+                crate::ui::sheet_frame(440.)
+                    .track_focus(&self.focus)
+                    .on_key_down(cx.listener(|d, ev: &KeyDownEvent, window, cx| {
+                        if ev.keystroke.key == "escape" {
+                            d.request_close(window, cx);
+                        }
+                    }))
+                    .child(crate::ui::sheet_title_bar(
+                        "gateway",
+                        tr!("Loading…"),
+                        crate::ui::sheet_close_btn("gw-loading-close")
+                            .on_click(cx.listener(|d, _, window, cx| d.request_close(window, cx))),
+                    )),
+            );
+        }
         let pages = self.nav_pages();
         let page = if pages.contains(&self.page) {
             self.page
@@ -3832,16 +3942,21 @@ impl Render for GatewayDialog {
                     cx.notify();
                     return;
                 }
-                if ev.keystroke.key == "escape" {
-                    if d.keychain.is_some() {
-                        if !d.exporting {
+                if d.keychain.is_some() {
+                    match ev.keystroke.key.as_str() {
+                        "escape" if !d.exporting => {
                             d.keychain = None;
                             window.focus(&d.focus);
                             cx.notify();
                         }
-                    } else {
-                        d.request_close(window, cx);
+                        "enter" => d.select_single_keychain_cert(window, cx),
+                        _ => {}
                     }
+                    cx.stop_propagation();
+                    return;
+                }
+                if ev.keystroke.key == "escape" {
+                    d.request_close(window, cx);
                     cx.stop_propagation();
                 }
             }))
@@ -3876,8 +3991,12 @@ impl Render for GatewayDialog {
                 crate::ui::sheet_footer()
                     .when_some(delete_gw, |d, g| {
                         d.child(
-                            crate::ui::btn("gw-delete", tr!("Delete…"), crate::ui::ButtonKind::Danger).on_click(
-                                cx.listener(move |d, _, window, cx| {
+                            crate::ui::btn("gw-delete", tr!("Delete…"), crate::ui::ButtonKind::Danger)
+                                .when(self.saving, |b| b.opacity(0.55).cursor_default())
+                                .on_click(cx.listener(move |d, _, window, cx| {
+                                    if d.saving {
+                                        return;
+                                    }
                                     let g = g.clone();
                                     if let Some(ws) = d.workspace.upgrade() {
                                         ws.update(cx, |ws, cx| {
@@ -3885,8 +4004,7 @@ impl Render for GatewayDialog {
                                             ws.delete_gateway(g, window, cx);
                                         });
                                     }
-                                }),
-                            ),
+                                })),
                         )
                     })
                     .child(div().flex_1())

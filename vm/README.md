@@ -1,13 +1,21 @@
-# Gateway VM (Phase 0: prototype)
+# Gateway VM
 
-Linux micro-VM that Cefiro Terminal will boot with Virtualization.framework to connect
+Linux micro-VM that Cefiro Terminal boots with Virtualization.framework to connect
 several customer VPNs at once without touching the Mac's network. Each gateway lives in
 its own *network namespace* inside the VM; the only way out for the user's traffic
 is its VPN tunnel (kill switch), and the Mac never sees VPN routes, DNS or
 interfaces.
 
-This directory is a separate Cargo workspace: `cargo build` at the root of the
-repository does not build it.
+The application builds the `vmm` host library as a path dependency. This directory also
+has its own Cargo workspace. Build the Linux `agent` and image separately on Linux.
+Releases bundle the image and `gvproxy` inside the macOS app. For local development,
+set `CEFIRO_TERMINAL_VM_IMAGE_DIR` to the folder containing `Image` and `rootfs.erofs`
+and `CEFIRO_TERMINAL_GVPROXY` to the local executable.
+
+The release workflow runs the packaged executable with `--check-bundled-vm` to
+check that the kernel, root filesystem and executable `gvproxy` are readable
+from the bundle. This check ignores development overrides and exits before
+loading user settings or starting the VM. The QEMU job boots the Linux image.
 
 ```
 vm/
@@ -70,7 +78,8 @@ a response `{"ok":true,…}` or `{"ok":false,"error":"…"}`:
 | `{"op":"gw_input","id":"a","text":"123456"}` | Answers the VPN client's pending prompt |
 | `{"op":"gw_down","id":"a"}` | Removes it |
 | `{"op":"gw_kick"}` | After the Mac sleeps or changes network: WireGuard changes its source port, openconnect and OpenVPN reconnect |
-| `{"op":"gw_list"}` / `{"op":"gw_log","id":"a"}` | State and log |
+| `{"op":"gw_list"}` | Gateway state. Optional `rx_bytes` and `tx_bytes` count traffic at the gateway end of the veth pair, including encapsulation. WireGuard reports `handshake_age_secs` for the oldest peer once all peers have a handshake. |
+| `{"op":"gw_log","id":"a"}` | Gateway log |
 | `{"op":"stats"}` | VM load for the Settings charts: accumulated CPU time (`cpu_total`, `cpu_idle`, in *ticks*) and memory (`mem_total_kib`, `mem_available_kib`) |
 | `{"op":"connect","gw":"a","host":"srv","port":22}` | Opens a TCP connection from the gateway; after the `ok` the connection becomes a byte pipe |
 | `{"op":"exec","argv":[…]}` | Diagnostics |
