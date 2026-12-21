@@ -99,9 +99,10 @@ fn peer_executable_path(s: &UnixStream) -> Option<std::path::PathBuf> {
     std::fs::canonicalize(&path).ok().or(Some(path))
 }
 
-/// Whether the peer of a Unix control socket is authorized to talk to the daemon:
+/// Whether the peer of a Unix control socket may talk to the daemon (what this
+/// does and doesn't protect from: [`crate::identity`]):
 /// same UID everywhere, and on macOS also Cefiro Terminal's own code, by its
-/// signature ([`crate::identity`]): the daemon's designated requirement (the
+/// signature: the daemon's designated requirement (the
 /// same team and identifier for a signed app, the same binary for an ad hoc
 /// one), or, for a dev-resigned daemon copy, a peer matching the stamped
 /// SHA-256. Only if the signatures cannot be read at all does it fall back to

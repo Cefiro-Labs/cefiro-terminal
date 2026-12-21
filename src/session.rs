@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 
-use crate::vt::{CursorShape, ProgressReport, SemanticPromptEvent, Terminal, TerminalCallbacks};
+use crate::vt::{CursorShape, PROGRAM_RESET, ProgressReport, SemanticPromptEvent, Terminal, TerminalCallbacks};
 
 /// Safety ceiling for synchronized output (DEC 2026): past this, frames render anyway.
 const RENDER_HOLD_CEILING: Duration = Duration::from_millis(150);
@@ -117,8 +117,8 @@ pub enum SessionEvent {
     /// The process or connection on the other side is gone.
     Exited,
     /// `rz` started on the other side: pick files to send
-    /// (answer with `Session::zmodem_answer`).
-    ZmodemPick,
+    /// (answer with `Session::zmodem_answer`, giving back this number).
+    ZmodemPick(u64),
 }
 
 /// The sessions with a log open.
@@ -144,12 +144,19 @@ struct Shared {
     zmodem_cancel: std::sync::atomic::AtomicBool,
     /// Waiting for the user to accept an incoming Zmodem transfer.
     zmodem_confirm: std::sync::atomic::AtomicBool,
+    /// The question of [`ask`] waiting for its answer; 0 if there is none.
+    zmodem_asking: std::sync::atomic::AtomicU64,
     /// Session log on disk, when the profile asks for one.
     log: std::sync::Mutex<Option<crate::term_options::SessionLog>>,
     /// Where file transfers write (see [`Session::set_binary_out`]).
     binary_out: std::sync::OnceLock<flume::Sender<Vec<u8>>>,
     /// The backend's own queue of typed bytes (see [`Session::watch_backlog`]).
     backlog: Arc<std::sync::OnceLock<flume::WeakSender<Vec<u8>>>>,
+    /// Reads from the backend shown so far.
+    reads: std::sync::atomic::AtomicU64,
+    /// Writes from the user so far, and `reads` at the last one.
+    writes: std::sync::atomic::AtomicU64,
+    reads_at_write: std::sync::atomic::AtomicU64,
 }
 
 impl Shared {
@@ -174,8 +181,8 @@ pub struct GridSize {
 }
 
 impl GridSize {
-    /// A serial link has no standard guest resize message. Only offer this
-    /// command on the clipboard, never on a session's input channel.
+    /// A serial link has no standard guest resize message: this is typed in
+    /// the guest's shell, by the user or where `serial_fit` says it is safe.
     pub fn guest_resize_command(self) -> String {
         format!("stty rows {} cols {}", self.rows, self.cols)
     }
@@ -198,6 +205,10 @@ pub struct LinkState {
     pub refreshed: Mutex<Option<Instant>>,
     pub history: Mutex<std::collections::VecDeque<(Instant, u8)>>,
     shell_size: Mutex<(ShellSize, Option<GridSize>)>,
+    /// The other end is a serial line, which never learns the pane's size.
+    serial_line: AtomicBool,
+    /// Where the backend writes its output (see [`Session::watch_screen`]).
+    screen: std::sync::OnceLock<flume::WeakSender<Vec<u8>>>,
 }
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub enum ShellSize {
@@ -214,8 +225,21 @@ impl LinkState {
     pub fn epoch(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
     }
+    /// How long this connection has been up (or was, until the link is set
+    /// down); `None` if it never was.
+    pub fn up_for(&self) -> Option<Duration> {
+        let history = self.history.lock().unwrap_or_else(|e| e.into_inner());
+        let (since, state) = history.back()?;
+        (*state == LINK_UP).then(|| since.elapsed())
+    }
     pub fn inventory_updated(&self) {
         *self.refreshed.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+    }
+    pub fn is_serial_line(&self) -> bool {
+        self.serial_line.load(Ordering::Relaxed)
+    }
+    pub fn set_serial_line(&self, on: bool) {
+        self.serial_line.store(on, Ordering::Relaxed);
     }
     pub fn shell(&self) -> ShellSize {
         self.shell_size.lock().unwrap_or_else(|e| e.into_inner()).0
@@ -242,7 +266,19 @@ pub const LINK_UP: u8 = 2;
 pub const LINK_DOWN: u8 = 3;
 
 pub fn set_link(link: &Link, state: u8) {
-    if link.state.swap(state, Ordering::AcqRel) != state {
+    let before = link.state.swap(state, Ordering::AcqRel);
+    if before != state {
+        // The program that was running is gone: whatever it left on (alternate
+        // screen, mouse, keyboard modes) must not reach the next shell. It goes
+        // behind its last output and before the reason, on the same channel.
+        if before == LINK_UP
+            && state == LINK_DOWN
+            && let Some(screen) = link.screen.get().and_then(|s| s.upgrade())
+        {
+            // Its reader may be waiting for the user (a Zmodem question) with the
+            // channel full, and this can be a runtime thread: not for long.
+            let _ = screen.send_timeout(PROGRAM_RESET.to_vec(), Duration::from_secs(1));
+        }
         link.generation.fetch_add(1, Ordering::Release);
         if state != LINK_UP {
             link.set_shell(ShellSize::Unknown);
@@ -287,24 +323,99 @@ pub fn wait_reconnect_choice(keys: &flume::Receiver<Vec<u8>>) -> bool {
     }
 }
 
-/// Shown while a dropped connection comes back on its own.
-pub const AUTO_RECONNECT_HINT: &str = "Reconnecting in 3 s… · Esc to cancel.";
+/// Shown while a dropped connection comes back on its own ([`AutoRetry`]).
+pub fn auto_reconnect_hint(wait: Duration) -> String {
+    tr!(
+        "Reconnecting in {secs} s… · R to reconnect now · Esc to cancel.",
+        secs = wait.as_secs().max(1)
+    )
+}
 
-/// Wait 3 s before reconnecting on its own. `true` = go ahead, `false` = the
-/// user pressed Esc (or the tab closed).
-pub async fn auto_reconnect_countdown(keys: &flume::Receiver<Vec<u8>>) -> bool {
-    while keys.try_recv().is_ok() {}
-    let wait = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+/// When "Reconnect by itself" tries again: once a connection was established,
+/// after every failure until it is back or the user presses Esc, waiting 3 s
+/// at first and up to a minute.
+pub struct AutoRetry {
+    enabled: bool,
+    established: bool,
+    tries: u32,
+}
+
+impl AutoRetry {
+    /// The first wait; short in the tests.
+    const FIRST: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 3000 });
+    const LONGEST: Duration = Duration::from_secs(60);
+
+    pub fn new(enabled: bool) -> Self {
+        AutoRetry {
+            enabled,
+            established: false,
+            tries: 0,
+        }
+    }
+
+    /// It was up, and is being tried again on its own.
+    pub fn is_retrying(&self) -> bool {
+        self.established
+    }
+
+    /// The attempt ended. How long to wait before the next one, or `None` to
+    /// leave it to the user. `up_for`: how long it was up, if it was
+    /// ([`LinkState::up_for`]). `may_retry`: false if trying again alone would
+    /// only repeat what happened (a refused sign-in or host key, a wrong
+    /// setting) or ask the user again.
+    pub fn after(&mut self, up_for: Option<Duration>, may_retry: bool) -> Option<Duration> {
+        self.established |= up_for.is_some();
+        // One that lasted starts over; one that drops at once does not.
+        if up_for.is_some_and(|t| t >= Self::LONGEST) {
+            self.tries = 0;
+        }
+        if !self.enabled || !self.established || !may_retry {
+            self.stop();
+            return None;
+        }
+        let wait = Self::LONGEST.min(Self::FIRST * 2u32.pow(self.tries.min(10)));
+        self.tries += 1;
+        Some(wait)
+    }
+
+    /// The user cancelled: only a new connection makes it start again.
+    pub fn stop(&mut self) {
+        self.established = false;
+        self.tries = 0;
+    }
+}
+
+/// Wait before reconnecting on its own. `true` = go ahead (at once if the
+/// user pressed R or Return), `false` = the user pressed Esc (or the tab
+/// closed). With `trying`, an Esc typed during the attempt that just failed
+/// counts too.
+pub async fn auto_reconnect_wait(keys: &flume::Receiver<Vec<u8>>, wait: Duration, trying: bool) -> bool {
+    if typed_ahead(keys, trying) {
+        return false;
+    }
+    let choice = tokio::time::timeout(wait, async {
         loop {
             match keys.recv_async().await {
-                Ok(k) if reconnect_choice(&k) == Some(false) => return,
-                Ok(_) => {}
-                Err(_) => return,
+                Ok(k) => {
+                    if let Some(now) = reconnect_choice(&k) {
+                        return now;
+                    }
+                }
+                Err(_) => return false,
             }
         }
     })
     .await;
-    wait.is_err()
+    choice.unwrap_or(true)
+}
+
+/// Empty the keys typed before a countdown; whether they cancel it.
+fn typed_ahead(keys: &flume::Receiver<Vec<u8>>, trying: bool) -> bool {
+    let mut cancelled = false;
+    while let Ok(k) = keys.try_recv() {
+        cancelled |= trying && reconnect_choice(&k) == Some(false);
+    }
+    cancelled
 }
 
 /// What a backend whose link is down waits for (see [`DownInfo`]).
@@ -315,7 +426,7 @@ pub enum DownWait {
     #[default]
     Choice,
     /// The countdown before reconnecting on its own; Esc cancels it
-    /// ([`AUTO_RECONNECT_HINT`]).
+    /// ([`auto_reconnect_hint`]).
     AutoRetry,
     /// A serial port waiting for its device to come back; Esc stops waiting.
     Device,
@@ -331,6 +442,8 @@ pub struct DownInfo {
     /// It had connected before (a drop, not a failed connection).
     pub was_up: bool,
     pub wait: DownWait,
+    /// The countdown of [`DownWait::AutoRetry`].
+    pub retry_in: Duration,
 }
 
 impl DownInfo {
@@ -339,7 +452,15 @@ impl DownInfo {
             reason: reason.trim().to_string(),
             was_up,
             wait,
+            retry_in: Duration::from_secs(3),
         }
+    }
+
+    /// Reconnecting on its own after `wait` ([`AutoRetry`]).
+    pub fn retry_in(mut self, wait: Duration) -> Self {
+        self.wait = DownWait::AutoRetry;
+        self.retry_in = wait;
+        self
     }
 }
 
@@ -357,18 +478,23 @@ pub fn set_down_wait(slot: &DownSlot, wait: DownWait) {
     }
 }
 
-/// Blocking version of [`auto_reconnect_countdown`], for thread-based sessions.
-pub fn auto_reconnect_countdown_blocking(keys: &flume::Receiver<Vec<u8>>) -> bool {
-    while keys.try_recv().is_ok() {}
-    let end = std::time::Instant::now() + std::time::Duration::from_secs(3);
+/// Blocking version of [`auto_reconnect_wait`], for thread-based sessions.
+pub fn auto_reconnect_wait_blocking(keys: &flume::Receiver<Vec<u8>>, wait: Duration, trying: bool) -> bool {
+    if typed_ahead(keys, trying) {
+        return false;
+    }
+    let end = Instant::now() + wait;
     loop {
-        let left = end.saturating_duration_since(std::time::Instant::now());
+        let left = end.saturating_duration_since(Instant::now());
         if left.is_zero() {
             return true;
         }
         match keys.recv_timeout(left) {
-            Ok(k) if reconnect_choice(&k) == Some(false) => return false,
-            Ok(_) => {}
+            Ok(k) => {
+                if let Some(now) = reconnect_choice(&k) {
+                    return now;
+                }
+            }
             Err(flume::RecvTimeoutError::Timeout) => return true,
             Err(flume::RecvTimeoutError::Disconnected) => return false,
         }
@@ -454,7 +580,7 @@ pub struct Session {
     /// "edit profile" and the sidebar's open-session marks).
     pub profile_id: Option<String>,
     shared: Arc<Shared>,
-    zmodem_pick: flume::Sender<Option<Vec<std::path::PathBuf>>>,
+    zmodem_pick: flume::Sender<ZmodemAnswer>,
     /// Directory reported by the shell with OSC 7 (`file://host/path`).
     pub reported_cwd: Arc<Mutex<Option<String>>>,
     /// Set by Cefiro Terminal's own interactive secret prompts (SSH/VNC/RDP/VPN password).
@@ -463,6 +589,7 @@ pub struct Session {
     resizer: Box<dyn Resizer>,
     size: GridSize,
     cells: Option<(u16, u16)>,
+    fitted: crate::serial_fit::Fitted,
     pub events: flume::Receiver<SessionEvent>,
 }
 
@@ -580,7 +707,7 @@ impl Session {
 
         let shared_r = shared.clone();
         let to_backend_r = backend_tx.clone();
-        let (pick_tx, pick_rx) = flume::unbounded::<Option<Vec<std::path::PathBuf>>>();
+        let (pick_tx, pick_rx) = flume::unbounded::<ZmodemAnswer>();
 
         // Reader: bytes from the backend -> emulator.
         let term_r = term.clone();
@@ -592,14 +719,21 @@ impl Session {
             .spawn(move || {
                 let mut buf = vec![0u8; 64 * 1024];
                 let mut zmodem_tail: Vec<u8> = Vec::new();
-                // When the last incoming transfer was refused.
-                let mut refused: Option<Instant> = None;
+                // The last transfer refused or cut short: when, and whether
+                // it was an incoming one.
+                let mut refused: Option<(Instant, bool)> = None;
                 let show = |bytes: &[u8]| {
                     if bytes.is_empty() {
                         return;
                     }
                     let mut t = term_r.lock().unwrap_or_else(|e| e.into_inner());
-                    t.vt_write(bytes);
+                    match bytes.strip_suffix(PROGRAM_RESET) {
+                        Some(before) => {
+                            t.vt_write(before);
+                            t.reset_program();
+                        }
+                        None => t.vt_write(bytes),
+                    }
                 };
                 loop {
                     // The UI has fallen far behind: let it catch up first.
@@ -655,22 +789,26 @@ impl Session {
                             let keep = chunk.len().min(crate::zmodem::SIGNATURE_LEN - 1);
                             zmodem_tail.clear();
                             zmodem_tail.extend_from_slice(&chunk[chunk.len() - keep..]);
-                            match crate::zmodem::detect(chunk) {
+                            let d = crate::zmodem::detect(chunk);
+                            match d {
                                 crate::zmodem::Detect::None => {
                                     // Flush only the bytes that came from `raw`, keeping any
                                     // already-shown `zmodem_tail` bytes out of the terminal.
                                     show(raw);
                                 }
-                                // `sz` repeats its request while the prompt waits; those
-                                // still queued after a refusal are not asked about again.
-                                crate::zmodem::Detect::Receive(at)
-                                    if refused.is_some_and(|r| r.elapsed() < Duration::from_secs(1)) =>
+                                // `sz` and `rz` repeat their request while the question
+                                // waits; those still queued after a refusal are not asked
+                                // about again.
+                                crate::zmodem::Detect::Receive(at) | crate::zmodem::Detect::Send(at)
+                                    if refused.is_some_and(|(when, incoming)| {
+                                        when.elapsed() < Duration::from_secs(1) && incoming == d.is_receive()
+                                    }) =>
                                 {
                                     zmodem_tail.clear();
                                     let old_len = chunk.len() - raw.len();
                                     show(&crate::zmodem::without_requests(&chunk[at.min(old_len)..]));
                                 }
-                                d => {
+                                _ => {
                                     zmodem_tail.clear();
                                     let at = match d {
                                         crate::zmodem::Detect::Receive(a) | crate::zmodem::Detect::Send(a) => a,
@@ -681,6 +819,7 @@ impl Session {
                                         show(&raw[..at - old_len]);
                                     }
                                     let _ = ui_r.send(SessionEvent::Wakeup);
+                                    let incoming = d.is_receive();
                                     let (rest, declined) = run_zmodem(
                                         d,
                                         &chunk[at..],
@@ -696,10 +835,11 @@ impl Session {
                                             let _ = ui_r.send(SessionEvent::Wakeup);
                                         },
                                     );
-                                    refused = declined.then(Instant::now);
+                                    refused = declined.then(|| (Instant::now(), incoming));
                                     show(&rest);
                                 }
                             }
+                            shared_r.reads.fetch_add(1, Ordering::Release);
                             // Any queued event already causes a repaint. Keep ordered events
                             // intact but avoid building a backlog of redundant wakeups.
                             if !render_hold_active(&hold_r, &hold_since_r) && ui_r.is_empty() {
@@ -733,6 +873,7 @@ impl Session {
             resizer,
             size,
             cells: None,
+            fitted: Default::default(),
             events: ui_rx,
             launch: None,
             transient: false,
@@ -1018,6 +1159,14 @@ impl Session {
         let _ = self.shared.backlog.set(tx);
     }
 
+    /// The channel the backend sends its output through: when a link that was
+    /// up drops, [`set_link`] uses it to undo what the program left on.
+    /// Weak, so that the backend can still close the tab. To be called once
+    /// `link` is the one the backend reports to.
+    pub fn watch_screen(&self, tx: flume::WeakSender<Vec<u8>>) {
+        let _ = self.link.screen.set(tx);
+    }
+
     pub fn transferring(&self) -> bool {
         self.shared.zmodem_active.load(std::sync::atomic::Ordering::Relaxed)
     }
@@ -1025,7 +1174,8 @@ impl Session {
     pub fn write(&self, bytes: impl Into<Vec<u8>>) {
         let bytes = bytes.into();
         if self.shared.zmodem_active.load(std::sync::atomic::Ordering::Relaxed) {
-            let confirming = self.shared.zmodem_confirm.load(std::sync::atomic::Ordering::Relaxed);
+            let confirming = self.shared.zmodem_confirm.load(std::sync::atomic::Ordering::Acquire);
+            let asking = self.shared.zmodem_asking.load(std::sync::atomic::Ordering::Acquire);
             let is_ctrl_c = bytes.contains(&0x03)
                 || bytes == b"\x1b[99;5u"
                 || (bytes.starts_with(b"\x1b[99;5:") && bytes.ends_with(b"u") && !bytes.ends_with(b":3u"));
@@ -1038,17 +1188,16 @@ impl Session {
             if confirming && !is_ctrl_c {
                 // Intro accepts the incoming transfer; Esc declines it.
                 if is_enter {
-                    let _ = self.zmodem_pick.send(Some(Vec::new()));
+                    self.zmodem_answer(asking, Some(Vec::new()));
                 } else if is_esc {
-                    let _ = self.zmodem_pick.send(None);
+                    self.zmodem_answer(asking, None);
                 }
                 return;
             }
-            // During a transfer the keyboard only cancels (⌃C).
+            // During a transfer, or while its files are chosen, the keyboard
+            // only cancels (⌃C).
             if is_ctrl_c {
-                if confirming {
-                    let _ = self.zmodem_pick.send(None);
-                }
+                self.zmodem_answer(asking, None);
                 self.shared
                     .zmodem_cancel
                     .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1057,7 +1206,52 @@ impl Session {
             }
             return;
         }
+        self.note_write();
         let _ = self.to_backend.send(BackendMsg::Data(bytes));
+    }
+
+    fn note_write(&self) {
+        let reads = self.shared.reads.load(Ordering::Acquire);
+        self.shared.reads_at_write.store(reads, Ordering::Relaxed);
+        self.shared.writes.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Changes with every read, write and resize: the same value twice means
+    /// a quiet pane.
+    pub fn activity(&self) -> (u64, u64, GridSize) {
+        (
+            self.shared.reads.load(Ordering::Acquire),
+            self.shared.writes.load(Ordering::Relaxed),
+            self.size,
+        )
+    }
+
+    /// Tell a machine behind a serial line the size of the pane, if its shell
+    /// is waiting at an empty prompt and doesn't know it yet (see
+    /// `serial_fit`). To be called once the pane is quiet.
+    pub fn fit_serial_guest(&mut self) -> bool {
+        let sh = &self.shared;
+        // The last key has to have had its answer: it may not show yet.
+        let answered = sh.writes.load(Ordering::Relaxed) == 0
+            || sh.reads.load(Ordering::Acquire) > sh.reads_at_write.load(Ordering::Relaxed);
+        if !self.link.is_serial_line()
+            || self.link.load(Ordering::Relaxed) != LINK_UP
+            || self.cells.is_none()
+            || !answered
+            || sh.zmodem_active.load(Ordering::Relaxed)
+            || sh.script.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+            || self.is_password_prompt()
+        {
+            return false;
+        }
+        let line = self.term.lock().unwrap_or_else(|e| e.into_inner()).cursor_line();
+        let Some(line) = line else { return false };
+        let Some(command) = self.fitted.next(self.link.epoch(), &line, self.size) else {
+            return false;
+        };
+        self.note_write();
+        let _ = self.to_backend.send(BackendMsg::Data(command));
+        true
     }
 
     /// Script, terminal options and profile, to open another tab like this one.
@@ -1090,9 +1284,18 @@ impl Session {
         self.script = steps;
     }
 
-    /// Files chosen for a Zmodem upload (None = cancel).
-    pub fn zmodem_answer(&self, files: Option<Vec<std::path::PathBuf>>) {
-        let _ = self.zmodem_pick.send(files);
+    /// Files chosen for a Zmodem upload (None = cancel), in answer to the
+    /// question `id` of [`SessionEvent::ZmodemPick`]. Too late, it counts for
+    /// nothing: not for the next question either.
+    pub fn zmodem_answer(&self, id: u64, files: Option<Vec<std::path::PathBuf>>) {
+        if self.zmodem_asks(id) {
+            let _ = self.zmodem_pick.send((id, files));
+        }
+    }
+
+    /// The question `id` still waits for its answer.
+    pub fn zmodem_asks(&self, id: u64) -> bool {
+        id != 0 && self.shared.zmodem_asking.load(std::sync::atomic::Ordering::Acquire) == id
     }
 
     pub fn size(&self) -> GridSize {
@@ -1194,6 +1397,7 @@ impl PtyReader {
 impl Read for PtyReader {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         use std::os::fd::AsRawFd;
+        let polling = crate::ssh::PollReads::active();
         while !self.plain {
             if self.closed.load(Ordering::Acquire) {
                 return Ok(0);
@@ -1211,8 +1415,9 @@ impl Read for PtyReader {
                         revents: 0,
                     },
                 ];
+                let timeout = if polling { 100 } else { -1 };
                 // SAFETY: two valid pollfds.
-                let r = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
+                let r = unsafe { libc::poll(pfds.as_mut_ptr(), 2, timeout) };
                 let woke = (pfds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0;
                 (r, woke)
             } else {
@@ -1234,6 +1439,9 @@ impl Read for PtyReader {
                     let _ = unsafe { libc::read(wake.as_raw_fd(), drain.as_mut_ptr().cast(), drain.len()) };
                 }
                 return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "wake"));
+            }
+            if r == 0 && polling {
+                return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "poll"));
             }
             if r > 0 {
                 break;
@@ -1320,30 +1528,58 @@ impl Drop for LocalPty {
     }
 }
 
+/// The answer to a question of [`ask`]: its number, and the files (`None` = no).
+type ZmodemAnswer = (u64, Option<Vec<std::path::PathBuf>>);
+
+/// Ask the user something about a Zmodem transfer: `announce` shows the
+/// question, which has the number it is given, and this waits for the answer
+/// to that one. `None` if it is no, ⌃C, or none came in time.
+fn ask(
+    shared: &Shared,
+    pick: &flume::Receiver<ZmodemAnswer>,
+    timeout: Duration,
+    announce: impl FnOnce(u64),
+) -> Option<Vec<std::path::PathBuf>> {
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let id = LAST.fetch_add(1, Ordering::Relaxed) + 1;
+    shared.zmodem_asking.store(id, Ordering::Release);
+    announce(id);
+    let end = Instant::now() + timeout;
+    let cancelled = || shared.zmodem_cancel.load(Ordering::Relaxed);
+    let answer = loop {
+        if cancelled() || Instant::now() >= end {
+            break None;
+        }
+        match pick.recv_timeout(Duration::from_millis(100)) {
+            Ok((to, files)) if to == id => break files,
+            // The late answer to an earlier question.
+            Ok(_) | Err(flume::RecvTimeoutError::Timeout) => {}
+            Err(flume::RecvTimeoutError::Disconnected) => break None,
+        }
+    };
+    shared.zmodem_asking.store(0, Ordering::Release);
+    answer.filter(|_| !cancelled())
+}
+
 /// Ask before receiving: any remote output can start a Zmodem download (for
 /// instance `cat` of a crafted file), so files never land on disk unasked.
-fn confirm_receive(
-    shared: &Shared,
-    pick: &flume::Receiver<Option<Vec<std::path::PathBuf>>>,
-    show: &mut dyn FnMut(&str),
-) -> bool {
-    use std::sync::atomic::Ordering::Relaxed;
-    while pick.try_recv().is_ok() {}
-    show(&format!(
-        "\r\n\x1b[2m{}\x1b[0m",
-        tr!(
-            "Zmodem: the other side wants to send files to {}. Return to accept, Esc or ⌃C to refuse.",
-            crate::zmodem::download_dir().display()
-        )
-    ));
-    shared.zmodem_confirm.store(true, Relaxed);
-    let answer = pick.recv_timeout(std::time::Duration::from_secs(60));
-    shared.zmodem_confirm.store(false, Relaxed);
-    matches!(answer, Ok(Some(_))) && !shared.zmodem_cancel.load(Relaxed)
+fn confirm_receive(shared: &Shared, pick: &flume::Receiver<ZmodemAnswer>, show: &mut dyn FnMut(&str)) -> bool {
+    let answer = ask(shared, pick, Duration::from_secs(60), |_| {
+        shared.zmodem_confirm.store(true, Ordering::Release);
+        show(&format!(
+            "\r\n\x1b[2m{}\x1b[0m",
+            tr!(
+                "Zmodem: the other side wants to send files to {}. Return to accept, Esc or ⌃C to refuse.",
+                crate::zmodem::download_dir().display()
+            )
+        ));
+    });
+    shared.zmodem_confirm.store(false, Ordering::Release);
+    answer.is_some()
 }
 
 /// Run a Zmodem transfer that started in this chunk; returns the bytes after
-/// it, and whether the user (or the lack of an answer) refused it.
+/// it, and whether it was refused, cancelled or failed.
 #[allow(clippy::too_many_arguments)]
 fn run_zmodem(
     kind: crate::zmodem::Detect,
@@ -1352,17 +1588,32 @@ fn run_zmodem(
     to_backend: &flume::Sender<BackendMsg>,
     shared: &Shared,
     ui: &flume::Sender<SessionEvent>,
-    pick: &flume::Receiver<Option<Vec<std::path::PathBuf>>>,
+    pick: &flume::Receiver<ZmodemAnswer>,
     show: &mut dyn FnMut(&str),
 ) -> (Vec<u8>, bool) {
     use std::sync::atomic::Ordering::Relaxed;
+    // Refused before it started: nothing is on its way.
     let mut refused = false;
     shared.zmodem_cancel.store(false, Relaxed);
     shared.zmodem_active.store(true, Relaxed);
-    // Channel-backed reads time out during the transfer so ⌃C is seen.
+    // Reads time out during the transfer so ⌃C is seen.
     let _poll = crate::ssh::PollReads::start();
-    let mut read = |b: &mut [u8]| reader.read(b);
-    let mut write = |b: &[u8]| shared.send_binary(to_backend, b);
+    // The link dropped: the transfer ends here, and what follows (the reason)
+    // is for the terminal.
+    let lost = std::cell::Cell::new(false);
+    let mut read = |b: &mut [u8]| {
+        if lost.get() {
+            return Ok(0);
+        }
+        let n = reader.read(b)?;
+        lost.set(&b[..n] == PROGRAM_RESET);
+        Ok(if lost.get() { 0 } else { n })
+    };
+    let mut write = |b: &[u8]| {
+        if !lost.get() {
+            shared.send_binary(to_backend, b);
+        }
+    };
     let cancelled = || shared.zmodem_cancel.load(Relaxed);
     let result = match kind {
         crate::zmodem::Detect::Receive(_) if !confirm_receive(shared, pick, show) => {
@@ -1391,9 +1642,11 @@ fn run_zmodem(
                 "\r\n\x1b[2m{}\x1b[0m",
                 tr!("Zmodem: choose the files to send…")
             ));
-            let _ = ui.send(SessionEvent::ZmodemPick);
-            match pick.recv_timeout(std::time::Duration::from_secs(600)) {
-                Ok(Some(files)) if !files.is_empty() => {
+            let files = ask(shared, pick, Duration::from_secs(600), |id| {
+                let _ = ui.send(SessionEvent::ZmodemPick(id));
+            });
+            match files {
+                Some(files) if !files.is_empty() => {
                     let mut line = |text: &str| show(&format!("\r\x1b[2K\x1b[2mZmodem\x1b[0m {text}"));
                     let mut io = crate::zmodem::Io {
                         read: &mut read,
@@ -1407,22 +1660,33 @@ fn run_zmodem(
                 _ => {
                     // Tell rz to stop.
                     write(&crate::zmodem::CANCEL);
+                    refused = true;
                     Err(tr!("send cancelled").into())
                 }
             }
         }
     };
+    // The keyboard is back, also while what is left on its way is discarded.
     shared.zmodem_active.store(false, Relaxed);
-    match result {
+    let failed = result.is_err();
+    let mut rest = match result {
         Ok((msg, rest)) => {
             show(&format!("\r\n\x1b[32mZmodem: {msg}\x1b[0m\r\n"));
-            (rest, refused)
+            rest
         }
         Err(e) => {
             show(&format!("\r\n\x1b[31mZmodem: {e}\x1b[0m\r\n"));
-            (Vec::new(), refused)
+            if refused {
+                Vec::new()
+            } else {
+                crate::zmodem::discard_in_flight(&mut read)
+            }
         }
+    };
+    if lost.get() {
+        rest.extend_from_slice(PROGRAM_RESET);
     }
+    (rest, failed)
 }
 
 fn apply_term_settings(term: &mut Terminal, opts: &crate::term_options::TermOptions) {
@@ -1532,6 +1796,44 @@ mod tests {
         tx.send(b"q".to_vec()).unwrap();
         drop(tx);
         assert!(!t.join().unwrap());
+    }
+
+    #[test]
+    fn auto_retry_keeps_trying_until_told_to_stop() {
+        let secs = |t| Some(Duration::from_secs(t));
+        let mut r = AutoRetry::new(true);
+        // Nothing was established yet: the user decides.
+        assert_eq!(r.after(None, true), None);
+        let first = r.after(secs(3600), true).unwrap();
+        // Failed attempts go on, further apart, up to a minute.
+        let waits: Vec<_> = (0..12).map(|_| r.after(None, true).unwrap()).collect();
+        assert!(r.is_retrying());
+        assert_eq!(waits[0], first * 2);
+        assert!(waits.windows(2).all(|w| w[0] <= w[1]));
+        assert_eq!(waits[11], Duration::from_secs(60));
+        // Back for a moment is not back; for a while, it is.
+        assert_eq!(r.after(secs(2), true), secs(60));
+        assert_eq!(r.after(secs(90), true), Some(first));
+        // A refusal ends it, and so does the next failure after that.
+        assert_eq!(r.after(None, false), None);
+        assert_eq!(r.after(None, true), None);
+        r.after(secs(1), true);
+        r.stop();
+        assert_eq!(r.after(None, true), None);
+        assert_eq!(AutoRetry::new(false).after(secs(90), true), None);
+    }
+
+    #[test]
+    fn esc_during_an_attempt_cancels_the_next_one() {
+        let (tx, rx) = flume::unbounded();
+        let soon = Duration::from_millis(1);
+        tx.send(b"x\x1b".to_vec()).unwrap();
+        assert!(auto_reconnect_wait_blocking(&rx, soon, true));
+        tx.send(b"\x1b".to_vec()).unwrap();
+        assert!(!auto_reconnect_wait_blocking(&rx, soon, true));
+        // Typed into the session just before it dropped.
+        tx.send(b"\x1b".to_vec()).unwrap();
+        assert!(auto_reconnect_wait_blocking(&rx, soon, false));
     }
 
     #[test]
@@ -1774,5 +2076,272 @@ mod tests {
         let body = std::fs::read_to_string(&marker).unwrap_or_default();
         let _ = std::fs::remove_file(&marker);
         assert!(body.contains("hup"), "expected SIGHUP trap output, got {body:?}");
+    }
+
+    /// A session fed by a channel, as the remote backends do it.
+    fn channel_session(rows: u16) -> (Session, flume::Sender<Vec<u8>>, flume::Receiver<Vec<u8>>) {
+        struct NoResize;
+        impl Resizer for NoResize {
+            fn resize(&self, _: GridSize, _: u16, _: u16) {}
+        }
+        let (screen_tx, screen_rx) = flume::unbounded::<Vec<u8>>();
+        let (keys_tx, keys_rx) = flume::unbounded::<Vec<u8>>();
+        let s = Session::from_streams(
+            GridSize { cols: 80, rows },
+            Box::new(crate::ssh::ChanReader {
+                rx: screen_rx,
+                pending: Vec::new(),
+            }),
+            Box::new(crate::ssh::ChanWriter(keys_tx)),
+            Box::new(NoResize),
+        );
+        s.watch_screen(screen_tx.downgrade());
+        (s, screen_tx, keys_rx)
+    }
+
+    fn wait(s: &Session, needle: &str) {
+        let start = Instant::now();
+        while !s.screen_text().contains(needle) {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "waiting for {needle:?}:\n{}",
+                s.screen_text()
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// The number of the next question about the files to send.
+    fn picker(s: &Session) -> u64 {
+        loop {
+            match s.events.recv_timeout(Duration::from_secs(5)) {
+                Ok(SessionEvent::ZmodemPick(id)) => return id,
+                Ok(_) => {}
+                Err(e) => panic!("{e}: {}", s.screen_text()),
+            }
+        }
+    }
+
+    const VIM: &[u8] = b"$ vim\r\n\x1b[?1049h\x1b[?1003h\x1b[?1006h\x1b[?2004h\x1b[>1u\x1b(0vim text";
+
+    fn assert_clean(s: &Session) {
+        let t = s.term.lock().unwrap();
+        assert!(!t.is_alt_screen());
+        assert!(!t.mouse_tracking());
+        assert_eq!(t.kitty_keyboard_flags(), 0);
+        assert!(!t.mode(crate::vt::sys::GHOSTTY_MODE_BRACKETED_PASTE));
+    }
+
+    /// What a program left on goes with it when the link drops, even if its
+    /// output was still waiting to be shown; the primary screen stays.
+    #[test]
+    fn a_dropped_link_leaves_the_modes_of_its_program() {
+        let (s, screen_tx, _keys) = channel_session(10);
+        set_link(&s.link, LINK_UP);
+        // The reader is held here, so everything queues up behind it.
+        let held = s.term.lock().unwrap();
+        screen_tx.send(VIM.to_vec()).unwrap();
+        for _ in 0..50 {
+            screen_tx.send(b"\x1b[?1000h\x1b[>5umore".to_vec()).unwrap();
+        }
+        // Cut in the middle of a title.
+        screen_tx.send(b"\x1b]0;half a ti".to_vec()).unwrap();
+        set_link(&s.link, LINK_DOWN);
+        screen_tx.send(b"\r\nThe connection was lost.\r\n".to_vec()).unwrap();
+        drop(held);
+        wait(&s, "The connection was lost.");
+        assert_clean(&s);
+        let text = s.screen_text();
+        assert!(text.contains("$ vim") && !text.contains("vim text"), "{text}");
+
+        // A failed connection had no program: nothing is sent.
+        set_link(&s.link, LINK_CONNECTING);
+        screen_tx.send(b"\x1b[?1049hstill here".to_vec()).unwrap();
+        set_link(&s.link, LINK_DOWN);
+        wait(&s, "still here");
+        assert!(s.term.lock().unwrap().is_alt_screen());
+    }
+
+    /// Against a real server that breaks the connection.
+    #[test]
+    fn telnet_reconnects_to_a_clean_screen() {
+        use std::os::fd::AsRawFd;
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let (cut_tx, cut_rx) = flume::bounded::<()>(1);
+        let server = thread::spawn(move || {
+            let (mut c, _) = l.accept().unwrap();
+            c.write_all(VIM).unwrap();
+            cut_rx.recv().unwrap();
+            // Closing with SO_LINGER at 0 resets the connection.
+            let now = libc::linger {
+                l_onoff: 1,
+                l_linger: 0,
+            };
+            // SAFETY: a valid option of the size given.
+            unsafe {
+                libc::setsockopt(
+                    c.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_LINGER,
+                    (&raw const now).cast(),
+                    size_of::<libc::linger>() as u32,
+                )
+            };
+            drop(c);
+            let (mut c, _) = l.accept().unwrap();
+            c.write_all(b"new shell $ ").unwrap();
+            c
+        });
+        let s = crate::telnet::connect_session("127.0.0.1".into(), port, Default::default(), None);
+        let start = Instant::now();
+        while !s.term.lock().unwrap().is_alt_screen() {
+            assert!(start.elapsed() < Duration::from_secs(5), "{}", s.screen_text());
+            thread::sleep(Duration::from_millis(5));
+        }
+        cut_tx.send(()).unwrap();
+        wait(&s, "Press R");
+        assert_clean(&s);
+        assert!(s.screen_text().contains("$ vim"));
+        thread::sleep(Duration::from_millis(50));
+        s.write(b"r".to_vec());
+        wait(&s, "new shell $");
+        drop(server.join().unwrap());
+    }
+
+    /// Every backend with a shell behind it says where its output goes.
+    #[test]
+    fn backends_with_a_shell_undo_its_modes() {
+        // Bound but never accepting: nobody else gets the port.
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (host, port) = ("127.0.0.1".to_string(), l.local_addr().unwrap().port());
+        let ssh = crate::ssh::SshTarget {
+            host: host.clone(),
+            port,
+            user: "ana".into(),
+            ..Default::default()
+        };
+        let proxmox = toml::from_str(&format!("mode = \"machine\"\nhost = \"{host}\"\nport = {port}")).unwrap();
+        let truenas = crate::truenas::TrueNasTarget {
+            mode: crate::truenas::TrueNasMode::Machine,
+            host: host.clone(),
+            port,
+            ..Default::default()
+        };
+        for (name, s) in [
+            ("ssh", crate::ssh::connect_session(ssh)),
+            (
+                "telnet",
+                crate::telnet::connect_session(host, port, Default::default(), None),
+            ),
+            (
+                "serial",
+                crate::serial::connect_session("/dev/cu.none".into(), 9600, Default::default()),
+            ),
+            ("proxmox", crate::proxmox::connect_session_with_snapshot(proxmox, None)),
+            ("truenas", crate::truenas::connect_session_with_snapshot(truenas, None)),
+        ] {
+            assert!(s.link.screen.get().is_some(), "{name}");
+        }
+    }
+
+    const RZ: &[u8] = b"**\x18B0100000023be50\r\x8a\x11";
+
+    /// ⌃C works while the files are being chosen, `rz` repeating itself does
+    /// not ask again, and an answer that comes late is for nobody.
+    #[test]
+    fn zmodem_upload_question_can_be_cancelled() {
+        let (s, screen_tx, keys_rx) = channel_session(20);
+        screen_tx.send(RZ.to_vec()).unwrap();
+        let first = picker(&s);
+        assert!(s.zmodem_asks(first));
+        // Typing does nothing meanwhile.
+        s.write(b"x\r".to_vec());
+        screen_tx.send(RZ.to_vec()).unwrap();
+        screen_tx.send([RZ, RZ, b"$ ready"].concat()).unwrap();
+        let start = Instant::now();
+        s.write(vec![0x03]);
+        wait(&s, "$ ready");
+        assert!(start.elapsed() < Duration::from_secs(3), "{:?}", start.elapsed());
+        let text = s.screen_text();
+        assert_eq!(text.matches("choose the files").count(), 1, "{text}");
+        assert!(text.contains("send cancelled") && !text.contains("B01"), "{text}");
+        assert!(!s.transferring() && !s.zmodem_asks(first));
+        assert!(!s.events.try_iter().any(|e| matches!(e, SessionEvent::ZmodemPick(_))));
+        let sent: Vec<u8> = keys_rx.try_iter().flatten().collect();
+        assert!(sent.starts_with(&crate::zmodem::CANCEL) && !sent.contains(&b'x'));
+
+        // Another `rz` later. The panel of the first one is still open, and is
+        // answered both before and after the second question.
+        let secret = vec![std::path::PathBuf::from("/etc/hosts")];
+        s.zmodem_answer(first, Some(secret.clone()));
+        thread::sleep(Duration::from_millis(1000));
+        screen_tx.send(RZ.to_vec()).unwrap();
+        let second = picker(&s);
+        assert_ne!(first, second);
+        s.zmodem_answer(first, Some(secret));
+        s.zmodem_answer(first, None);
+        thread::sleep(Duration::from_millis(250));
+        assert!(s.transferring() && s.zmodem_asks(second), "{}", s.screen_text());
+        s.zmodem_answer(second, None);
+        let start = Instant::now();
+        while s.transferring() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(keys_rx.try_iter().flatten().all(|b| b == 0x18 || b == 8));
+    }
+
+    /// The link drops in the middle of a transfer: it ends, and the reason
+    /// shows instead of being taken for file data.
+    #[test]
+    fn a_dropped_link_ends_the_zmodem_transfer() {
+        let (s, screen_tx, _keys) = channel_session(20);
+        set_link(&s.link, LINK_UP);
+        screen_tx.send(b"rz\r**\x18B00000000000000\r\x8a\x11".to_vec()).unwrap();
+        wait(&s, "to refuse.");
+        s.write(vec![b'\r']);
+        thread::sleep(Duration::from_millis(50));
+        set_link(&s.link, LINK_DOWN);
+        screen_tx.send(b"\r\nThe reason.\r\n".to_vec()).unwrap();
+        wait(&s, "The reason.");
+        assert!(s.screen_text().contains("connection closed"), "{}", s.screen_text());
+        assert!(!s.transferring());
+    }
+
+    /// ⌃C in a local shell in the middle of a download: the blocks on their
+    /// way are not printed, the prompt is, and nothing waits for more output.
+    #[test]
+    fn cancelled_download_in_a_local_shell_shows_only_the_prompt() {
+        let dir = std::env::temp_dir().join(crate::profiles::new_id("zmodem-pty"));
+        std::fs::create_dir(&dir).unwrap();
+        let mut block = Vec::new();
+        for _ in 0..20 {
+            block.extend_from_slice(&[b"junk-line\r\n".repeat(90).as_slice(), b"\x18iABCD"].concat());
+        }
+        std::fs::write(dir.join("block"), &block).unwrap();
+        // The other side: a request and, once accepted, blocks that go on
+        // for a while after ⌃C.
+        let cmd = format!(
+            "stty raw -echo; printf 'rz\\r**\\030B00000000000000\\r\\212\\021'; dd bs=1 count=1 2>/dev/null >/dev/null; \
+             for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do cat '{0}/block'; sleep 0.02; done; \
+             printf '$ prompt'; sleep 20",
+            dir.display()
+        );
+        let opts = crate::profiles::LocalOpts {
+            shell: Some("/bin/sh".into()),
+            args: vec!["-c".into(), cmd],
+            ..Default::default()
+        };
+        let s = Session::local_shell(GridSize { cols: 80, rows: 20 }, &opts).unwrap();
+        wait(&s, "to refuse.");
+        s.write(vec![b'\r']);
+        thread::sleep(Duration::from_millis(50));
+        s.write(vec![0x03]);
+        wait(&s, "$ prompt");
+        let text = s.screen_text();
+        assert!(text.contains("cancelled") && !text.contains("junk"), "{text}");
+        drop(s);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

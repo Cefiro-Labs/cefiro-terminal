@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use vnc::{PixelFormat, VncConnector, VncEncoding, VncEvent, X11Event};
 
 use crate::profiles::Launch;
-use crate::remote::{Input, Mod, Remote, char_keysym, keysym, mod_keysym};
+use crate::remote::{Final, Input, Mod, Remote, char_keysym, final_error, is_io_trouble, keysym, mod_keysym};
 use crate::session::{GridSize, Resizer, Session};
 use crate::ssh::{ChanReader, ChanWriter, Tty, runtime};
 
@@ -181,17 +181,28 @@ pub fn connect_session(target: VncTarget) -> Session {
 
     runtime().spawn(async move {
         use crate::session::{DownInfo, DownWait, set_down, set_down_wait};
+        let mut auto = crate::session::AutoRetry::new(target.options.auto_reconnect);
+        // The password typed for the desktop that dropped, for as long as it
+        // is tried again on its own. In memory only.
+        let mut typed: Option<String> = None;
         loop {
             crate::session::set_link(&remote.link, crate::session::LINK_CONNECTING);
             set_down(&down, None);
             // A panic in the connection must not leave the tab stuck.
             let (t, y, rm, i) = (target.clone(), tty.clone(), remote.clone(), input.clone());
-            let r = match runtime().spawn(async move { run(&t, &y, &rm, &i).await }).await {
+            let password = Arc::new(Mutex::new(typed.take()));
+            let p = password.clone();
+            tty.allow_retries();
+            let r = match runtime().spawn(async move { run(&t, &y, &rm, &i, &p).await }).await {
                 Ok(r) => r,
                 Err(e) => Err(anyhow!("{}", tr!("internal VNC connection error: {e}", e = e))),
             };
             remote.set_active(false);
-            let was_up = remote.link.load(std::sync::atomic::Ordering::Relaxed) == crate::session::LINK_UP;
+            let up_for = remote.link.up_for();
+            let was_up = up_for.is_some();
+            // Trying again must not repeat a refusal, nor a question.
+            let held = !was_up && tty.retries_held();
+            let may_retry = !held && r.as_ref().is_err_and(|e| !e.is::<Final>());
             let why = match r {
                 Ok(()) => {
                     crate::session::set_link(&remote.link, crate::session::LINK_DOWN);
@@ -200,16 +211,19 @@ pub fn connect_session(target: VncTarget) -> Session {
                 Err(e) => format!("{e:#}"),
             };
             crate::session::set_link(&remote.link, crate::session::LINK_DOWN);
-            let auto = was_up && target.options.auto_reconnect;
-            let wait = if auto { DownWait::AutoRetry } else { DownWait::Choice };
-            set_down(&down, Some(DownInfo::new(&why, was_up, wait)));
+            let info = DownInfo::new(&why, was_up || auto.is_retrying(), DownWait::Choice);
             tty.error(&format!("\n{why}"));
-            if auto {
-                tty.info(crate::i18n::tr(crate::session::AUTO_RECONNECT_HINT));
-                if crate::session::auto_reconnect_countdown(&tty.keys).await {
+            if let Some(wait) = auto.after(up_for, may_retry) {
+                set_down(&down, Some(info.retry_in(wait)));
+                tty.info(&crate::session::auto_reconnect_hint(wait));
+                if crate::session::auto_reconnect_wait(&tty.keys, wait, up_for.is_none()).await {
+                    typed = password.lock().unwrap_or_else(|e| e.into_inner()).take();
                     continue;
                 }
                 set_down_wait(&down, DownWait::Choice);
+                auto.stop();
+            } else {
+                set_down(&down, Some(info));
             }
             tty.info(crate::i18n::tr(crate::session::RECONNECT_HINT));
             if !crate::session::wait_reconnect_choice_async(&tty.keys).await {
@@ -394,14 +408,14 @@ async fn open_stream(target: &VncTarget, tty: &Tty) -> Result<Box<dyn crate::pro
             .await
             .map_err(|e| anyhow!("{e}"));
     }
-    Ok(Box::new(
-        tokio::time::timeout(
-            Duration::from_secs(15),
-            tokio::net::TcpStream::connect((target.host.as_str(), target.port)),
-        )
-        .await
-        .map_err(|_| anyhow!("{}", tr!("timed out")))??,
-    ))
+    let tcp = tokio::time::timeout(
+        Duration::from_secs(15),
+        tokio::net::TcpStream::connect((target.host.as_str(), target.port)),
+    )
+    .await
+    .map_err(|_| anyhow!("{}", tr!("timed out")))??;
+    crate::remote::tune_socket(&tcp);
+    Ok(Box::new(tcp))
 }
 
 /// How much of the way to the server is encrypted: TLS, the SSH tunnel to
@@ -449,11 +463,18 @@ async fn user_password(
     Ok(p)
 }
 
-async fn run(target: &VncTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume::Receiver<Input>) -> Result<()> {
+/// `typed`: the password, if it was typed for this same desktop before (or
+/// once it is, for a reconnection).
+async fn run(
+    target: &VncTarget,
+    tty: &Tty,
+    remote: &Arc<Remote>,
+    input: &flume::Receiver<Input>,
+    typed: &Arc<Mutex<Option<String>>>,
+) -> Result<()> {
     tty.info(&tr!("Connecting to {}:{} (VNC)…", target.host, target.port));
     let o = &target.options;
     let saved = crate::keychain::get_async(target.keychain_id.clone()).await;
-    let typed: Arc<Mutex<Option<String>>> = Arc::default();
     // Set once the server has actually been handed the password.
     let password_sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let user_wait = Arc::new(crate::ssh::UserWait::default());
@@ -480,7 +501,11 @@ async fn run(target: &VncTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
             user: &target.user,
             in_clear,
         };
-        let password = user_password(target, &saved, &typed, tty, &user_wait);
+        let password = async {
+            let p = user_password(target, &saved, typed, tty, &user_wait).await?;
+            password_sent.store(true, Ordering::SeqCst);
+            Ok(p)
+        };
         let step = vencrypt::negotiate(stream, &peer, password, tty, &user_wait);
         let r = tokio::select! {
             r = crate::ssh::timeout_excluding_prompts(Duration::from_secs(20), &user_wait, step) => {
@@ -495,7 +520,12 @@ async fn run(target: &VncTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
                 if e.downcast_ref::<vencrypt::Rejected>().is_some() {
                     forget_saved();
                 }
-                return Err(anyhow!("VNC: {e:#}"));
+                let text = format!("VNC: {e:#}");
+                return Err(if is_io_trouble(e.as_ref()) && !password_sent.load(Ordering::SeqCst) {
+                    anyhow!(text)
+                } else {
+                    Final(text).into()
+                });
             }
         }
     };
@@ -522,7 +552,8 @@ async fn run(target: &VncTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
         let (sent, waiting) = (password_sent.clone(), user_wait.clone());
         connector = connector.set_auth_method(async move {
             sent.store(true, std::sync::atomic::Ordering::SeqCst);
-            if let Some(p) = saved {
+            let known = saved.or_else(|| typed.lock().unwrap_or_else(|e| e.into_inner()).clone());
+            if let Some(p) = known {
                 return Ok(p);
             }
             let _waiting = crate::ssh::UserWaitGuard::new(&waiting);
@@ -535,9 +566,10 @@ async fn run(target: &VncTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
         });
     } else {
         let pass = tokio::select! {
-            r = user_password(target, &saved, &typed, tty, &user_wait) => r?,
+            r = user_password(target, &saved, typed, tty, &user_wait) => r?,
             _ = crate::remote::until_closed(input) => return Ok(()),
         };
+        password_sent.store(true, Ordering::SeqCst);
         connector = connector.set_ard_credentials(target.user.clone(), pass);
     }
     let reduced = o.quality == VncQuality::Reduced;
@@ -565,19 +597,30 @@ async fn run(target: &VncTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
             if is_auth_err {
                 forget_saved();
             }
-            anyhow!("VNC: {e}")
+            start_error(e, password_sent.load(Ordering::SeqCst))
         })?
         .finish()?;
     install_clipboard_policy(&vnc, o, remote).await;
     if let (Some(id), Some(p)) = (
         &target.keychain_id,
-        typed.lock().unwrap_or_else(|e| e.into_inner()).take(),
+        typed.lock().unwrap_or_else(|e| e.into_inner()).as_deref(),
     ) {
-        crate::keychain::set(id, &p);
+        crate::keychain::set(id, p);
     }
     *remote.encryption.lock().unwrap_or_else(|e| e.into_inner()) = route;
     tty.info(tr!("Connected."));
     run_vnc_loop(vnc, o, reduced, remote, input).await
+}
+
+/// Why a session didn't start. Only a connection that broke is worth trying
+/// again without the user, and not after a password went out: some servers
+/// just hang up on a wrong one.
+fn start_error(e: vnc::VncError, password_sent: bool) -> anyhow::Error {
+    match &e {
+        vnc::VncError::DesktopTooLarge(w, h) => crate::remote::too_large((*w).into(), (*h).into()),
+        vnc::VncError::IoError(io) if is_io_trouble(io) && !password_sent => anyhow!("VNC: {e}"),
+        e => final_error(anyhow!("VNC: {e}")),
+    }
 }
 
 /// Run an RFB (VNC) session over an already-established async stream (used by
@@ -610,7 +653,7 @@ where
         }
         _ = crate::remote::until_closed(input) => return Ok(()),
     };
-    let vnc = started.map_err(|e| anyhow!("VNC: {e}"))?.finish()?;
+    let vnc = started.map_err(|e| start_error(e, false))?.finish()?;
     install_clipboard_policy(&vnc, o, remote).await;
     tty.info(tr!("Connected."));
     run_vnc_loop(vnc, o, reduced, remote, input).await
@@ -700,8 +743,7 @@ async fn run_vnc_loop(
     // Paced clipboard-typing queue so QEMU's PS/2 buffer doesn't drop characters.
     let mut type_queue: VecDeque<char> = VecDeque::new();
     let mut type_next: Option<tokio::time::Instant> = None;
-    // The text the remote clipboard has, as far as we know.
-    let mut remote_clip: Option<String> = None;
+    let mut remote_clip = RemoteClip::default();
 
     let res = loop {
         tokio::select! {
@@ -718,8 +760,8 @@ async fn run_vnc_loop(
                 let answers = |ev: &VncEvent| pixels(ev) || matches!(ev, VncEvent::SetCursor(..));
                 let mut dirty = pixels(&ev);
                 let mut answered = answers(&ev);
-                note_remote_clipboard(&ev, &mut remote_clip, remote);
-                let mut need_full_refresh = match handle_event(ev, remote, clipboard_ok(), pf) {
+                let echo = remote_clip.note(&ev, remote);
+                let mut need_full_refresh = match handle_event(ev, remote, !echo && clipboard_ok(), pf) {
                     Ok(resized) => resized,
                     Err(e) => break Err(e),
                 };
@@ -727,8 +769,8 @@ async fn run_vnc_loop(
                 while let Ok(Some(ev)) = vnc.poll_event().await {
                     dirty |= pixels(&ev);
                     answered |= answers(&ev);
-                    note_remote_clipboard(&ev, &mut remote_clip, remote);
-                    match handle_event(ev, remote, clipboard_ok(), pf) {
+                    let echo = remote_clip.note(&ev, remote);
+                    match handle_event(ev, remote, !echo && clipboard_ok(), pf) {
                         Ok(resized) => need_full_refresh |= resized,
                         Err(e) => {
                             remote.typing_paste.store(false, Ordering::Release);
@@ -904,10 +946,10 @@ async fn run_vnc_loop(
                     ],
                     Input::Clipboard(t) if o.clipboard.to_remote() => {
                         let text = clipboard_for_remote(&t, vnc.unicode_clipboard().await);
-                        if text.len() > MAX_COPY_TEXT || remote_clip.as_deref() == Some(text.as_str()) {
+                        if text.len() > MAX_COPY_TEXT || remote_clip.known.as_deref() == Some(text.as_str()) {
                             Vec::new()
                         } else {
-                            remote_clip = Some(text.clone());
+                            remote_clip.sent(text.clone());
                             vec![X11Event::CopyText(text)]
                         }
                     }
@@ -1017,7 +1059,7 @@ fn clipboard_from_remote(s: &str) -> String {
 fn update_resolution(remote: &Remote, width: u16, height: u16) -> Result<bool> {
     let (w, h) = (u32::from(width), u32::from(height));
     if !crate::remote::screen_fits(w, h) || w == 0 || h == 0 {
-        return Err(anyhow!("{}", tr!("Remote desktop exceeds the memory limit.")));
+        return Err(crate::remote::too_large(w, h));
     }
     let first = !remote.is_active();
     let mut screen = remote.screen.lock().unwrap_or_else(|e| e.into_inner());
@@ -1032,24 +1074,71 @@ fn update_resolution(remote: &Remote, width: u16, height: u16) -> Result<bool> {
     Ok(true)
 }
 
-/// Keeps track of what the remote clipboard has (`known`) and of who copied last.
-fn note_remote_clipboard(ev: &VncEvent, known: &mut Option<String>, remote: &Remote) {
-    match ev {
-        VncEvent::Text(t) => {
-            let text = clipboard_from_remote(t);
-            // Some servers send back the text they were just given.
-            if known.as_deref() != Some(text.as_str()) {
-                remote.note_remote_copy();
-                *known = Some(text);
-            }
-        }
-        // Something else was copied there, whether its text comes or not.
-        VncEvent::ClipboardAnnounced => {
-            remote.note_remote_copy();
-            *known = None;
-        }
-        _ => {}
+/// The clipboard of the remote desktop, as far as is known.
+#[derive(Default)]
+struct RemoteClip {
+    /// The text it has.
+    known: Option<String>,
+    /// The last text it got from the Mac, unless another came from there since.
+    ours: Option<Sent>,
+}
+
+struct Sent {
+    text: String,
+    at: std::time::Instant,
+    /// `clipboard_mark` then.
+    mac: isize,
+}
+
+/// A server that sends back what it was given does it within this time.
+const ECHO: Duration = Duration::from_secs(3);
+
+impl RemoteClip {
+    /// The Mac's clipboard goes to the remote as `text`.
+    fn sent(&mut self, text: String) {
+        self.known = Some(text.clone());
+        self.ours = Some(Sent {
+            text,
+            at: std::time::Instant::now(),
+            mac: clipboard_mark(),
+        });
     }
+
+    /// Keeps track of an event, and of who copied last. `true` if it is only
+    /// the text the Mac sent coming back, often with fewer characters than
+    /// the Mac's copy: that one must stay. The same text copied there later
+    /// counts as new once something else was copied on the Mac.
+    fn note(&mut self, ev: &VncEvent, remote: &Remote) -> bool {
+        match ev {
+            VncEvent::Text(t) => {
+                let text = clipboard_from_remote(t);
+                self.ours.take_if(|sent| !came_back(&sent.text, &text));
+                let echo = self
+                    .ours
+                    .as_ref()
+                    .is_some_and(|sent| sent.at.elapsed() < ECHO || clipboard_mark() == sent.mac);
+                // Some servers send back the text they were just given.
+                if !echo && self.known.as_deref() != Some(text.as_str()) {
+                    remote.note_remote_copy();
+                }
+                self.known = Some(text);
+                echo
+            }
+            // Something else was copied there, whether its text comes or not.
+            VncEvent::ClipboardAnnounced => {
+                remote.note_remote_copy();
+                self.known = None;
+                false
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Whether `got` is `sent` as a server may return it: whole, or in Latin-1.
+fn came_back(sent: &str, got: &str) -> bool {
+    let latin1 = |s: &str| -> String { s.chars().map(|c| if (c as u32) < 0x100 { c } else { '?' }).collect() };
+    got == sent || got == clipboard_for_remote(sent, false) || got == latin1(sent)
 }
 
 fn handle_event(ev: VncEvent, remote: &Remote, allow_clipboard: bool, pf: Pixels) -> Result<bool> {
@@ -1113,7 +1202,7 @@ fn handle_event(ev: VncEvent, remote: &Remote, allow_clipboard: bool, pf: Pixels
                 let mut limits = image::Limits::default();
                 limits.max_image_width = Some(rw);
                 limits.max_image_height = Some(rh);
-                limits.max_alloc = Some((u64::from(rw) * u64::from(rh) * 4 + 4 * 1024 * 1024).min(64 * 1024 * 1024));
+                limits.max_alloc = Some((u64::from(rw) * u64::from(rh) * 4 + 4 * 1024 * 1024).min(128 * 1024 * 1024));
                 reader.limits(limits);
                 let img = reader.decode().ok()?;
                 let (iw, ih) = (img.width(), img.height());
@@ -1140,6 +1229,7 @@ fn handle_event(ev: VncEvent, remote: &Remote, allow_clipboard: bool, pf: Pixels
                 set_clipboard(&t);
             }
         }
+        VncEvent::DesktopTooLarge(s) => return Err(crate::remote::too_large(s.width.into(), s.height.into())),
         VncEvent::Error(e) => return Err(anyhow!("VNC: {e}")),
         _ => {}
     }
@@ -1462,21 +1552,61 @@ mod tests {
         });
     }
 
-    /// A hand-written RFB 3.8 server: no authentication, a `w`×`h` desktop.
-    /// Returns the encodings the client asked for.
-    async fn rfb_handshake(peer: &mut tokio::net::TcpStream, w: u16, h: u16) -> Vec<i32> {
+    /// The security part of a hand-written RFB 3.8 server: no authentication,
+    /// or a VNC password that is taken or refused.
+    async fn rfb_security(peer: &mut tokio::net::TcpStream, password: Option<bool>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         peer.write_all(b"RFB 003.008\n").await.unwrap();
         let mut version = [0; 12];
         peer.read_exact(&mut version).await.unwrap();
-        peer.write_all(&[1, 1]).await.unwrap();
-        assert_eq!(peer.read_u8().await.unwrap(), 1);
-        peer.write_u32(0).await.unwrap();
+        let kind = if password.is_some() { 2 } else { 1 };
+        peer.write_all(&[1, kind]).await.unwrap();
+        assert_eq!(peer.read_u8().await.unwrap(), kind);
+        if password.is_some() {
+            peer.write_all(&[7; 16]).await.unwrap();
+            peer.read_exact(&mut [0; 16]).await.unwrap();
+        }
+        if password == Some(false) {
+            peer.write_all(&[0, 0, 0, 1, 0, 0, 0, 2, b'n', b'o']).await.unwrap();
+        } else {
+            peer.write_u32(0).await.unwrap();
+        }
+    }
+
+    /// The desktop it has, once signed in.
+    async fn rfb_init(peer: &mut tokio::net::TcpStream, w: u16, h: u16) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         peer.read_u8().await.unwrap(); // shared flag
         peer.write_u16(w).await.unwrap();
         peer.write_u16(h).await.unwrap();
         peer.write_all(&Vec::from(vnc::PixelFormat::bgra())).await.unwrap();
         peer.write_u32(0).await.unwrap();
+    }
+
+    fn reconnecting(listener: &tokio::net::TcpListener) -> VncTarget {
+        VncTarget {
+            host: "127.0.0.1".into(),
+            port: listener.local_addr().unwrap().port(),
+            options: super::VncOptions {
+                auto_reconnect: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    async fn wait_for_down(s: &Session, wait: crate::session::DownWait) {
+        let start = Instant::now();
+        while s.down_info().is_none_or(|d| d.wait != wait) {
+            assert!(start.elapsed() < Duration::from_secs(5), "{}", screen(s));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Both without a password. Returns the encodings the client asked for.
+    async fn rfb_handshake(peer: &mut tokio::net::TcpStream, w: u16, h: u16) -> Vec<i32> {
+        rfb_security(peer, None).await;
+        rfb_init(peer, w, h).await;
         loop {
             if let ClientMsg::Encodings(e) = next_msg(peer).await {
                 return e;
@@ -1726,6 +1856,160 @@ mod tests {
             })
             .await
             .expect("VNC extended clipboard policy check timed out");
+        });
+    }
+
+    /// R3: a server that gives back the text it was sent, with what Latin-1
+    /// lacks already lost, doesn't replace the Mac's copy with it.
+    #[test]
+    fn an_echoed_clipboard_leaves_the_macs_alone() {
+        use tokio::io::AsyncWriteExt;
+        runtime().block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let session = connect_session(VncTarget {
+                host: "127.0.0.1".into(),
+                port: listener.local_addr().unwrap().port(),
+                ..Default::default()
+            });
+            let remote = session.remote.clone().unwrap();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                let (mut peer, _) = listener.accept().await.unwrap();
+                rfb_handshake(&mut peer, 320, 200).await;
+                remote.input.send(Input::Clipboard("“echoed” – ✓".into())).unwrap();
+                let sent = loop {
+                    if let ClientMsg::CutText(b) = next_msg(&mut peer).await {
+                        break b;
+                    }
+                };
+                assert_eq!(sent, b"\"echoed\" - ?");
+                peer.write_all(&server_cut_text(&sent)).await.unwrap();
+                peer.write_all(&server_cut_text(b"copied after the echo"))
+                    .await
+                    .unwrap();
+                wait_for_clipboard("copied after the echo").await;
+                assert!(
+                    !super::TEST_CLIPBOARD
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|t| t.contains("echoed"))
+                );
+            })
+            .await
+            .expect("VNC clipboard echo timed out");
+        });
+    }
+
+    #[test]
+    fn the_same_text_copied_on_the_remote_later_is_new() {
+        use vnc::VncEvent;
+        let copy_on_mac = || super::TEST_MARK.with(|m| m.set(m.get() + 1));
+        let text = |t: &str| VncEvent::Text(t.into());
+        let (remote, _input) = crate::remote::Remote::new(flume::unbounded().0);
+        remote.note_input_at(Instant::now());
+        let mut clip = super::RemoteClip::default();
+        let long_ago = |clip: &mut super::RemoteClip| {
+            clip.ours.as_mut().unwrap().at -= super::ECHO * 2;
+        };
+
+        // As sent, in Latin-1 or announced first: an echo.
+        for back in ["it’s ✓", "it's ?", "it?s ?"] {
+            clip.sent("it’s ✓".into());
+            assert!(!clip.note(&VncEvent::ClipboardAnnounced, &remote));
+            assert!(clip.note(&text(back), &remote), "{back}");
+        }
+        // Late, but the Mac still has it: nothing to bring.
+        long_ago(&mut clip);
+        assert!(clip.note(&text("it's ?"), &remote));
+        // Something else was copied on the Mac: now it is a copy like any.
+        copy_on_mac();
+        assert!(!clip.note(&text("it's ?"), &remote));
+        // Right after sending it, though, it is the echo, and doesn't undo
+        // what was copied on the Mac meanwhile.
+        clip.sent("again".into());
+        copy_on_mac();
+        assert!(clip.note(&text("again"), &remote));
+        // Another text from there, and then the first: both copied there.
+        assert!(!clip.note(&text("other"), &remote));
+        assert!(!clip.note(&text("again"), &remote));
+        assert!(remote.remote_copied_last());
+    }
+
+    /// A desktop over the limit says so, with its size, and isn't tried again.
+    #[test]
+    fn a_desktop_too_large_to_show_says_so() {
+        use tokio::io::AsyncWriteExt;
+        runtime().block_on(async {
+            for later in [false, true] {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let session = connect_session(reconnecting(&listener));
+                let (mut peer, _) = listener.accept().await.unwrap();
+                if later {
+                    rfb_handshake(&mut peer, 320, 200).await;
+                    let mut msg = vec![0, 0, 0, 1, 0, 0, 0, 0];
+                    msg.extend(9000u16.to_be_bytes());
+                    msg.extend(9000u16.to_be_bytes());
+                    msg.extend((-223i32).to_be_bytes()); // DesktopSize
+                    peer.write_all(&msg).await.unwrap();
+                } else {
+                    rfb_security(&mut peer, None).await;
+                    rfb_init(&mut peer, 9000, 9000).await;
+                }
+                wait_for_down(&session, crate::session::DownWait::Choice).await;
+                let reason = session.down_info().unwrap().reason;
+                assert!(reason.contains("9000×9000 pixels"), "{reason}");
+            }
+        });
+    }
+
+    /// S3: “Reconnect by itself” goes on while the server is away, with the
+    /// password typed at first, and stops when that password is refused.
+    #[test]
+    fn a_dropped_desktop_comes_back_after_several_failures() {
+        use crate::session::DownWait;
+        runtime().block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let session = connect_session(reconnecting(&listener));
+            tokio::time::timeout(Duration::from_secs(10), async {
+                let (mut peer, _) = listener.accept().await.unwrap();
+                tokio::join!(rfb_security(&mut peer, Some(true)), async {
+                    while !screen(&session).contains("VNC password") {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    session.write(b"clave1\r".to_vec());
+                });
+                rfb_init(&mut peer, 320, 200).await;
+                let remote = session.remote.clone().unwrap();
+                while !remote.is_active() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                drop(peer);
+                for _ in 0..3 {
+                    drop(listener.accept().await.unwrap());
+                }
+                let (mut peer, _) = listener.accept().await.unwrap();
+                rfb_security(&mut peer, Some(true)).await;
+                rfb_init(&mut peer, 320, 200).await;
+                while !remote.is_active() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                assert_eq!(session.down_info(), None);
+                drop(peer);
+                let (mut peer, _) = listener.accept().await.unwrap();
+                rfb_security(&mut peer, Some(false)).await;
+                wait_for_down(&session, DownWait::Choice).await;
+                assert!(session.down_info().unwrap().was_up);
+                assert_eq!(
+                    screen(&session).matches("VNC password").count(),
+                    1,
+                    "{}",
+                    screen(&session)
+                );
+                let quiet = tokio::time::timeout(Duration::from_millis(300), listener.accept()).await;
+                assert!(quiet.is_err(), "it must not connect again");
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{}", screen(&session)));
         });
     }
 

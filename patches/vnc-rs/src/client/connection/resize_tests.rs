@@ -162,7 +162,6 @@ async fn rejected_and_forwarded_replies_do_not_apply_undefined_geometry() {
 async fn malformed_layouts_fail_but_unknown_reason_is_not_a_client_ack() {
     for packet in [
         single(0, 0, 0, 60),
-        single(0, 0, 8192, 8192),
         update(0, 0, 80, 60, &[(1, 70, 0, 20, 60, 0)]),
         update(0, 0, 80, 60, &[(1, 0, 0, 80, 60, 0), (1, 0, 0, 80, 60, 0)]),
     ] {
@@ -218,7 +217,7 @@ async fn cancellation_stalled_reply_and_concurrency_are_bounded() {
     event(&client).await;
     event(&client).await;
     assert_eq!(
-        client.resize_desktop(8192, 8192).await,
+        client.resize_desktop(8193, 8192).await,
         Err(ResizeError::InvalidDimensions)
     );
     let other = client.clone();

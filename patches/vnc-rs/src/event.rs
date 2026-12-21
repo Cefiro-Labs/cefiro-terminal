@@ -56,6 +56,9 @@ pub enum VncEvent {
     /// The engine will generate a [VncEvent::SetPixelFormat] to let the window know how to render image
     ///
     SetPixelFormat(PixelFormat),
+    /// The server's desktop is larger than this client takes. The session
+    /// ends with it.
+    DesktopTooLarge(Screen),
     /// Raw image data in the order followed by informed PixelFormat
     ///
     RawImage(Rect, ImageData),

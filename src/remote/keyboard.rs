@@ -62,12 +62,17 @@ impl Held {
         out
     }
 
-    /// Let go of everything.
-    pub fn release_all(&mut self) -> Vec<Input> {
-        let mut out: Vec<Input> = std::mem::take(&mut self.keys)
+    /// Let go of the keys, not of the modifiers or buttons.
+    pub fn release_keys(&mut self) -> Vec<Input> {
+        std::mem::take(&mut self.keys)
             .into_iter()
             .map(|(key, code)| Input::Key { key, code, down: false })
-            .collect();
+            .collect()
+    }
+
+    /// Let go of everything.
+    pub fn release_all(&mut self) -> Vec<Input> {
+        let mut out = self.release_keys();
         out.extend(self.set_modifiers(false, false));
         if std::mem::take(&mut self.buttons) != 0
             && let Some((x, y)) = self.pointer
@@ -584,6 +589,25 @@ mod tests {
                 down: true
             }]
         );
+    }
+
+    /// ⌘ pressed with a key down: macOS won't say when that one is let go.
+    #[test]
+    fn command_lets_go_of_the_keys() {
+        let mut h = Held::default();
+        h.set_modifiers(true, false);
+        h.press("left".into(), Some(0x7b));
+        h.buttons = 1;
+        let up = Input::Key {
+            key: "left".into(),
+            code: Some(0x7b),
+            down: false,
+        };
+        assert_eq!(h.release_keys(), [up]);
+        assert!(h.release_keys().is_empty());
+        assert_eq!(h.release("left", Some(0x7b)), None);
+        // ⇧ and the button are still followed.
+        assert_eq!((h.set_modifiers(true, false).len(), h.buttons), (0, 1));
     }
 
     /// The two codes macOS swaps on ISO keyboards.

@@ -2,6 +2,8 @@
 //! echoes input and an SFTP subsystem. Exercises Cefiro Terminal's connect flow through
 //! the terminal: host-key prompt, known_hosts, password prompt, certificates, ssh-agent, PTY and SFTP,
 //! and several tabs sharing one connection (one sign-in with a second factor, a PTY each).
+//! Also what goes wrong: sign-ins in several steps, pastes and forwards that
+//! stall, no free descriptors, and reconnecting until the server is back.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -27,12 +29,58 @@ struct Srv {
     sizes: Arc<std::sync::Mutex<HashMap<ChannelId, (u32, u32)>>>,
     /// Successful sign-ins of the "mfa" user (keyboard-interactive code).
     logins: Arc<std::sync::atomic::AtomicUsize>,
+    /// How many of the next connections to drop at once.
+    refuse: Arc<std::sync::atomic::AtomicUsize>,
+    /// Refuse every key from now on.
+    deny_keys: Arc<std::sync::atomic::AtomicBool>,
+    /// The first factor of this connection was accepted.
+    halfway: bool,
+}
+
+impl Srv {
+    /// The first factor is right; the one-time code is still missing.
+    fn half(&mut self) -> Auth {
+        self.halfway = true;
+        Auth::Reject {
+            proceed_with_methods: Some(russh::MethodSet::from(&[russh::MethodKind::KeyboardInteractive][..])),
+            partial_success: true,
+        }
+    }
 }
 
 impl russh::server::Handler for Srv {
     type Error = anyhow::Error;
 
+    async fn auth_none(&mut self, user: &str) -> Result<Auth, Self::Error> {
+        if user == "silent" {
+            std::future::pending::<()>().await;
+        }
+        Ok(Auth::reject())
+    }
+
+    /// "key" signs in with any key; "key+code" needs a code too.
+    async fn auth_publickey(
+        &mut self,
+        user: &str,
+        _key: russh::server::VerifiedPublicKey<'_>,
+    ) -> Result<Auth, Self::Error> {
+        Ok(match user {
+            _ if self.deny_keys.load(std::sync::atomic::Ordering::SeqCst) => Auth::reject(),
+            "key" => Auth::Accept,
+            "key+code" => self.half(),
+            _ => Auth::reject(),
+        })
+    }
+
+    /// "password+code" needs a code after the password; "cut" loses the
+    /// connection on it.
     async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
+        if user == "cut" {
+            anyhow::bail!("cut");
+        }
+        if user == "password+code" && password == "secret" {
+            return Ok(self.half());
+        }
         Ok(if user == "tester" && password == "secret" {
             Auth::Accept
         } else {
@@ -67,7 +115,7 @@ impl russh::server::Handler for Srv {
         _submethods: &str,
         response: Option<russh::server::Response<'a>>,
     ) -> Result<Auth, Self::Error> {
-        if user != "mfa" {
+        if user != "mfa" && !self.halfway {
             return Ok(Auth::reject());
         }
         let Some(mut answers) = response else {
@@ -156,8 +204,10 @@ impl russh::server::Handler for Srv {
         // Echo only on shell channels (the SFTP channel has its own stream).
         if self.shells.lock().unwrap().contains(&channel) {
             s.data(channel, data.to_vec())?;
-            // Test hooks: drop the connection, or exit the shell cleanly.
-            if data.ends_with(b"corta\r") {
+            // Test hooks: stop reading, drop the connection, or exit the shell cleanly.
+            if data.ends_with(b"stall\r") {
+                std::future::pending::<()>().await;
+            } else if data.ends_with(b"corta\r") {
                 s.disconnect(russh::Disconnect::ByApplication, "bye", "en")?;
             } else if data.ends_with(b"exit\r") {
                 s.exit_status_request(channel, 0)?;
@@ -434,16 +484,28 @@ fn ssh_end_to_end() {
 
 /// Serve `srv` with `host_key` on a free localhost port.
 fn serve(srv: Srv, host_key: russh::keys::PrivateKey) -> u16 {
+    serve_with(
+        srv,
+        russh::server::Config {
+            keys: vec![host_key],
+            auth_rejection_time: Duration::from_millis(50),
+            ..Default::default()
+        },
+    )
+}
+
+fn serve_with(srv: Srv, config: russh::server::Config) -> u16 {
     let listener = runtime()
         .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
         .unwrap();
     let port = listener.local_addr().unwrap().port();
-    let config = Arc::new(russh::server::Config {
-        keys: vec![host_key],
-        ..Default::default()
-    });
+    let config = Arc::new(config);
     runtime().spawn(async move {
+        use std::sync::atomic::Ordering::SeqCst;
         while let Ok((sock, _)) = listener.accept().await {
+            if srv.refuse.try_update(SeqCst, SeqCst, |n| n.checked_sub(1)).is_ok() {
+                continue;
+            }
             let (cfg, h) = (config.clone(), srv.clone());
             tokio::spawn(async move {
                 if let Ok(running) = russh::server::run_stream(cfg, sock, h).await {
@@ -453,6 +515,334 @@ fn serve(srv: Srv, host_key: russh::keys::PrivateKey) -> u16 {
         }
     });
     port
+}
+
+/// A new key pair in `path`, without a passphrase.
+fn keygen(path: &std::path::Path) -> russh::keys::PrivateKey {
+    crate::ssh_keys::generate_ed25519(path, "", "test").unwrap();
+    russh::keys::load_secret_key(path, None).unwrap()
+}
+
+/// A server that never answers to the user "silent".
+pub(crate) fn silent_server() -> u16 {
+    serve(Srv::default(), keygen(&home_dir().join("hostkey")))
+}
+
+fn home_dir() -> std::path::PathBuf {
+    std::env::var_os("HOME").map(Into::into).unwrap()
+}
+
+/// How to sign in as `user`, taking the server's key as it comes.
+fn target_for(user: &str, port: u16) -> SshTarget {
+    SshTarget {
+        host: "127.0.0.1".into(),
+        port,
+        user: user.into(),
+        options: crate::ssh::SshOptions {
+            host_key: crate::ssh::HostKeyPolicy::AcceptNew,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+fn free_port() -> u16 {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    l.local_addr().unwrap().port()
+}
+
+fn local_forward(from: u16, to: u16) -> crate::forward::Forward {
+    crate::forward::Forward {
+        kind: crate::forward::ForwardKind::Local,
+        spec: format!("{from}:127.0.0.1:{to}"),
+    }
+}
+
+fn wait_forwards(s: &Session) {
+    use crate::forward::Status;
+    let fw = s.forwards.clone().unwrap();
+    let start = Instant::now();
+    while !fw.list().iter().all(|e| e.status == Status::Active) {
+        assert!(start.elapsed() < Duration::from_secs(10), "{:?}", fw.list());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Servers that ask for a code after the password or the key, whatever the
+/// method chosen in the profile. The saved password is the password, never
+/// the code, and stays saved when the connection drops while it is checked.
+#[test]
+fn logins_in_several_steps() {
+    use crate::keychain;
+    use crate::ssh::AuthMethod;
+    if !isolated_home("steps") {
+        return;
+    }
+    let home = home_dir();
+    let port = serve(Srv::default(), keygen(&home.join("hostkey")));
+    keygen(&home.join("client"));
+    let code = |s: &Session| {
+        wait_for(s, "Verification code");
+        s.write(b"123456\r".to_vec());
+        wait_for(s, "bienvenido");
+    };
+
+    let by_password = |auth| SshTarget {
+        auth,
+        keychain_id: Some("steps".into()),
+        ..target_for("password+code", port)
+    };
+    let s = connect_session(by_password(AuthMethod::Auto));
+    wait_for(&s, "password:");
+    s.write(b"secret\r".to_vec());
+    code(&s);
+    assert_eq!(keychain::get("steps").as_deref(), Some("secret"));
+    // Next time only the code is asked for.
+    let s = connect_session(by_password(AuthMethod::Password));
+    code(&s);
+    assert!(!screen(&s).contains("password:"), "{}", screen(&s));
+    assert_eq!(keychain::get("steps").as_deref(), Some("secret"));
+
+    let by_key = |auth| SshTarget {
+        auth,
+        identity_files: vec![home.join("client")],
+        ..target_for("key+code", port)
+    };
+    code(&connect_session(by_key(AuthMethod::Key)));
+    let socket = home.join("agent");
+    let _agent = TestAgent::start(&socket);
+    assert!(
+        std::process::Command::new("/usr/bin/ssh-add")
+            .env("SSH_AUTH_SOCK", &socket)
+            .arg("-q")
+            .arg(home.join("client"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    code(&connect_session(SshTarget {
+        identity: Some(Box::new(crate::ssh::IdentityOptions {
+            agent: Some(socket.to_str().unwrap().into()),
+            ..Default::default()
+        })),
+        ..by_key(AuthMethod::Agent)
+    }));
+
+    let s = connect_session(SshTarget {
+        user: "cut".into(),
+        ..by_password(AuthMethod::Password)
+    });
+    wait_for(&s, "Press R");
+    assert!(screen(&s).contains("connection was lost"), "{}", screen(&s));
+    assert_eq!(keychain::get("steps").as_deref(), Some("secret"));
+}
+
+/// A paste much larger than what the server takes at once, to a server that
+/// echoes it; and closing the tab while a server that no longer reads holds
+/// one, which must let go of the connection and its forwards.
+#[test]
+fn a_long_paste_never_blocks_the_tab() {
+    if !isolated_home("paste") {
+        return;
+    }
+    let port = serve_with(
+        Srv::default(),
+        russh::server::Config {
+            keys: vec![keygen(&home_dir().join("hostkey"))],
+            window_size: 24 * 1024,
+            ..Default::default()
+        },
+    );
+    keygen(&home_dir().join("client"));
+    let lport = free_port();
+    let s = connect_session(SshTarget {
+        identity_files: vec![home_dir().join("client")],
+        forwards: vec![local_forward(lport, echo_server())],
+        ..target_for("key", port)
+    });
+    wait_for(&s, "bienvenido");
+    wait_forwards(&s);
+    let mut paste = b"0123456789abcde\r".repeat(200_000 / 16);
+    paste.extend(b"the end\r");
+    s.write(paste);
+    wait_for(&s, "the end");
+
+    s.write(b"stall\r".to_vec());
+    std::thread::sleep(Duration::from_millis(200));
+    s.write(vec![b'x'; 200_000]);
+    std::thread::sleep(Duration::from_millis(200));
+    drop(s);
+    let start = Instant::now();
+    while std::net::TcpStream::connect(("127.0.0.1", lport)).is_ok() {
+        assert!(start.elapsed() < Duration::from_secs(8), "the forward outlived its tab");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// A forwarded connection whose client stops reading holds only itself: the
+/// shell and the other forwards go on, and it gets the rest when it reads.
+#[test]
+fn a_stalled_forward_does_not_freeze_the_connection() {
+    use std::io::{Read, Write};
+    const TOTAL: usize = 12 * 1024 * 1024;
+    if !isolated_home("flood") {
+        return;
+    }
+    let flood = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let fport = flood.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for mut c in flood.incoming().flatten() {
+            std::thread::spawn(move || {
+                let block: Vec<u8> = (0..=255).cycle().take(64 * 1024).collect();
+                for _ in 0..TOTAL / block.len() {
+                    if c.write_all(&block).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    let port = serve(Srv::default(), keygen(&home_dir().join("hostkey")));
+    keygen(&home_dir().join("client"));
+    let (stalled, echo) = (free_port(), free_port());
+    let s = connect_session(SshTarget {
+        identity_files: vec![home_dir().join("client")],
+        forwards: vec![local_forward(stalled, fport), local_forward(echo, echo_server())],
+        ..target_for("key", port)
+    });
+    wait_for(&s, "bienvenido");
+    wait_forwards(&s);
+    let mut c = std::net::TcpStream::connect(("127.0.0.1", stalled)).unwrap();
+    // A channel nobody reads at all, as a stuck SFTP one would be.
+    let handle = live_handle(&s);
+    let idle = runtime()
+        .block_on(handle.channel_open_direct_tcpip("127.0.0.1", u32::from(fport), "127.0.0.1", 0))
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(1000));
+    ping(echo);
+    s.write(b"still here\r".to_vec());
+    wait_for(&s, "still here");
+    // Late, but whole.
+    c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let (mut got, mut buf) = (0usize, vec![0u8; 64 * 1024]);
+    while got < TOTAL {
+        let n = c.read(&mut buf).unwrap();
+        assert!(n > 0, "cut at {got}");
+        assert!(buf[..n].iter().enumerate().all(|(i, b)| *b == ((got + i) % 256) as u8));
+        got += n;
+    }
+    ping(echo);
+    drop((idle, handle));
+}
+
+/// Without a free descriptor a forward can't take a new connection: the ones
+/// it has go on, and it takes new ones as soon as there is.
+#[test]
+fn a_forward_outlives_running_out_of_descriptors() {
+    use std::io::{Read, Write};
+    use std::os::fd::AsRawFd;
+    if !isolated_home("emfile") {
+        return;
+    }
+    let port = serve(Srv::default(), keygen(&home_dir().join("hostkey")));
+    keygen(&home_dir().join("client"));
+    let lport = free_port();
+    let s = connect_session(SshTarget {
+        identity_files: vec![home_dir().join("client")],
+        forwards: vec![local_forward(lport, echo_server())],
+        ..target_for("key", port)
+    });
+    wait_for(&s, "bienvenido");
+    wait_forwards(&s);
+    let mut live = std::net::TcpStream::connect(("127.0.0.1", lport)).unwrap();
+    live.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut echo = |text: &[u8]| {
+        live.write_all(text).unwrap();
+        let mut b = vec![0u8; text.len()];
+        live.read_exact(&mut b).unwrap();
+        assert_eq!(b, text);
+    };
+    echo(b"before");
+
+    // Its descriptor is taken now: only the forward's side will lack one.
+    let late = {
+        let _in = runtime().enter();
+        tokio::net::TcpSocket::new_v4().unwrap()
+    };
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: reads and writes a struct we own.
+    assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) }, 0);
+    let set = |cur: libc::rlim_t| {
+        let l = libc::rlimit { rlim_cur: cur, ..limit };
+        // SAFETY: a valid struct; this process runs only this test.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const l) }, 0);
+    };
+    let next = std::fs::File::open("/dev/null").unwrap().as_raw_fd();
+    set(next as libc::rlim_t);
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], lport));
+    let connected =
+        runtime().block_on(async { tokio::time::timeout(Duration::from_secs(5), late.connect(addr)).await });
+    std::thread::sleep(Duration::from_millis(400));
+    echo(b"during");
+    set(limit.rlim_cur);
+    drop(connected);
+    ping(lport);
+    echo(b"after");
+}
+
+/// "Reconnect by itself" goes on until the server is back, and stops when it
+/// is there but refuses the key, or shows another host key.
+#[test]
+fn reconnects_until_the_server_is_back() {
+    use crate::session::DownWait;
+    use std::sync::atomic::Ordering::SeqCst;
+    if !isolated_home("retry") {
+        return;
+    }
+    let srv = Srv::default();
+    let (refuse, deny) = (srv.refuse.clone(), srv.deny_keys.clone());
+    let port = serve(srv, keygen(&home_dir().join("hostkey")));
+    keygen(&home_dir().join("client"));
+    let mut target = target_for("key", port);
+    target.identity_files = vec![home_dir().join("client")];
+    target.auth = crate::ssh::AuthMethod::Key;
+    target.options.auto_reconnect = true;
+    // Never connected yet: the user decides.
+    refuse.store(1, SeqCst);
+    let s = connect_session(target.clone());
+    wait_for(&s, "Press R");
+    assert!(!screen(&s).contains("Reconnecting in"), "{}", screen(&s));
+    s.write(b"r".to_vec());
+    wait_for(&s, "bienvenido");
+
+    refuse.store(3, SeqCst);
+    s.write(b"corta\r".to_vec());
+    wait_count(&s, "bienvenido", 2);
+    assert_eq!(refuse.load(SeqCst), 0);
+    assert_eq!(screen(&s).matches("Reconnecting in").count(), 4, "{}", screen(&s));
+
+    let gives_up = |s: &Session, why: &str| {
+        s.write(b"corta\r".to_vec());
+        wait_for(s, why);
+        wait_for(s, "Press R");
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(s.down_info().is_some_and(|d| d.wait == DownWait::Choice));
+    };
+    deny.store(true, SeqCst);
+    gives_up(&s, "authentication failed");
+    deny.store(false, SeqCst);
+    let s = connect_session(target);
+    wait_for(&s, "bienvenido");
+    let other = std::fs::read_to_string(home_dir().join("client.pub")).unwrap();
+    std::fs::write(
+        home_dir().join(".ssh/known_hosts"),
+        format!("[127.0.0.1]:{port} {other}"),
+    )
+    .unwrap();
+    gives_up(&s, "HAS CHANGED");
 }
 
 /// A TCP echo server on a free localhost port.
@@ -864,7 +1254,7 @@ fn real_openssh_transfers() {
         let ch = handle.channel_open_session().await.map_err(|e| e.to_string())?;
         ch.request_subsystem(true, "sftp").await.map_err(|e| e.to_string())?;
         let sftp =
-            russh_sftp::client::SftpSession::new_with_config(ch.into_stream(), crate::sftp_panel::transfer_config())
+            crate::sftp_panel::SftpSession::new_with_config(ch.into_stream(), crate::sftp_panel::transfer_config())
                 .await
                 .map_err(|e| e.to_string())?;
         let remote = d.join("up.bin").to_string_lossy().to_string();
@@ -912,12 +1302,10 @@ fn real_openssh_transfers() {
         .block_on(async move {
             let ch = handle.channel_open_session().await.map_err(|e| e.to_string())?;
             ch.request_subsystem(true, "sftp").await.map_err(|e| e.to_string())?;
-            let sftp = russh_sftp::client::SftpSession::new_with_config(
-                ch.into_stream(),
-                crate::sftp_panel::transfer_config(),
-            )
-            .await
-            .map_err(|e| e.to_string())?;
+            let sftp =
+                crate::sftp_panel::SftpSession::new_with_config(ch.into_stream(), crate::sftp_panel::transfer_config())
+                    .await
+                    .map_err(|e| e.to_string())?;
             let mut total = 0;
             upload_dir(
                 &sftp,

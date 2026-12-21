@@ -18,16 +18,18 @@ use ironrdp_pdu::rdp::client_info::{PerformanceFlags, TimezoneInfo};
 use ironrdp_session::image::DecodedImage;
 use ironrdp_session::{ActiveStage, ActiveStageBuilder, ActiveStageOutput};
 use ironrdp_svc::SvcMessage;
-use ironrdp_tokio::{FramedWrite, NetworkClient, TokioFramed, split_tokio_framed};
+use ironrdp_tokio::{NetworkClient, TokioFramed, split_tokio_framed};
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
 
 mod clipboard;
+mod uplink;
 
 use self::clipboard::{ChannelGuard, ClipBackend, ClipEvent, ClipState, Verdict};
+use self::uplink::{Lane, Uplink};
 use crate::profiles::Launch;
 use crate::remote::keyboard::rdp_stroke;
-use crate::remote::{Input, Mod, Remote, mod_scancode};
+use crate::remote::{Final, Input, Mod, Remote, final_error, is_io_trouble, mod_scancode};
 use crate::session::{GridSize, Resizer, Session};
 use crate::ssh::{ChanReader, ChanWriter, Tty, runtime};
 
@@ -335,7 +337,7 @@ struct Continuity {
     /// The user and password of the desktop now open: if it drops, the
     /// automatic reconnection doesn't ask for them again. In memory only.
     session: Option<(String, String)>,
-    /// Redirections in a row without reaching a desktop.
+    /// Redirections in a row without a desktop that lasts ([`Self::settle`]).
     hops: u8,
 }
 
@@ -356,6 +358,18 @@ impl Continuity {
             .as_ref()
             .filter(|c| c.server == server && c.fingerprint == fingerprint)
             .map(|c| c.cookie.clone())
+    }
+
+    /// Reached the server's desktop. That alone ends no chain of
+    /// redirections: a broker signs the user in before sending them on.
+    fn signed_in(&mut self, user: &str, password: &str) {
+        self.session = Some((user.to_string(), password.to_string()));
+    }
+
+    /// The desktop is the one meant for the user: they logged on to it, or it
+    /// has been up for a while. A redirection from here starts a new chain.
+    fn settle(&mut self) {
+        self.hops = 0;
     }
 
     /// Take note of a redirection; `false` once there were too many in a row.
@@ -388,6 +402,15 @@ struct Redirect {
 
 /// Redirections followed in a row before giving up (a loop between brokers).
 const MAX_REDIRECTS: u8 = 4;
+/// A desktop up for this long was no stop on the way to another.
+const SETTLED: Duration = Duration::from_secs(30);
+
+/// Channel data waiting to be sent from which nothing more is read from the
+/// server, which could ask for more without end. The largest clipboard text
+/// takes a quarter.
+const MAX_BACKLOG: usize = 32 * 1024 * 1024;
+/// The same for the microphone: what can't go out now is no use later.
+const MAX_AUDIO_BACKLOG: usize = 128 * 1024;
 
 /// The server asked for the connection to go elsewhere.
 #[derive(Debug)]
@@ -484,12 +507,17 @@ pub fn connect_session(target: RdpTarget) -> Session {
     runtime().spawn(async move {
         use crate::session::{DownInfo, DownWait, set_down, set_down_wait};
         let continuity = Arc::new(std::sync::Mutex::new(Continuity::default()));
+        let mut auto = crate::session::AutoRetry::new(target.options.auto_reconnect);
+        // The user and password of the desktop that dropped, for as long as
+        // it is tried again on its own.
+        let mut session = None;
         loop {
             crate::session::set_link(&remote.link, crate::session::LINK_CONNECTING);
             set_down(&down, None);
             // A panic in the connection must not leave the tab stuck.
             let (t, y, rm, i) = (target.clone(), tty.clone(), remote.clone(), input.clone());
             let c = continuity.clone();
+            tty.allow_retries();
             let r = match runtime().spawn(async move { run(&t, &y, &rm, &i, &c).await }).await {
                 Ok(r) => r,
                 Err(e) => Err(anyhow!("{}", tr!("internal RDP connection error: {e}", e = e))),
@@ -511,15 +539,18 @@ pub fn connect_session(target: RdpTarget) -> Session {
                         tty.info(&line);
                         continue;
                     }
-                    Err(anyhow!("{}", tr!("RDP: too many redirections in a row")))
+                    Err(Final(tr!("RDP: too many redirections in a row").to_string()).into())
                 }
                 r => {
-                    continuity.lock().unwrap_or_else(|e| e.into_inner()).hops = 0;
+                    continuity.lock().unwrap_or_else(|e| e.into_inner()).settle();
                     r
                 }
             };
-            let was_up = remote.link.load(std::sync::atomic::Ordering::Relaxed) == crate::session::LINK_UP;
-            let ended = r.as_ref().is_err_and(|e| e.downcast_ref::<SessionEnded>().is_some());
+            let up_for = remote.link.up_for();
+            let was_up = up_for.is_some();
+            // Trying again must not repeat a refusal, nor a question.
+            let held = !was_up && tty.retries_held();
+            let may_retry = !held && r.as_ref().is_err_and(|e| !e.is::<SessionEnded>() && !e.is::<Final>());
             let why = match r {
                 Ok(()) => {
                     crate::session::set_link(&remote.link, crate::session::LINK_DOWN);
@@ -528,21 +559,26 @@ pub fn connect_session(target: RdpTarget) -> Session {
                 Err(e) => format!("{e:#}"),
             };
             crate::session::set_link(&remote.link, crate::session::LINK_DOWN);
-            let auto = was_up && target.options.auto_reconnect && !ended;
-            let session = continuity.lock().unwrap_or_else(|e| e.into_inner()).session.take();
-            let wait = if auto { DownWait::AutoRetry } else { DownWait::Choice };
-            set_down(&down, Some(DownInfo::new(&why, was_up, wait)));
+            if let Some(s) = continuity.lock().unwrap_or_else(|e| e.into_inner()).session.take() {
+                session = Some(s);
+            }
+            let info = DownInfo::new(&why, was_up || auto.is_retrying(), DownWait::Choice);
             tty.error(&format!("\n{why}"));
             // A session that was working and dropped comes back on its own,
             // unless the user says no.
-            if auto {
-                tty.info(crate::i18n::tr(crate::session::AUTO_RECONNECT_HINT));
-                if crate::session::auto_reconnect_countdown(&tty.keys).await {
-                    continuity.lock().unwrap_or_else(|e| e.into_inner()).handover = session;
+            if let Some(wait) = auto.after(up_for, may_retry) {
+                set_down(&down, Some(info.retry_in(wait)));
+                tty.info(&crate::session::auto_reconnect_hint(wait));
+                if crate::session::auto_reconnect_wait(&tty.keys, wait, up_for.is_none()).await {
+                    continuity.lock().unwrap_or_else(|e| e.into_inner()).handover = session.clone();
                     continue;
                 }
                 set_down_wait(&down, DownWait::Choice);
+                auto.stop();
+            } else {
+                set_down(&down, Some(info));
             }
+            session = None;
             tty.info(crate::i18n::tr(crate::session::RECONNECT_HINT));
             if !crate::session::wait_reconnect_choice_async(&tty.keys).await {
                 break;
@@ -592,12 +628,37 @@ pub(crate) fn known_hosts_key(gateway: Option<&crate::gateway::Gateway>, clean_h
     format!("{prefix}{clean_host}:{port}")
 }
 
-/// The file where `id` already has a trusted key, if it has one.
-pub(crate) fn pinned_in(store: KeyStore, id: &str) -> Option<std::path::PathBuf> {
-    let path = store.path()?;
+/// The file where `id` already has a trusted key, if it has one. Fails if
+/// that can't be known.
+pub(crate) fn pinned_in(store: KeyStore, id: &str) -> Result<Option<std::path::PathBuf>> {
+    let Some(path) = store.path() else {
+        return Ok(None);
+    };
+    pinned_at(path, id)
+}
+
+fn pinned_at(path: std::path::PathBuf, id: &str) -> Result<Option<std::path::PathBuf>> {
     let _guard = RDP_KH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
-    lookup_known(&text, id).map(|_| path)
+    let text = read_known(&path)?;
+    Ok(lookup_known(&text, id).map(|_| path))
+}
+
+/// The text of a file of trusted keys; empty when there is none yet. One
+/// that is there but can't be read is an error: taking it as empty would
+/// trust any server again, and saving the next one would lose the rest.
+fn read_known(path: &std::path::Path) -> Result<String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => bail!(
+            "{}",
+            tr!(
+                "couldn't read the servers already trusted, in {}: {e}. Without it there is no telling whether this is the same server as before.",
+                path.display(),
+                e = e
+            )
+        ),
+    }
 }
 
 pub(crate) fn fingerprint(key: &[u8]) -> String {
@@ -637,19 +698,31 @@ pub(crate) async fn check_pinned_key(
             KeyStore::Vnc => bail!("{}", tr!("invalid VNC host name: “{host}”", host = host)),
         }
     }
-    let id = known_hosts_key(gateway, &clean_host, port);
-    let fp = fingerprint(key);
     let path = store
         .path()
         .ok_or_else(|| anyhow!("{}", tr!("couldn't find the HOME folder")))?;
+    check_key_at(store, path, tty, gateway, (&clean_host, port), key).await
+}
+
+/// [`check_pinned_key`] in the file `path`.
+async fn check_key_at(
+    store: KeyStore,
+    path: std::path::PathBuf,
+    tty: &Tty,
+    gateway: Option<&crate::gateway::Gateway>,
+    (clean_host, port): (&str, u16),
+    key: &[u8],
+) -> Result<()> {
+    let id = known_hosts_key(gateway, clean_host, port);
     // Earlier versions named a gateway's entries differently: a key trusted
     // there still counts, and is saved again under the current name.
     let legacy_id = gateway
         .filter(|_| store == KeyStore::Rdp)
         .map(|g| format!("{}{clean_host}:{port}", g.legacy_rdp_key_prefix()));
+    let fp = fingerprint(key);
     let (existing, from_legacy) = {
         let _guard = RDP_KH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let text = read_known(&path)?;
         match lookup_known(&text, &id) {
             Some(f) => (Some(f), false),
             None => match legacy_id.as_deref().and_then(|l| lookup_known(&text, l)) {
@@ -724,7 +797,7 @@ fn remember_in(store: KeyStore, path: &std::path::Path, id: &str, fp: &str) -> R
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let mut next = std::fs::read_to_string(path).unwrap_or_default();
+    let mut next = read_known(path)?;
     match lookup_known(&next, id) {
         Some(known) if known == fp => return Ok(()),
         Some(_) => match store {
@@ -1051,7 +1124,7 @@ where
         .map_err(
             |e| match verifier.refused.lock().unwrap_or_else(|e| e.into_inner()).take() {
                 Some(why) => anyhow!("TLS: {why}"),
-                None => anyhow!("TLS: {e}"),
+                None => anyhow::Error::new(e).context("TLS"),
             },
         )?;
     tls.flush().await.map_err(|e| anyhow!("TLS: {e}"))?;
@@ -1168,6 +1241,7 @@ async fn open_stream(
     )
     .await
     .map_err(|_| anyhow!("{}", tr!("timed out")))??;
+    crate::remote::tune_socket(&tcp);
     let addr = tcp.local_addr()?;
     Ok((crate::gateway::SyncStream::new(Box::new(tcp)), addr))
 }
@@ -1190,7 +1264,7 @@ async fn run(
     if let Some(gw) = &target.gateway
         && let Some(why) = gw.problem()
     {
-        bail!("{why}");
+        return Err(Final(why).into());
     }
     let saved = crate::keychain::get_async(target.keychain_id.clone()).await;
     let (user, password) = match handover {
@@ -1264,25 +1338,27 @@ async fn run(
                 Ok(should_upgrade) => break (framed, connector, should_upgrade),
                 Err(e) if nla_only && lacks_nla(e.kind()) => {
                     if o.require_nla {
-                        bail!(
-                            "{}",
-                            tr!(
-                                "This server doesn't support NLA, and the connection requires it (“Require NLA”, in its Keyboard section)."
-                            )
-                        );
+                        return Err(Final(tr!(
+                            "This server doesn't support NLA, and the connection requires it (“Require NLA”, in its Keyboard section)."
+                        ).to_string())
+                        .into());
                     }
                     tty.info(tr!("This server doesn't support NLA. Trying again with TLS only…"));
                     nla_only = false;
                 }
-                Err(e) => bail!("{e}"),
+                Err(e) if is_io_trouble(&e) => bail!("{e}"),
+                Err(e) => return Err(Final(e.to_string()).into()),
             }
         };
         attach_channels(&mut connector, o, remote, &clip_tx, &dvc_tx);
         let (stream, leftover) = framed.into_inner();
         let (tls, key) = tokio::time::timeout(step, upgrade_tls(stream, &host))
             .await
-            .map_err(|_| late())??;
-        check_server_key(tty, target.gateway.as_ref(), &host, target.port, &key).await?;
+            .map_err(|_| late())?
+            .map_err(|e| if is_io_trouble(e.as_ref()) { e } else { final_error(e) })?;
+        check_server_key(tty, target.gateway.as_ref(), &host, target.port, &key)
+            .await
+            .map_err(final_error)?;
         // The cookie goes back only to the server that issued it, now that
         // its key is known to be the same.
         let fp = fingerprint(&key);
@@ -1352,16 +1428,23 @@ async fn run(
             {
                 crate::keychain::forget(id);
             }
-            anyhow!("RDP: {e}")
+            let text = format!("RDP: {e}");
+            // Some servers just hang up on a wrong password. Never try one
+            // over and over: that can lock the account.
+            if is_io_trouble(&e) && !nla {
+                anyhow!(text)
+            } else {
+                Final(text).into()
+            }
         })?;
         let result = match outcome {
             ironrdp_connector::ConnectionOutcome::Connected(r) => r,
             ironrdp_connector::ConnectionOutcome::Redirected(pdu) => match Redirect::from_pdu(&pdu, &host) {
                 Some(r) => return Err(send_on(r)),
-                None => bail!(
-                    "{}",
-                    tr!("RDP: the server sent redirection details without a destination")
-                ),
+                None => {
+                    let why = tr!("RDP: the server sent redirection details without a destination");
+                    return Err(Final(why.to_string()).into());
+                }
             },
         };
         Ok::<_, anyhow::Error>((framed, result, server_id, fp, nla))
@@ -1377,16 +1460,15 @@ async fn run(
     if nla && let Some(id) = to_save.take() {
         crate::keychain::set(id, &password);
     }
-    {
-        let mut c = continuity.lock().unwrap_or_else(|e| e.into_inner());
-        c.hops = 0;
-        c.session = Some((user.clone(), password.clone()));
-    }
+    continuity
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .signed_in(&user, &password);
 
     let ds = result.desktop_size;
     let activation_factory = result.activation_factory;
     if !crate::remote::screen_fits(ds.width.into(), ds.height.into()) {
-        bail!("{}", tr!("Remote desktop exceeds the memory limit."));
+        return Err(crate::remote::too_large(ds.width.into(), ds.height.into()));
     }
     let mut image = DecodedImage::new(PixelFormat::BgrA32, ds.width, ds.height);
     remote
@@ -1408,7 +1490,10 @@ async fn run(
         pointer_software_rendering: result.pointer_software_rendering,
     }
     .build();
-    let (mut reader, mut writer) = split_tokio_framed(framed);
+    let (mut reader, writer) = split_tokio_framed(framed);
+    // Sent apart from everything else below, only while this waits.
+    let uplink = Uplink::default();
+    let mut sending = std::pin::pin!(uplink.send(writer.into_inner_no_leftover(), uplink::STALLED));
     let mut db = Database::new();
     let mut clip = ClipState::default();
     // Follow the pane: ask for a new size once it has held still for a tick.
@@ -1422,12 +1507,20 @@ async fn run(
 
     loop {
         let mut closing = false;
+        let mut lane = Lane::Channels;
+        let backlog = uplink.backlog();
         let outputs = tokio::select! {
-            ev = clip_rx.recv_async() => {
+            e = &mut sending => return Err(e),
+            _ = uplink.below(if backlog < MAX_BACKLOG { MAX_AUDIO_BACKLOG } else { MAX_BACKLOG }),
+                if backlog >= MAX_AUDIO_BACKLOG => continue,
+            ev = clip_rx.recv_async(), if backlog < MAX_BACKLOG => {
                 let Ok(ev) = ev else { continue };
+                if matches!(ev, ClipEvent::Ready) {
+                    lane = Lane::Offer;
+                }
                 clip.on_event(ev, o.clipboard, remote, &mut stage)?
             }
-            msgs = dvc_rx.recv_async() => {
+            msgs = dvc_rx.recv_async(), if backlog < MAX_AUDIO_BACKLOG => {
                 let Ok(msgs) = msgs else { continue };
                 frame_output(stage.encode_dvc_messages(msgs).map_err(|e| anyhow!("RDP: {e}"))?)
             }
@@ -1457,7 +1550,7 @@ async fn run(
                     }
                 }
             }
-            frame = reader.read_pdu() => {
+            frame = reader.read_pdu(), if backlog < MAX_BACKLOG => {
                 let received_at = reader.last_read_at();
                 let (action, payload) = frame.map_err(|e| anyhow!("{}", tr!("connection: {e}", e = e)))?;
                 // Before IronRDP keeps any of it: messages too large to join.
@@ -1485,6 +1578,7 @@ async fn run(
                 }
             } => {
                 let Some(i) = i else { break };
+                lane = if matches!(i, Input::Clipboard(_)) { Lane::Offer } else { Lane::Input };
                 let view_only = remote.view_only.load(Ordering::Acquire);
                 if view_only || i == Input::CancelType {
                     typing.clear();
@@ -1532,12 +1626,8 @@ async fn run(
         let mut dirty_rects = Vec::new();
         for out in outputs {
             match out {
-                ActiveStageOutput::ResponseFrame(frame) => {
-                    tokio::time::timeout(Duration::from_secs(10), writer.write_all(&frame))
-                        .await
-                        .map_err(|_| anyhow!("{}", tr!("timed out sending an RDP frame")))?
-                        .map_err(|e| anyhow!("{}", tr!("connection: {e}", e = e)))?;
-                }
+                ActiveStageOutput::ResponseFrame(frame) if closing => uplink.push_urgent(frame),
+                ActiveStageOutput::ResponseFrame(frame) => uplink.push(lane, frame),
                 ActiveStageOutput::PointerDefault => remote.set_pointer(None, true),
                 ActiveStageOutput::PointerHidden => remote.set_pointer(None, false),
                 ActiveStageOutput::PointerBitmap(pointer) => {
@@ -1566,6 +1656,7 @@ async fn run(
                     });
                 }
                 ActiveStageOutput::SaveSessionInfo { logon_complete: true } => {
+                    continuity.lock().unwrap_or_else(|e| e.into_inner()).settle();
                     if let Some(id) = to_save.take() {
                         crate::keychain::set(id, &password);
                     }
@@ -1576,6 +1667,9 @@ async fn run(
                 }
                 ActiveStageOutput::ServerRedirection(pdu) => {
                     if let Some(r) = Redirect::from_pdu(&pdu, &host) {
+                        if remote.link.up_for().is_some_and(|t| t >= SETTLED) {
+                            continuity.lock().unwrap_or_else(|e| e.into_inner()).settle();
+                        }
                         return Err(send_on(r));
                     }
                 }
@@ -1596,17 +1690,14 @@ async fn run(
                     use ironrdp_connector::connection_activation::ConnectionActivationState as Activation;
                     let mut sequence = activation_factory.create();
                     let mut buf = ironrdp_pdu::ironrdp_core::WriteBuf::new();
-                    let negotiated = tokio::time::timeout(Duration::from_secs(20), async {
+                    let negotiating = tokio::time::timeout(Duration::from_secs(20), async {
                         loop {
                             let written =
                                 ironrdp_tokio::single_sequence_step_read(&mut reader, &mut sequence, &mut buf)
                                     .await
                                     .map_err(|e| anyhow!("RDP: {e}"))?;
                             if written.size().is_some() {
-                                writer
-                                    .write_all(buf.filled())
-                                    .await
-                                    .map_err(|e| anyhow!("{}", tr!("connection: {e}", e = e)))?;
+                                uplink.push_urgent(buf.filled().to_vec());
                             }
                             if let Activation::Finalized {
                                 desktop_size,
@@ -1626,9 +1717,11 @@ async fn run(
                                 ));
                             }
                         }
-                    })
-                    .await
-                    .map_err(|_| anyhow!("{}", tr!("timed out reactivating the RDP session")))??;
+                    });
+                    let negotiated = tokio::select! {
+                        e = &mut sending => return Err(e),
+                        r = negotiating => r.map_err(|_| anyhow!("{}", tr!("timed out reactivating the RDP session")))??,
+                    };
                     let (size, share_id, chunk_size, server_pointer, software_pointer) = negotiated;
                     if !stage.reactivate(
                         sequence.io_channel_id(),
@@ -1644,7 +1737,7 @@ async fn run(
                         );
                     }
                     if !crate::remote::screen_fits(size.width.into(), size.height.into()) {
-                        bail!("{}", tr!("Remote desktop exceeds the memory limit."));
+                        return Err(crate::remote::too_large(size.width.into(), size.height.into()));
                     }
                     image = DecodedImage::new(PixelFormat::BgrA32, size.width, size.height);
                     remote
@@ -1659,6 +1752,11 @@ async fn run(
             }
         }
         if closing {
+            // Say goodbye if it can be done right away.
+            tokio::select! {
+                _ = &mut sending => {}
+                _ = tokio::time::timeout(Duration::from_secs(2), uplink.input_sent()) => {}
+            }
             return Ok(());
         }
         if !dirty_rects.is_empty() {
@@ -1824,19 +1922,16 @@ fn operations(i: &Input, db: &Database, o: &RdpOptions) -> Vec<Operation> {
         }
         Input::Wheel { x, y, dy, dx } => {
             let mut ops = vec![Operation::MouseMove(MousePosition { x: *x, y: *y })];
-            if *dy != 0 {
-                let units = (*dy).saturating_mul(120).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-                ops.push(Operation::WheelRotations(WheelRotations {
-                    is_vertical: true,
-                    rotation_units: units,
-                }));
-            }
-            if *dx != 0 {
-                let units = (*dx).saturating_mul(120).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-                ops.push(Operation::WheelRotations(WheelRotations {
-                    is_vertical: false,
-                    rotation_units: units,
-                }));
+            // An event holds up to two notches: one each, as a mouse sends them.
+            for (notches, is_vertical) in [(*dy, true), (*dx, false)] {
+                let notch = Operation::WheelRotations(WheelRotations {
+                    is_vertical,
+                    rotation_units: 120 * notches.signum() as i16,
+                });
+                ops.extend(std::iter::repeat_n(
+                    notch,
+                    notches.unsigned_abs().min(MAX_NOTCHES) as usize,
+                ));
             }
             ops
         }
@@ -1894,6 +1989,9 @@ fn operations(i: &Input, db: &Database, o: &RdpOptions) -> Vec<Operation> {
         Input::CancelType | Input::Clipboard(_) | Input::Close => Vec::new(),
     }
 }
+
+/// Wheel notches sent for one scroll event of the Mac, however fast.
+const MAX_NOTCHES: u32 = 20;
 
 fn normalize_newlines(s: &str) -> String {
     s.replace("\r\n", "\n").replace('\r', "\n")
@@ -2491,7 +2589,79 @@ avNSgBvtGfZ8gAyvrdTXg9mhaqbRLc36jHhx9/d/SwgPdRNct8zWY7h9
         }
         assert!(!c.follow(to.clone()));
         assert_eq!(c.redirect, None);
-        assert!(c.follow(to));
+        assert!(c.follow(to.clone()));
+
+        // A broker that signs the user in each time before sending them on
+        // is still going round in circles; a desktop they used isn't.
+        c.settle();
+        for _ in 0..super::MAX_REDIRECTS {
+            assert!(c.follow(to.clone()));
+            c.signed_in("ana", "x");
+        }
+        assert!(!c.follow(to.clone()));
+        for _ in 0..=super::MAX_REDIRECTS {
+            assert!(c.follow(to.clone()));
+            c.settle();
+        }
+    }
+
+    /// Fast scrolling: every notch arrives, in events that hold it (the wire
+    /// has 9 bits), up to a cap.
+    #[test]
+    fn fast_scrolling_sends_every_notch() {
+        use ironrdp_pdu::input::fast_path::FastPathInputEvent;
+        use ironrdp_pdu::input::mouse::PointerFlags;
+        let sent = |dy, dx| {
+            let mut db = Database::new();
+            let wheel = Input::Wheel { x: 5, y: 6, dy, dx };
+            let events = db.apply(operations(&wheel, &db, &RdpOptions::default()));
+            let (mut vertical, mut horizontal) = (0, 0);
+            for e in &events {
+                let bytes = ironrdp_pdu::ironrdp_core::encode_vec(e).unwrap();
+                let FastPathInputEvent::MouseEvent(m) = ironrdp_pdu::ironrdp_core::decode(&bytes).unwrap() else {
+                    panic!("{e:?}");
+                };
+                let units = i32::from(m.number_of_wheel_rotation_units);
+                if m.flags.contains(PointerFlags::VERTICAL_WHEEL) {
+                    vertical += units;
+                } else if m.flags.contains(PointerFlags::HORIZONTAL_WHEEL) {
+                    horizontal += units;
+                }
+            }
+            (vertical, horizontal)
+        };
+        assert_eq!(sent(1, 0), (120, 0));
+        assert_eq!(sent(-7, 3), (-840, 360));
+        assert_eq!(sent(0, -5), (0, -600));
+        assert_eq!(sent(i32::MIN, i32::MAX), (-2400, 2400));
+    }
+
+    /// What was trusted can't be read: nobody is trusted, nobody is asked,
+    /// and the file stays as it was. Only a file that isn't there is empty.
+    #[test]
+    fn unreadable_known_hosts_refuse_the_connection() {
+        let dir = std::env::temp_dir().join(format!("cefiro-terminal-badkh-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rdp_known_hosts");
+        assert_eq!(pinned_at(path.clone(), "h:3389").unwrap(), None);
+        let damaged = b"h:3389 aa\n\xff\xfe\n";
+        std::fs::write(&path, damaged).unwrap();
+        let e = pinned_at(path.clone(), "h:3389").unwrap_err();
+        assert!(e.to_string().contains("rdp_known_hosts"), "{e}");
+        assert!(remember_in(KeyStore::Rdp, &path, "other:3389", "bb").is_err());
+        let (screen, shown) = flume::unbounded();
+        let (_keys, keys) = flume::unbounded();
+        let tty = Tty::new(screen, keys);
+        let check = |store, port| {
+            let r = check_key_at(store, path.clone(), &tty, None, ("h", port), b"key");
+            runtime().block_on(async { tokio::time::timeout(Duration::from_secs(2), r).await.unwrap() })
+        };
+        for (store, port) in [(KeyStore::Rdp, 3389), (KeyStore::Vnc, 5900)] {
+            assert!(check(store, port).is_err());
+        }
+        assert!(shown.is_empty(), "nothing to ask");
+        assert_eq!(std::fs::read(&path).unwrap(), damaged);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -2836,6 +3006,94 @@ mod real {
         assert!(r.is_active());
     }
 
+    /// R2 end to end, against the same server through a slow uplink: a large
+    /// paste arrives whole, however long it takes, and a key pressed
+    /// meanwhile gets there first.
+    #[test]
+    #[ignore]
+    fn against_ironrdp_server_slow_uplink() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        let spec = std::env::var("CEFIRO_TERMINAL_RDP_SERVER").unwrap();
+        let parts: Vec<&str> = spec.split_whitespace().collect();
+        let free = || TcpListener::bind("127.0.0.1:0").unwrap();
+        let server_port = free().local_addr().unwrap().port();
+        let mut child = Server(
+            std::process::Command::new(parts[0])
+                .args([&server_port.to_string(), parts[1], parts[2], "ana", "s3cr3t"])
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let (tx, rx) = flume::unbounded::<String>();
+        let out = child.0.stdout.take().unwrap();
+        std::thread::spawn(move || {
+            for l in std::io::BufReader::new(out).lines().map_while(Result::ok) {
+                let _ = tx.send(l);
+            }
+        });
+        assert_eq!(rx.recv_timeout(Duration::from_secs(10)).unwrap(), "READY");
+        // About 400 KB/s towards the server, once the desktop is up.
+        let proxy = free();
+        let port = proxy.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (client, _) = proxy.accept().unwrap();
+            let server = TcpStream::connect(("127.0.0.1", server_port)).unwrap();
+            let (mut from, mut to) = (server.try_clone().unwrap(), client.try_clone().unwrap());
+            std::thread::spawn(move || std::io::copy(&mut from, &mut to));
+            let (mut from, mut to) = (client, server);
+            let mut buf = [0; 8 * 1024];
+            while let Ok(n @ 1..) = from.read(&mut buf) {
+                if to.write_all(&buf[..n]).is_err() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(n as u64 * 20 / 8192));
+            }
+        });
+        let s = connect_session(RdpTarget {
+            host: "127.0.0.1".into(),
+            port,
+            user: "ana".into(),
+            ..Default::default()
+        });
+        wait(&s, "Password for ana");
+        s.write(b"s3cr3t\r".to_vec());
+        wait(&s, "(yes/no)");
+        s.write(b"yes\r".to_vec());
+        let r = s.remote.clone().unwrap();
+        let log = |what: &str| {
+            let start = Instant::now();
+            loop {
+                assert!(
+                    start.elapsed() < Duration::from_secs(60),
+                    "no «{what}»:\n{}",
+                    screen(&s)
+                );
+                match rx.recv_timeout(Duration::from_millis(200)) {
+                    Ok(l) if l.starts_with(what) => return l,
+                    _ => {}
+                }
+            }
+        };
+        log("CLIP formats 0");
+        r.set_focused(true);
+        let text = "0123456789".repeat(400_000);
+        let start = Instant::now();
+        r.input.send(Input::Clipboard(text.clone())).unwrap();
+        log("CLIP formats 1");
+        std::thread::sleep(Duration::from_secs(1));
+        for down in [true, false] {
+            let (key, code) = ("c".into(), None);
+            r.input.send(Input::Key { key, code, down }).unwrap();
+        }
+        log("KEY Pressed");
+        let key_after = start.elapsed();
+        assert_eq!(log("CLIP 0")["CLIP ".len()..], text);
+        assert!(start.elapsed() > Duration::from_secs(11), "{:?}", start.elapsed());
+        assert!(key_after * 2 < start.elapsed(), "{key_after:?}");
+        assert!(r.is_active());
+    }
+
     /// W6.7 end to end, against the server of
     /// `docs/reviews/backlog/rdp-test-server`: the reconnection cookie goes
     /// back to the server that issued it when the pane reconnects, and a
@@ -2894,14 +3152,9 @@ mod real {
         assert_eq!(log("SCRIPT"), "SCRIPT 0 cookie");
         wait(&s, "Reconnecting in");
 
-        // On its own, the same server gets its cookie back (logon id 77);
-        // then it sends the pane on to "localhost".
-        let start = Instant::now();
-        while screen(&s).matches("Password for ana").count() < 2 {
-            assert!(start.elapsed() < Duration::from_secs(10), "{}", screen(&s));
-            std::thread::sleep(Duration::from_millis(30));
-        }
-        s.write(b"s3cr3t\r".to_vec());
+        // On its own, the same server gets its cookie back (logon id 77),
+        // without asking for the password again; then it sends the pane on to
+        // "localhost".
         let arc = log("ARC");
         assert!(
             arc.starts_with("ARC Some([28, 0, 0, 0, 1, 0, 0, 0, 77, 0, 0, 0, "),
@@ -2914,7 +3167,7 @@ mod real {
             assert!(start.elapsed() < Duration::from_secs(10), "{}", screen(&s));
             std::thread::sleep(Duration::from_millis(30));
         }
-        assert_eq!(screen(&s).matches("Password for ana").count(), 2, "{}", screen(&s));
+        assert_eq!(screen(&s).matches("Password for ana").count(), 1, "{}", screen(&s));
         s.write(b"yes\r".to_vec());
         let nego = log("NEGO");
         // IronRDP prints the token without its "Cookie: msts=" prefix.

@@ -147,8 +147,10 @@ pub fn parse_words(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// Removes escape sequences from terminal output, keeping plain text.
-/// Sequences can be cut between two chunks, so it keeps its state.
+/// Tells the text of terminal output from its escape sequences, for the
+/// session log and the login scripts. Sequences can be cut between two chunks,
+/// so it keeps its state. One that never ends goes no further than in the
+/// terminal: any ESC starts another one, and CAN and SUB go back to the text.
 #[derive(Default)]
 pub struct AnsiStripper {
     state: Strip,
@@ -159,15 +161,37 @@ enum Strip {
     #[default]
     Text,
     Esc,
-    /// Single-byte escape sequence operand (e.g. `ESC ( B`, `ESC # 8`).
-    EscSkip1,
+    /// After an intermediate byte: until the final one (`ESC ( B`, `ESC # 8`).
+    EscInter,
     Csi,
-    /// OSC, DCS and the like: until BEL or ESC \.
+    /// Until BEL or ESC \.
+    Osc,
+    /// DCS and the like: until ESC \.
     Str,
-    StrEsc,
 }
 
 impl AnsiStripper {
+    /// Whether the next byte `b` is text, or a control character that acts
+    /// on it (also inside a sequence: the terminal obeys those at once).
+    pub fn is_text(&mut self, b: u8) -> bool {
+        let (next, text) = match (self.state, b) {
+            (_, 0x1b) => (Strip::Esc, false),
+            (_, 0x18 | 0x1a) | (Strip::Osc, 0x07) => (Strip::Text, false),
+            (Strip::Text, _) => (Strip::Text, true),
+            (s @ (Strip::Osc | Strip::Str), _) => (s, false),
+            (s, 0..=0x1f) => (s, true),
+            (Strip::Esc, b'[') => (Strip::Csi, false),
+            (Strip::Esc, b']') => (Strip::Osc, false),
+            (Strip::Esc, b'P' | b'X' | b'^' | b'_') => (Strip::Str, false),
+            (Strip::Esc | Strip::EscInter, 0x20..=0x2f) => (Strip::EscInter, false),
+            (Strip::Esc | Strip::EscInter, 0x30..=0x7e) => (Strip::Text, false),
+            (Strip::Csi, 0x40..=0x7e) => (Strip::Text, false),
+            (s, _) => (s, false),
+        };
+        self.state = next;
+        text
+    }
+
     #[cfg(test)]
     pub fn feed(&mut self, input: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
@@ -175,40 +199,23 @@ impl AnsiStripper {
         out
     }
 
+    /// Adds the text of `input` to `out`, a line under way that backspaces
+    /// can still edit.
     fn extend(&mut self, input: &[u8], out: &mut Vec<u8>) {
         for &b in input {
-            self.state = match (self.state, b) {
-                (Strip::Text, 0x1b) => Strip::Esc,
-                (Strip::Text, b'\r') => Strip::Text,
-                (Strip::Text, b'\n' | b'\t' | 0x08) => {
-                    if b == 0x08 {
-                        if out.last() != Some(&b'\n') {
-                            while out.pop().is_some_and(|b| b & 0xc0 == 0x80) {}
-                        }
-                    } else {
-                        out.push(b);
+            if !self.is_text(b) {
+                continue;
+            }
+            match b {
+                0x08 => {
+                    if out.last() != Some(&b'\n') {
+                        while out.pop().is_some_and(|b| b & 0xc0 == 0x80) {}
                     }
-                    Strip::Text
                 }
-                (Strip::Text, b) if b < 0x20 || b == 0x7f => Strip::Text,
-                (Strip::Text, b) => {
-                    out.push(b);
-                    Strip::Text
-                }
-                (Strip::Esc, b'[') => Strip::Csi,
-                (Strip::Esc, b']' | b'P' | b'X' | b'^' | b'_') => Strip::Str,
-                // ESC ( B and friends: one more byte.
-                (Strip::Esc, b'(' | b')' | b'*' | b'+' | b'#' | b'%') => Strip::EscSkip1,
-                (Strip::Esc, _) => Strip::Text,
-                (Strip::EscSkip1, _) => Strip::Text,
-                (Strip::Csi, 0x40..=0x7e) => Strip::Text,
-                (Strip::Csi, _) => Strip::Csi,
-                (Strip::Str, 0x07) => Strip::Text,
-                (Strip::Str, 0x1b) => Strip::StrEsc,
-                (Strip::Str, _) => Strip::Str,
-                (Strip::StrEsc, b'\\') => Strip::Text,
-                (Strip::StrEsc, _) => Strip::Str,
-            };
+                b'\n' | b'\t' => out.push(b),
+                0..=0x1f | 0x7f => {}
+                _ => out.push(b),
+            }
         }
     }
 }
@@ -421,5 +428,47 @@ mod tests {
         assert!(path.file_name().unwrap().to_string_lossy().starts_with("user@host_22-"));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "$ ls\n");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// What the log keeps is what the terminal shows, also after a sequence
+    /// that never ends, however the output is cut.
+    #[test]
+    fn unfinished_sequences_recover_as_in_the_terminal() {
+        let cases: [&[u8]; 18] = [
+            b"one\r\n\x1b]0;half title\x1b[32mtwo\r\nthree",
+            b"boot\r\n\x1bPnoise\x1b[0mlogin: ",
+            b"\x1b]0;x\x18four",
+            b"\x1b]0;x\x1afour",
+            b"\x1bPq\x18five",
+            b"\x1b_Gx\x1asix",
+            b"\x1b[3\x1b[1mfour",
+            b"\x1b[3\x18mfour",
+            b"\x1b]0;x\x1b\x1b\\four",
+            b"\x1b]0;t\x1b\\four",
+            b"\x1b]0;t\x07four",
+            b"\x1bPdcs\x07still dcs\x1b\\four",
+            b"\x1b(\x1b[0mfour",
+            b"\x1b(Bfour",
+            b"\x1b F8bit",
+            b"\x1b[1\r\nmfour",
+            "\x1b]0;ñandú\x1b\\ñandú".as_bytes(),
+            "\x1b^priv\x1b\\ñ\x1b[1mñ".as_bytes(),
+        ];
+        for input in cases {
+            let mut term = crate::vt::Terminal::new(40, 6, crate::vt::tests::dummy_callbacks());
+            term.vt_write(input);
+            let shown = term.format_plain();
+            let whole = AnsiStripper::default().feed(input);
+            assert_eq!(
+                String::from_utf8_lossy(&whole).trim_end(),
+                shown,
+                "{:?}",
+                input.escape_ascii().to_string()
+            );
+            let mut by_byte = AnsiStripper::default();
+            let pieces: Vec<u8> = input.iter().flat_map(|b| by_byte.feed(&[*b])).collect();
+            assert_eq!(pieces, whole);
+        }
+        assert_eq!(AnsiStripper::default().feed(b"\x1b#8four"), b"four");
     }
 }

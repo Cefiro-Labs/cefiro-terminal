@@ -534,7 +534,7 @@ where
 
     let screen_width = stream.read_u16().await?;
     let screen_height = stream.read_u16().await?;
-    crate::limits::dimensions(screen_width, screen_height)?;
+    crate::limits::desktop(screen_width, screen_height)?;
     let mut send_our_pf = false;
 
     output_func(VncEvent::SetResolution(
@@ -708,7 +708,7 @@ where
                             }
                         }
                         VncEncoding::DesktopSizePseudo => {
-                            crate::limits::dimensions(rect.rect.width, rect.rect.height)?;
+                            crate::limits::desktop(rect.rect.width, rect.rect.height)?;
                             if rect.rect.x != 0 || rect.rect.y != 0 {
                                 return Err(VncError::InvalidImageData);
                             }

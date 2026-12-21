@@ -483,24 +483,37 @@ pub async fn connect_with_policy(
     host_key: crate::ssh::HostKeyPolicy,
     tty: &Tty,
 ) -> Result<Box<dyn Stream>, String> {
+    // Something wrong in the gateway's settings, or that it refuses, stays
+    // so: the session must not go on trying alone.
+    let lasting = |why: String| {
+        tty.hold_retries();
+        why
+    };
+    let proxy_failed = |e: crate::proxy::Failure| {
+        if e.lasting {
+            tty.hold_retries();
+        }
+        tr!("gateway “{}”: {e}", gw.name, e = e)
+    };
     if let Some(why) = gw.problem() {
-        return Err(why);
+        return Err(lasting(why));
     }
     match (&gw.kind, gw.via.as_deref()) {
         (GatewayKind::Proxy { proxy }, Some(outer)) => {
             if proxy.kind == ProxyKind::Command {
-                return Err(tr!(
+                return Err(lasting(tr!(
                     "the gateway “{}” is a command and can't go through the gateway “{}”",
                     gw.name,
                     outer.name
-                ));
+                )));
             }
-            let (ph, pp) = crate::proxy::proxy_addr(proxy).map_err(|e| tr!("gateway “{}”: {e}", gw.name, e = e))?;
+            let (ph, pp) =
+                crate::proxy::proxy_addr(proxy).map_err(|e| lasting(tr!("gateway “{}”: {e}", gw.name, e = e)))?;
             let s = Box::pin(connect_with_policy(outer, &ph, pp, user, host_key, tty)).await?;
             tokio::time::timeout(PROXY_TIMEOUT, crate::proxy::connect_over(proxy, s, host, port))
                 .await
                 .map_err(|_| tr!("the gateway “{}” didn't answer in time", gw.name))?
-                .map_err(|e| tr!("gateway “{}”: {e}", gw.name, e = e))
+                .map_err(proxy_failed)
         }
         (GatewayKind::Proxy { proxy }, None) => {
             let tty2 = tty.clone();
@@ -510,21 +523,21 @@ pub async fn connect_with_policy(
             tokio::time::timeout(PROXY_TIMEOUT, open)
                 .await
                 .map_err(|_| tr!("the gateway “{}” didn't answer in time", gw.name))?
-                .map_err(|e| tr!("gateway “{}”: {e}", gw.name, e = e))
+                .map_err(proxy_failed)
         }
         (GatewayKind::Ssh { jump }, outer) => crate::ssh::open_tunnel(jump, host, port, host_key, outer, tty)
             .await
             .map_err(|e| tr!("gateway “{}”: {e}", gw.name, e = format!("{:#}", e))),
-        (GatewayKind::Missing, _) => Err(gw.problem().unwrap_or_default()),
+        (GatewayKind::Missing, _) => Err(lasting(gw.problem().unwrap_or_default())),
         // The VPNs of the micro-VM, alone or inside other VPNs of the VM,
         // which `vmd` brings up first. Never through what runs on the Mac.
         (_, outer) => {
             if let Some(mac) = outer.and_then(|o| o.hops().into_iter().find(|g| !g.kind.in_vm())) {
-                return Err(tr!(
+                return Err(lasting(tr!(
                     "the VPN “{}” is inside the gateway “{}”: a VPN can only go inside other VPNs of the gateway VM",
                     gw.name,
                     mac.name
-                ));
+                )));
             }
             crate::vmd::connect(gw, host, port, tty).await
         }

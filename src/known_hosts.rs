@@ -9,6 +9,8 @@
 //!   failing closed on I/O errors other than `NotFound`.
 //! - Supports space/tab separators, wildcards (`*`, `?`), `!` negations, and
 //!   `|1|` HMAC-SHA1 hashed hostnames.
+//! - Takes lines without a port for other ports as OpenSSH does (see
+//!   `matches_any_port`).
 //! - Serializes appends with both an in-process mutex and `flock` using `0600`.
 
 use std::fs::{DirBuilder, OpenOptions};
@@ -137,21 +139,32 @@ fn single_pattern_matches(pattern: &str, names: &[String]) -> bool {
 
 /// Whether an OpenSSH `known_hosts` pattern list matches `host`/`port`.
 pub fn matches_patterns(patterns: &str, host: &str, port: u16) -> bool {
-    let names = candidate_names(host, port);
+    matches_names(patterns, &candidate_names(host, port))
+}
+
+fn matches_names(patterns: &str, names: &[String]) -> bool {
     let mut matched = false;
     for pat in patterns.split(',') {
         if pat.is_empty() {
             continue;
         }
         if let Some(neg) = pat.strip_prefix('!') {
-            if single_pattern_matches(neg, &names) {
+            if single_pattern_matches(neg, names) {
                 return false;
             }
-        } else if single_pattern_matches(pat, &names) {
+        } else if single_pattern_matches(pat, names) {
             matched = true;
         }
     }
     matched
+}
+
+/// Like [`matches_patterns`], also for a line without a port when connecting
+/// to another one than 22: OpenSSH looks there ("checking without port
+/// identifier") when no line with the port has the key. Such a line may
+/// trust, sign for or revoke a key, but never says that it changed.
+fn matches_any_port(patterns: &str, host: &str, port: u16) -> bool {
+    matches_patterns(patterns, host, port) || matches_names(patterns, &[clean_host(host).to_string()])
 }
 
 fn read_known_hosts(path: &Path) -> Result<Option<String>, String> {
@@ -187,7 +200,7 @@ pub fn is_revoked(paths: &[&Path], host: &str, port: u16, key: &PublicKey) -> Re
             let (Some(patterns), Some(_alg), Some(b64)) = (f.next(), f.next(), f.next()) else {
                 continue;
             };
-            if !matches_patterns(patterns, host, port) {
+            if !matches_any_port(patterns, host, port) {
                 continue;
             }
             if let Ok(parsed) = russh::keys::parse_public_key_base64(b64)
@@ -216,7 +229,7 @@ pub fn cert_authorities(paths: &[&Path], host: &str, port: u16) -> Result<Vec<Pu
             let (Some(patterns), Some(_alg), Some(b64)) = (f.next(), f.next(), f.next()) else {
                 continue;
             };
-            if !matches_patterns(patterns, host, port) {
+            if !matches_any_port(patterns, host, port) {
                 continue;
             }
             if let Ok(parsed) = russh::keys::parse_public_key_base64(b64) {
@@ -228,6 +241,17 @@ pub fn cert_authorities(paths: &[&Path], host: &str, port: u16) -> Result<Vec<Pu
 }
 
 fn check_text(text: &str, host: &str, port: u16, key: &PublicKey) -> Verify {
+    match check_names(text, &candidate_names(host, port), key) {
+        // The same server may listen on several ports: a line without one can
+        // vouch for its key there, not call another key a change.
+        Verify::Unknown if check_names(text, &[clean_host(host).to_string()], key) == Verify::Matched => {
+            Verify::Matched
+        }
+        v => v,
+    }
+}
+
+fn check_names(text: &str, names: &[String], key: &PublicKey) -> Verify {
     let mut first_mismatch: Option<usize> = None;
     for (idx, raw) in text.lines().enumerate() {
         let line = raw.trim();
@@ -238,7 +262,7 @@ fn check_text(text: &str, host: &str, port: u16, key: &PublicKey) -> Verify {
         let (Some(patterns), Some(_alg), Some(b64)) = (f.next(), f.next(), f.next()) else {
             continue;
         };
-        if !matches_patterns(patterns, host, port) {
+        if !matches_names(patterns, names) {
             continue;
         }
         // Skip unsupported or corrupt keys (e.g. legacy ssh-dss) so later lines still check.
@@ -261,17 +285,22 @@ fn check_text(text: &str, host: &str, port: u16, key: &PublicKey) -> Verify {
 /// like a changed identity.
 pub fn recorded_first(path: &Path, host: &str, port: u16, algorithms: &[Algorithm]) -> Vec<Algorithm> {
     let text = read_known_hosts(path).ok().flatten().unwrap_or_default();
-    let recorded: Vec<Algorithm> = text
-        .lines()
-        .filter_map(|line| {
-            let mut f = line.split_whitespace();
-            let (patterns, _alg, b64) = (f.next()?, f.next()?, f.next()?);
-            if patterns.starts_with(['#', '@']) || !matches_patterns(patterns, host, port) {
-                return None;
-            }
-            Some(russh::keys::parse_public_key_base64(b64).ok()?.algorithm())
-        })
-        .collect();
+    let recorded_at = |names: &[String]| -> Vec<Algorithm> {
+        text.lines()
+            .filter_map(|line| {
+                let mut f = line.split_whitespace();
+                let (patterns, _alg, b64) = (f.next()?, f.next()?, f.next()?);
+                if patterns.starts_with(['#', '@']) || !matches_names(patterns, names) {
+                    return None;
+                }
+                Some(russh::keys::parse_public_key_base64(b64).ok()?.algorithm())
+            })
+            .collect()
+    };
+    let mut recorded = recorded_at(&candidate_names(host, port));
+    if recorded.is_empty() {
+        recorded = recorded_at(&[clean_host(host).to_string()]);
+    }
     // An RSA key is the same one whatever hash signs with it.
     let rsa = |a: &Algorithm| matches!(a, Algorithm::Rsa { .. });
     let known = |a: &Algorithm| recorded.iter().any(|r| r == a || (rsa(r) && rsa(a)));
@@ -380,7 +409,7 @@ fn is_revoked_text(text: &str, host: &str, port: u16, key: &PublicKey) -> Option
         let (Some(patterns), Some(_alg), Some(b64)) = (f.next(), f.next(), f.next()) else {
             continue;
         };
-        if !matches_patterns(patterns, host, port) {
+        if !matches_any_port(patterns, host, port) {
             continue;
         }
         if let Ok(parsed) = russh::keys::parse_public_key_base64(b64)
@@ -516,6 +545,45 @@ mod tests {
             check_host_key(&primary, Some(&user_kh), "10.0.0.1", 2222, &key).unwrap(),
             Verify::Revoked { line: 1 }
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lines_without_port_cover_other_ports_as_in_openssh() {
+        let dir = temp_dir("ports");
+        let path = dir.join("known_hosts");
+        let (host, ca, revoked, other) = (gen_ed25519(7), gen_ed25519(8), gen_ed25519(9), gen_ed25519(10));
+        let line = |k: &PublicKey| k.to_openssh().unwrap();
+        std::fs::write(
+            &path,
+            format!(
+                "srv.example {}\n@cert-authority *.example,!bad.example {}\n@revoked srv.example {}\n\
+                 [srv.example]:2022 {}\n",
+                line(&host),
+                line(&ca),
+                line(&revoked),
+                line(&other),
+            ),
+        )
+        .unwrap();
+        let check = |port, key: &PublicKey| check_host_key(&path, None, "srv.example", port, key).unwrap();
+        assert_eq!(check(2222, &host), Verify::Matched);
+        // Another key there is new, not a change: only port 22 has a record.
+        assert_eq!(check(2222, &other), Verify::Unknown);
+        assert_eq!(check(22, &other), Verify::Changed { line: 1 });
+        // A line with the port goes first.
+        assert_eq!(check(2022, &other), Verify::Matched);
+        assert_eq!(check(2022, &host), Verify::Changed { line: 4 });
+        for port in [22, 2222] {
+            assert_eq!(check(port, &revoked), Verify::Revoked { line: 3 });
+            let cas = |h| cert_authorities(&[&path], h, port).unwrap();
+            assert_eq!(cas("srv.example"), std::slice::from_ref(&ca));
+            assert!(cas("bad.example").is_empty());
+        }
+        // A new key on another port is saved for that port only.
+        learn_host_key(&path, "srv.example", 2222, &other).unwrap();
+        assert_eq!(check(2222, &other), Verify::Matched);
+        assert_eq!(check(22, &host), Verify::Matched);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -1020,8 +1020,12 @@ impl Render for UpdateDialog {
 
                 // Right: what can be done now, the main action last.
                 let get = |page: String| {
-                    ui::btn("upd-get", tr!("Download from GitHub"), ButtonKind::Primary)
-                        .on_click(move |_, _, _| open_url(&page))
+                    // Not even by hand while macOS is too old for it.
+                    let label = match blocker {
+                        Some(Blocker::NeedsMacOs { .. }) => tr!("View on GitHub"),
+                        _ => tr!("Download from GitHub"),
+                    };
+                    ui::btn("upd-get", label, ButtonKind::Primary).on_click(move |_, _, _| open_url(&page))
                 };
                 let later = || close_btn("upd-later", tr!("Later"), ButtonKind::Secondary);
                 footer = match st.phase {
@@ -1067,7 +1071,7 @@ impl Render for UpdateDialog {
                     // The new version is in place: it runs once Cefiro Terminal is opened again.
                     Phase::Failed if reopen => footer.child(later()).child(
                         ui::btn("upd-quit", tr!("Quit Cefiro Terminal"), ButtonKind::Primary)
-                            .on_click(|_, window, cx| window.defer(cx, crate::workspace::quit_confirmed)),
+                            .on_click(|_, _, cx| cx.defer(crate::workspace::quit)),
                     ),
                     Phase::Failed => {
                         let footer = footer.child(later());

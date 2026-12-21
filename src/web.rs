@@ -11,7 +11,9 @@
 //!
 //! Also here: [`AccessError`], what a dashboard request ends in when the
 //! account asks for a one-time code, and [`Tunnel`], a listener on the Mac's
-//! loopback that relays a browser or viewer to a display through the route.
+//! loopback that relays a browser or viewer to a display through the route;
+//! and what the consoles of both share: [`Refused`] (they don't connect again
+//! by themselves) and [`Silence`] (a link that died without a word).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -59,6 +61,17 @@ impl From<anyhow::Error> for ListError {
     fn from(e: anyhow::Error) -> Self {
         ListError::Other(format!("{e:#}"))
     }
+}
+
+/// A console that didn't open because something said no (the sign-in, the
+/// certificate, the user): connecting again by itself would get the same.
+pub(crate) use crate::remote::Final as Refused;
+
+/// Ask for a line in the terminal; ⌃C there is a no ([`Refused`]).
+pub async fn ask(tty: &Tty, prompt: &str, echo: bool) -> Result<String> {
+    tty.read_line(prompt, echo)
+        .await
+        .map_err(|e| Refused(format!("{e:#}")).into())
 }
 
 /// What a dashboard request ends in besides its answer: a [`ListError`], or
@@ -133,11 +146,33 @@ pub(crate) fn lookup_known(text: &str, id: &str) -> Option<String> {
         .find_map(|l| l.split_once(' ').filter(|(h, _)| *h == id).map(|(_, f)| f.to_string()))
 }
 
+/// The file of pinned certificates; empty only while it doesn't exist. One
+/// that can't be read may hold the certificate of this very server: then
+/// nothing is trusted and the file is never written over.
+fn read_pins(path: &Path) -> Result<String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(Refused(tr!(
+            "Couldn't read the trusted certificates in {path} ({e}); not connecting. Fix the file or its permissions, then try again.",
+            path = path.display(),
+            e = e
+        ))
+        .into()),
+    }
+}
+
+/// The fingerprint pinned for `id` in the file at `path`.
+fn pinned(path: &Path, id: &str) -> Result<Option<String>> {
+    let _guard = KH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    Ok(lookup_known(&read_pins(path)?, id))
+}
+
 pub(crate) fn remember_key(service: &Service, path: &Path, id: &str, fp: &str, overwrite: bool) -> Result<()> {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let existing = std::fs::read_to_string(path).unwrap_or_default();
+    let existing = read_pins(path)?;
     let mut lines: Vec<String> = Vec::new();
     let mut replaced = false;
     for line in existing.lines() {
@@ -317,12 +352,7 @@ pub async fn verify_tofu_interactive(
     }
     let path = known_hosts_path(service).ok_or_else(|| anyhow!("cannot determine home directory"))?;
     let id = known_hosts_key(gateway, host, port);
-    let known = {
-        let _guard = KH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let text = std::fs::read_to_string(&path).unwrap_or_default();
-        lookup_known(&text, &id)
-    };
-    match known {
+    match pinned(&path, &id)? {
         Some(saved) if saved == obs.fingerprint => Ok(()),
         Some(saved) => {
             tty.error(&format!(
@@ -337,7 +367,7 @@ pub async fn verify_tofu_interactive(
                 tr!("Received SHA-256"),
                 obs.fingerprint,
             ));
-            bail!("{}", tr!("{product} TLS certificate mismatch", product = service.name));
+            Err(Refused(tr!("{product} TLS certificate mismatch", product = service.name)).into())
         }
         None => {
             tty.info(&format!(
@@ -350,12 +380,15 @@ pub async fn verify_tofu_interactive(
                 obs.fingerprint
             ));
             loop {
-                let a = tty
-                    .read_line(tr!("Are you sure you want to continue connecting (yes/no)? "), true)
-                    .await?;
+                let a = ask(
+                    tty,
+                    tr!("Are you sure you want to continue connecting (yes/no)? "),
+                    true,
+                )
+                .await?;
                 match a.trim().to_ascii_lowercase().as_str() {
                     "yes" | "y" | "si" | "sí" => break,
-                    "no" | "n" => bail!("{}", tr!("connection cancelled")),
+                    "no" | "n" => return Err(Refused(tr!("connection cancelled").into()).into()),
                     _ => {}
                 }
             }
@@ -382,12 +415,7 @@ pub fn verify_tofu_non_interactive(
     }
     let path = known_hosts_path(service).ok_or_else(|| ListError::Other("cannot determine home directory".into()))?;
     let id = known_hosts_key(gateway, host, port);
-    let known = {
-        let _guard = KH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let text = std::fs::read_to_string(&path).unwrap_or_default();
-        lookup_known(&text, &id)
-    };
-    match known {
+    match pinned(&path, &id)? {
         Some(saved) if saved == obs.fingerprint => Ok(()),
         Some(_) => Err(ListError::UntrustedCert {
             host: host.to_string(),
@@ -481,16 +509,37 @@ pub async fn connect_tls(
     Ok((stream, obs))
 }
 
-/// A TLS stream whose certificate passed [`verify_tofu_interactive`].
-pub async fn open_verified_tls(
+/// [`connect_tls`], boxed: the certificate is still to be checked.
+pub async fn connect_unchecked(
+    service: &Service,
+    gateway: Option<&crate::gateway::Gateway>,
+    host: &str,
+    port: u16,
+    user: &str,
+    tty: Option<&Tty>,
+) -> Result<(BoxStream, CertObservation)> {
+    #[cfg(test)]
+    if let Some(s) = fake::dial(host, port).await {
+        let trusted = CertObservation {
+            ca_trusted: true,
+            fingerprint: String::new(),
+        };
+        return Ok((s?, trusted));
+    }
+    let (stream, obs) = connect_tls(service, gateway, host, port, user, tty).await?;
+    Ok((Box::new(stream), obs))
+}
+
+/// A stream whose certificate passed [`verify_tofu_interactive`].
+pub async fn open_verified(
     service: &Service,
     gateway: Option<&crate::gateway::Gateway>,
     host: &str,
     port: u16,
     user: &str,
     tty: &Tty,
-) -> Result<TlsStream> {
-    let (stream, obs) = connect_tls(service, gateway, host, port, user, Some(tty)).await?;
+) -> Result<BoxStream> {
+    let (stream, obs) = connect_unchecked(service, gateway, host, port, user, Some(tty)).await?;
     verify_tofu_interactive(service, gateway, host, port, &obs, tty).await?;
     Ok(stream)
 }
@@ -506,18 +555,17 @@ pub async fn open_checked(
     user: &str,
     tty: Option<&Tty>,
 ) -> std::result::Result<BoxStream, ListError> {
-    #[cfg(test)]
-    if let Some(s) = fake::dial(host, port).await {
-        return s.map_err(|e| ListError::Other(e.to_string()));
-    }
-    let (stream, obs) = connect_tls(service, gateway, host, port, user, tty)
-        .await
-        .map_err(|e| ListError::Other(format!("{e:#}")))?;
+    let (stream, obs) = connect_unchecked(service, gateway, host, port, user, tty).await?;
     match tty {
-        Some(t) => verify_tofu_interactive(service, gateway, host, port, &obs, t).await?,
+        Some(t) => verify_tofu_interactive(service, gateway, host, port, &obs, t)
+            .await
+            .map_err(|e| match e.downcast::<Refused>() {
+                Ok(Refused(why)) => ListError::Rejected(why),
+                Err(e) => e.into(),
+            })?,
         None => verify_tofu_non_interactive(service, gateway, host, port, &obs)?,
     }
-    Ok(Box::new(stream))
+    Ok(stream)
 }
 
 /// Local fake servers for tests: `host:port` registered here is dialed in
@@ -764,6 +812,56 @@ pub fn host_header(host: &str, port: u16) -> String {
     }
 }
 
+/// Longest text of a server shown in an error.
+const MAX_ERROR_TEXT: usize = 300;
+
+/// `text` of a server as an error shows it: one line, without control
+/// characters (it may end up in a terminal), and not too long.
+pub fn short_text(text: &str) -> String {
+    let mut out = String::new();
+    for word in text.split(|c: char| c.is_whitespace() || c.is_control()) {
+        if word.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+        if let Some((end, _)) = out.char_indices().nth(MAX_ERROR_TEXT) {
+            out.truncate(end);
+            out.push('…');
+            break;
+        }
+    }
+    out
+}
+
+/// What the body of an HTTP error says, in short: the messages of a JSON one,
+/// the title of a page (a proxy's), else its first line.
+pub fn error_body(body: &[u8]) -> String {
+    if let Ok(serde_json::Value::Object(o)) = serde_json::from_slice(body) {
+        let text = |v: &serde_json::Value| v.as_str().map(str::trim).unwrap_or_default().to_string();
+        let mut said = vec![o.get("message").map(text).unwrap_or_default()];
+        for (field, why) in o.get("errors").and_then(|e| e.as_object()).into_iter().flatten() {
+            said.push(format!("{field}: {}", text(why)));
+        }
+        said.retain(|s| !s.is_empty());
+        return short_text(&said.join("; "));
+    }
+    let head = String::from_utf8_lossy(&body[..body.len().min(16 * 1024)]);
+    let head = head.trim_start();
+    if head.starts_with('<') {
+        // Only ASCII changes, so the positions are those of `head`.
+        let lower = head.to_ascii_lowercase();
+        let title = lower.find("<title").and_then(|at| {
+            let from = at + lower[at..].find('>')? + 1;
+            Some(&head[from..from + lower[from..].find("</title")?])
+        });
+        return short_text(title.unwrap_or_default());
+    }
+    short_text(head.lines().next().unwrap_or_default())
+}
+
 pub struct HttpResponse {
     pub status: u16,
     pub reason: String,
@@ -798,8 +896,8 @@ async fn read_http_head_buf<S: AsyncRead + Unpin>(
     let status: u16 = parts
         .next()
         .and_then(|s| s.parse().ok())
-        .ok_or_else(|| anyhow!("invalid HTTP status line: {status_line}"))?;
-    let reason = parts.next().unwrap_or("").trim().to_string();
+        .ok_or_else(|| anyhow!("invalid HTTP status line: {}", short_text(status_line)))?;
+    let reason = short_text(parts.next().unwrap_or(""));
     let mut headers = HashMap::new();
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
@@ -1044,11 +1142,94 @@ pub struct WsConn<S> {
     out: Vec<u8>,
     /// Outcome of a received Close frame, kept until `out` finishes flushing.
     pending_close: Option<std::result::Result<(), String>>,
+    /// Pings and what came back.
+    pub silence: Silence,
 }
 
 pub enum WsMsg {
     Binary(Vec<u8>),
     Text(Vec<u8>),
+}
+
+/// What [`WsConn::next`] waited for.
+pub enum WsNext {
+    Msg(WsMsg),
+    /// The server closed.
+    Closed,
+    /// All that was queued has been written.
+    Written,
+}
+
+/// How a console's link is found dead when the network goes without a word:
+/// each keepalive also sends a ping, and any traffic is an answer. Only a
+/// server that has answered a ping counts as silent, so one that doesn't
+/// know them never loses a healthy idle console.
+pub struct Silence {
+    /// How often to ping.
+    pub every: Duration,
+    /// Off for a server that can't take pings.
+    pub pings: bool,
+    answers: bool,
+    unanswered: u32,
+}
+
+/// Pings without any answer before the link counts as down.
+const MAX_UNANSWERED: u32 = 3;
+
+impl Default for Silence {
+    fn default() -> Self {
+        Silence {
+            every: Duration::from_secs(30),
+            pings: true,
+            answers: false,
+            unanswered: 0,
+        }
+    }
+}
+
+impl Silence {
+    /// Something arrived.
+    pub fn heard(&mut self) {
+        self.unanswered = 0;
+    }
+
+    /// An answer to a ping arrived.
+    pub fn answered(&mut self) {
+        self.answers = true;
+        self.heard();
+    }
+
+    /// Nothing arrived since the last few pings, answered before or not.
+    pub fn quiet(&self) -> bool {
+        self.unanswered >= MAX_UNANSWERED
+    }
+
+    /// A ping is due: `true` if the previous ones say the link is down.
+    pub fn ping(&mut self) -> bool {
+        if self.answers && self.quiet() {
+            return true;
+        }
+        self.unanswered = self.unanswered.saturating_add(1);
+        false
+    }
+}
+
+/// Most of a paste sent in one message (pveproxy drops a console that gets
+/// one over 128 KiB).
+pub const MAX_TYPED: usize = 32 * 1024;
+
+/// Take the next piece of `typed` to send: at most [`MAX_TYPED`] bytes, never
+/// cutting a UTF-8 character.
+pub fn next_typed(typed: &mut Vec<u8>) -> Vec<u8> {
+    if typed.len() <= MAX_TYPED {
+        return std::mem::take(typed);
+    }
+    let cut = (MAX_TYPED - 3..=MAX_TYPED)
+        .rev()
+        .find(|i| typed[*i] & 0xc0 != 0x80)
+        .unwrap_or(MAX_TYPED);
+    let rest = typed.split_off(cut);
+    std::mem::replace(typed, rest)
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> WsConn<S> {
@@ -1111,6 +1292,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsConn<S> {
             frag: None,
             out: Vec::new(),
             pending_close: None,
+            silence: Silence::default(),
         })
     }
 
@@ -1162,8 +1344,36 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsConn<S> {
         self.write_frame(0x01, payload.as_bytes()).await
     }
 
+    /// Queue a message: [`WsConn::next`] writes it while it reads.
+    pub fn queue_binary(&mut self, payload: &[u8]) {
+        self.queue_frame(0x02, payload);
+    }
+
+    pub fn queue_text(&mut self, payload: &str) {
+        self.queue_frame(0x01, payload.as_bytes());
+    }
+
+    /// Queue a ping. `false`: the earlier ones say the link is down.
+    pub fn queue_ping(&mut self) -> bool {
+        if !self.silence.pings {
+            return true;
+        }
+        if self.silence.ping() {
+            return false;
+        }
+        self.queue_frame(0x09, b"cefiro");
+        true
+    }
+
+    /// All that was queued has been written.
+    pub fn idle(&self) -> bool {
+        self.out.is_empty()
+    }
+
+    /// Say goodbye, without waiting long for a server that no longer reads.
     pub async fn write_close(&mut self) {
-        let _ = self.write_frame(0x08, &[]).await;
+        self.queue_frame(0x08, &[]);
+        let _ = tokio::time::timeout(Duration::from_secs(5), self.flush_out()).await;
     }
 
     /// The next data message (`None` once the server closes); pings are
@@ -1173,10 +1383,58 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsConn<S> {
     /// it is complete, a fragmented message is kept in the connection, and
     /// replies (pong, close) are queued and written as they can be.
     pub async fn read_msg(&mut self) -> Result<Option<WsMsg>> {
+        loop {
+            match self.next().await? {
+                WsNext::Msg(m) => return Ok(Some(m)),
+                WsNext::Closed => return Ok(None),
+                WsNext::Written => {}
+            }
+        }
+    }
+
+    /// Write what is queued and wait for more bytes at the same time: a server
+    /// that reads nothing until its output is taken can't block both ends.
+    /// `None` once everything queued has been written. Cancel-safe.
+    async fn exchange(&mut self, into: &mut [u8]) -> Result<Option<usize>> {
+        use std::pin::Pin;
+        use std::task::Poll;
+        let (stream, out) = (&mut self.stream, &mut self.out);
+        let had = !out.is_empty();
+        std::future::poll_fn(|cx| {
+            while !out.is_empty() {
+                match Pin::new(&mut *stream).poll_write(cx, out) {
+                    Poll::Ready(Ok(0)) => {
+                        return Poll::Ready(Err(anyhow!("WebSocket connection closed while writing")));
+                    }
+                    Poll::Ready(Ok(n)) => drop(out.drain(..n)),
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e.into())),
+                    Poll::Pending => break,
+                }
+            }
+            if out.is_empty() {
+                match Pin::new(&mut *stream).poll_flush(cx) {
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e.into())),
+                    Poll::Ready(Ok(())) if had => return Poll::Ready(Ok(None)),
+                    _ => {}
+                }
+            }
+            let mut read = tokio::io::ReadBuf::new(into);
+            match Pin::new(&mut *stream).poll_read(cx, &mut read) {
+                Poll::Ready(Ok(())) => Poll::Ready(Ok(Some(read.filled().len()))),
+                Poll::Ready(Err(e)) => Poll::Ready(Err(e.into())),
+                Poll::Pending => Poll::Pending,
+            }
+        })
+        .await
+    }
+
+    /// Like [`WsConn::read_msg`], also returning once what was queued has been
+    /// written, so more can be queued without piling it up.
+    pub async fn next(&mut self) -> Result<WsNext> {
         if let Some(outcome) = self.pending_close.clone() {
             let _ = self.flush_out().await;
             self.pending_close = None;
-            return outcome.map(|()| None).map_err(|e| anyhow!("{e}"));
+            return outcome.map(|()| WsNext::Closed).map_err(|e| anyhow!("{e}"));
         }
         loop {
             while let Some((fin, opcode, payload, used)) = parse_frame(&self.buf)? {
@@ -1197,23 +1455,22 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsConn<S> {
                             }
                         };
                         self.pending_close = Some(outcome.clone());
-                        self.queue_frame(0x08, &[]);
-                        let _ = self.flush_out().await;
+                        self.write_close().await;
                         self.pending_close = None;
-                        return outcome.map(|()| None).map_err(|e| anyhow!("{e}"));
+                        return outcome.map(|()| WsNext::Closed).map_err(|e| anyhow!("{e}"));
                     }
                     0x09 => {
                         // Ping -> Pong with identical payload, sent before
                         // waiting for more.
                         self.queue_frame(0x0a, &payload);
                     }
-                    0x0a => {} // Pong
+                    0x0a => self.silence.answered(),
                     0x01 | 0x02 => {
                         if self.frag.is_some() {
                             bail!("unexpected WebSocket data frame inside fragmented message");
                         }
                         if fin {
-                            return Ok(Some(if opcode == 0x01 {
+                            return Ok(WsNext::Msg(if opcode == 0x01 {
                                 WsMsg::Text(payload)
                             } else {
                                 WsMsg::Binary(payload)
@@ -1230,7 +1487,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsConn<S> {
                         }
                         assembled.extend_from_slice(&payload);
                         if fin {
-                            return Ok(Some(if op == 0x01 {
+                            return Ok(WsNext::Msg(if op == 0x01 {
                                 WsMsg::Text(assembled)
                             } else {
                                 WsMsg::Binary(assembled)
@@ -1241,17 +1498,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsConn<S> {
                     _ => bail!("unsupported WebSocket opcode {opcode}"),
                 }
             }
-            if !self.out.is_empty() {
-                self.flush_out().await?;
-            }
             let mut tmp = [0u8; 8192];
-            let r = self.stream.read(&mut tmp).await?;
+            let Some(r) = self.exchange(&mut tmp).await? else {
+                return Ok(WsNext::Written);
+            };
             if r == 0 {
                 if self.buf.is_empty() && self.frag.is_none() {
                     return Err(ClosedWithoutFrame.into());
                 }
                 bail!("WebSocket closed in the middle of a message");
             }
+            self.silence.heard();
             self.buf.extend_from_slice(&tmp[..r]);
         }
     }
@@ -1407,6 +1664,7 @@ pub(crate) mod tests {
                 frag: None,
                 out: Vec::new(),
                 pending_close: None,
+                silence: Silence::default(),
             };
             let short = Duration::from_millis(20);
             // A text frame arriving in pieces, each read given up before it ends.
@@ -1439,6 +1697,7 @@ pub(crate) mod tests {
                 frag: None,
                 out: Vec::new(),
                 pending_close: None,
+                silence: Silence::default(),
             };
             drop(server2);
             assert!(ws2.read_msg().await.err().unwrap().is::<ClosedWithoutFrame>());
@@ -1462,6 +1721,7 @@ pub(crate) mod tests {
                 frag: None,
                 out: Vec::new(),
                 pending_close: None,
+                silence: Silence::default(),
             };
             let ping: Vec<u8> = [0x89u8, 20].into_iter().chain(0..20u8).collect();
             let pinger = tokio::spawn(async move {
@@ -1553,6 +1813,122 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_unreadable_pin_file_is_neither_trusted_nor_rewritten() {
+        let dir = std::env::temp_dir().join(format!("cefiro-terminal-webpins-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // None yet: nothing is pinned.
+        assert_eq!(pinned(&dir.join("missing"), "pve.local:8006").unwrap(), None);
+        // Not text, so it can't be read whoever runs the test.
+        let path = dir.join("test_known_hosts");
+        let damaged = b"pve.local:8006 aa:bb\n\xff\xfe\n";
+        std::fs::write(&path, damaged).unwrap();
+        let e = pinned(&path, "pve.local:8006").unwrap_err();
+        assert!(e.is::<Refused>() && e.to_string().contains("test_known_hosts"), "{e}");
+        for overwrite in [false, true] {
+            assert!(remember_key(&TEST, &path, "other:8006", "cc:dd", overwrite).is_err());
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), damaged);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn error_bodies_are_told_in_a_short_line() {
+        let json = br#"{"data":null,"message":"Parameter verification failed.\n","errors":{"vmid":"not\u001b[31m a\nnumber"}}"#;
+        assert_eq!(
+            error_body(json),
+            "Parameter verification failed.; vmid: not [31m a number"
+        );
+        let page = b"<!DOCTYPE html>\n<html><head><TITLE>502 Bad\n Gateway</TITLE></head><body>lots</body></html>";
+        assert_eq!(error_body(page), "502 Bad Gateway");
+        assert_eq!(error_body(b"<html><body>no title</body></html>"), "");
+        assert_eq!(error_body(b"no quorum\r\nat line 1\r\n"), "no quorum");
+        let long = error_body("ñ ".repeat(5000).as_bytes());
+        assert_eq!(long.chars().count(), MAX_ERROR_TEXT + 1);
+        assert!(long.ends_with('…'));
+    }
+
+    #[test]
+    fn pastes_are_cut_in_pieces_without_breaking_characters() {
+        let text = "a€".repeat(20_000);
+        let mut typed = text.clone().into_bytes();
+        let mut pieces = Vec::new();
+        while !typed.is_empty() {
+            pieces.push(next_typed(&mut typed));
+        }
+        assert!(pieces.len() == 3 && pieces.iter().all(|p| p.len() <= MAX_TYPED));
+        let back: Vec<String> = pieces.into_iter().map(|p| String::from_utf8(p).unwrap()).collect();
+        assert_eq!(back.concat(), text);
+        // Not text: cut all the same.
+        let mut bytes = vec![0x80u8; MAX_TYPED + 1];
+        assert_eq!(next_typed(&mut bytes).len(), MAX_TYPED);
+        assert_eq!(bytes.len(), 1);
+    }
+
+    fn ws_over<S>(stream: S) -> WsConn<S> {
+        WsConn {
+            stream,
+            buf: Vec::new(),
+            frag: None,
+            out: Vec::new(),
+            pending_close: None,
+            silence: Silence::default(),
+        }
+    }
+
+    /// Both ends send more than the pipe holds, and the server reads nothing
+    /// until its output is taken.
+    #[test]
+    fn ws_reads_while_it_writes() {
+        runtime().block_on(async {
+            let (client, mut server) = tokio::io::duplex(1024);
+            let mut ws = ws_over(client);
+            let big = vec![7u8; 60_000];
+            ws.queue_binary(&big);
+            let theirs = big.clone();
+            let srv = tokio::spawn(async move {
+                let mut frame = vec![0x82u8, 126];
+                frame.extend_from_slice(&(theirs.len() as u16).to_be_bytes());
+                frame.extend_from_slice(&theirs);
+                server.write_all(&frame).await.unwrap();
+                let mut got = ws_over(server);
+                let Some(WsMsg::Binary(b)) = got.read_msg().await.unwrap() else {
+                    panic!("expected the paste");
+                };
+                b
+            });
+            let both = async {
+                let (mut read, mut written) = (None, false);
+                while read.is_none() || !written {
+                    match ws.next().await.unwrap() {
+                        WsNext::Msg(WsMsg::Binary(b)) => read = Some(b),
+                        WsNext::Written => written = true,
+                        _ => panic!("unexpected"),
+                    }
+                }
+                read.unwrap()
+            };
+            let read = tokio::time::timeout(Duration::from_secs(5), both)
+                .await
+                .expect("both ends waited for each other");
+            assert!(read == big && ws.idle());
+            assert_eq!(srv.await.unwrap(), big);
+        });
+    }
+
+    #[test]
+    fn silence_is_a_drop_only_for_a_server_that_answered_before() {
+        let mut s = Silence::default();
+        assert!((0..20).all(|_| !s.ping()) && s.quiet());
+        s.answered();
+        assert!((0..MAX_UNANSWERED).all(|_| !s.ping()));
+        assert!(s.ping());
+        // Any traffic is a sign of life.
+        s.heard();
+        assert!(!s.ping());
+    }
+
+    #[test]
     fn upgrade_refusal_is_typed() {
         runtime().block_on(async {
             let (client, mut server) = tokio::io::duplex(8192);
@@ -1612,6 +1988,7 @@ pub(crate) mod tests {
                 frag: None,
                 out: Vec::new(),
                 pending_close: None,
+                silence: Silence::default(),
             },
         )
     }
@@ -1665,6 +2042,7 @@ pub(crate) mod tests {
                 frag: None,
                 out: Vec::new(),
                 pending_close: None,
+                silence: Silence::default(),
             },
         ))
     }
@@ -1729,6 +2107,7 @@ pub(crate) mod tests {
                 frag: None,
                 out: Vec::new(),
                 pending_close: None,
+                silence: Silence::default(),
             };
             s4.write_all(&[0x88, 0x02, 0x03, 0xf3]).await.unwrap(); // 1011
             assert!(ws.read_msg().await.is_err());
@@ -1747,6 +2126,7 @@ pub(crate) mod tests {
                 frag: None,
                 out: Vec::new(),
                 pending_close: None,
+                silence: Silence::default(),
             };
             let mut stream = ws_into_byte_stream(ws);
             let big = vec![0x42u8; 200 * 1024];

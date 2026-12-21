@@ -447,10 +447,12 @@ pub fn connect_session_with_snapshot(
         options: opts.clone(),
     });
     session.serial_break = Some(break_tx);
+    session.link.set_serial_line(!opts.hex_view);
     lines.set_waker(session.waker());
     session.serial_lines = Some(lines.clone());
     session.set_binary_out(binary_tx);
     session.watch_backlog(backlog);
+    session.watch_screen(screen_tx.downgrade());
     let port = Port {
         baud,
         opts,
@@ -466,6 +468,9 @@ pub fn connect_session_with_snapshot(
     std::thread::spawn(move || port.run(&device, &down));
     session
 }
+
+/// How long to try to open a device that has just come back.
+const SETTLE: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// What the threads of one serial tab share.
 struct Port {
@@ -497,11 +502,13 @@ impl Port {
         };
         // The adapter this tab is for: the profile's, then the one it opened.
         let mut identity = self.opts.usb.clone();
+        // The device has just come back: it may take a while to be ready.
+        let mut came_back = false;
         loop {
             set_link(&self.link, LINK_CONNECTING);
             set_down(down, None);
             let (path, info) = self.locate(device, identity.as_ref());
-            let Some(e) = self.run_once(&path, info.clone()) else {
+            let Some(e) = self.run_once(&path, info.clone(), std::mem::take(&mut came_back)) else {
                 break;
             };
             if self.gone() {
@@ -527,7 +534,10 @@ impl Port {
                     ),
                 ));
                 match self.wait_for_device(device, identity.as_ref()) {
-                    Some(true) => continue,
+                    Some(true) => {
+                        came_back = true;
+                        continue;
+                    }
                     None => break,
                     Some(false) => set_down_wait(down, DownWait::Choice),
                 }
@@ -618,12 +628,44 @@ impl Port {
         }
     }
 
+    /// Open the port. One that has just come back may still be busy or not
+    /// ready: that one is tried for [`SETTLE`], unless it goes away again or
+    /// the user presses Esc. `None` = the tab was closed.
+    fn open(&self, device: &str, came_back: bool) -> Option<Result<File, String>> {
+        let start = std::time::Instant::now();
+        let mut warned = false;
+        loop {
+            let (dtr, rts) = self.lines.wanted();
+            let why = match open_port(device, self.baud, &self.opts, dtr, rts) {
+                Ok(p) => return Some(Ok(p)),
+                Err(e) => e.to_string(),
+            };
+            if !came_back || start.elapsed() > SETTLE || !std::path::Path::new(device).exists() {
+                return Some(Err(why));
+            }
+            if !std::mem::replace(&mut warned, true) {
+                self.say(format!(
+                    "\x1b[2m{}\x1b[0m\n",
+                    tr!(
+                        "{device} isn't ready yet ({e}). Trying again… · Esc to stop.",
+                        device = device,
+                        e = why
+                    )
+                ));
+            }
+            match self.keys_rx.recv_timeout(std::time::Duration::from_millis(500)) {
+                Ok(k) if k == b"\x1b" => return Some(Err(why)),
+                Ok(_) | Err(flume::RecvTimeoutError::Timeout) => {}
+                Err(flume::RecvTimeoutError::Disconnected) => return None,
+            }
+        }
+    }
+
     /// One session on the port. `None` = the tab was closed; `Some(reason)` =
     /// the port could not be opened or went away.
-    fn run_once(&self, device: &str, info: Option<SerialDevice>) -> Option<String> {
+    fn run_once(&self, device: &str, info: Option<SerialDevice>, came_back: bool) -> Option<String> {
         use std::sync::atomic::{AtomicBool, Ordering};
-        let (dtr, rts) = self.lines.wanted();
-        let port = match open_port(device, self.baud, &self.opts, dtr, rts) {
+        let port = match self.open(device, came_back)? {
             Ok(p) => p,
             Err(e) => return Some(tr!("Couldn't open {device}: {e}", device = device, e = e)),
         };
@@ -962,13 +1004,13 @@ mod tests {
             })
         };
         let start = Instant::now();
-        while !matches!(
-            s.events.recv_timeout(Duration::from_millis(100)),
-            Ok(SessionEvent::ZmodemPick)
-        ) {
+        let id = loop {
+            if let Ok(SessionEvent::ZmodemPick(id)) = s.events.recv_timeout(Duration::from_millis(100)) {
+                break id;
+            }
             assert!(start.elapsed() < Duration::from_secs(20), "{}", s.screen_text());
-        }
-        s.zmodem_answer(Some(vec![file]));
+        };
+        s.zmodem_answer(id, Some(vec![file]));
         wait("file(s) sent");
         let got = remote.join().unwrap().unwrap();
         assert!(std::fs::read(&got[0]).unwrap() == data);
@@ -1218,11 +1260,19 @@ mod tests {
         );
         assert!(!s.serial_lines.as_ref().unwrap().snapshot().open);
         assert!(s.screen_text().contains("Waiting for"), "{}", s.screen_text());
-        // Plug it back (another pty behind the same name).
+        // Plug it back: at first the name is there but can't be opened as a port.
+        std::fs::write(&link, b"").unwrap();
+        wait_until("retrying", || s.screen_text().contains("isn't ready yet"), &s);
+        std::thread::sleep(Duration::from_millis(600));
+        assert_eq!(s.screen_text().matches("isn't ready yet").count(), 1);
+        assert!(s.down_info().is_none(), "still trying: {}", s.screen_text());
+        std::fs::remove_file(&link).unwrap();
+        // Then it works (another pty behind the same name).
         let (mut master, _slave, second) = pty();
         std::os::unix::fs::symlink(&second, &link).unwrap();
         wait_until("reconnected", || up(&s), &s);
-        assert_eq!(s.screen_text().matches("Connected").count(), 2, "{}", s.screen_text());
+        let connections = || s.screen_text().matches("Connected").count();
+        wait_until("a second message", || connections() == 2, &s);
         assert!(
             read_for(&master, 500).is_empty(),
             "the rest of the paste went to the new device"

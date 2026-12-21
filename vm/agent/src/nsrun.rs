@@ -10,11 +10,11 @@
 //! The process forks: the child is PID 1 of the new PID namespace and execs
 //! the client; the parent waits, forwarding signals and the exit code.
 //!
-//! `cefiro-terminal-vm-agent ovpn-up` / `ovpn-down` are OpenVPN's hooks: they write the DNS
-//! servers pushed by the server (`foreign_option_N=dhcp-option DNS …`) to the
-//! gateway's private `/run/cefiro-terminal-dns` (leaving `/etc/resolv.conf` intact so
-//! OpenVPN can re-resolve its server hostname on reconnect) and mark the tunnel
-//! up/down via `/run/cefiro-terminal-vpn-up`.
+//! `cefiro-terminal-vm-agent ovpn-up` / `ovpn-route-up` / `ovpn-down` are OpenVPN's hooks:
+//! they write the DNS servers pushed by the server (`foreign_option_N=dhcp-option DNS …`)
+//! to the gateway's private `/run/cefiro-terminal-dns` (leaving `/etc/resolv.conf` intact so
+//! OpenVPN can re-resolve its server hostname on reconnect) and mark the tunnel up, once
+//! it has its routes, or down via `/run/cefiro-terminal-vpn-up`.
 
 use crate::util::{self, check, cstr, mount};
 use std::path::Path;
@@ -428,14 +428,28 @@ pub fn ovpn_up() -> Result<(), String> {
         body.push_str(&format!("nameserver {s}\n"));
     }
     std::fs::write(DNS_FILE, body).map_err(|e| format!("{DNS_FILE}: {e}"))?;
-    std::fs::write(UP_MARKER, "").map_err(|e| format!("{UP_MARKER}: {e}"))?;
     let dns = if servers.is_empty() {
         msg!("none")
     } else {
         servers.join(", ")
     };
     println!("cefiro-terminal-vm-agent: {}", msg!("tunnel up, DNS: {dns}"));
+    if up_has_routes(std::env::var("script_context").ok().as_deref()) {
+        ovpn_route_up()?;
+    }
     Ok(())
+}
+
+/// Whether the tunnel already has its routes when OpenVPN runs `--up`: only
+/// in a restart that keeps the interface (`persist-tun`), where the routes
+/// stay and `--route-up` doesn't run again.
+fn up_has_routes(script_context: Option<&str>) -> bool {
+    script_context == Some("restart")
+}
+
+/// Before this the first connection would end in the kill switch.
+pub fn ovpn_route_up() -> Result<(), String> {
+    std::fs::write(UP_MARKER, "").map_err(|e| format!("{UP_MARKER}: {e}"))
 }
 
 pub fn ovpn_down() -> Result<(), String> {
@@ -456,6 +470,13 @@ mod tests {
             "# The DNS servers of the gateway this one goes through.\nnameserver 10.0.0.53\nnameserver 10.0.0.54\n"
         );
         assert!(!inherited_resolv_conf("").contains("nameserver"));
+    }
+
+    #[test]
+    fn up_waits_for_the_routes() {
+        assert!(!up_has_routes(Some("init")), "--route-up comes after the routes");
+        assert!(!up_has_routes(None));
+        assert!(up_has_routes(Some("restart")), "persist-tun: --route-up doesn't run");
     }
 
     #[test]

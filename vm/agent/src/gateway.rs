@@ -45,6 +45,8 @@ pub const MARK: u32 = 0x1;
 /// (`routing.direct`), with its own routing table.
 pub const DIRECT_MARK: u32 = 0x2;
 const DIRECT_TABLE: &str = "52";
+/// Routing table of the way out to the DNS servers a VPN client starts with.
+const RESOLVER_TABLE: &str = "53";
 /// How often each tunnel's round trip is measured, and how long one may take.
 const LATENCY_EVERY: Duration = Duration::from_secs(10);
 const LATENCY_TIMEOUT: Duration = Duration::from_secs(3);
@@ -60,9 +62,10 @@ static GATEWAYS: OnceLock<Mutex<GatewaysState>> = OnceLock::new();
 #[derive(Default)]
 struct GatewaysState {
     map: HashMap<String, Gateway>,
-    /// Indices currently owned by an in-flight `up()` call (the new gateway
-    /// itself and, when nested, its parent's index so `down(parent)` cannot
-    /// recycle it while the child is mid-setup).
+    /// Indices in use by an in-flight `up()` call (the new gateway itself
+    /// and, when nested, its parent's index so `down(parent)` cannot recycle
+    /// it while the child is mid-setup) or by a `down()` that has not deleted
+    /// the namespace yet.
     reserved: HashMap<u32, usize>,
     next_gen: u64,
 }
@@ -74,6 +77,15 @@ impl GatewaysState {
 
     fn reserve(&mut self, index: u32) {
         *self.reserved.entry(index).or_insert(0) += 1;
+    }
+
+    /// Takes gateway `id` out, keeping its index (and its parent's, whose
+    /// namespace its teardown touches) reserved until the guard is dropped:
+    /// a gateway created meanwhile must not get the `rgw<i>` about to go.
+    fn remove(&mut self, id: &str) -> Option<(Gateway, ReserveGuard)> {
+        let gw = self.map.remove(id)?;
+        let guard = ReserveGuard::new(self, std::iter::once(gw.index).chain(gw.parent_index));
+        Some((gw, guard))
     }
 
     fn release(&mut self, index: u32) {
@@ -213,6 +225,8 @@ struct Gateway {
     /// Who resolves what goes direct: the parent's DNS, or the uplink's.
     outside_dns: Vec<IpAddr>,
     latency: Arc<Mutex<Probe>>,
+    /// The HOTP counter its client left when it exited ([`clients::hotp_counter`]).
+    hotp_counter: Arc<Mutex<Option<u64>>>,
     /// DNS servers & search domains known when the gateway came up (WireGuard, `none`).
     dns: Vec<IpAddr>,
     search: Vec<String>,
@@ -564,6 +578,33 @@ fn direct_route(index: u32) -> Result<(), String> {
     .map(drop)
 }
 
+/// The rules that keep the DNS servers a VPN client starts with (`servers`)
+/// reachable outside its tunnel, once the tunnel has taken the default route:
+/// a client that reconnects by itself resolves its server's name again while
+/// the old tunnel is dead. Only the namespace's own traffic without [`MARK`],
+/// i.e. the client's: the user's still goes by the main table, into the
+/// tunnel or the kill switch, even to those same addresses.
+fn resolver_rules(ns: &str, a1: &str, servers: &[IpAddr]) -> Vec<Vec<String>> {
+    let servers: Vec<_> = servers.iter().filter(|ip| ip.is_ipv4()).collect();
+    if servers.is_empty() {
+        return vec![];
+    }
+    let argv = |s: String| s.split(' ').map(String::from).collect();
+    let route = format!("ip -n {ns} route replace default via {a1} dev eth0 table {RESOLVER_TABLE}");
+    let rules = servers.into_iter().map(|ip| {
+        format!("ip -n {ns} rule add iif lo fwmark 0x0/{MARK:#x} to {ip}/32 lookup {RESOLVER_TABLE} priority 90")
+    });
+    std::iter::once(route).chain(rules).map(argv).collect()
+}
+
+/// Applies [`resolver_rules`] in gateway `index`.
+fn resolver_route(index: u32, servers: &[IpAddr]) -> Result<(), String> {
+    for argv in resolver_rules(&ns_name(index), &link_addr(index, 1).to_string(), servers) {
+        run(&argv.iter().map(String::as_str).collect::<Vec<_>>())?;
+    }
+    Ok(())
+}
+
 /// Normalizes an IPv4 prefix to an inclusive `[start, end]` interval with host
 /// bits masked.
 fn ipv4_interval(ip: Ipv4Addr, len: u8) -> (u32, u32) {
@@ -781,7 +822,8 @@ fn wireguard_up(
 }
 
 /// What a client shares with its gateway: log, running flag, stdin, prompt,
-/// output channel, and the DNS servers of the gateway it goes through.
+/// output channel, the DNS servers of the gateway it goes through, and the
+/// HOTP counter it leaves.
 type ClientIo<'a> = (
     &'a Log,
     &'a Arc<Mutex<bool>>,
@@ -789,6 +831,7 @@ type ClientIo<'a> = (
     &'a Arc<Mutex<PromptState>>,
     &'a Arc<Mutex<Option<mpsc::Sender<OutputMsg>>>>,
     Option<&'a [IpAddr]>,
+    &'a Arc<Mutex<Option<u64>>>,
 );
 
 /// How long a line may stay unfinished before it counts as a prompt.
@@ -798,9 +841,21 @@ const PROMPT_IDLE: Duration = Duration::from_millis(400);
 #[derive(Default)]
 struct Output {
     partial: [Vec<u8>; 2],
+    /// A line was left unfinished since the last time-out of [`Output::next`].
+    unsettled: bool,
 }
 
 impl Output {
+    /// The next message. Times out, once, only if a line stays unfinished for
+    /// [`PROMPT_IDLE`]: an idle client never wakes the VM.
+    fn next(&mut self, rx: &mpsc::Receiver<OutputMsg>) -> Result<OutputMsg, mpsc::RecvTimeoutError> {
+        if std::mem::take(&mut self.unsettled) {
+            rx.recv_timeout(PROMPT_IDLE)
+        } else {
+            rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+        }
+    }
+
     /// Adds a chunk of stream `i`; returns the complete lines.
     fn feed(&mut self, i: usize, chunk: &[u8]) -> Vec<String> {
         let buf = &mut self.partial[i];
@@ -817,6 +872,7 @@ impl Output {
             // openconnect redraws some lines with \r: keep the last version
             lines.push(text.rsplit('\r').next().unwrap_or("").to_string());
         }
+        self.unsettled = self.partial.iter().any(|p| !p.is_empty());
         lines
     }
 
@@ -848,7 +904,7 @@ fn spawn_client(
     first_input: Option<&str>,
     gw: ClientIo,
 ) -> Result<Arc<ClientHandle>, String> {
-    let (log, running, stdin_slot, prompt, output_tx_slot, inherited_dns) = gw;
+    let (log, running, stdin_slot, prompt, output_tx_slot, inherited_dns, hotp_counter) = gw;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut cmd = Command::new(exe);
     cmd.arg("nsrun").arg("--dir").arg(state_dir_path(index, seq));
@@ -895,12 +951,12 @@ fn spawn_client(
     let (log2, prompt2, id2) = (log.clone(), prompt.clone(), id.to_string());
     std::thread::spawn(move || {
         let mut out = Output::default();
+        // Its lines go to the gateway's log only: the console is for the VM.
         loop {
-            match rx.recv_timeout(PROMPT_IDLE) {
+            match out.next(&rx) {
                 Ok(OutputMsg::Chunk(i, chunk)) => {
                     prompt2.lock().unwrap().text = None;
                     for line in out.feed(i, &chunk) {
-                        println!("[{id2}] {line}");
                         push_log(&log2, line);
                     }
                 }
@@ -928,15 +984,17 @@ fn spawn_client(
         prompt2.lock().unwrap().text = None;
     });
 
-    let (log, running, stdin_slot, output_tx_slot, id) = (
+    let (log, running, stdin_slot, output_tx_slot, hotp_counter, id) = (
         log.clone(),
         running.clone(),
         stdin_slot.clone(),
         output_tx_slot.clone(),
+        hotp_counter.clone(),
         id.to_string(),
     );
     std::thread::spawn(move || {
         let status = child.wait();
+        *hotp_counter.lock().unwrap() = clients::hotp_counter(&state_dir_path(index, seq));
         *running.lock().unwrap() = false;
         *stdin_slot.lock().unwrap() = None;
         *output_tx_slot.lock().unwrap() = None;
@@ -984,25 +1042,31 @@ fn openvpn_argv(
         clients::write_private(&dir, name, body.as_bytes())?;
     }
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    Ok([
+    Ok(openvpn_command(&dir, &exe.display().to_string()))
+}
+
+/// OpenVPN's command line, with the agent (`exe`) as its hooks.
+fn openvpn_command(dir: &str, exe: &str) -> Vec<String> {
+    let mut argv: Vec<String> = [
         "openvpn",
         "--cd",
-        &dir,
+        dir,
         "--config",
         "client.conf",
         "--script-security",
         "2",
-        "--up",
     ]
-    .iter()
-    .map(|s| s.to_string())
-    .chain([
-        format!("{} ovpn-up", exe.display()),
-        "--down".into(),
-        format!("{} ovpn-down", exe.display()),
-        "--up-restart".into(),
-    ])
-    .collect())
+    .map(String::from)
+    .into();
+    for (option, hook) in [
+        ("--up", "ovpn-up"),
+        ("--route-up", "ovpn-route-up"),
+        ("--down", "ovpn-down"),
+    ] {
+        argv.extend([option.to_string(), format!("{exe} {hook}")]);
+    }
+    argv.push("--up-restart".into());
+    argv
 }
 
 /// Resolves a VPN server's `host:port` inside the gateway `parent` goes out
@@ -1111,6 +1175,7 @@ pub fn up_with(id: &str, vpn: Vpn, parent: Option<&str>, routing: Routing) -> Re
     let stdin: Arc<Mutex<Option<ChildStdin>>> = Default::default();
     let prompt: Arc<Mutex<PromptState>> = Default::default();
     let output_tx: Arc<Mutex<Option<mpsc::Sender<OutputMsg>>>> = Default::default();
+    let hotp_counter: Arc<Mutex<Option<u64>>> = Default::default();
     let (index, seq, parent, client_servers, mut guard) = {
         let mut st = gateways();
         if st.map.contains_key(id) {
@@ -1170,6 +1235,7 @@ pub fn up_with(id: &str, vpn: Vpn, parent: Option<&str>, routing: Routing) -> Re
             outside_dns,
             inherited_dns,
             latency: Default::default(),
+            hotp_counter: hotp_counter.clone(),
             dns: vec![],
             search: vec![],
             wg_endpoints: vec![],
@@ -1186,7 +1252,7 @@ pub fn up_with(id: &str, vpn: Vpn, parent: Option<&str>, routing: Routing) -> Re
     };
     let parent_index = parent.as_ref().map(|p| p.index);
     let inherited = client_servers.as_deref();
-    let client = (&log, &running, &stdin, &prompt, &output_tx, inherited);
+    let client = (&log, &running, &stdin, &prompt, &output_tx, inherited, &hotp_counter);
     match &parent {
         Some(p) => push_log(
             &log,
@@ -1210,6 +1276,7 @@ pub fn up_with(id: &str, vpn: Vpn, parent: Option<&str>, routing: Routing) -> Re
         create_ns(index, parent_index)?;
         if !matches!(vpn, Vpn::None) {
             kill_switch(index)?;
+            resolver_route(index, inherited.unwrap_or(uplink_dns()))?;
         }
         if routing.direct {
             direct_route(index)?;
@@ -1376,7 +1443,7 @@ pub fn up_with(id: &str, vpn: Vpn, parent: Option<&str>, routing: Routing) -> Re
 
 /// Takes gateway `id` down, and first every gateway that goes out through it.
 pub fn down(id: &str) -> Result<(), String> {
-    let gw = loop {
+    let (gw, _index) = loop {
         let mut st = gateways();
         let children: Vec<String> = st
             .map
@@ -1385,10 +1452,7 @@ pub fn down(id: &str) -> Result<(), String> {
             .map(|(child, _)| child.clone())
             .collect();
         if children.is_empty() {
-            break st
-                .map
-                .remove(id)
-                .ok_or_else(|| msg!("the gateway {id} doesn't exist"))?;
+            break st.remove(id).ok_or_else(|| msg!("the gateway {id} doesn't exist"))?;
         }
         drop(st);
         for child in children {
@@ -1396,7 +1460,7 @@ pub fn down(id: &str) -> Result<(), String> {
         }
     };
     if !gw.up {
-        // `up()` still owns `index` in `reserved` and will clean it up when it finishes.
+        // `up()` keeps `index` reserved too and will clean it up when it finishes.
         println!("[{id}] {}", msg!("gateway cancelled while starting"));
         return Ok(());
     }
@@ -1502,6 +1566,8 @@ pub fn list() -> Vec<GatewayInfo> {
         parent: Option<String>,
         depth: usize,
         latency: Latency,
+        seq: u64,
+        hotp_counter: Option<u64>,
     }
     let mut snaps: Vec<Snap> = gateways()
         .map
@@ -1519,6 +1585,8 @@ pub fn list() -> Vec<GatewayInfo> {
             parent: g.parent.clone(),
             depth: g.depth,
             latency: latency_info(&g.latency.lock().unwrap()),
+            seq: g.seq,
+            hotp_counter: *g.hotp_counter.lock().unwrap(),
         })
         .collect();
     // Parents first, so a child sees its parent's final state.
@@ -1570,6 +1638,9 @@ pub fn list() -> Vec<GatewayInfo> {
                 saml_url,
                 parent: s.parent,
                 latency: Some(s.latency),
+                hotp_counter: s
+                    .hotp_counter
+                    .or_else(|| clients::hotp_counter(&state_dir_path(s.index, s.seq))),
             }
         })
         .collect();
@@ -2073,6 +2144,107 @@ mod tests {
         let nft_v6 = nest_rules_nft(&v6_only, &[]);
         assert!(nft_v6.contains("    iifname \"rgw*\" drop\n"), "{nft_v6}");
         assert!(!nft_v6.contains("set allowed"), "{nft_v6}");
+    }
+
+    fn some_gateway(index: u32, parent_index: Option<u32>) -> Gateway {
+        Gateway {
+            seq: 1,
+            index,
+            vpn: "none",
+            parent: None,
+            parent_index,
+            depth: 0,
+            routing: Default::default(),
+            inherited_dns: vec![],
+            outside_dns: vec![],
+            latency: Default::default(),
+            hotp_counter: Default::default(),
+            dns: vec![],
+            search: vec![],
+            wg_endpoints: vec![],
+            client: None,
+            running: Default::default(),
+            up: true,
+            log: Default::default(),
+            stdin: Default::default(),
+            prompt: Default::default(),
+            output_tx: Default::default(),
+        }
+    }
+
+    /// One created while another goes down must not get its namespace.
+    #[test]
+    fn an_index_is_free_only_after_the_teardown() {
+        let mut st = GatewaysState::default();
+        st.map.insert("a".into(), some_gateway(0, None));
+        st.map.insert("b".into(), some_gateway(1, Some(0)));
+        let (_, mut b) = st.remove("b").unwrap();
+        let (_, mut a) = st.remove("a").unwrap();
+        assert!(st.map.is_empty());
+        assert_eq!(st.next_index(), Some(2), "both namespaces are still there");
+        a.release_locked(&mut st);
+        assert_eq!(st.next_index(), Some(2), "b's link is still in a's");
+        b.release_locked(&mut st);
+        assert_eq!(st.next_index(), Some(0));
+        assert!(st.remove("a").is_none());
+    }
+
+    #[test]
+    fn an_idle_client_does_not_wake_the_reader() {
+        let (tx, rx) = mpsc::channel();
+        let mut out = Output::default();
+        let later = |tx: &mpsc::Sender<OutputMsg>, bytes: &'static [u8]| {
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(PROMPT_IDLE + Duration::from_millis(200));
+                let _ = tx.send(OutputMsg::Chunk(0, bytes.to_vec()));
+            });
+        };
+        let read = |out: &mut Output| match out.next(&rx) {
+            Ok(OutputMsg::Chunk(i, c)) => Some(out.feed(i, &c)),
+            Ok(OutputMsg::Answered) => panic!("nobody answered"),
+            Err(e) => {
+                assert_eq!(e, mpsc::RecvTimeoutError::Timeout);
+                None
+            }
+        };
+        later(&tx, b"done\nPassword: ");
+        assert_eq!(
+            read(&mut out),
+            Some(vec!["done".to_string()]),
+            "nothing unfinished: waits"
+        );
+        assert_eq!(read(&mut out), None, "a prompt is noticed");
+        assert_eq!(out.pending().as_deref(), Some("Password:"));
+        later(&tx, b"\n");
+        assert_eq!(read(&mut out), Some(vec!["Password: ".to_string()]), "noticed once");
+    }
+
+    #[test]
+    fn a_client_resolves_its_server_outside_a_dead_tunnel() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let rules: Vec<String> = resolver_rules("rgw3", "198.18.0.13", &[ip("192.168.127.1"), ip("fd00::53")])
+            .iter()
+            .map(|argv| argv.join(" "))
+            .collect();
+        assert_eq!(
+            rules,
+            [
+                "ip -n rgw3 route replace default via 198.18.0.13 dev eth0 table 53",
+                // Never the user's traffic (MARK) nor that of gateways inside it (not `iif lo`).
+                "ip -n rgw3 rule add iif lo fwmark 0x0/0x1 to 192.168.127.1/32 lookup 53 priority 90",
+            ]
+        );
+        assert!(resolver_rules("rgw3", "198.18.0.13", &[ip("fd00::53")]).is_empty());
+    }
+
+    #[test]
+    fn openvpn_is_up_after_its_routes() {
+        assert_eq!(
+            openvpn_command("/d", "agent").join(" "),
+            "openvpn --cd /d --config client.conf --script-security 2 --up agent ovpn-up \
+             --route-up agent ovpn-route-up --down agent ovpn-down --up-restart"
+        );
     }
 
     #[test]

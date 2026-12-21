@@ -260,11 +260,17 @@ fn real_openssh_lab_24_queued_transfers() {
             Arc::new(runtime().block_on(sftp_on(&handle))),
             Arc::new(tokio::sync::Semaphore::new(TRANSFER_SLOTS)),
         );
+        let live = Live {
+            sftp: sftp.clone(),
+            scope: String::new(),
+        };
+        let (_live, live) = tokio::sync::watch::channel(Some(Arc::new(live)));
         let (tx, rx) = flume::unbounded();
         for i in 0..N {
             let (sftp, dir, cancel) = (sftp.clone(), dir.clone(), Cancel::default());
             runtime().spawn(queued(
                 slots.clone(),
+                live.clone(),
                 cancel.clone(),
                 tx.clone(),
                 i,
@@ -488,7 +494,9 @@ fn real_openssh_lab_install_key() {
     sh(&s, "cp ~/.ssh/authorized_keys /tmp/before");
     let install = || {
         runtime().block_on(async {
-            let sftp = sftp_on(&handle).await;
+            let ch = handle.channel_open_session().await.unwrap();
+            ch.request_subsystem(true, "sftp").await.unwrap();
+            let sftp = russh_sftp::client::SftpSession::new(ch.into_stream()).await.unwrap();
             install_public_key(&sftp, &info.line, &CancelInstall::default())
                 .await
                 .unwrap()
@@ -845,15 +853,15 @@ fn bench_high_latency() {
     let upload = |i: usize| {
         while s.events.try_recv().is_ok() {}
         s.write(format!("clear; rm -f z.bin; rz; echo DONE-$(({i}+500))\r").into_bytes());
-        loop {
+        let id = loop {
             match s.events.recv_timeout(Duration::from_secs(20)) {
-                Ok(crate::session::SessionEvent::ZmodemPick) => break,
+                Ok(crate::session::SessionEvent::ZmodemPick(id)) => break id,
                 Ok(_) => {}
                 Err(e) => panic!("{e}: {}", screen(&s)),
             }
-        }
+        };
         let t = Instant::now();
-        s.zmodem_answer(Some(vec![dir.join("z.bin")]));
+        s.zmodem_answer(id, Some(vec![dir.join("z.bin")]));
         ended(i + 500, t)
     };
     for (label, fixed) in [

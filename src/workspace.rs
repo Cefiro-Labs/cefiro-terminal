@@ -6,7 +6,8 @@
 //! `open_updates_page`, which wait for an open editor to close). Also the list of open windows, session save/restore (restored
 //! once after an update even with `restore_session` off), restarting to
 //! install an update (`restart_to_update`), and the map of the sessions open
-//! in each window that the sidebar marks (`OpenSessions`). It opens the
+//! in each window that the sidebar marks (`OpenSessions`). Quitting, from here
+//! or from macOS, is in `quit.rs`. It opens the
 //! command palette and the snippet sheet, and asks before opening what a
 //! link or the command line requests (`serve_requests`).
 
@@ -32,7 +33,10 @@ use crate::theme::{
     mono_font, on_accent, theme, to_hsla,
 };
 
+mod quit;
 mod tools;
+
+pub use quit::{hook_terminate, quit, save_before_exit, watch_terminate};
 
 pub const TITLEBAR_H: f32 = 36.0;
 /// Room for the native macOS traffic lights when the sidebar is collapsed.
@@ -343,6 +347,12 @@ fn key_bindings() -> Vec<KeyBinding> {
 struct Windows(Vec<WeakEntity<Workspace>>);
 impl Global for Windows {}
 
+/// The snapshot on disk of each pane, from the last full save or the session
+/// it was restored from: saves of the layout alone go on naming it.
+#[derive(Default)]
+struct Snapshots(HashMap<EntityId, String>);
+impl Global for Snapshots {}
+
 fn workspaces(cx: &App) -> Vec<Entity<Workspace>> {
     cx.try_global::<Windows>()
         .map(|w| w.0.iter().filter_map(|w| w.upgrade()).collect())
@@ -358,33 +368,59 @@ pub enum Initial {
     Tabs(Vec<Tab>, HashMap<EntityId, Rgb>),
 }
 
-/// Saved window frame, if it still lands on a connected display.
-fn saved_bounds(initial: &Initial, cx: &App) -> Option<WindowBounds> {
-    let Initial::Saved(w) = initial else { return None };
-    let [x, y, width, height] = w.bounds?;
-    if !(width.is_finite() && height.is_finite() && width >= 480.0 && height >= 300.0 && x.is_finite() && y.is_finite())
-    {
+/// A window frame saved on a display of size `display`, both relative to
+/// that display: no bigger than it, and centered if the title bar can't be
+/// reached there. `None` if the frame makes no sense.
+fn frame_on(display: Size<Pixels>, saved: [f32; 4]) -> Option<Bounds<Pixels>> {
+    let [x, y, width, height] = saved;
+    if !(saved.iter().all(|v| v.is_finite()) && width >= 480.0 && height >= 300.0) {
         return None;
     }
-    let b = Bounds::new(point(px(x), px(y)), size(px(width), px(height)));
+    let size = size(px(width).min(display.width), px(height).min(display.height));
+    let frame = Bounds::new(point(px(x), px(y)), size);
     // Enough of the title bar must be visible to grab it.
-    let grab = Bounds::new(b.origin, size(b.size.width.min(px(200.)), px(30.)));
-    cx.displays()
-        .iter()
-        .any(|d| d.bounds().intersects(&grab))
-        .then_some(if w.maximized {
-            WindowBounds::Maximized(b)
-        } else {
-            WindowBounds::Windowed(b)
-        })
+    let grab = Bounds::new(frame.origin, gpui::size(size.width.min(px(200.)), px(30.)));
+    let screen = Bounds::new(Point::default(), display);
+    Some(if screen.intersects(&grab) {
+        frame
+    } else {
+        Bounds::centered_at(screen.center(), size)
+    })
+}
+
+fn display_uuid(display: &dyn PlatformDisplay) -> Option<String> {
+    display.uuid().ok().map(|u| u.to_string())
+}
+
+/// Where a saved window goes: its frame, and the display it is relative to
+/// (the main one if `None`). With its display gone, centered on the main one.
+fn saved_bounds(initial: &Initial, cx: &App) -> Option<(WindowBounds, Option<DisplayId>)> {
+    let Initial::Saved(w) = initial else { return None };
+    let own = w.display.as_ref().and_then(|id| {
+        let mut displays = cx.displays().into_iter();
+        displays.find(|d| display_uuid(d.as_ref()).as_ref() == Some(id))
+    });
+    let gone = w.display.is_some() && own.is_none();
+    let screen = own.clone().or_else(|| cx.primary_display())?.bounds();
+    let mut frame = frame_on(screen.size, w.bounds?)?;
+    if gone {
+        frame = Bounds::centered_at(screen.center(), frame.size);
+    }
+    let bounds = if w.maximized {
+        WindowBounds::Maximized(frame)
+    } else {
+        WindowBounds::Windowed(frame)
+    };
+    Some((bounds, own.map(|d| d.id())))
 }
 
 /// Every Cefiro Terminal window: transparent title bar with the traffic lights
 /// centered in the header, and a blurred background behind a translucent
 /// theme.
-fn window_options(bounds: WindowBounds) -> WindowOptions {
+fn window_options(bounds: WindowBounds, display_id: Option<DisplayId>) -> WindowOptions {
     WindowOptions {
         window_bounds: Some(bounds),
+        display_id,
         titlebar: Some(TitlebarOptions {
             title: Some("Cefiro Terminal".into()),
             appears_transparent: true,
@@ -437,9 +473,11 @@ fn install_should_close(weak: WeakEntity<Workspace>, window: &mut Window, cx: &m
 }
 
 pub fn open_window(initial: Initial, cx: &mut App) {
-    let bounds = saved_bounds(&initial, cx)
-        .unwrap_or_else(|| WindowBounds::Windowed(Bounds::centered(None, size(px(1220.), px(760.)), cx)));
-    let options = window_options(bounds);
+    let (bounds, display) = saved_bounds(&initial, cx).unwrap_or_else(|| {
+        let bounds = Bounds::centered(None, size(px(1220.), px(760.)), cx);
+        (WindowBounds::Windowed(bounds), None)
+    });
+    let options = window_options(bounds, display);
     let initial = RefCell::new(Some(initial));
     let opened = cx.open_window(options, |window, cx| {
         let ws = cx.new(|cx| Workspace::new(initial.take().unwrap_or(Initial::Default), window, cx));
@@ -453,43 +491,39 @@ pub fn open_window(initial: Initial, cx: &mut App) {
     }
 }
 
-/// Runs `f` on the active window's `Workspace`, opening a new window first if
-/// none is open (standard macOS menu bar behavior). On an open window, once
-/// the current update ends: a global action handler runs while the window
-/// that dispatched the action is being updated, and that window can't be
-/// updated again until then.
+/// Runs `f` on the active window's `Workspace`. With no window open, the
+/// windows open first as at launch, saved session included: a window of its
+/// own would be saved over it. It runs once the current update ends: a global
+/// action handler runs while the window that dispatched the action is being
+/// updated, and that window can't be updated again until then.
 pub fn with_active_or_new_window(
     cx: &mut App,
     f: impl FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static,
 ) {
-    if let Some(handle) = cx.active_window().or_else(|| cx.windows().into_iter().next())
-        && let Some(ws_handle) = handle.downcast::<Workspace>()
-    {
-        cx.defer(move |cx| {
-            let _ = ws_handle.update(cx, |ws, window, cx| {
-                window.activate_window();
-                f(ws, window, cx);
-            });
+    let current = |cx: &App| {
+        let handle = cx.active_window().or_else(|| cx.windows().into_iter().next())?;
+        handle.downcast::<Workspace>()
+    };
+    let handle = current(cx).or_else(|| {
+        open_initial_windows(cx);
+        current(cx)
+    });
+    let Some(handle) = handle else { return };
+    cx.defer(move |cx| {
+        let _ = handle.update(cx, |ws, window, cx| {
+            window.activate_window();
+            f(ws, window, cx);
         });
-        return;
-    }
-    let bounds = WindowBounds::Windowed(Bounds::centered(None, size(px(1220.), px(760.)), cx));
-    let options = window_options(bounds);
-    let f = RefCell::new(Some(f));
-    if let Ok(w) = cx.open_window(options, |window, cx| {
-        let ws = cx.new(|cx| {
-            let mut ws = Workspace::new(Initial::Default, window, cx);
-            if let Some(cb) = f.take() {
-                cb(&mut ws, window, cx);
-            }
-            ws
-        });
-        let weak = ws.downgrade();
-        cx.default_global::<Windows>().0.push(weak.clone());
-        install_should_close(weak, window, cx);
-        ws
-    }) {
-        let _ = w.update(cx, |_, window, _| window.activate_window());
+    });
+}
+
+/// ⌘N. With no window open, the windows open as at launch, for the same
+/// reason as in [`with_active_or_new_window`].
+pub fn new_window(cx: &mut App) {
+    if workspaces(cx).is_empty() {
+        open_initial_windows(cx);
+    } else {
+        open_window(Initial::Default, cx);
     }
 }
 
@@ -520,6 +554,7 @@ pub(crate) fn request_prompt(
     launch: &Launch,
     source: crate::cli::Source,
 ) -> (String, String) {
+    use crate::cli::printable;
     use crate::cli::{Resolved, Source};
     let kind = launch.tag().label();
     let (message, mut lines) = match resolved {
@@ -553,7 +588,9 @@ pub(crate) fn request_prompt(
         Source::Link => tr!("A link asked to open it. Connect only if you expected it.").to_string(),
         Source::CommandLine => tr!("Requested from the command line.").to_string(),
     });
-    (message, lines.join("\n"))
+    // Names and addresses that could pass for another are shown as they are.
+    let lines: Vec<String> = lines.iter().map(|l| printable(l)).collect();
+    (printable(&message), lines.join("\n"))
 }
 
 /// Restore the last session (or open one empty window). It comes back when
@@ -646,30 +683,6 @@ fn busy_everywhere(cx: &App) -> Vec<String> {
         .collect()
 }
 
-/// Quit, asking first if connections or programs are still running.
-pub fn quit_confirmed(window: &mut Window, cx: &mut App) {
-    let reasons = busy_everywhere(cx);
-    if reasons.is_empty() || !crate::settings::get().confirm_close {
-        save_and_quit(cx);
-        return;
-    }
-    let answer = window.prompt(
-        PromptLevel::Warning,
-        tr!("Quit Cefiro Terminal?"),
-        Some(&close_detail(&reasons)),
-        &[tr!("Quit"), tr!("Cancel")],
-        cx,
-    );
-    cx.spawn(async move |cx| {
-        if answer.await == Ok(0) {
-            let _ = cx.update(|cx| {
-                save_and_quit(cx);
-            });
-        }
-    })
-    .detach();
-}
-
 /// A restart to update is under way (asking first, or installing): the
 /// Software Update sheet keeps its Restart button off meanwhile, and
 /// Settings its Check Now.
@@ -689,7 +702,7 @@ impl Drop for RestartPending {
 }
 
 /// Restart to install the update that is ready (Software Update sheet).
-/// Like [`quit_confirmed`], it asks first when connections or programs are
+/// Like [`quit`], it asks first when connections or programs are
 /// running, or VPN tunnels of the gateway VM are up (installing stops the
 /// VM), unless confirmation is off in Settings. Then the update is installed
 /// off the UI thread (the sheet and the header's button show `Installing`;
@@ -783,7 +796,7 @@ pub fn restart_to_update(window: &mut Window, cx: &mut App) {
                     };
                     let reopening = crate::updater::relaunch(&app).is_ok();
                     if reopening {
-                        cx.quit();
+                        quit::quit_saved(cx);
                     }
                     reopening
                 })
@@ -811,36 +824,6 @@ pub fn save_session(cx: &mut App) {
     }
 }
 
-pub fn save_and_quit(cx: &mut App) {
-    match save_session_inner(cx, true) {
-        Ok(()) => cx.quit(),
-        Err(e) => {
-            let Some(w) = cx.active_window() else {
-                eprintln!("Cefiro Terminal: {e}");
-                cx.quit();
-                return;
-            };
-            cx.defer(move |cx| {
-                let _ = w.update(cx, |_, window, cx| {
-                    let answer = window.prompt(
-                        PromptLevel::Warning,
-                        &tr!("Could not save the session: {}", e),
-                        None,
-                        &[tr!("Cancel"), tr!("Quit without saving")],
-                        cx,
-                    );
-                    cx.spawn(async move |cx| {
-                        if answer.await == Ok(1) {
-                            let _ = cx.update(|cx| cx.quit());
-                        }
-                    })
-                    .detach();
-                });
-            });
-        }
-    }
-}
-
 pub fn save_session_with_snapshots(cx: &mut App) -> bool {
     if let Err(e) = save_session_inner(cx, true) {
         let msg = tr!("Could not save the session: {}", e);
@@ -857,30 +840,75 @@ pub fn save_session_with_snapshots(cx: &mut App) -> bool {
     true
 }
 
+/// What saving the panes does with their history.
+struct History<'a> {
+    /// A full save: write each pane's screen and scrollback now.
+    write: bool,
+    /// Turned off in Settings: panes are saved without any.
+    off: bool,
+    /// The snapshot each pane already has on disk.
+    current: &'a HashMap<EntityId, String>,
+    /// Those just written.
+    written: HashMap<EntityId, String>,
+    /// One couldn't be written.
+    failed: bool,
+}
+
+impl History<'_> {
+    /// The snapshot to save pane `id` with; `encode` gives its contents.
+    fn snapshot(&mut self, id: EntityId, encode: impl FnOnce() -> Option<Vec<u8>>) -> Option<String> {
+        if self.off {
+            return None;
+        }
+        if !self.write {
+            return self.current.get(&id).cloned();
+        }
+        // A history that can't be encoded or is too big only costs this pane
+        // its own. One that can't be written to disk stops the save, so the
+        // previous session is kept.
+        let bytes = encode().filter(|bytes| crate::state::snapshot_fits(bytes))?;
+        let saved = crate::state::write_snapshot(&crate::profiles::new_id("snap"), &bytes);
+        match &saved {
+            Some(name) => {
+                self.written.insert(id, name.clone());
+            }
+            None => self.failed = true,
+        }
+        saved
+    }
+}
+
 fn save_session_inner(cx: &mut App, include_snapshots: bool) -> Result<(), String> {
-    let mut failed = false;
-    let mut kept_snapshots = std::collections::HashSet::new();
+    let none = HashMap::new();
+    let mut history = History {
+        write: include_snapshots,
+        off: crate::settings::get().disable_history,
+        current: cx.try_global::<Snapshots>().map_or(&none, |s| &s.0),
+        written: HashMap::new(),
+        failed: false,
+    };
     let windows: Vec<SavedWindow> = workspaces(cx)
         .iter()
-        .map(|ws| {
-            ws.read(cx).saved(
-                include_snapshots && !crate::settings::get().disable_history,
-                &mut kept_snapshots,
-                &mut failed,
-                cx,
-            )
-        })
+        .map(|ws| ws.read(cx).saved(&mut history, cx))
         .collect();
+    let History { written, failed, .. } = history;
     // With no window left (last one closed, then Quit) there is nothing new to
     // record; writing would wipe the session saved when that window closed.
     if windows.is_empty() {
         return Ok(());
     }
+    let state = SavedState { windows };
+    if !include_snapshots {
+        return crate::state::save_layout(state);
+    }
+    let staged = written.values().cloned().collect();
     if failed {
-        crate::state::discard_staged(&kept_snapshots);
+        crate::state::discard_staged(&staged);
         return Err(tr!("A terminal snapshot could not be saved. The previous session was kept.").into());
     }
-    crate::state::save_generation(&SavedState { windows }, include_snapshots.then_some(&kept_snapshots))
+    crate::state::save_generation(&state, &staged)?;
+    cx.set_global(Snapshots(written));
+    Ok(())
 }
 
 // ---- panes ---------------------------------------------------------------------------
@@ -1528,13 +1556,19 @@ pub struct Workspace {
     bar_click: bool,
     /// Last known window frame, saved with the session.
     bounds: WindowBounds,
+    /// The display `bounds` is relative to, and its UUID.
+    display: Option<(DisplayId, Option<String>)>,
     _bounds_sub: Option<Subscription>,
+    _focus_lost_sub: Option<Subscription>,
     _appearance_sub: Option<Subscription>,
     /// The update the header's button offers ([`crate::update_dialog::offer`]).
     update_offer: Option<crate::update_dialog::Offer>,
     /// A sheet asked for while an editor was open: it opens once that
     /// closes ([`Self::close_modal`]).
     pending_sheet: Option<PendingSheet>,
+    /// VPNs to connect in a tab of their own once the open editor closes
+    /// ([`Self::request_gateway`]).
+    pending_gateways: Vec<String>,
     /// Redraws the tab badges when a VPN tunnel changes state, and the
     /// header's update button when the update state does.
     _tunnels: Option<Task<()>>,
@@ -1570,10 +1604,13 @@ impl Workspace {
             tab_click: None,
             bar_click: false,
             bounds: window.window_bounds(),
+            display: None,
             _bounds_sub: None,
+            _focus_lost_sub: None,
             _appearance_sub: None,
             update_offer: crate::update_dialog::offer(&crate::updater::state()),
             pending_sheet: None,
+            pending_gateways: Vec::new(),
             _tunnels: None,
             open_sessions_sent: OpenSessions::default(),
         };
@@ -1611,8 +1648,18 @@ impl Workspace {
                 }
             }
         }));
-        ws._bounds_sub = Some(cx.observe_window_bounds(window, |ws, window, _| {
+        ws.note_display(window, cx);
+        ws._bounds_sub = Some(cx.observe_window_bounds(window, |ws, window, cx| {
             ws.bounds = window.window_bounds();
+            ws.note_display(window, cx);
+        }));
+        // What had the keyboard is gone (the files of a pane that closed, a
+        // hidden sidebar): the active pane gets it.
+        ws._focus_lost_sub = Some(cx.on_focus_lost(window, |_, window, cx| {
+            cx.defer_in(window, |ws, window, cx| {
+                ws.focus_active(window, cx);
+                cx.notify();
+            });
         }));
         let dark_now = matches!(
             window.appearance(),
@@ -1678,6 +1725,15 @@ impl Workspace {
         ws
     }
 
+    /// Where the window is, for the saved session. The UUID is asked for only
+    /// when the display changes: this runs on every step of a drag.
+    fn note_display(&mut self, window: &Window, cx: &App) {
+        let Some(display) = window.display(cx) else { return };
+        if self.display.as_ref().is_none_or(|(id, _)| *id != display.id()) {
+            self.display = Some((display.id(), display_uuid(display.as_ref())));
+        }
+    }
+
     fn restore_pane(&mut self, p: SavedPane, from_layout: bool, window: &mut Window, cx: &mut Context<Self>) -> Pane {
         match p {
             SavedPane::Leaf {
@@ -1719,7 +1775,7 @@ impl Workspace {
                     }
                     _ => Some(title),
                 };
-                Pane::Leaf(self.make_terminal_with_snapshot(
+                let term = self.make_terminal_with_snapshot(
                     launch,
                     title,
                     Some(Rgb { r, g, b }),
@@ -1731,7 +1787,11 @@ impl Workspace {
                     snap_bytes.as_deref(),
                     window,
                     cx,
-                ))
+                );
+                if let Some(id) = snapshot.filter(|_| snap_bytes.is_some()) {
+                    cx.default_global::<Snapshots>().0.insert(term.entity_id(), id);
+                }
+                Pane::Leaf(term)
             }
             SavedPane::Split { row, ratio, a, b } => Pane::Split {
                 id: next_split_id(),
@@ -1744,21 +1804,8 @@ impl Workspace {
     }
 
     /// This window as saved state.
-    fn saved(
-        &self,
-        include_snapshots: bool,
-        kept_snapshots: &mut std::collections::HashSet<String>,
-        failed: &mut bool,
-        cx: &App,
-    ) -> SavedWindow {
-        fn pane(
-            p: &Pane,
-            colors: &HashMap<EntityId, Rgb>,
-            include_snapshots: bool,
-            kept_snapshots: &mut std::collections::HashSet<String>,
-            failed: &mut bool,
-            cx: &App,
-        ) -> Option<SavedPane> {
+    fn saved(&self, history: &mut History, cx: &App) -> SavedWindow {
+        fn pane(p: &Pane, colors: &HashMap<EntityId, Rgb>, history: &mut History, cx: &App) -> Option<SavedPane> {
             match p {
                 Pane::Leaf(term) => {
                     let v = term.read(cx);
@@ -1794,25 +1841,10 @@ impl Workspace {
                                     ..
                                 })
                         );
-                    let keep_history =
-                        include_snapshots && !is_remote_or_browser && !v.session().terminal.exclude_history;
-                    // A history that can't be encoded or is too big only costs
-                    // this pane its own. One that can't be written to disk
-                    // stops the save, so the previous session is kept.
+                    let keep_history = !is_remote_or_browser && !v.session().terminal.exclude_history;
                     let snapshot = keep_history
-                        .then(|| v.session().encode_snapshot())
-                        .flatten()
-                        .filter(|bytes| crate::state::snapshot_fits(bytes))
-                        .and_then(|bytes| {
-                            let saved = crate::state::write_snapshot(&crate::profiles::new_id("snap"), &bytes);
-                            match &saved {
-                                Some(id) => {
-                                    kept_snapshots.insert(id.clone());
-                                }
-                                None => *failed = true,
-                            }
-                            saved
-                        });
+                        .then(|| history.snapshot(term.entity_id(), || v.session().encode_snapshot()))
+                        .flatten();
                     let c = colors.get(&term.entity_id()).copied().unwrap_or(theme().muted);
                     Some(SavedPane::Leaf {
                         title: v.title.to_string(),
@@ -1824,19 +1856,18 @@ impl Workspace {
                         profile: v.session().profile_id.clone(),
                     })
                 }
-                Pane::Split { axis, ratio, a, b, .. } => match (
-                    pane(a, colors, include_snapshots, kept_snapshots, failed, cx),
-                    pane(b, colors, include_snapshots, kept_snapshots, failed, cx),
-                ) {
-                    (Some(a), Some(b)) => Some(SavedPane::Split {
-                        row: *axis == Axis::Row,
-                        ratio: *ratio,
-                        a: Box::new(a),
-                        b: Box::new(b),
-                    }),
-                    (Some(only), None) | (None, Some(only)) => Some(only),
-                    (None, None) => None,
-                },
+                Pane::Split { axis, ratio, a, b, .. } => {
+                    match (pane(a, colors, history, cx), pane(b, colors, history, cx)) {
+                        (Some(a), Some(b)) => Some(SavedPane::Split {
+                            row: *axis == Axis::Row,
+                            ratio: *ratio,
+                            a: Box::new(a),
+                            b: Box::new(b),
+                        }),
+                        (Some(only), None) | (None, Some(only)) => Some(only),
+                        (None, None) => None,
+                    }
+                }
             }
         }
         let (b, maximized) = match self.bounds {
@@ -1846,7 +1877,7 @@ impl Workspace {
         let mut tabs = Vec::new();
         let mut active = 0;
         for (i, t) in self.tabs.iter().enumerate() {
-            if let Some(root) = pane(&t.root, &self.colors, include_snapshots, kept_snapshots, failed, cx) {
+            if let Some(root) = pane(&t.root, &self.colors, history, cx) {
                 if i == self.active {
                     active = tabs.len();
                 }
@@ -1865,6 +1896,7 @@ impl Workspace {
                 f32::from(b.size.height),
             ]),
             maximized,
+            display: self.display.as_ref().and_then(|(_, uuid)| uuid.clone()),
             show_sidebar: self.show_sidebar,
             active,
             tabs,
@@ -2052,6 +2084,14 @@ impl Workspace {
         self.tabs.iter().flat_map(|t| t.leaves()).find(|l| l.entity_id() == id)
     }
 
+    /// Give `term` the keyboard. An open sheet keeps it: whatever opens or
+    /// closes behind waits until that closes ([`Self::close_modal`]).
+    fn focus_term(&self, term: &Entity<TerminalView>, window: &mut Window, cx: &App) {
+        if self.modal.is_none() {
+            window.focus(&term.read(cx).focus_handle(cx));
+        }
+    }
+
     /// Give pane `id` of the active tab the keyboard focus.
     fn focus_pane(&mut self, id: EntityId, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.get_mut(self.active) else {
@@ -2061,7 +2101,7 @@ impl Workspace {
             return;
         };
         tab.last_focused = Some(term.clone());
-        window.focus(&term.read(cx).focus_handle(cx));
+        self.focus_term(&term, window, cx);
         cx.notify();
     }
 
@@ -2139,7 +2179,7 @@ impl Workspace {
         tab.broadcast = None;
         tab.zoomed = None;
         tab.last_focused = Some(new.clone());
-        window.focus(&new.read(cx).focus_handle(cx).clone());
+        self.focus_term(&new, window, cx);
         self.changed(cx);
     }
 
@@ -2176,7 +2216,7 @@ impl Workspace {
     }
 
     fn push_tab(&mut self, term: Entity<TerminalView>, window: &mut Window, cx: &mut Context<Self>) {
-        window.focus(&term.read(cx).focus_handle(cx).clone());
+        self.focus_term(&term, window, cx);
         self.tabs.push(Tab {
             broadcast: None,
             root: Pane::Leaf(term.clone()),
@@ -2287,11 +2327,18 @@ impl Workspace {
             cx.notify();
             // Deferred: whoever closed it may open another sheet right away
             // (then the pending one waits for that one too).
-            if self.pending_sheet.is_some() {
-                cx.defer_in(window, |ws, window, cx| match ws.pending_sheet {
-                    Some(PendingSheet::Update) => ws.open_update_sheet(window, cx),
-                    Some(PendingSheet::UpdatesPage) => ws.open_updates_page(window, cx),
-                    None => {}
+            if self.pending_sheet.is_some() || !self.pending_gateways.is_empty() {
+                cx.defer_in(window, |ws, window, cx| {
+                    if ws.modal.is_none() {
+                        for id in std::mem::take(&mut ws.pending_gateways) {
+                            ws.connect_gateway(&id, window, cx);
+                        }
+                    }
+                    match ws.pending_sheet {
+                        Some(PendingSheet::Update) => ws.open_update_sheet(window, cx),
+                        Some(PendingSheet::UpdatesPage) => ws.open_updates_page(window, cx),
+                        None => {}
+                    }
                 });
             }
         }
@@ -2343,6 +2390,18 @@ impl Workspace {
         self.push_tab(term, window, cx);
     }
 
+    /// Gateways › Connect, also dispatched after Settings › Restart VM for a
+    /// VPN that asks something: [`Self::connect_gateway`] in place of a sheet
+    /// that only shows things (Settings), or as soon as an open editor closes.
+    pub fn request_gateway(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal_replaceable() {
+            self.close_modal(window, cx);
+            self.connect_gateway(id, window, cx);
+        } else if !self.pending_gateways.iter().any(|p| p == id) {
+            self.pending_gateways.push(id.to_string());
+        }
+    }
+
     pub fn delete_gateway(&mut self, g: crate::gateway::Gateway, window: &mut Window, cx: &mut Context<Self>) {
         // What hangs from it moves up a level, and stops going out through it.
         let inside = Store::load()
@@ -2388,11 +2447,16 @@ impl Workspace {
             &[tr!("Delete gateway"), tr!("Cancel")],
             cx,
         );
-        cx.spawn(async move |ws, cx| {
+        // Its editor, when asked from there: it keeps its edits until this is confirmed.
+        let editor = self.modal.as_ref().map(|m| m.entity_id());
+        cx.spawn_in(window, async move |ws, cx| {
             if answer.await != Ok(0) {
                 return;
             }
-            let _ = ws.update(cx, |ws, cx| {
+            let _ = ws.update_in(cx, |ws, window, cx| {
+                if editor.is_some() && ws.modal.as_ref().map(|m| m.entity_id()) == editor {
+                    ws.close_modal(window, cx);
+                }
                 ws.edit_catalogue(
                     move || {
                         Store::edit_credentials(|s, changes| {
@@ -2625,7 +2689,7 @@ impl Workspace {
             tab.zoomed = None;
         }
         tab.last_focused = Some(term.clone());
-        window.focus(&term.read(cx).focus_handle(cx).clone());
+        self.focus_term(&term, window, cx);
         self.changed(cx);
         true
     }
@@ -2671,7 +2735,7 @@ impl Workspace {
         tab.broadcast = None;
         tab.zoomed = None;
         tab.last_focused = Some(new.clone());
-        window.focus(&new.read(cx).focus_handle(cx).clone());
+        self.focus_term(&new, window, cx);
         self.changed(cx);
     }
 
@@ -2868,14 +2932,26 @@ impl Workspace {
             .position(|t| t.leaves().iter().any(|l| l.entity_id() == id))
     }
 
+    /// Whether closing `terms` leaves the keyboard with nobody: one of them
+    /// has it, or nothing does. A pane can close by itself while the user
+    /// types somewhere else, and must not take the keyboard along.
+    fn leaves_no_focus(&self, terms: &[Entity<TerminalView>], window: &Window, cx: &App) -> bool {
+        window.focused(cx).is_none_or(|focus| {
+            focus == self.focus
+                || terms
+                    .iter()
+                    .any(|t| t.read(cx).focus_handle(cx).contains_focused(window, cx))
+        })
+    }
+
     pub fn close_pane(&mut self, id: EntityId, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(ti) = self
-            .tabs
-            .iter()
-            .position(|t| t.leaves().iter().any(|l| l.entity_id() == id))
-        else {
+        let Some((ti, term)) = self.tabs.iter().enumerate().find_map(|(i, t)| {
+            let term = t.leaves().into_iter().find(|l| l.entity_id() == id)?;
+            Some((i, term))
+        }) else {
             return;
         };
+        let refocus = self.leaves_no_focus(&[term], window, cx);
         self.forget_terminal(id);
         let tab = self.tabs.remove(ti);
         let last = tab.last_focused.clone();
@@ -2903,22 +2979,28 @@ impl Workspace {
                 }
             }
         }
-        self.after_tab_removed(window, cx);
+        self.after_tab_removed(refocus, window, cx);
     }
 
-    fn after_tab_removed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// `refocus`: what closed had the keyboard ([`Self::leaves_no_focus`]).
+    fn after_tab_removed(&mut self, refocus: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.tabs.is_empty() {
             // Keep the window open on the Welcome view instead of closing the app.
             self.active = 0;
             self.sftp_open = false;
             self.popup = None;
-            window.focus(&self.focus);
-            self.changed(cx);
-            return;
+        } else {
+            self.active = self.active.min(self.tabs.len() - 1);
         }
-        self.active = self.active.min(self.tabs.len() - 1);
-        self.focus_active(window, cx);
+        if refocus {
+            self.focus_active(window, cx);
+        }
         self.changed(cx);
+    }
+
+    fn leaving_tab_has_focus(&self, i: usize, window: &Window, cx: &App) -> bool {
+        let leaves = self.tabs.get(i).map(Tab::leaves).unwrap_or_default();
+        self.leaves_no_focus(&leaves, window, cx)
     }
 
     /// Remove a whole tab without closing its terminals.
@@ -2942,19 +3024,22 @@ impl Workspace {
     }
 
     fn close_tab(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let refocus = self.leaving_tab_has_focus(i, window, cx);
         if self.take_tab(i).is_some() {
-            self.after_tab_removed(window, cx);
+            self.after_tab_removed(refocus, window, cx);
         }
     }
 
     fn close_other_tabs(&mut self, keep: usize, right_only: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let mut refocus = false;
         for i in (0..self.tabs.len()).rev() {
             if i != keep && (!right_only || i > keep) {
+                refocus |= self.leaving_tab_has_focus(i, window, cx);
                 self.take_tab(i);
             }
         }
         self.active = if right_only { keep } else { 0 }.min(self.tabs.len().saturating_sub(1));
-        self.after_tab_removed(window, cx);
+        self.after_tab_removed(refocus, window, cx);
     }
 
     fn move_tab(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
@@ -2979,16 +3064,18 @@ impl Workspace {
     }
 
     fn move_tab_to_new_window(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let refocus = self.leaving_tab_has_focus(i, window, cx);
         let Some((tab, colors)) = self.take_tab(i) else { return };
         let initial = Initial::Tabs(vec![tab], colors);
         cx.defer(move |cx| open_window(initial, cx));
-        self.after_tab_removed(window, cx);
+        self.after_tab_removed(refocus, window, cx);
     }
 
     fn move_tab_to(&mut self, i: usize, target: Entity<Workspace>, window: &mut Window, cx: &mut Context<Self>) {
         if target.read(cx).window_handle.is_none() {
             return;
         }
+        let refocus = self.leaving_tab_has_focus(i, window, cx);
         let Some((tab, colors)) = self.take_tab(i) else { return };
         cx.defer(move |cx| {
             let Some(handle) = target.read(cx).window_handle else {
@@ -3008,7 +3095,7 @@ impl Workspace {
                 window.activate_window();
             });
         });
-        self.after_tab_removed(window, cx);
+        self.after_tab_removed(refocus, window, cx);
     }
 
     fn duplicate_tab(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -3126,13 +3213,18 @@ impl Workspace {
         self.changed(cx);
     }
 
+    /// The keyboard goes to the active tab's pane (the window itself on the
+    /// welcome screen), unless a sheet is open.
     pub fn focus_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(tab) = self.tabs.get(self.active)
-            && let Some(t) = tab.last_focused.clone().or_else(|| tab.leaves().first().cloned())
-        {
-            window.focus(&t.read(cx).focus_handle(cx).clone());
-        } else {
-            window.focus(&self.focus);
+        let pane = self.tabs.get(self.active).and_then(|tab| {
+            let leaves = tab.leaves();
+            let last = tab.last_focused.clone().filter(|l| leaves.contains(l));
+            last.or_else(|| leaves.first().cloned())
+        });
+        match pane {
+            Some(term) => self.focus_term(&term, window, cx),
+            None if self.modal.is_none() => window.focus(&self.focus),
+            None => {}
         }
     }
 
@@ -3645,20 +3737,12 @@ impl Workspace {
         cx.spawn_in(window, async move |ws, cx| {
             if answer.await == Ok(0) {
                 let _ = ws.update_in(cx, move |ws, window, cx| {
-                    // Behind an open sheet, the tab waits for it: the keyboard
-                    // stays where the user was typing.
-                    let typing = ws.modal.is_some().then(|| window.focused(cx));
                     match resolved {
                         // What was shown, even if the profile was edited since.
                         Resolved::Profile(p) => ws.open_profile_launch(&p, launch, window, cx),
                         Resolved::Launch { launch, title } => {
                             ws.open_tab_with(*launch, Some(title), None, Default::default(), window, cx)
                         }
-                    }
-                    match typing {
-                        Some(Some(focus)) => window.focus(&focus),
-                        Some(None) => window.blur(),
-                        None => {}
                     }
                 });
             }
@@ -5283,6 +5367,10 @@ impl Render for GradientLayer {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_open_sessions(window, cx);
+        // The panes drawn below say so when their turn comes.
+        for term in self.tabs.iter().flat_map(|tab| tab.leaves()) {
+            term.update(cx, |v, _| v.leave_screen());
+        }
         let t = theme();
         let st = crate::settings::get();
         let opacity = st.opacity;
@@ -5385,12 +5473,8 @@ impl Render for Workspace {
                 let launch = ws.local_here(window, cx);
                 ws.open_tab(launch, window, cx)
             }))
-            .on_action(cx.listener(|_, _: &NewWindow, _, cx| cx.defer(|cx| open_window(Initial::Default, cx))))
-            .on_action(cx.listener(|ws, a: &ConnectGateway, window, cx| {
-                if ws.modal.is_none() {
-                    ws.connect_gateway(&a.id, window, cx)
-                }
-            }))
+            .on_action(cx.listener(|_, _: &NewWindow, _, cx| cx.defer(new_window)))
+            .on_action(cx.listener(|ws, a: &ConnectGateway, window, cx| ws.request_gateway(&a.id, window, cx)))
             .on_action(|_: &Minimize, window, _| window.minimize_window())
             .on_action(|_: &Zoom, window, _| window.zoom_window())
             .on_action(|_: &About, window, cx| {
@@ -5483,10 +5567,8 @@ impl Render for Workspace {
                     ws.cycle_pane(-1, window, cx);
                 }
             }))
-            .on_action(cx.listener(|_, _: &Quit, window, cx| {
-                // Deferred: it reads every workspace, this one included.
-                window.defer(cx, quit_confirmed);
-            }))
+            // Deferred: it reads every workspace, this one included.
+            .on_action(cx.listener(|_, _: &Quit, _, cx| cx.defer(quit)))
             .on_action(cx.listener(|ws, _: &ToggleSidebar, _, cx| {
                 if ws.modal.is_some() {
                     return;
@@ -5869,6 +5951,87 @@ mod tests {
             assert_eq!(quick.len(), 1, "{focus}");
             assert!(quick[0].action().partial_eq(&super::QuickConnect), "{focus}");
         }
+    }
+
+    /// W6: a frame is relative to its own display: one saved on a big display
+    /// comes back there, and never where it can't be grabbed.
+    #[test]
+    fn frames_fit_the_display_they_go_to() {
+        use gpui::{Bounds, point, px, size};
+        let big = size(px(2560.), px(1440.));
+        let small = size(px(1440.), px(900.));
+        let rect = |x: f32, y: f32, w: f32, h: f32| Some(Bounds::new(point(px(x), px(y)), size(px(w), px(h))));
+        let saved = [1500., 700., 900., 600.];
+        assert_eq!(super::frame_on(big, saved), rect(1500., 700., 900., 600.));
+        // Off the small display: centered on it.
+        assert_eq!(super::frame_on(small, saved), rect(270., 150., 900., 600.));
+        // Bigger than the display: cut to it.
+        assert_eq!(
+            super::frame_on(small, [0., 0., 2000., 1200.]),
+            rect(0., 0., 1440., 900.)
+        );
+        // Partly out to the left, as the user left it.
+        assert_eq!(
+            super::frame_on(small, [-100., 30., 900., 600.]),
+            rect(-100., 30., 900., 600.)
+        );
+        assert_eq!(super::frame_on(small, [f32::NAN, 0., 900., 600.]), None);
+        assert_eq!(super::frame_on(small, [0., 0., 100., 100.]), None);
+    }
+
+    /// W4: a save of the layout alone goes on naming the history each pane
+    /// has on disk, and never one the user turned off; a full save writes it
+    /// again.
+    #[test]
+    fn layout_saves_keep_the_history_of_the_last_full_one() {
+        use gpui::EntityId;
+        let _dir = crate::profiles::test_dir::fresh("layout-history");
+        let (saved, new) = (EntityId::from(1u64), EntityId::from(2u64));
+        let current = std::collections::HashMap::from([(saved, "snap-old".to_string())]);
+        let history = |write, off| super::History {
+            write,
+            off,
+            current: &current,
+            written: Default::default(),
+            failed: false,
+        };
+        let unread = || -> Option<Vec<u8>> { panic!("a layout save encodes nothing") };
+        assert_eq!(
+            history(false, false).snapshot(saved, unread).as_deref(),
+            Some("snap-old")
+        );
+        assert_eq!(history(false, false).snapshot(new, unread), None);
+        assert_eq!(history(false, true).snapshot(saved, unread), None);
+
+        let mut full = history(true, false);
+        let id = full.snapshot(saved, || Some(b"screen".to_vec())).unwrap();
+        assert_ne!(id, "snap-old");
+        assert_eq!(crate::state::read_snapshot(&id).unwrap(), b"screen");
+        assert_eq!(full.written.get(&saved), Some(&id));
+        assert_eq!(full.snapshot(new, || None), None, "nothing to encode");
+        assert!(!full.failed && full.written.len() == 1);
+    }
+
+    /// A name can't pass for another in the confirmation by turning the text
+    /// around or hiding part of it.
+    #[test]
+    fn requests_show_names_as_they_are() {
+        use crate::cli::{Resolved, Source};
+        let mut p = Profile::new_ssh(None, "db.example");
+        p.name = "bank\u{202e}live\nDirect".into();
+        let launch = Launch::Ssh(SshTarget {
+            host: "db.example".into(),
+            port: 22,
+            user: "ana\u{200b}".into(),
+            ..Default::default()
+        });
+        let (msg, detail) = super::request_prompt(&Resolved::Profile(Box::new(p)), &launch, Source::Link);
+        assert_eq!(msg, "Open the connection “bank�live�Direct”?");
+        assert!(
+            detail.starts_with("Saved connection · SSH · ana�@db.example\n"),
+            "{detail}"
+        );
+        assert_eq!(detail.lines().count(), 3);
     }
 
     /// The confirmation before opening a link or a command-line request says

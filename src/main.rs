@@ -38,6 +38,7 @@ mod saml;
 mod script;
 mod secure_input;
 mod serial;
+mod serial_fit;
 mod session;
 mod session_details;
 mod settings;
@@ -277,6 +278,36 @@ fn watch_gateways_menu(cx: &mut App) {
     .detach();
 }
 
+/// The soft limit of open files to ask for, if it is worth raising. macOS
+/// gives apps 256, few for SFTP, forwards and VPN streams: each takes some.
+fn wanted_files(soft: libc::rlim_t, hard: libc::rlim_t) -> Option<libc::rlim_t> {
+    let want = hard.min(10_240);
+    (soft < want).then_some(want)
+}
+
+/// For the app and the `--vmd` daemon. Shells and other programs started from
+/// here inherit it.
+fn raise_file_limit() {
+    let mut lim = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: both calls only use `lim`, valid for as long as they run.
+    unsafe {
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) != 0 {
+            return;
+        }
+        let Some(want) = wanted_files(lim.rlim_cur, lim.rlim_max) else {
+            return;
+        };
+        lim.rlim_cur = want;
+        if libc::setrlimit(libc::RLIMIT_NOFILE, &lim) != 0 {
+            let e = std::io::Error::last_os_error();
+            eprintln!("cefiro-terminal: could not raise the open file limit: {e}");
+        }
+    }
+}
+
 fn main() {
     // CI runs the signed binary with no user settings, network or VM startup.
     if std::env::args_os()
@@ -289,6 +320,7 @@ fn main() {
         }
         return;
     }
+    raise_file_limit();
     settings::load();
     // `cefiro-terminal --vmd`: the background process that owns the gateway micro-VM.
     if std::env::args().nth(1).as_deref() == Some("--vmd") {
@@ -338,6 +370,10 @@ fn main() {
     }
     let (incoming_tx, incoming_rx) = flume::unbounded::<cli::Incoming>();
     let app = Application::new().with_assets(icons::Assets);
+    // Quitting from the Dock or logging out asks as ⌘Q does.
+    if !workspace::hook_terminate() {
+        eprintln!("cefiro-terminal: quitting from the Dock won't ask first");
+    }
     // Dock icon (or the app opened again) with no visible window: closing the
     // last window keeps the app running, so this must bring one back.
     app.on_reopen(workspace::reopen);
@@ -366,7 +402,7 @@ fn main() {
         cx.on_action(|a: &ConnectGateway, cx| {
             let id = a.id.clone();
             workspace::with_active_or_new_window(cx, move |ws, window, cx| {
-                ws.connect_gateway(&id, window, cx);
+                ws.request_gateway(&id, window, cx);
             });
         });
         cx.on_action(|_: &OpenVmSettings, cx| {
@@ -410,12 +446,14 @@ fn main() {
         cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
         cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
         // ⌘N also works with no window open (standard macOS terminal behavior).
-        cx.on_action(|_: &NewWindow, cx| workspace::open_window(workspace::Initial::Default, cx));
-        cx.on_action(|_: &Quit, cx| {
-            workspace::save_and_quit(cx);
-        });
+        cx.on_action(|_: &NewWindow, cx| workspace::new_window(cx));
+        // The active window handles it first; this, with all minimized.
+        cx.on_action(|_: &Quit, cx| cx.defer(workspace::quit));
+        workspace::watch_terminate(cx);
         // Settings are written on their own thread: finish before quitting.
-        cx.on_app_quit(|_| {
+        // The session too, saved whole if quitting didn't go through ⌘Q.
+        cx.on_app_quit(|cx| {
+            workspace::save_before_exit(cx);
             settings::flush();
             session::close_logs();
             async {}
@@ -432,4 +470,26 @@ fn main() {
         }
         workspace::serve_requests(incoming_rx, cx);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    // Not `super::*`: gpui's `test` attribute would shadow the built-in one.
+    use super::{raise_file_limit, wanted_files};
+
+    #[test]
+    fn the_open_file_limit_is_raised_but_never_lowered() {
+        assert_eq!(wanted_files(256, libc::RLIM_INFINITY), Some(10_240));
+        assert_eq!(wanted_files(256, 4096), Some(4096));
+        assert_eq!(wanted_files(4096, 4096), None);
+        assert_eq!(wanted_files(65_536, libc::RLIM_INFINITY), None);
+
+        raise_file_limit();
+        let mut lim = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) }, 0);
+        assert!(lim.rlim_cur >= lim.rlim_max.min(10_240), "{}", lim.rlim_cur);
+    }
 }

@@ -215,7 +215,13 @@ impl FolderPicker {
     }
 }
 
+/// What a location that names nothing any more shows as, in the selector and the picker.
+fn missing_location() -> &'static str {
+    tr!("Missing: choose another location")
+}
+
 /// Compact selector field showing the chosen folder path (or Root) and opening the tree picker.
+/// A location that is gone shows as missing: it isn't the root.
 pub(crate) fn folder_selector_control<V: 'static>(
     id: &'static str,
     selected: Option<&str>,
@@ -232,6 +238,8 @@ pub(crate) fn folder_selector_control<V: 'static>(
     let path_label = selected
         .filter(|id| groups.iter().any(|g| g.id == *id))
         .map(|id| store.folder_path(id));
+    let missing = selected.is_some() && path_label.is_none();
+    let path_label = path_label.or_else(|| missing.then(|| missing_location().into()));
     let has_folder = path_label.is_some();
 
     div()
@@ -256,7 +264,9 @@ pub(crate) fn folder_selector_control<V: 'static>(
                 "folder"
             },
             14.,
-            if has_folder {
+            if missing {
+                to_hsla(t.ansi[1])
+            } else if has_folder {
                 to_hsla(t.accent)
             } else {
                 to_hsla(t.muted)
@@ -270,14 +280,16 @@ pub(crate) fn folder_selector_control<V: 'static>(
                 .whitespace_nowrap()
                 .text_ellipsis()
                 .text_size(px(13.))
-                .text_color(if has_folder {
+                .text_color(if missing {
+                    to_hsla(t.ansi[1])
+                } else if has_folder {
                     to_hsla(t.foreground)
                 } else {
                     to_hsla(t.muted)
                 })
                 .child(path_label.unwrap_or_else(|| tr!("Root (no folder)").into())),
         )
-        .when(has_folder, |d| {
+        .when(has_folder && !missing, |d| {
             d.child(
                 div()
                     .id(SharedString::from(format!("{id}-clear")))
@@ -473,7 +485,10 @@ pub(crate) fn render_folder_picker<V: 'static>(
         .as_deref()
         .filter(|id| allowed_ids.contains(id))
         .map(|id| full_store.folder_path(id))
-        .unwrap_or_else(|| tr!("Root").into());
+        .unwrap_or_else(|| {
+            let missing = picker.selected.is_some();
+            if missing { missing_location() } else { tr!("Root") }.into()
+        });
 
     let root_selected = picker.selected.is_none();
     let mut tree = div()
@@ -732,8 +747,36 @@ impl TrueNasPicker {
     }
 }
 
+/// The Proxmox or TrueNAS API an answer came from: a certificate, a test or
+/// the cluster's nodes only count for the same host, port and route.
+#[derive(Clone)]
+struct ApiEndpoint {
+    host: String,
+    port: u16,
+    gateway: Option<crate::gateway::Gateway>,
+}
+
+impl ApiEndpoint {
+    fn same(&self, other: &ApiEndpoint) -> bool {
+        self.port == other.port && self.host.eq_ignore_ascii_case(&other.host) && self.gateway == other.gateway
+    }
+}
+
+/// The nodes a cluster told us about, which are tried with the same
+/// credentials when its host doesn't answer: none once the form points at
+/// another one (`current`) than the one they were learned `from`.
+fn learned_nodes<'a>(nodes: &'a [String], from: Option<&ApiEndpoint>, current: Option<&ApiEndpoint>) -> &'a [String] {
+    match (from, current) {
+        (Some(from), Some(current)) if from.same(current) => nodes,
+        _ => &[],
+    }
+}
+
 struct ApiTestState {
     request_id: u64,
+    /// What was tested. The result shows, and its certificate can be
+    /// trusted, only while the form still says the same.
+    endpoint: ApiEndpoint,
     testing: bool,
     summary: Option<String>,
     detail: Option<String>,
@@ -779,7 +822,10 @@ pub struct ProfileEditor {
     proxmox_mode: crate::proxmox::ProxmoxMode,
     proxmox_servers: Vec<Profile>,
     proxmox_server_id: Option<String>,
+    /// Failover nodes, and the cluster they were learned from (see
+    /// [`learned_nodes`]).
     proxmox_fallbacks: Vec<String>,
+    proxmox_learned_from: Option<ApiEndpoint>,
     proxmox_auto_start: bool,
     proxmox_node: Entity<TextInput>,
     proxmox_vmid: Entity<TextInput>,
@@ -1188,6 +1234,7 @@ impl ProfileEditor {
             proxmox_servers,
             proxmox_server_id: pve_server_id,
             proxmox_fallbacks: pve_fallbacks,
+            proxmox_learned_from: None,
             proxmox_auto_start: pve_auto_start,
             proxmox_node: mk("pve", pve_node, cx),
             proxmox_vmid: mk("100", pve_vmid, cx),
@@ -1313,6 +1360,7 @@ impl ProfileEditor {
             _subs: Vec::new(),
         };
         let mut this = this;
+        this.proxmox_learned_from = this.api_endpoint(cx);
         this.initial = this.fingerprint(cx);
         for input in this.inputs() {
             this.watch(&input, window, cx);
@@ -1511,6 +1559,7 @@ impl ProfileEditor {
             self.truenas_auth,
             self.truenas_auto_start,
         ));
+        out.push_str(&format!("{:?}|", self.proxmox_nodes(cx)));
         let mut draft = crate::draft::Draft::default();
         draft.field(&out);
         for input in self.inputs() {
@@ -1718,13 +1767,7 @@ impl ProfileEditor {
             keychain_id: None,
         };
         let typed = self.proxy_typed_password(cx);
-        if proxy.user().is_none() && !typed.is_empty() {
-            return Err(Invalid::new(
-                EditorTab::Network,
-                Some(&self.proxy),
-                tr!("A proxy password needs a user in the address: user@host:port."),
-            ));
-        }
+        check_proxy_password(&proxy, &typed).map_err(Invalid::at(EditorTab::Network, &self.proxy))?;
         let saved = self.saved_proxy().filter(|_| !self.proxy_clear);
         proxy.bind_password(&self.id, !typed.is_empty(), saved, self.same_original_route());
         Ok(proxy)
@@ -1933,7 +1976,7 @@ impl ProfileEditor {
                         mode: crate::proxmox::ProxmoxMode::Server,
                         host,
                         port,
-                        fallback_hosts: self.proxmox_fallbacks.clone(),
+                        fallback_hosts: self.proxmox_nodes(cx).to_vec(),
                         server_id: None,
                         node: String::new(),
                         resource: crate::proxmox::ResourceKind::Qemu,
@@ -1996,7 +2039,7 @@ impl ProfileEditor {
                         fallback_hosts: if linked.is_some() {
                             Vec::new()
                         } else {
-                            self.proxmox_fallbacks.clone()
+                            self.proxmox_nodes(cx).to_vec()
                         },
                         server_id: linked,
                         node,
@@ -2234,9 +2277,11 @@ impl ProfileEditor {
         };
         let keep_password = profile.kind.keeps_password();
         let saved = profile.clone();
+        let opened_in = self.original.group.clone();
         let job = move || {
             let mut profile = profile;
             Store::edit_credentials(|s, changes| {
+                profile.group = s.settle_location(&profile.id, opened_in.as_deref(), profile.group.take())?;
                 let mut target_changed = false;
                 if let Some(prev) = s.profiles.iter().find(|p| p.id == profile.id) {
                     let exit = |group: &Option<String>| s.gateway_chain(group.as_deref()).map(|g| g.id);
@@ -2522,6 +2567,7 @@ impl ProfileEditor {
             && self.original.kind.auth_target() == p.kind.auth_target()
             && self.same_original_route();
         let mut copy = p.clone();
+        let opened_in = self.original.group.clone();
         let job = move || {
             // Read the saved secrets here, off the interface thread: the
             // Keychain may ask. A denied read stops the copy.
@@ -2548,6 +2594,7 @@ impl ProfileEditor {
                 px.keychain_id = None;
             }
             Store::edit_credentials(|s, changes| {
+                copy.group = s.settle_location(&orig_id, opened_in.as_deref(), copy.group.take())?;
                 if let Some(secret) = api {
                     changes.insert(copy.id.clone(), Some(secret));
                 }
@@ -4710,6 +4757,7 @@ impl ProfileEditor {
                                 .child(div().flex_1().child(field("Host", self.host.clone())))
                                 .child(div().w(px(96.)).child(field(tr!("Port"), self.port.clone()))),
                         )
+                        .children(self.render_proxmox_nodes(cx))
                         .child(field(tr!("Authentication"), auth_row))
                         .child(field(user_label, self.user.clone()))
                         .child(field(secret_label, self.api_secret.clone()))
@@ -4725,7 +4773,8 @@ impl ProfileEditor {
                 }
 
                 if is_server_mode {
-                    let testing = self.proxmox_test.as_ref().is_some_and(|st| st.testing);
+                    let test = self.current_test(&self.proxmox_test, cx);
+                    let testing = test.is_some_and(|st| st.testing);
                     c = c.child(crate::ui::divider()).child(
                         div()
                             .flex()
@@ -4756,7 +4805,7 @@ impl ProfileEditor {
                                 })),
                             ),
                     );
-                    if let Some(st) = &self.proxmox_test {
+                    if let Some(st) = test {
                         if let Some((_host, key_id, fp, changed)) = &st.untrusted_cert {
                             let warn_col = to_hsla(if *changed { t.ansi[1] } else { t.ansi[3] });
                             c = c.child(
@@ -5043,6 +5092,104 @@ impl ProfileEditor {
         })
     }
 
+    /// The API the form points at now: the linked server's, or its own host
+    /// and port (`None` while the port isn't valid).
+    fn api_endpoint(&self, cx: &App) -> Option<ApiEndpoint> {
+        let linked = self.linked_proxmox_server().or_else(|| self.linked_truenas_server());
+        let (host, port) = match linked.map(|srv| &srv.kind) {
+            Some(ProfileKind::Proxmox { host, port, .. } | ProfileKind::TrueNas { host, port, .. }) => {
+                (host.clone(), *port)
+            }
+            _ => {
+                let default = if self.kind == KindTag::TrueNas {
+                    crate::truenas::DEFAULT_PORT
+                } else {
+                    crate::proxmox::DEFAULT_PORT
+                };
+                let port = parse_port(&self.text(&self.port, cx), default).ok()?;
+                (self.text(&self.host, cx), port)
+            }
+        };
+        Some(ApiEndpoint {
+            host,
+            port,
+            gateway: self.exit_gateway(),
+        })
+    }
+
+    /// The failover nodes that go with what the form says now.
+    fn proxmox_nodes(&self, cx: &App) -> &[String] {
+        if self.proxmox_fallbacks.is_empty() {
+            return &[];
+        }
+        learned_nodes(
+            &self.proxmox_fallbacks,
+            self.proxmox_learned_from.as_ref(),
+            self.api_endpoint(cx).as_ref(),
+        )
+    }
+
+    /// Take the `nodes` that the cluster at `from` listed, if the form still
+    /// points there and has its own settings.
+    fn learn_proxmox_nodes(&mut self, nodes: Vec<String>, from: ApiEndpoint, cx: &App) {
+        let current = self.api_endpoint(cx).is_some_and(|now| now.same(&from));
+        if current && !nodes.is_empty() && self.linked_proxmox_server().is_none() {
+            self.proxmox_fallbacks = nodes;
+            self.proxmox_learned_from = Some(from);
+        }
+    }
+
+    /// `test`, unless the form points somewhere else since.
+    fn current_test<'a>(&self, test: &'a Option<ApiTestState>, cx: &App) -> Option<&'a ApiTestState> {
+        let test = test.as_ref()?;
+        self.api_endpoint(cx)
+            .is_some_and(|now| now.same(&test.endpoint))
+            .then_some(test)
+    }
+
+    /// The failover nodes of a Proxmox cluster, each with a way to forget it.
+    fn render_proxmox_nodes(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let nodes = self.proxmox_nodes(cx).to_vec();
+        if nodes.is_empty() {
+            return None;
+        }
+        let t = theme();
+        let chips = nodes
+            .into_iter()
+            .enumerate()
+            .fold(div().flex().flex_wrap().gap(px(6.)), |d, (i, node)| {
+                let gone = node.clone();
+                d.child(
+                    div()
+                        .h(px(26.))
+                        .max_w_full()
+                        .pl(px(10.))
+                        .pr(px(3.))
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .rounded(px(5.))
+                        .border_1()
+                        .border_color(crate::theme::hairline_strong(t))
+                        .text_size(px(12.))
+                        .child(div().min_w_0().truncate().child(node))
+                        .child(
+                            crate::ui::icon_btn(("pve-node-forget", i), "close", 20., false)
+                                .tooltip(crate::ui::tooltip(tr!("Forget this node")))
+                                .on_click(cx.listener(move |ed, _, _, cx| {
+                                    ed.proxmox_fallbacks.retain(|n| *n != gone);
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            });
+        Some(
+            field(tr!("Failover nodes"), chips).child(div().text_size(px(11.5)).text_color(to_hsla(t.muted)).child(
+                tr!("Learned from this cluster. If the host doesn't answer, they are tried with the same credentials."),
+            )),
+        )
+    }
+
     #[allow(clippy::type_complexity)]
     fn resolve_proxmox_api_params(
         &self,
@@ -5104,7 +5251,7 @@ impl ProfileEditor {
         Some((
             host,
             port,
-            self.proxmox_fallbacks.clone(),
+            self.proxmox_nodes(cx).to_vec(),
             self.proxmox_auth,
             user,
             typed_secret,
@@ -5156,11 +5303,17 @@ impl ProfileEditor {
         else {
             return;
         };
+        let endpoint = ApiEndpoint {
+            host: host.clone(),
+            port,
+            gateway: gw.clone(),
+        };
         self.error = None;
         self.proxmox_req_seq = self.proxmox_req_seq.wrapping_add(1);
         let req_id = self.proxmox_req_seq;
         self.proxmox_test = Some(ApiTestState {
             request_id: req_id,
+            endpoint: endpoint.clone(),
             testing: true,
             summary: None,
             detail: None,
@@ -5199,10 +5352,19 @@ impl ProfileEditor {
         cx.spawn_in(window, async move |ed, cx| {
             let Ok(res) = rx.recv_async().await else { return };
             let _ = ed.update(cx, |ed, cx| {
-                let Some(st) = &mut ed.proxmox_test else { return };
-                if st.request_id != req_id {
+                if ed.proxmox_test.as_ref().is_none_or(|st| st.request_id != req_id) {
                     return;
                 }
+                // It says nothing about a form that changed meanwhile.
+                if ed.current_test(&ed.proxmox_test, cx).is_none() {
+                    ed.proxmox_test = None;
+                    cx.notify();
+                    return;
+                }
+                if let Ok(snap) = &res {
+                    ed.learn_proxmox_nodes(snap.fallback_hosts.clone(), endpoint, cx);
+                }
+                let Some(st) = &mut ed.proxmox_test else { return };
                 st.testing = false;
                 match res {
                     Ok(snap) => {
@@ -5213,9 +5375,6 @@ impl ProfileEditor {
                             .collect();
                         let running = guests.iter().filter(|r| r.status == "running").count();
                         let stopped = guests.len().saturating_sub(running);
-                        if !snap.fallback_hosts.is_empty() {
-                            ed.proxmox_fallbacks = snap.fallback_hosts.clone();
-                        }
                         let (summary, detail) = match &snap.topology {
                             crate::proxmox::ClusterTopology::Standalone { node, .. } => (
                                 tr!("Standalone server detected: “{node}”", node = node),
@@ -5287,15 +5446,18 @@ impl ProfileEditor {
     }
 
     fn trust_proxmox_test_cert_and_retry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let gw = self.gateway_for(self.group.as_deref());
-        let port = self
-            .text(&self.port, cx)
-            .parse::<u16>()
-            .unwrap_or(crate::proxmox::DEFAULT_PORT);
-        let Some((host, _, fp, _)) = self.proxmox_test.as_mut().and_then(|st| st.untrusted_cert.take()) else {
+        // The certificate is the one of what was tested, not of what the form
+        // says now.
+        let Some((at, (host, _, fp, _))) = self
+            .current_test(&self.proxmox_test, cx)
+            .and_then(|st| Some((st.endpoint.clone(), st.untrusted_cert.clone()?)))
+        else {
+            self.proxmox_test = None;
+            cx.notify();
             return;
         };
-        if let Err(e) = crate::proxmox::trust_host_fingerprint(gw.as_ref(), &host, port, &fp) {
+        self.proxmox_test = None;
+        if let Err(e) = crate::proxmox::trust_host_fingerprint(at.gateway.as_ref(), &host, at.port, &fp) {
             self.error = Some(format!("{e:#}"));
             cx.notify();
             return;
@@ -5427,12 +5589,15 @@ impl ProfileEditor {
                         p.untrusted_cert = None;
                         p.error = None;
                         p.topology = Some(snap.topology);
-                        if ed.proxmox_server_id.is_none() && !snap.fallback_hosts.is_empty() {
-                            ed.proxmox_fallbacks = snap.fallback_hosts;
-                        }
+                        let from = ApiEndpoint {
+                            host: p.host.clone(),
+                            port: p.port,
+                            gateway: p.gateway.clone(),
+                        };
                         p.selected = snap.resources.iter().position(|r| r.probe.compatible);
                         p.resources = snap.resources;
                         p.filter.read(cx).focus(window);
+                        ed.learn_proxmox_nodes(snap.fallback_hosts, from, cx);
                     }
                     Err(crate::proxmox::ListError::UntrustedCert {
                         host,
@@ -6050,6 +6215,11 @@ impl ProfileEditor {
         let req_id = self.truenas_req_seq;
         self.truenas_test = Some(ApiTestState {
             request_id: req_id,
+            endpoint: ApiEndpoint {
+                host: params.host.clone(),
+                port: params.port,
+                gateway: params.gateway.clone(),
+            },
             testing: true,
             summary: None,
             detail: None,
@@ -6060,10 +6230,15 @@ impl ProfileEditor {
         cx.spawn_in(window, async move |ed, cx| {
             let Ok(res) = rx.recv_async().await else { return };
             let _ = ed.update(cx, |ed, cx| {
-                let Some(st) = &mut ed.truenas_test else { return };
-                if st.request_id != req_id {
+                if ed.truenas_test.as_ref().is_none_or(|st| st.request_id != req_id) {
                     return;
                 }
+                if ed.current_test(&ed.truenas_test, cx).is_none() {
+                    ed.truenas_test = None;
+                    cx.notify();
+                    return;
+                }
+                let Some(st) = &mut ed.truenas_test else { return };
                 st.testing = false;
                 match res {
                     Ok(snap) => {
@@ -6116,13 +6291,17 @@ impl ProfileEditor {
     }
 
     fn trust_truenas_test_cert_and_retry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let gw = self.exit_gateway();
-        let port = parse_port(&self.text(&self.port, cx), crate::truenas::DEFAULT_PORT)
-            .unwrap_or(crate::truenas::DEFAULT_PORT);
-        let Some((host, _, fp, _)) = self.truenas_test.as_mut().and_then(|st| st.untrusted_cert.take()) else {
+        // As for Proxmox: only what was tested.
+        let Some((at, (host, _, fp, _))) = self
+            .current_test(&self.truenas_test, cx)
+            .and_then(|st| Some((st.endpoint.clone(), st.untrusted_cert.clone()?)))
+        else {
+            self.truenas_test = None;
+            cx.notify();
             return;
         };
-        if let Err(e) = crate::truenas::trust_host_fingerprint(gw.as_ref(), &host, port, &fp) {
+        self.truenas_test = None;
+        if let Err(e) = crate::truenas::trust_host_fingerprint(at.gateway.as_ref(), &host, at.port, &fp) {
             self.error = Some(format!("{e:#}"));
             cx.notify();
             return;
@@ -6525,7 +6704,8 @@ impl ProfileEditor {
         }
 
         if is_server {
-            let testing = self.truenas_test.as_ref().is_some_and(|st| st.testing);
+            let test = self.current_test(&self.truenas_test, cx);
+            let testing = test.is_some_and(|st| st.testing);
             c = c.child(crate::ui::divider()).child(
                 div()
                     .flex()
@@ -6551,7 +6731,7 @@ impl ProfileEditor {
                         })),
                     ),
             );
-            if let Some(st) = &self.truenas_test {
+            if let Some(st) = test {
                 if let Some((_host, key_id, fp, changed)) = &st.untrusted_cert {
                     c = c.child(self.truenas_cert_card(
                         "tn-test-trust",
@@ -7224,6 +7404,8 @@ pub struct GroupDialog {
     /// Some(id) when editing an existing folder.
     id: Option<String>,
     parent: Option<String>,
+    /// Where it was when the dialog opened.
+    opened_in: Option<String>,
     /// Folders and gateways it can hang from.
     containers: Vec<Group>,
     folder_picker: Option<FolderPicker>,
@@ -7271,6 +7453,7 @@ impl GroupDialog {
         Self {
             workspace,
             id,
+            opened_in: parent.clone(),
             parent,
             containers: store.containers(),
             folder_picker: None,
@@ -7294,9 +7477,11 @@ impl GroupDialog {
         }
         let id = self.id.clone();
         let parent = self.parent.clone();
+        let opened_in = self.opened_in.clone();
         let job = move || {
             Store::edit(|s| {
-                let valid_parent = parent.filter(|pid| s.container_exists(pid));
+                let valid_parent =
+                    s.settle_location(id.as_deref().unwrap_or_default(), opened_in.as_deref(), parent)?;
                 if s.groups
                     .iter()
                     .any(|g| g.name == name && g.parent == valid_parent && Some(&g.id) != id.as_ref())
@@ -7309,7 +7494,9 @@ impl GroupDialog {
                             g.name = name.clone();
                         }
                         // Guards against cycles and local shells behind a gateway.
-                        s.move_folder(id, valid_parent)?;
+                        if s.groups.iter().any(|g| &g.id == id && g.parent != valid_parent) {
+                            s.move_folder(id, valid_parent)?;
+                        }
                     }
                     None => {
                         s.create_folder(&name, valid_parent);
@@ -7566,9 +7753,19 @@ fn check_host(host: &str, ssh: bool) -> Result<String, String> {
     }
 }
 
+/// A proxy password goes with the user in the address: alone it would never
+/// be sent (nor saved).
+pub(crate) fn check_proxy_password(proxy: &Proxy, password: &str) -> Result<(), String> {
+    if password.is_empty() || proxy.user().is_some() {
+        Ok(())
+    } else {
+        Err(tr!("A proxy password needs a user in the address: user@host:port.").into())
+    }
+}
+
 /// A ProxyJump as OpenSSH takes it: hops separated by commas, each
 /// `[user@]host[:port]`, `[user@][v6]:port` or `ssh://…`.
-fn check_jump(jump: &str) -> Result<(), String> {
+pub(crate) fn check_jump(jump: &str) -> Result<(), String> {
     if jump.trim().is_empty() {
         return Ok(());
     }
@@ -7670,7 +7867,8 @@ mod tests {
     use gpui::AssetSource;
 
     use super::{
-        EditorTab, Opens, apply_proxy_change, check_host, check_jump, own_route, parse_port, quote_word, split_words,
+        ApiEndpoint, EditorTab, Opens, apply_proxy_change, check_host, check_jump, check_proxy_password, learned_nodes,
+        own_route, parse_port, quote_word, split_words,
     };
     use crate::gateway::Gateway;
     use crate::profiles::{KindTag, Profile, ProfileKind, SecretChanges, Store};
@@ -7764,6 +7962,45 @@ mod tests {
         apply_proxy_change(&store, &mut edited, Some(Some("new-secret".into())), &mut changes);
         assert_eq!(changes.get("p-1:proxy"), Some(&Some("new-secret".into())));
         assert!(matches!(&edited.kind, ProfileKind::Ssh { proxy, .. } if proxy.keychain_id.is_some()));
+    }
+
+    /// The nodes of a cluster get its password, so they never go with another
+    /// host, port or route; typing the old one back brings them back.
+    #[test]
+    fn learned_nodes_stay_with_their_cluster() {
+        let at = |host: &str, port, gateway: Option<Gateway>| ApiEndpoint {
+            host: host.into(),
+            port,
+            gateway,
+        };
+        let nodes = ["10.0.0.2".to_string()];
+        let old = at("pve.lan", 8006, None);
+        assert_eq!(
+            learned_nodes(&nodes, Some(&old), Some(&at("PVE.lan", 8006, None))),
+            nodes
+        );
+        for now in [
+            Some(at("other.lan", 8006, None)),
+            Some(at("pve.lan", 8007, None)),
+            Some(at("pve.lan", 8006, Some(Gateway::missing("gw-1")))),
+            // A port that isn't one.
+            None,
+        ] {
+            assert!(learned_nodes(&nodes, Some(&old), now.as_ref()).is_empty());
+        }
+        assert!(learned_nodes(&nodes, None, Some(&old)).is_empty());
+    }
+
+    #[test]
+    fn a_proxy_password_needs_its_user() {
+        let proxy = |value: &str| Proxy {
+            kind: ProxyKind::Http,
+            value: value.into(),
+            keychain_id: None,
+        };
+        assert!(check_proxy_password(&proxy("proxy.lan:3128"), "secret").is_err());
+        assert!(check_proxy_password(&proxy("proxy.lan:3128"), "").is_ok());
+        assert!(check_proxy_password(&proxy("ana@proxy.lan:3128"), "secret").is_ok());
     }
 
     #[test]

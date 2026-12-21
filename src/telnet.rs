@@ -415,19 +415,28 @@ pub fn connect_session_with_snapshot(
     });
     session.set_binary_out(binary_tx);
     session.watch_backlog(backlog);
+    session.watch_screen(screen_tx.downgrade());
 
     let link = session.link.clone();
     let down = session.down.clone();
     let secret_prompt = session.secret_prompt.clone();
     std::thread::spawn(move || {
-        use crate::session::{DownInfo, DownWait, LINK_CONNECTING, LINK_DOWN, set_down, set_down_wait, set_link};
+        use crate::session::{
+            AutoRetry, DownInfo, DownWait, LINK_CONNECTING, LINK_DOWN, auto_reconnect_hint, set_down, set_down_wait,
+            set_link,
+        };
         let say = |s: String| {
             let _ = screen_tx.send(s.replace('\n', "\r\n").into_bytes());
         };
         let size = Arc::new(Mutex::new(GridSize { cols: 80, rows: 24 }));
+        // Prompts (an SSH gateway's password) use this tab's screen and keys.
+        let mut tty = crate::ssh::Tty::new(screen_tx.clone(), keys_rx.clone());
+        tty.secret_prompt = secret_prompt;
+        let mut retry = AutoRetry::new(opts.auto_reconnect);
         loop {
             set_link(&link, LINK_CONNECTING);
             set_down(&down, None);
+            tty.allow_retries();
             let failure = run_once(
                 &host,
                 port,
@@ -439,7 +448,7 @@ pub fn connect_session_with_snapshot(
                 &resize_rx,
                 size.clone(),
                 &link,
-                &secret_prompt,
+                &tty,
                 &say,
             );
             // A clean close ends the tab like a shell exit. A failure stays on
@@ -448,21 +457,26 @@ pub fn connect_session_with_snapshot(
             if keys_rx.is_disconnected() {
                 break;
             }
-            let was_up = link.load(std::sync::atomic::Ordering::Relaxed) == crate::session::LINK_UP;
+            let up_for = link.up_for();
+            let was_up = up_for.is_some();
             set_link(&link, LINK_DOWN);
-            let auto = was_up && opts.auto_reconnect;
-            let wait = if auto { DownWait::AutoRetry } else { DownWait::Choice };
-            set_down(&down, Some(DownInfo::new(&e, was_up, wait)));
+            let info = DownInfo::new(&e, was_up || retry.is_retrying(), DownWait::Choice);
+            let again = retry.after(up_for, was_up || !tty.retries_held());
+            set_down(
+                &down,
+                Some(match again {
+                    Some(wait) => info.retry_in(wait),
+                    None => info,
+                }),
+            );
             say(format!("\n\x1b[31m{e}\x1b[0m\n"));
-            if auto {
-                say(format!(
-                    "\x1b[2m{}\x1b[0m\n",
-                    crate::i18n::tr(crate::session::AUTO_RECONNECT_HINT)
-                ));
-                if crate::session::auto_reconnect_countdown_blocking(&keys_rx) {
+            if let Some(wait) = again {
+                say(format!("\x1b[2m{}\x1b[0m\n", auto_reconnect_hint(wait)));
+                if crate::session::auto_reconnect_wait_blocking(&keys_rx, wait, !was_up) {
                     say("\n".into());
                     continue;
                 }
+                retry.stop();
                 set_down_wait(&down, DownWait::Choice);
             }
             say(format!(
@@ -493,7 +507,7 @@ fn run_once(
     resize_rx: &flume::Receiver<GridSize>,
     size: Arc<Mutex<GridSize>>,
     link: &crate::session::Link,
-    secret_prompt: &Arc<std::sync::atomic::AtomicBool>,
+    tty: &crate::ssh::Tty,
     say: &dyn Fn(String),
 ) -> Option<String> {
     say(format!(
@@ -515,11 +529,8 @@ fn run_once(
                 "\x1b[2m{}\x1b[0m\n",
                 tr!("Going through the gateway “{}”…", gw.name)
             ));
-            // Prompts (an SSH gateway's password) use this tab's screen and keys.
-            let mut tty = crate::ssh::Tty::new(screen_tx.clone(), keys_rx.clone());
-            tty.secret_prompt = secret_prompt.clone();
             crate::ssh::runtime()
-                .block_on(crate::gateway::connect(gw, host, port, "", &tty))
+                .block_on(crate::gateway::connect(gw, host, port, "", tty))
                 .and_then(|s| crate::gateway::blocking_socket(s).map_err(|e| e.to_string()))
                 .map(Sock::Gateway)
         }
@@ -758,6 +769,62 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(5), "{}", screen());
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    /// "Reconnect by itself" goes on while the server is down, not just once,
+    /// and Esc stops it.
+    #[test]
+    fn reconnects_until_the_server_is_back() {
+        use std::net::TcpListener;
+        use std::os::fd::AsRawFd;
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        // A reset, not a clean close (which ends the tab).
+        let serve = |l: TcpListener, hello: &[u8]| {
+            let (mut c, _) = l.accept().unwrap();
+            c.write_all(hello).unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            let linger = libc::linger {
+                l_onoff: 1,
+                l_linger: 0,
+            };
+            // SAFETY: sets a plain option from a valid struct on a socket we own.
+            unsafe {
+                libc::setsockopt(
+                    c.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_LINGER,
+                    (&raw const linger).cast(),
+                    size_of::<libc::linger>() as libc::socklen_t,
+                );
+            }
+        };
+        let opts = TelnetOptions {
+            auto_reconnect: true,
+            ..Default::default()
+        };
+        let s = connect_session("127.0.0.1".into(), addr.port(), opts, None);
+        let wait = |what: &str, ok: &dyn Fn(&str) -> bool| {
+            let start = std::time::Instant::now();
+            while !ok(&s.screen_text()) {
+                assert!(start.elapsed() < Duration::from_secs(8), "{what}: {}", s.screen_text());
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        serve(l, b"first");
+        // Down for a few tries.
+        wait("tries", &|t| t.matches("Reconnecting in").count() >= 4);
+        serve(TcpListener::bind(addr).unwrap(), b"second");
+        wait("back", &|t| t.contains("second"));
+        // Dropped again: Esc leaves it to the user.
+        wait("dropped", &|_| s.down_info().is_some());
+        s.write(b"\x1b".to_vec());
+        wait("stopped", &|t| t.contains("Press R"));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(
+            s.down_info()
+                .is_some_and(|d| d.wait == crate::session::DownWait::Choice)
+        );
     }
 
     /// Through a SOCKS5 gateway: the name only the gateway knows is resolved

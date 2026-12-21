@@ -187,10 +187,15 @@ fn openconnect_extra(o: &crate::proto::OpenconnectOptions, dir: &str) -> Result<
             return Err(msg!("the token seed is missing"));
         }
         // In a file, so the seed never shows in the process list; openconnect
-        // also keeps the HOTP counter there.
-        write_private(dir, "token-secret", o.token_secret.trim().as_bytes())?;
+        // also keeps the HOTP counter there (`hotp_counter`).
+        let file = if o.token_mode == "hotp" {
+            HOTP_FILE
+        } else {
+            "token-secret"
+        };
+        write_private(dir, file, o.token_secret.trim().as_bytes())?;
         argv.push(format!("--token-mode={}", o.token_mode));
-        argv.push(format!("--token-secret=@{dir}/token-secret"));
+        argv.push(format!("--token-secret=@{dir}/{file}"));
     }
     if !o.cert.is_empty() {
         write_private(dir, "client-cert", &b64_file(&msg!("the certificate"), &o.cert)?)?;
@@ -203,6 +208,17 @@ fn openconnect_extra(o: &crate::proto::OpenconnectOptions, dir: &str) -> Result<
         }
     }
     Ok(argv)
+}
+
+/// The HOTP token's file: openconnect rewrites it as `seed,counter` with each
+/// code it uses.
+const HOTP_FILE: &str = "hotp-secret";
+
+/// The next HOTP counter of the client whose folder is `dir`; `None` without
+/// such a token, or while no code was used.
+pub fn hotp_counter(dir: &str) -> Option<u64> {
+    let token = std::fs::read_to_string(Path::new(dir).join(HOTP_FILE)).ok()?;
+    token.rsplit_once(',')?.1.trim().parse().ok()
 }
 
 /// Where `cefiro-terminal-vm-agent https://…` (openconnect's `--external-browser`) leaves
@@ -255,7 +271,7 @@ pub fn openconnect_argv(o: &Openconnect) -> Result<(Vec<String>, Option<String>)
         argv.push("--cookie-on-stdin".into());
         stdin = Some(o.cookie.to_string());
     } else if o.saml {
-        // openconnect listens on 127.0.0.1:29786 and runs this "browser"
+        // openconnect listens on [::1]:29786 and runs this "browser"
         // with the login URL; the user's password goes to the IdP, not here.
         argv.push(format!("--external-browser={agent}"));
         if !o.user.is_empty() {
@@ -1260,6 +1276,26 @@ mod tests {
             std::fs::read_to_string(format!("{dir}/token-secret")).unwrap(),
             "JBSWY3DPEHPK3PXP"
         );
+        // The counter, once openconnect has rewritten a HOTP token's file.
+        assert_eq!(hotp_counter(dir), None, "not for TOTP");
+        let hotp = crate::proto::OpenconnectOptions {
+            token_mode: "hotp".into(),
+            token_secret: "base32:JBSWY3DPEHPK3PXP".into(),
+            ..Default::default()
+        };
+        let (argv, _) = openconnect_argv(&Openconnect {
+            options: &hotp,
+            dir,
+            ..oc("anyconnect", "vpn", "ana", "pw", "", "")
+        })
+        .unwrap();
+        let file = argv
+            .iter()
+            .find_map(|a| a.strip_prefix("--token-secret=@"))
+            .expect("the token's file");
+        assert_eq!(hotp_counter(dir), None, "no code used yet");
+        std::fs::write(file, "base32:JBSWY3DPEHPK3PXP,12").unwrap();
+        assert_eq!(hotp_counter(dir), Some(12));
         let bad = crate::proto::OpenconnectOptions {
             os: "beos".into(),
             ..Default::default()

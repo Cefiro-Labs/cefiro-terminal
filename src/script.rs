@@ -17,7 +17,7 @@ pub struct Runner {
     steps: Vec<(Matcher, Vec<u8>)>,
     next: usize,
     buf: String,
-    ansi: Ansi,
+    ansi: crate::term_options::AnsiStripper,
     /// Bytes of a UTF-8 character still waiting for the rest.
     pending: Vec<u8>,
 }
@@ -26,19 +26,6 @@ enum Matcher {
     Now,
     Text(String),
     Regex(regex::Regex),
-}
-
-#[derive(Default, Clone, Copy, PartialEq)]
-enum Ansi {
-    #[default]
-    Text,
-    Esc,
-    EscSkip1,
-    Csi,
-    Osc,
-    OscEsc,
-    Str,
-    StrEsc,
 }
 
 /// "\n", "\t", "\e" and friends.
@@ -105,7 +92,7 @@ impl Runner {
             steps: v,
             next: 0,
             buf: String::new(),
-            ansi: Ansi::Text,
+            ansi: Default::default(),
             pending: Vec::new(),
         })
     }
@@ -119,40 +106,12 @@ impl Runner {
         // A multi-byte character can be split between two reads: hold its
         // first bytes back until the rest arrives.
         let mut data = std::mem::take(&mut self.pending);
-        data.extend_from_slice(bytes);
+        data.extend(bytes.iter().copied().filter(|b| self.ansi.is_text(*b)));
         let keep = incomplete_utf8_tail(&data);
         self.pending = data.split_off(data.len() - keep);
         let text = String::from_utf8_lossy(&data);
-        for c in text.chars() {
-            self.ansi = match (self.ansi, c) {
-                (Ansi::Text, '\x1b') => Ansi::Esc,
-                (Ansi::Text, c) => {
-                    if c == '\n' || c == '\r' || !c.is_control() {
-                        self.buf.push(c);
-                    }
-                    Ansi::Text
-                }
-                (Ansi::Esc, '[') => Ansi::Csi,
-                (Ansi::Esc, ']') => Ansi::Osc,
-                (Ansi::Esc, 'P' | 'X' | '^' | '_') => Ansi::Str,
-                (Ansi::Esc, '(' | ')' | '*' | '+' | '#' | '%') => Ansi::EscSkip1,
-                (Ansi::Esc, _) => Ansi::Text,
-                (Ansi::EscSkip1, _) => Ansi::Text,
-                (Ansi::Csi, c) if ('@'..='~').contains(&c) => Ansi::Text,
-                (Ansi::Csi, _) => Ansi::Csi,
-                (Ansi::Osc, '\x07') => Ansi::Text,
-                (Ansi::Osc, '\x1b') => Ansi::OscEsc,
-                (Ansi::Osc, _) => Ansi::Osc,
-                (Ansi::OscEsc, '\\') => Ansi::Text,
-                (Ansi::OscEsc, '\x1b') => Ansi::OscEsc,
-                (Ansi::OscEsc, _) => Ansi::Osc,
-                (Ansi::Str, '\x1b') => Ansi::StrEsc,
-                (Ansi::Str, _) => Ansi::Str,
-                (Ansi::StrEsc, '\\') => Ansi::Text,
-                (Ansi::StrEsc, '\x1b') => Ansi::StrEsc,
-                (Ansi::StrEsc, _) => Ansi::Str,
-            };
-        }
+        self.buf
+            .extend(text.chars().filter(|c| matches!(c, '\n' | '\r') || !c.is_control()));
     }
 
     /// New output; returns what to type now (possibly several steps).
@@ -216,5 +175,26 @@ mod tests {
         assert_eq!(r.feed(b""), vec![b"uptime\r".to_vec()]);
         assert!(Runner::new(&[step("/(/", "x")]).is_err());
         assert_eq!(unescape("a\\eb\\\\"), vec![b'a', 0x1b, b'b', b'\\']);
+    }
+
+    /// A title or a DCS that never ends does not hide the prompts after it.
+    #[test]
+    fn prompts_after_an_unfinished_sequence() {
+        for cut in [
+            &b"\x1b]0;half title\x1b[1m"[..],
+            b"\x1bPnoise\x1b[0m",
+            b"\x1b]0;x\x18",
+            b"\x1b_x\x1a",
+            b"\x1b[3\x1b[1m",
+        ] {
+            let mut r = Runner::new(&[step("contraseña:", "x")]).unwrap();
+            assert!(r.feed(cut).is_empty());
+            // Also one byte at a time, across the "ñ".
+            let out: Vec<_> = "\r\nContraseña, contraseña: "
+                .bytes()
+                .flat_map(|b| r.feed(&[b]))
+                .collect();
+            assert_eq!(out, vec![b"x\r".to_vec()], "{:?}", cut.escape_ascii().to_string());
+        }
     }
 }

@@ -78,9 +78,7 @@ impl Decoder {
         crate::limits::dimensions(rect.width, rect.height)?;
         format.validate()?;
         let data_len = input.read_u32().await? as usize;
-        if data_len > crate::limits::MAX_COMPRESSED {
-            return Err(VncError::InvalidImageData);
-        }
+        crate::limits::compressed(data_len, rect, format.bits_per_pixel as usize / 8)?;
         let mut zlib_data = initialized_vec(data_len);
         input.read_exact(&mut zlib_data).await?;
 

@@ -155,13 +155,15 @@ fn configuration(opts: &Options, net: UnixDatagram) -> Result<Retained<VZVirtual
 
         let console_out = match &opts.console {
             Some(path) => {
+                // Appending, so that the daemon can shorten it (`cap_log`)
+                // under the VM without leaving a hole.
                 let f = std::fs::OpenOptions::new()
-                    .write(true)
+                    .append(true)
                     .create(true)
-                    .truncate(true)
                     .mode(0o600)
                     .custom_flags(libc::O_NOFOLLOW)
                     .open(path)
+                    .and_then(|f| f.set_len(0).map(|()| f))
                     .map_err(|e| format!("{}: {e}", path.display()))?;
                 NSFileHandle::initWithFileDescriptor_closeOnDealloc(NSFileHandle::alloc(), f.into_raw_fd(), true)
             }

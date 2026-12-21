@@ -15,7 +15,7 @@ fn rect_header(rect: Rect, encoding: u32) -> Vec<u8> {
 async fn oversized_initialization_is_rejected_before_payload_reads() {
     for (width, height, length) in [
         (u16::MAX, 1, 0),
-        (8192, 8192, 0),
+        (8193, 8192, 0),
         (0, 1, 0),
         (10, 10, u32::MAX),
     ] {
@@ -333,5 +333,66 @@ async fn server_name_survives_close_and_clone() {
         let clone = client.clone();
         client.close().await.unwrap();
         assert_eq!(clone.server_name(), name);
+    }
+}
+
+/// 5K, 6K, 16:10 and 8K desktops are taken; one over the limit ends the
+/// session saying how large it is, on connecting and on a later resize.
+#[tokio::test]
+async fn large_desktops_are_taken_and_larger_ones_named() {
+    async fn init(width: u16, height: u16) -> Result<(String, (u16, u16)), VncError> {
+        let (mut client, mut server) = duplex(256);
+        server.write_u16(width).await.unwrap();
+        server.write_u16(height).await.unwrap();
+        server
+            .write_all(&Vec::<u8>::from(PixelFormat::rgba()))
+            .await
+            .unwrap();
+        server.write_u32(0).await.unwrap();
+        read_server_init(&mut client, &mut Some(PixelFormat::rgba()), &|_| async { Ok(()) }).await
+    }
+    for (width, height) in [
+        (3840, 2400),
+        (5120, 2880),
+        (6016, 3384),
+        (7680, 4320),
+        (8192, 8192),
+        (16384, 4096),
+    ] {
+        assert_eq!(init(width, height).await.unwrap().1, (width, height));
+    }
+    for (width, height) in [(8193, 8192), (16385, 1), (u16::MAX, u16::MAX)] {
+        assert!(matches!(
+            init(width, height).await,
+            Err(VncError::DesktopTooLarge(w, h)) if (w, h) == (width, height)
+        ));
+        let resize = rect_header(
+            Rect {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            },
+            VncEncoding::DesktopSizePseudo.into(),
+        );
+        let (_stop, mut stopped) = oneshot::channel();
+        let result = asycn_vnc_read_loop(
+            &mut resize.as_slice(),
+            &PixelFormat::rgba(),
+            &|_| async { Ok(()) },
+            &mut stopped,
+            &[VncEncoding::DesktopSizePseudo],
+            &AtomicU32::new(pack_screen((64, 64))),
+            &DesktopState::default(),
+            &ClipboardState::default(),
+            &channel(8).0,
+        )
+        .await;
+        let (output, mut events) = channel(1);
+        output::report_error(result.unwrap_err(), &output, &mut stopped).await;
+        assert!(matches!(
+            events.try_recv(),
+            Ok(VncEvent::DesktopTooLarge(s)) if (s.width, s.height) == (width, height)
+        ));
     }
 }

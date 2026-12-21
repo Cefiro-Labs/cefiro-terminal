@@ -400,7 +400,7 @@ impl Forwards {
         let mut conns = tokio::task::JoinSet::new();
         loop {
             while conns.try_join_next().is_some() {}
-            let (sock, peer) = listener.accept().await.map_err(|e| e.to_string())?;
+            let (sock, peer) = accept(&listener).await;
             let (h, host, port) = (handle.clone(), p.host.clone(), p.port);
             conns.spawn(async move {
                 if let Ok(ch) = h
@@ -421,7 +421,7 @@ impl Forwards {
         let mut conns = tokio::task::JoinSet::new();
         loop {
             while conns.try_join_next().is_some() {}
-            let (mut sock, peer) = listener.accept().await.map_err(|e| e.to_string())?;
+            let (mut sock, peer) = accept(&listener).await;
             let h = handle.clone();
             conns.spawn(async move {
                 let Ok((host, port, reply)) = socks_handshake(&mut sock).await else {
@@ -509,6 +509,26 @@ impl Forwards {
 impl Drop for Forwards {
     fn drop(&mut self) {
         self.stop_all();
+    }
+}
+
+/// The next connection to `listener`. A failed `accept` (no free descriptors,
+/// a client that left at once) passes: ending the forward for it would also
+/// cut the connections it carries.
+async fn accept(listener: &TcpListener) -> (TcpStream, std::net::SocketAddr) {
+    use std::time::Duration;
+    let mut wait = Duration::from_millis(50);
+    loop {
+        match listener.accept().await {
+            Ok((sock, peer)) => {
+                let _ = sock.set_nodelay(true);
+                return (sock, peer);
+            }
+            Err(_) => {
+                tokio::time::sleep(wait).await;
+                wait = (wait * 2).min(Duration::from_secs(1));
+            }
+        }
     }
 }
 

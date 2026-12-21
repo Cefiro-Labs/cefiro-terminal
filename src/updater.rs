@@ -24,7 +24,8 @@
 //!    executable and the virtualization entitlement the gateway VM needs,
 //!    and, when the running app is signed with a Team ID, satisfy a code
 //!    requirement anchored at Apple's CA with that team (an ad hoc signature
-//!    can claim any Team ID).
+//!    can claim any Team ID). A version for a newer macOS than this Mac's is
+//!    not staged: it stays on offer with [`Blocker::NeedsMacOs`].
 //! 4. **Install** ([`install_blocking`], right before restarting): checks that
 //!    the bundle to replace is still the running version and the update is
 //!    newer, moves the staged copy next to it (a real folder, never a
@@ -538,6 +539,7 @@ fn curl_error(exit: Option<i32>, http: u16) -> String {
             tr!("Couldn't establish a secure connection to the update server.").into()
         }
         Some(1) => tr!("The update server tried to redirect to an insecure address.").into(),
+        Some(23) => tr!("The update couldn't be saved. The disk may be full: free some space and try again.").into(),
         Some(63) => tr!("The update server sent an unexpected answer.").into(),
         Some(code) => tr!("Network error (curl {code}).", code = code),
         None => tr!("The download was interrupted.").into(),
@@ -996,17 +998,73 @@ fn entitlement_enabled(xml: &str, key: &str) -> bool {
             == Some(true)
 }
 
+/// The version of macOS this Mac runs ("15.2").
+fn running_macos() -> Option<String> {
+    let mut buf = [0u8; 32];
+    let mut len = buf.len();
+    // SAFETY: the buffer goes with its length, which the call updates.
+    let r = unsafe {
+        libc::sysctlbyname(
+            c"kern.osproductversion".as_ptr(),
+            buf.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    let text = std::ffi::CStr::from_bytes_until_nul(&buf).ok()?.to_str().ok()?;
+    (r == 0 && !text.is_empty()).then(|| text.to_owned())
+}
+
+/// Whether macOS `running` can open an app whose `LSMinimumSystemVersion` is
+/// `needed`. What isn't a version is left for macOS to decide.
+fn macos_is_enough(needed: &str, running: &str) -> bool {
+    let parse = |v: &str| {
+        let mut parts = v.trim().split('.').map(|n| n.parse::<u32>().ok());
+        let mut next = || parts.next().unwrap_or(Some(0));
+        Some((next()?, next()?, next()?))
+    };
+    match (parse(needed), parse(running)) {
+        (Some(needed), Some(running)) => running >= needed,
+        _ => true,
+    }
+}
+
+/// Why an update that was downloaded can't go on.
+#[derive(Debug, PartialEq, Eq)]
+enum Refused {
+    /// It isn't what it should be, or something failed (translated).
+    Failed(String),
+    /// It is fine, but not for this Mac as it is now.
+    Blocked(Blocker),
+}
+
+impl From<String> for Refused {
+    fn from(e: String) -> Self {
+        Refused::Failed(e)
+    }
+}
+
+impl Refused {
+    fn message(&self) -> String {
+        match self {
+            Refused::Failed(e) => e.clone(),
+            Refused::Blocked(b) => b.message(),
+        }
+    }
+}
+
 /// Everything a staged update must be before it replaces the app; `team`
 /// is the running app's ([`running_team`]).
-fn verify_bundle(app: &Path, version: &str, team: Option<&str>) -> Result<(), String> {
+fn verify_bundle(app: &Path, version: &str, team: Option<&str>) -> Result<(), Refused> {
     let requirement = match team {
         Some(t) if valid_team(t) => Some(team_requirement(t)),
-        Some(_) => return Err(other_developer()),
+        Some(_) => return Err(other_developer().into()),
         None => None,
     };
     codesign_verify(app, requirement.as_deref())?;
     let plist = app.join("Contents/Info.plist");
-    let not_cefiro_terminal = || Err(tr!("The update isn't a Cefiro Terminal app.").to_string());
+    let not_cefiro_terminal = || Err(Refused::Failed(tr!("The update isn't a Cefiro Terminal app.").into()));
     if plist_string(&plist, "CFBundleIdentifier").as_deref() != Some(BUNDLE_ID) {
         return not_cefiro_terminal();
     }
@@ -1016,7 +1074,8 @@ fn verify_bundle(app: &Path, version: &str, team: Option<&str>) -> Result<(), St
             "The update is version “{found}” instead of {version}.",
             found = found,
             version = version
-        ));
+        )
+        .into());
     }
     if plist_string(&plist, "CFBundleExecutable").as_deref() != Some(EXECUTABLE)
         || !app.join("Contents/MacOS").join(EXECUTABLE).is_file()
@@ -1024,7 +1083,17 @@ fn verify_bundle(app: &Path, version: &str, team: Option<&str>) -> Result<(), St
         return not_cefiro_terminal();
     }
     if !has_entitlement(app, VIRTUALIZATION) {
-        return Err(tr!("The update lacks the virtualization entitlement the gateway VM needs.").into());
+        return Err(Refused::Failed(
+            tr!("The update lacks the virtualization entitlement the gateway VM needs.").into(),
+        ));
+    }
+    // Last: only what a genuine update asks for counts. Once in place, macOS
+    // would refuse to open it.
+    if let Some(needed) = plist_string(&plist, "LSMinimumSystemVersion")
+        && let Some(running) = running_macos()
+        && !macos_is_enough(&needed, &running)
+    {
+        return Err(Refused::Blocked(Blocker::NeedsMacOs { needed, running }));
     }
     Ok(())
 }
@@ -1183,7 +1252,7 @@ fn prepare(
     team: Option<&str>,
     cancel: &AtomicBool,
     phase: &dyn Fn(Phase),
-) -> Result<Prepared, String> {
+) -> Result<Prepared, Refused> {
     cefiro_terminal_vmm::daemon::ensure_private_dir(dir).map_err(|e| {
         tr!(
             "Can't prepare the update folder: {e}",
@@ -1220,7 +1289,7 @@ fn prepare(
         verify_download(&dmg, asset.size, &sha256)?;
     }
     if cancel.load(Ordering::Relaxed) {
-        return Err(cancelled_message());
+        return Err(cancelled_message().into());
     }
     stage(&dmg, dir, &staged)?;
     if let Err(e) = verify_bundle(&staged, &release.version, team) {
@@ -1246,6 +1315,8 @@ pub enum Blocker {
     ReadOnly(PathBuf),
     /// The new version has no build for this Mac.
     NoBuild,
+    /// The new version is for a newer macOS (known once it is downloaded).
+    NeedsMacOs { needed: String, running: String },
 }
 
 impl Blocker {
@@ -1269,6 +1340,11 @@ impl Blocker {
                 dir.display()
             ),
             Blocker::NoBuild => tr!("This version has no build for this Mac yet.").into(),
+            Blocker::NeedsMacOs { needed, running } => tr!(
+                "This version needs macOS {needed} or later, and this Mac has macOS {running}. Update macOS to install it.",
+                needed = needed,
+                running = running
+            ),
         }
     }
 }
@@ -1402,7 +1478,7 @@ fn check_incoming(incoming: &Path, version: &str, team: Option<&str>) -> Result<
     if !is_real_dir(incoming) {
         return Err(tr!("The update was changed after it was verified.").into());
     }
-    verify_bundle(incoming, version, team)
+    verify_bundle(incoming, version, team).map_err(|e| e.message())
 }
 
 /// Puts the staged copy next to the app as `.Cefiro-Terminal-<new>.incoming.app`,
@@ -1633,8 +1709,9 @@ pub struct State {
     /// The downloaded disk image (to install by hand if replacing fails).
     pub dmg: Option<PathBuf>,
     /// Why this copy can't install updates (as of the last check):
-    /// [`install_target`]'s reason, or `NoBuild` when the only newer
-    /// version ([`State::no_build`]) has no build for this Mac.
+    /// [`install_target`]'s reason, `NoBuild` when the only newer
+    /// version ([`State::no_build`]) has no build for this Mac, or
+    /// `NeedsMacOs` when the one on offer turned out to be for a newer macOS.
     pub blocker: Option<Blocker>,
     /// A check the user asked for is running (whatever the phase).
     pub checking: bool,
@@ -1668,6 +1745,9 @@ static LAST_CHECK: Mutex<Option<(SystemTime, bool)>> = Mutex::new(None);
 /// A version whose download the user cancelled: later checks in this run
 /// don't download it again on their own.
 static CANCELLED_VERSION: Mutex<Option<String>> = Mutex::new(None);
+/// A version this Mac can't run, and why: later checks in this run still
+/// offer it, but don't download it again.
+static BLOCKED_VERSION: Mutex<Option<(String, Blocker)>> = Mutex::new(None);
 
 /// A copy of the current state.
 pub fn state() -> State {
@@ -2029,6 +2109,13 @@ fn check_now(manual: bool) {
     if !same && let Some(dir) = installable.then(own_update_dir).flatten() {
         retain_version(&dir, Some(&release.version));
     }
+    let blocker = blocker.or_else(|| {
+        let blocked = BLOCKED_VERSION.lock().unwrap_or_else(|e| e.into_inner());
+        blocked
+            .as_ref()
+            .filter(|(v, _)| *v == release.version)
+            .map(|(_, b)| b.clone())
+    });
     let cancelled_before = CANCELLED_VERSION
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -2037,7 +2124,7 @@ fn check_now(manual: bool) {
     let auto = auto_download(
         settings.check_updates,
         settings.download_updates,
-        installable,
+        blocker.is_none(),
         cancelled_before,
     );
     set(|s| {
@@ -2131,7 +2218,16 @@ fn run_download() {
                 s.error = None;
             })
         }
-        Err(e) => set(|s| {
+        Err(Refused::Blocked(b)) => {
+            let blocked = Some((release.version.clone(), b.clone()));
+            *BLOCKED_VERSION.lock().unwrap_or_else(|e| e.into_inner()) = blocked;
+            set(|s| {
+                s.phase = Phase::Available;
+                s.blocker = Some(b);
+                s.error = None;
+            })
+        }
+        Err(Refused::Failed(e)) => set(|s| {
             s.phase = Phase::Failed;
             s.error = Some(e);
         }),
@@ -2589,6 +2685,7 @@ mod tests {
             curl_error(Some(1), 0),
             curl_error(Some(99), 0),
             curl_error(None, 0),
+            curl_error(Some(23), 200),
         ];
         assert_eq!(msgs[0], msgs[1], "403 and 429 are both rate limits");
         let distinct: std::collections::HashSet<&String> = msgs[1..].iter().collect();
@@ -2919,6 +3016,10 @@ mod tests {
             Blocker::Translocated,
             Blocker::ReadOnly(ro.clone()),
             Blocker::NoBuild,
+            Blocker::NeedsMacOs {
+                needed: "99.0".into(),
+                running: "15.2".into(),
+            },
         ] {
             assert!(!b.message().is_empty());
         }
@@ -2931,6 +3032,36 @@ mod tests {
             generic.replace("/Volumes/Cefiro Terminal", "X")
         );
         assert!(is_applications(Path::new("/Applications")) && !is_applications(&ro));
+    }
+
+    #[test]
+    fn updates_for_a_newer_macos_are_blocked() {
+        let tmp = TempDir::new("macos");
+        let running = running_macos().expect("macOS says its version");
+        assert!(running.split('.').all(|n| n.parse::<u32>().is_ok()), "{running}");
+        let app = tmp.join("Cefiro Terminal.app");
+        let needing = |min: &str| {
+            fake_app(&app, "9.9.9", BUNDLE_ID, None);
+            let plist = app.join("Contents/Info.plist");
+            let text = std::fs::read_to_string(&plist).unwrap();
+            let key = format!("<dict>\n  <key>LSMinimumSystemVersion</key><string>{min}</string>");
+            std::fs::write(&plist, text.replacen("<dict>", &key, 1)).unwrap();
+            std::fs::copy("/usr/bin/true", app.join("Contents/MacOS/cefiro-terminal")).unwrap();
+            sign_app(&app, true, None);
+            verify_bundle(&app, "9.9.9", None)
+        };
+        assert_eq!(needing("11.0"), Ok(()));
+        assert_eq!(needing(&running), Ok(()));
+        let needed = "999.1".to_string();
+        assert_eq!(
+            needing(&needed),
+            Err(Refused::Blocked(Blocker::NeedsMacOs { needed, running }))
+        );
+
+        assert!(macos_is_enough("13.0", "13") && macos_is_enough("13", "13.0.1"));
+        assert!(macos_is_enough("9.0", "15.2") && macos_is_enough("15.2", "15.10"));
+        assert!(!macos_is_enough("15.10", "15.2") && !macos_is_enough("26.0", "15.7.1"));
+        assert!(macos_is_enough("", "15.2") && macos_is_enough("later", "15.2"));
     }
 
     #[test]
@@ -3448,7 +3579,7 @@ mod tests {
         // A cancelled download stages nothing.
         let dir = tmp.join("cancelled");
         let cancelled = prepare(&ep, &release, &dir, None, &AtomicBool::new(true), &no_phase);
-        assert_eq!(cancelled.unwrap_err(), cancelled_message());
+        assert_eq!(cancelled.unwrap_err(), cancelled_message().into());
         assert!(!staged_path(&dir, "9.9.9").exists());
 
         // A download that doesn't match its checksum is deleted.
@@ -3498,7 +3629,7 @@ mod tests {
         assert!(verify_bundle(&prepared.staged, "9.9.8", None).is_err(), "other version");
         assert_eq!(
             verify_bundle(&prepared.staged, "9.9.9", Some("ABCDE12345")),
-            Err(other_developer()),
+            Err(other_developer().into()),
             "other team"
         );
         assert!(verify_bundle(&prepared.staged, "9.9.9", Some("not a team")).is_err());
@@ -3522,7 +3653,7 @@ mod tests {
         assert!(verify_bundle(&claims, "9.9.9", None).is_ok());
         assert_eq!(
             verify_bundle(&claims, "9.9.9", Some("ABCDE12345")),
-            Err(other_developer())
+            Err(other_developer().into())
         );
 
         // A symlink where the staged copy goes is never reused.
