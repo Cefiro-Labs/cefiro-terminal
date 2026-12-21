@@ -38,7 +38,7 @@ base64 = "0.22"
 qrcodegen = "1.8"
 regex = "1.13.2"
 russh = "0.65"
-russh-sftp = "4.0.0"
+russh-sftp = { version = "4.0.0", features = ["raw-string"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 rustls-native-certs = "0.8"
 security-framework = "3"
@@ -62,8 +62,10 @@ rustvncserver = "2"
 
 # Local copies of two unmaintained crates pulled in by gpui 0.2.2, each with a one-line fix
 # for the "will be rejected by a future version of Rust" warning, and of vnc-rs with the
-# RFB clipboard encoding fixed and the Extended Clipboard added. See patches/README.md.
+# RFB clipboard encoding fixed and the Extended Clipboard added, and of russh, where a channel
+# nobody reads no longer stops the whole connection. See patches/README.md.
 [patch.crates-io]
 block = { path = "patches/block" }
 proc-macro-error2 = { path = "patches/proc-macro-error2" }
+russh = { path = "patches/russh" }
 vnc-rs = { path = "patches/vnc-rs" }

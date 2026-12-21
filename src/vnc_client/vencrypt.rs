@@ -109,7 +109,7 @@ where
     let in_clear: Result<(), String> = match peer.mode {
         VncEncryption::Off => Ok(()),
         VncEncryption::Required => Err(no_encryption().to_string()),
-        VncEncryption::IfOffered => match pinned_in(KeyStore::Vnc, &id) {
+        VncEncryption::IfOffered => match pinned_in(KeyStore::Vnc, &id)? {
             Some(path) => Err(tr!(
                 "WARNING! THE VNC SERVER NO LONGER OFFERS THE ENCRYPTION IT HAD.\nSomeone could be intercepting the connection. If the change is legitimate,\ndelete the line for {id} in {}.",
                 id = id,

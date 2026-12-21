@@ -20,6 +20,7 @@
 pub use crate::bridge::same_user;
 use crate::bridge::{self, Dial};
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -77,14 +78,29 @@ static LAST_USE: AtomicU64 = AtomicU64::new(0);
 static STOP: AtomicBool = AtomicBool::new(false);
 
 /// How a gateway is being used, for its idle disconnect.
-#[derive(Debug, Default, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 struct Use {
+    /// Tells this entry from the one of an earlier connection of the same
+    /// gateway, whose streams may still be closing.
+    generation: u64,
     /// Seconds without streams before it goes down; 0 = never.
     idle_s: u64,
     /// `connect` streams open through it now.
     active: u32,
     /// Last time a stream opened or closed (or the limit was set).
     last: u64,
+}
+
+impl Use {
+    fn new() -> Use {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Use {
+            generation: NEXT.fetch_add(1, Ordering::Relaxed),
+            idle_s: 0,
+            active: 0,
+            last: 0,
+        }
+    }
 }
 
 /// Only serialize transitions of the same tunnel. A stream reserves its
@@ -234,8 +250,9 @@ fn idle_expired(uses: &BTreeMap<String, Use>, parents: &BTreeMap<String, String>
 }
 
 /// Counts a `connect` stream through `gw`, and through the gateways it goes
-/// out through, while it lives.
-struct Stream(Vec<String>);
+/// out through, while it lives. Each one with the [`Use::generation`] it was
+/// counted in: once the gateway has reconnected, it no longer counts there.
+struct Stream(Vec<(String, u64)>);
 
 impl Stream {
     fn open(gw: &str) -> Stream {
@@ -248,12 +265,13 @@ impl Stream {
         let now = now_secs();
         LAST_USE.store(now, Ordering::Relaxed);
         let mut u = uses();
-        for id in &ids {
-            let e = u.entry(id.clone()).or_default();
+        let counted = ids.into_iter().map(|id| {
+            let e = u.entry(id.clone()).or_insert_with(Use::new);
             e.active += 1;
             e.last = now;
-        }
-        Stream(ids)
+            (id, e.generation)
+        });
+        Stream(counted.collect())
     }
 }
 
@@ -262,8 +280,8 @@ impl Drop for Stream {
         let now = now_secs();
         LAST_USE.store(now, Ordering::Relaxed);
         let mut u = uses();
-        for id in &self.0 {
-            if let Some(e) = u.get_mut(id) {
+        for (id, generation) in &self.0 {
+            if let Some(e) = u.get_mut(id).filter(|e| e.generation == *generation) {
                 e.active = e.active.saturating_sub(1);
                 e.last = now;
             }
@@ -367,7 +385,7 @@ pub fn serve(
                         let gate = transition(&id);
                         let _guard = gate.lock().unwrap_or_else(|e| e.into_inner());
                         let mut u = uses();
-                        let e = u.entry(id).or_default();
+                        let e = u.entry(id).or_insert_with(Use::new);
                         e.idle_s = idle_s;
                         e.last = now_secs();
                     }
@@ -539,11 +557,38 @@ fn log(msg: &str) {
     eprintln!("[{:02}:{:02}:{:02}] {msg}", tm.tm_hour, tm.tm_min, tm.tm_sec);
 }
 
-/// The Mac's IPv4 addresses on real interfaces (Wi-Fi, Ethernet, mobile),
-/// to notice a network change. Interfaces that come and go on their own
-/// (AirDrop, VPN tunnels, bridges) are left out.
+/// Size `console.log` is shortened at, and what is kept: what the app shows
+/// of a log.
+const CONSOLE_MAX: u64 = 4 * 1024 * 1024;
+const CONSOLE_KEEP: u64 = 256 * 1024;
+
+/// Leaves the last `keep` bytes of a log that has grown past `max`. Whoever
+/// writes it must have it open for appending.
+fn cap_log(path: &Path, max: u64, keep: u64) -> std::io::Result<()> {
+    use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = std::fs::OpenOptions::new()
+        .read(true)
+        .append(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    let len = f.metadata()?.len();
+    if len <= max {
+        return Ok(());
+    }
+    f.seek(SeekFrom::Start(len - keep.min(len)))?;
+    let mut tail = Vec::new();
+    (&f).take(keep).read_to_end(&mut tail)?;
+    // From the start of a line, if there is one.
+    let start = tail.iter().position(|b| *b == b'\n').map_or(0, |i| i + 1);
+    f.set_len(0)?;
+    f.write_all(&tail[start..])
+}
+
+/// The addresses the VM's traffic leaves the Mac with, on real interfaces
+/// (Wi-Fi, Ethernet, mobile), to notice a network change.
 pub fn network_signature() -> String {
-    let mut addrs: Vec<String> = vec![];
+    let mut addrs: Vec<(String, IpAddr)> = vec![];
     let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
     if unsafe { libc::getifaddrs(&mut ifap) } != 0 {
         return String::new();
@@ -556,29 +601,53 @@ pub fn network_signature() -> String {
             continue;
         }
         let name = unsafe { std::ffi::CStr::from_ptr(ifa.ifa_name) }.to_string_lossy();
-        let skip = [
-            "lo", "awdl", "llw", "utun", "bridge", "anpi", "ap", "gif", "stf", "vmenet", "veth", "docker",
-        ];
-        if skip.iter().any(|p| name.starts_with(p)) {
-            continue;
-        }
         let family = unsafe { (*ifa.ifa_addr).sa_family } as i32;
         if family == libc::AF_INET {
             let sin = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in) };
-            let ip = std::net::Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
-            addrs.push(format!("{name}={ip}"));
+            let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+            addrs.push((name.into_owned(), ip.into()));
         } else if family == libc::AF_INET6 {
             let sin6 = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in6) };
-            let ip = std::net::Ipv6Addr::from(sin6.sin6_addr.s6_addr);
-            // Ignore link-local fe80:: and loopback ::1; global/ULA prefixes change across Wi-Fi networks.
-            if !ip.is_loopback() && (ip.segments()[0] & 0xffc0) != 0xfe80 {
-                addrs.push(format!("{name}={ip}"));
-            }
+            let ip = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
+            addrs.push((name.into_owned(), ip.into()));
         }
     }
     unsafe { libc::freeifaddrs(ifap) };
-    addrs.sort();
-    addrs.join(" ")
+    signature_of(&addrs)
+}
+
+/// [`network_signature`] of these interface addresses. Interfaces that come
+/// and go on their own (AirDrop, VPN tunnels, bridges) are left out, and so
+/// are the addresses that change without the network changing, which would
+/// renew every tunnel for nothing: the self-assigned ones (169.254/16) and
+/// IPv6, whose privacy addresses rotate and which the VM (IPv4) doesn't use.
+/// The exception is an IPv6-only network with NAT64: there macOS gives the
+/// interface the same 192.0.0.x everywhere, so its IPv6 prefix tells one
+/// network from another.
+fn signature_of(addrs: &[(String, IpAddr)]) -> String {
+    const SKIP: [&str; 12] = [
+        "lo", "awdl", "llw", "utun", "bridge", "anpi", "ap", "gif", "stf", "vmenet", "veth", "docker",
+    ];
+    // RFC 7335: the addresses of 464XLAT (192.0.0.0/29).
+    let translated = |ip: &IpAddr| matches!(ip, IpAddr::V4(v4) if u32::from(*v4) >> 3 == 0xc000_0000 >> 3);
+    let mut out = BTreeSet::new();
+    for (name, ip) in addrs.iter().filter(|(n, _)| !SKIP.iter().any(|p| n.starts_with(p))) {
+        match ip {
+            IpAddr::V4(v4) if !v4.is_link_local() => {
+                out.insert(format!("{name}={v4}"));
+            }
+            IpAddr::V6(v6)
+                if !v6.is_loopback()
+                    && !v6.is_unicast_link_local()
+                    && addrs.iter().any(|(n, ip)| n == name && translated(ip)) =>
+            {
+                let prefix = Ipv6Addr::from_bits(v6.to_bits() & !u128::from(u64::MAX));
+                out.insert(format!("{name}={prefix}/64"));
+            }
+            _ => {}
+        }
+    }
+    out.into_iter().collect::<Vec<_>>().join(" ")
 }
 
 /// Notices the Mac waking up (the wall clock jumps ahead of the monotonic
@@ -765,6 +834,9 @@ pub fn run(cfg: DaemonConfig) -> Result<(), String> {
     let mut watch = Watch::new();
     while !STOP.load(Ordering::Relaxed) && machine.is_running() {
         std::thread::sleep(Duration::from_secs(2));
+        if let Some(console) = &opts.console {
+            let _ = cap_log(console, CONSOLE_MAX, CONSOLE_KEEP);
+        }
         if !machine.gvproxy_alive() {
             log(&msg!("gvproxy ended unexpectedly; stopping the VM"));
             break;
@@ -841,9 +913,71 @@ mod tests {
     }
 
     #[test]
+    fn a_long_log_keeps_its_last_lines() {
+        let path = std::env::temp_dir().join(format!("cefiro-terminal-cap-{}.log", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut vm = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(&path)
+            .unwrap();
+        for i in 0..100 {
+            writeln!(vm, "line {i:03}").unwrap();
+        }
+        cap_log(&path, 900, 50).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 900, "not over the limit");
+        cap_log(&path, 899, 50).unwrap();
+        writeln!(vm, "after").unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text, "line 095\nline 096\nline 097\nline 098\nline 099\nafter\n");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn only_a_real_network_change_is_seen() {
+        let sig = |addrs: &[(&str, &str)]| {
+            let addrs: Vec<_> = addrs
+                .iter()
+                .map(|(n, ip)| (n.to_string(), ip.parse().unwrap()))
+                .collect();
+            signature_of(&addrs)
+        };
+        let home = [("lo0", "127.0.0.1"), ("en0", "192.168.1.20"), ("utun3", "10.8.0.2")];
+        assert_eq!(sig(&home), "en0=192.168.1.20");
+        // New privacy addresses, router advertisements and an adapter without
+        // DHCP are not another network.
+        let mut noisy = home.to_vec();
+        noisy.extend([
+            ("en0", "fe80::1"),
+            ("en0", "2001:db8:1:1:aaaa::1"),
+            ("en0", "fd12::1"),
+            ("en7", "169.254.10.3"),
+        ]);
+        assert_eq!(sig(&noisy), sig(&home));
+        assert_ne!(sig(&[("en0", "192.168.7.20")]), sig(&home));
+        assert_ne!(sig(&[("en7", "192.168.1.20")]), sig(&home));
+        assert_eq!(sig(&[("en0", "fe80::1")]), "", "no network");
+        // IPv6 only, with NAT64: the IPv4 address is the same everywhere.
+        let a = [("en0", "192.0.0.2"), ("en0", "2001:db8:1:1:aaaa::1")];
+        let rotated = [
+            ("en0", "192.0.0.2"),
+            ("en0", "2001:db8:1:1:bbbb::2"),
+            ("en0", "2001:db8:1:1:cccc::3"),
+        ];
+        let other = [("en0", "192.0.0.2"), ("en0", "2001:db8:2:1:aaaa::1")];
+        assert_eq!(sig(&a), sig(&rotated));
+        assert_ne!(sig(&a), sig(&other));
+    }
+
+    #[test]
     fn idle_gateways_go_down_only_when_unused() {
         let mut m = BTreeMap::new();
-        let u = |idle_s, active, last| Use { idle_s, active, last };
+        let u = |idle_s, active, last| Use {
+            idle_s,
+            active,
+            last,
+            ..Use::new()
+        };
         m.insert("never".to_string(), u(0, 0, 0));
         m.insert("busy".to_string(), u(60, 1, 0));
         m.insert("old".to_string(), u(60, 0, 100));
@@ -856,7 +990,7 @@ mod tests {
         assert!(idle_expired(&m, &inside, 170).is_empty());
     }
 
-    // These two tests use the same process-wide daemon counters.
+    // These tests use the same process-wide daemon counters.
     static DAEMON_TEST: Mutex<()> = Mutex::new(());
 
     #[test]
@@ -891,6 +1025,22 @@ mod tests {
     }
 
     #[test]
+    fn a_stream_of_an_earlier_connection_leaves_the_new_one_alone() {
+        let _test = DAEMON_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        const GW: &str = "reconnected";
+        let old = Stream::open(GW);
+        // Disconnected and connected again while its bridge is still closing.
+        forget(GW);
+        let new = Stream::open(GW);
+        uses().get_mut(GW).unwrap().last = 0;
+        drop(old);
+        let now = uses()[GW].clone();
+        assert_eq!((now.active, now.last), (1, 0), "the stream in use still counts");
+        drop(new);
+        assert_eq!(uses().remove(GW).unwrap().active, 0);
+    }
+
+    #[test]
     fn a_stream_keeps_the_gateways_it_goes_through() {
         let _test = DAEMON_TEST.lock().unwrap_or_else(|e| e.into_inner());
         parents().insert("inner.1".into(), "outer.1".into());
@@ -903,8 +1053,7 @@ mod tests {
                     id.into(),
                     Use {
                         idle_s: 1,
-                        active: 0,
-                        last: 0,
+                        ..Use::new()
                     },
                 );
             }

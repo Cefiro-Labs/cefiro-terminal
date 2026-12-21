@@ -8,6 +8,7 @@
 //! - `serve --listen tcp:ADDR|vsock:PORT`: only the control server (tests).
 //! - `nsrun NETNS -- ARGV…`: runs a VPN client inside a gateway (`nsrun`).
 //! - `ovpn-up`: OpenVPN `--up` hook that writes the pushed DNS servers.
+//! - `ovpn-route-up`: OpenVPN `--route-up` hook that marks the tunnel up.
 //! - `vpnc-script`, `ipsec-run DIR`, `ipsec-updown`: openconnect's script and
 //!   strongSwan's runner and updown hook (`clients`).
 
@@ -61,6 +62,7 @@ fn main() -> ExitCode {
         Some("serve") => serve(&args[1..]),
         Some("nsrun") => nsrun::run(&args[1..]),
         Some("ovpn-up") => nsrun::ovpn_up(),
+        Some("ovpn-route-up") => nsrun::ovpn_route_up(),
         Some("ovpn-down") => nsrun::ovpn_down(),
         Some("ppp-up") => clients::ppp_up(),
         Some("ppp-down") => clients::ppp_down(),

@@ -39,7 +39,10 @@ use crate::remote::{Input, Remote};
 use crate::session::{GridSize, Resizer, Session};
 use crate::ssh::{ChanReader, ChanWriter, Tty, runtime};
 pub use crate::web::ListError;
-use crate::web::{BoxStream, Service, UpgradeRefused, WsConn, WsMsg, host_header, open_checked};
+use crate::web::{
+    BoxStream, Refused, Service, UpgradeRefused, WsConn, WsMsg, WsNext, ask, host_header, next_typed, open_checked,
+    short_text,
+};
 
 /// Certificates of TrueNAS servers are pinned in `~/.config/cefiro-terminal/truenas_known_hosts`.
 pub const SERVICE: Service = Service {
@@ -675,6 +678,7 @@ pub fn connect_session_with_snapshot(target: TrueNasTarget, snapshot: Option<&[u
     }
     session.remote = Some(remote.clone());
     session.link = remote.link.clone();
+    session.watch_screen(screen_tx.downgrade());
     let down = session.down.clone();
     let tty = Tty::new(screen_tx.clone(), keys_rx.clone());
     session.secret_prompt = tty.secret_prompt.clone();
@@ -682,6 +686,7 @@ pub fn connect_session_with_snapshot(target: TrueNasTarget, snapshot: Option<&[u
     runtime().spawn(async move {
         use crate::session::{DownInfo, DownWait, set_down, set_down_wait};
         let mut last_size = GridSize { cols: 80, rows: 24 };
+        let mut auto = crate::session::AutoRetry::new(target.vnc_options.auto_reconnect);
         loop {
             crate::session::set_link(&remote.link, crate::session::LINK_CONNECTING);
             set_down(&down, None);
@@ -697,6 +702,7 @@ pub fn connect_session_with_snapshot(target: TrueNasTarget, snapshot: Option<&[u
                 keys_rx.clone(),
                 resize_rx.clone(),
             );
+            tty.allow_retries();
             let sz_init = last_size;
             let r = match runtime()
                 .spawn(async move {
@@ -717,25 +723,30 @@ pub fn connect_session_with_snapshot(target: TrueNasTarget, snapshot: Option<&[u
                 Err(e) => Err(anyhow!("{}", tr!("internal TrueNAS connection error: {e}", e = e))),
             };
             remote.set_active(false);
-            let was_up = remote.link.load(Ordering::Relaxed) == crate::session::LINK_UP;
-            let why = match r {
+            let up_for = remote.link.up_for();
+            let e = match r {
                 Ok(()) => {
                     crate::session::set_link(&remote.link, crate::session::LINK_DOWN);
                     break;
                 }
-                Err(e) => format!("{e:#}"),
+                Err(e) => e,
             };
+            let why = format!("{e:#}");
             crate::session::set_link(&remote.link, crate::session::LINK_DOWN);
-            let auto = was_up && target.vnc_options.auto_reconnect;
-            let wait = if auto { DownWait::AutoRetry } else { DownWait::Choice };
-            set_down(&down, Some(DownInfo::new(&why, was_up, wait)));
+            let info = DownInfo::new(&why, up_for.is_some() || auto.is_retrying(), DownWait::Choice);
             tty.error(&format!("\n{why}"));
-            if auto {
-                tty.info(crate::i18n::tr(crate::session::AUTO_RECONNECT_HINT));
-                if crate::session::auto_reconnect_countdown(&tty.keys).await {
+            // Trying again must not repeat a refusal, nor a question.
+            let may_retry = !e.is::<Refused>() && (up_for.is_some() || !tty.retries_held());
+            if let Some(wait) = auto.after(up_for, may_retry) {
+                set_down(&down, Some(info.retry_in(wait)));
+                tty.info(&crate::session::auto_reconnect_hint(wait));
+                if crate::session::auto_reconnect_wait(&tty.keys, wait, up_for.is_none()).await {
                     continue;
                 }
                 set_down_wait(&down, DownWait::Choice);
+                auto.stop();
+            } else {
+                set_down(&down, Some(info));
             }
             tty.info(crate::i18n::tr(crate::session::RECONNECT_HINT));
             if !crate::session::wait_reconnect_choice_async(&tty.keys).await {
@@ -795,13 +806,11 @@ fn rpc_error(v: &Value) -> RpcError {
         .get("reason")
         .and_then(Value::as_str)
         .or_else(|| v.get("message").and_then(Value::as_str))
-        .unwrap_or("TrueNAS error")
-        .trim()
-        .to_string();
+        .unwrap_or("TrueNAS error");
     RpcError {
         code: v.get("code").and_then(Value::as_i64),
         errname: data.get("errname").and_then(Value::as_str).map(String::from),
-        reason,
+        reason: short_text(reason),
     }
 }
 
@@ -1303,7 +1312,7 @@ async fn login_otp<S: AsyncRead + AsyncWrite + Unpin>(
     code: &str,
 ) -> Result<()> {
     let code = code.trim();
-    let refused = || anyhow!("{}", tr!("TrueNAS rejected the one-time code."));
+    let refused = || Refused(tr!("TrueNAS rejected the one-time code.").into()).into();
     match api.flavor {
         Flavor::JsonRpc => {
             let r = api
@@ -1334,7 +1343,7 @@ fn login_ex_result(r: &Value) -> Result<Login> {
             Err(Rejected(tr!("The TrueNAS API key or password has expired (or the key was revoked).").into()).into())
         }
         "AUTH_ERR" => Err(rejected()),
-        "DENIED" => bail!("{}", tr!("This TrueNAS account isn't allowed to use the API.")),
+        "DENIED" => Err(Refused(tr!("This TrueNAS account isn't allowed to use the API.").into()).into()),
         "REDIRECT" => bail!(
             "{}",
             tr!("This TrueNAS is the standby controller; connect to the active one.")
@@ -1365,7 +1374,7 @@ async fn login_interactive(target: &TrueNasTarget, api: &mut ApiConn, tty: &Tty)
                 TrueNasAuth::ApiKey => tr!("TrueNAS API key for {}: ", who),
                 TrueNasAuth::Password => tr!("Password for {} on {}: ", user, target.host),
             };
-            let s = tty.read_line(&prompt, false).await?;
+            let s = ask(tty, &prompt, false).await?;
             newly_typed = Some(s.clone());
             s
         }
@@ -1385,8 +1394,12 @@ async fn login_interactive(target: &TrueNasTarget, api: &mut ApiConn, tty: &Tty)
     {
         crate::keychain::forget(id);
     }
+    let res = res.map_err(|e| match e.downcast::<Rejected>() {
+        Ok(Rejected(why)) => Refused(why).into(),
+        Err(e) => e,
+    });
     if let Login::NeedsOtp = res? {
-        let code = tty.read_line(tr!("TrueNAS one-time code (2FA): "), true).await?;
+        let code = ask(tty, tr!("TrueNAS one-time code (2FA): "), true).await?;
         login_otp(api, user, secret, &code).await?;
     }
     Ok(newly_typed)
@@ -1835,20 +1848,35 @@ async fn poll_resource<S: AsyncRead + AsyncWrite + Unpin>(
     api: &mut Rpc<S>,
     res: &TrueNasResource,
 ) -> Result<Option<TrueNasResource>> {
-    let (method, parse): (&str, fn(&Value) -> Option<TrueNasResource>) = match res.api {
+    let (method, parse): (&str, Parse) = match res.api {
         Api::Vm => ("vm.query", parse_vm),
         Api::Virt => ("virt.instance.query", parse_instance),
         Api::Container => ("container.query", parse_container),
         Api::App => ("app.query", parse_app),
     };
-    let v = api.call(method, json!([])).await?;
-    let arr = v
-        .as_array()
-        .ok_or_else(|| anyhow!("{}", tr!("Invalid inventory response.")))?;
-    Ok(arr
-        .iter()
-        .filter_map(parse)
-        .find(|r| r.api == res.api && r.kind == res.kind && r.id == res.id))
+    let find = |v: Value| -> Result<Option<TrueNasResource>> {
+        Ok(v.as_array()
+            .ok_or_else(|| anyhow!("{}", tr!("Invalid inventory response.")))?
+            .iter()
+            .filter_map(parse)
+            .find(|r| r.api == res.api && r.kind == res.kind && r.id == res.id))
+    };
+    // Only this one; the whole list for a version that doesn't take the
+    // filter, or that finds nothing with it.
+    let id = match res.api {
+        Api::Vm | Api::Container => res.id.parse::<u64>().map_or_else(|_| json!(res.id), |n| json!(n)),
+        Api::Virt | Api::App => json!(res.id),
+    };
+    match api.call(method, json!([[["id", "in", [id]]]])).await {
+        Ok(v) => {
+            if let Some(found) = find(v)? {
+                return Ok(Some(found));
+            }
+        }
+        Err(e) if e.downcast_ref::<RpcError>().is_some_and(|e| !e.not_authenticated()) => {}
+        Err(e) => return Err(e),
+    }
+    find(api.call(method, json!([])).await?)
 }
 
 /// Run a power action on `res`, waiting for it when it runs as a job.
@@ -2041,9 +2069,10 @@ fn display_hosts(bind: Option<&str>, host: &str) -> Vec<String> {
 /// A [`ListError`] as a console session reports it.
 fn list_err(e: ListError) -> anyhow::Error {
     match e {
-        ListError::Other(m) | ListError::Rejected(m) => anyhow!("{m}"),
+        ListError::Other(m) => anyhow!("{m}"),
+        ListError::Rejected(m) => Refused(m).into(),
         ListError::UntrustedCert { key_id, .. } => {
-            anyhow!("{}", tr!("TrueNAS TLS certificate mismatch ({id})", id = key_id))
+            Refused(tr!("TrueNAS TLS certificate mismatch ({id})", id = key_id)).into()
         }
     }
 }
@@ -2214,7 +2243,7 @@ async fn run_machine(
             } else {
                 let prompt = tr!("“{}” is stopped. Start it now? (y/N) ", r.name);
                 let ans = tokio::select! {
-                    a = tty.read_line(&prompt, true) => a?,
+                    a = ask(tty, &prompt, true) => a?,
                     _ = crate::remote::until_closed(input) => return Ok(()),
                 };
                 matches!(
@@ -2223,7 +2252,7 @@ async fn run_machine(
                 )
             };
             if !should_start {
-                bail!("{}", tr!("The machine is stopped."));
+                return Err(Refused(tr!("The machine is stopped.").into()).into());
             }
             let action = if r.paused() {
                 PowerAction::Resume
@@ -2231,7 +2260,8 @@ async fn run_machine(
                 PowerAction::Start
             };
             tokio::select! {
-                p = power(&mut api, &r, action) => p?,
+                // Not tried again by itself: the machine was told once.
+                p = power(&mut api, &r, action) => p.map_err(|e| Refused(format!("{e:#}")))?,
                 _ = crate::remote::until_closed(input) => return Ok(()),
             }
             tty.info(tr!("Waiting for the machine to start…"));
@@ -2276,7 +2306,7 @@ async fn run_machine(
                 None if password_set => {
                     let prompt = tr!("VNC password of “{}”: ", r.name);
                     let p = tokio::select! {
-                        p = tty.read_line(&prompt, false) => p?,
+                        p = ask(tty, &prompt, false) => p?,
                         _ = crate::remote::until_closed(input) => return Ok(()),
                     };
                     Some(p)
@@ -2350,6 +2380,8 @@ async fn run_machine(
     };
     let text_input = api.is_core();
     let link = remote.link.clone();
+    // Resizing the web shell only reaches the host's side of a VM's console.
+    link.set_serial_line(res.as_ref().is_some_and(|r| r.kind == ResourceKind::Vm));
     run_shell(
         ws, &shell_id, text_input, &mut api, screen_tx, keys_rx, resize_rx, last_size, &link,
     )
@@ -2425,10 +2457,21 @@ where
     if shell_id.is_empty() {
         link.set_shell(ShellSize::Unavailable);
     }
-    let mut keepalive = tokio::time::interval(Duration::from_secs(30));
+    let mut keepalive = tokio::time::interval(ws.silence.every);
     keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     keepalive.tick().await;
+    // Typed, not yet handed to the connection: a piece at a time, which
+    // `ws.next()` writes while it reads.
+    let mut typed: Vec<u8> = Vec::new();
     loop {
+        if ws.idle() && !typed.is_empty() {
+            let piece = next_typed(&mut typed);
+            if text_input {
+                ws.queue_text(&String::from_utf8_lossy(&piece));
+            } else {
+                ws.queue_binary(&piece);
+            }
+        }
         if api_alive
             && pending.is_none()
             && let Some(size) = queued.take()
@@ -2457,28 +2500,22 @@ where
                 link.set_shell(ShellSize::Unavailable);
             }
 
-            msg = ws.read_msg() => match msg? {
-                Some(WsMsg::Binary(data) | WsMsg::Text(data)) => {
+            msg = ws.next() => match msg? {
+                WsNext::Msg(WsMsg::Binary(data) | WsMsg::Text(data)) => {
                     if !data.is_empty() && screen_tx.send_async(data).await.is_err() {
                         ws.write_close().await;
                         return Ok(());
                     }
                 }
-                None => return Ok(()),
+                WsNext::Written => {}
+                WsNext::Closed => return Ok(()),
             },
-            keys = keys_rx.recv_async() => {
+            keys = keys_rx.recv_async(), if typed.is_empty() => {
                 let Ok(bytes) = keys else {
                     ws.write_close().await;
                     return Ok(());
                 };
-                if bytes.is_empty() {
-                    continue;
-                }
-                if text_input {
-                    ws.write_text(&String::from_utf8_lossy(&bytes)).await?;
-                } else {
-                    ws.write_binary(&bytes).await?;
-                }
+                typed = bytes;
             }
             sz = resize_rx.recv_async() => {
                 let Ok(mut sz) = sz else {
@@ -2496,6 +2533,8 @@ where
             msg = api.ws.read_msg(), if api_alive => {
                 match msg {
                     Ok(Some(WsMsg::Text(data) | WsMsg::Binary(data))) => {
+                        // Even the answer to `core.ping`.
+                        api.ws.silence.answered();
                         if let Some((id, size)) = pending
                             && let Ok(v) = serde_json::from_slice::<Value>(&data)
                             && let Some(result) = api.answer(&v, id)
@@ -2513,6 +2552,16 @@ where
                 }
             }
             _ = keepalive.tick() => {
+                // The network can go without a word. A server that doesn't
+                // answer pings on the shell still tells by the API, which goes
+                // the same way: down only if both are silent.
+                let api_silent = api_alive && api.ws.silence.ping();
+                if !ws.queue_ping() || (api_silent && ws.silence.quiet()) {
+                    bail!("{}", tr!("The connection stopped answering."));
+                }
+                if api_silent {
+                    api_alive = false;
+                }
                 if api_alive {
                     api_alive = matches!(
                         tokio::time::timeout(Duration::from_secs(5), api.send("core.ping", json!([]))).await,
@@ -2654,6 +2703,7 @@ async fn run_logs(
                 let Some(WsMsg::Text(b) | WsMsg::Binary(b)) = msg? else {
                     bail!("{}", tr!("TrueNAS closed the API connection."));
                 };
+                api.ws.silence.answered();
                 if let Ok(v) = serde_json::from_slice::<Value>(&b)
                     && let Some(text) = log_event(&v, &sub, &res.name)?
                     && screen_tx.send_async(text).await.is_err()
@@ -2668,6 +2718,9 @@ async fn run_logs(
             }
             _ = crate::remote::until_closed(input) => return Ok(()),
             _ = keepalive.tick() => {
+                if api.ws.silence.ping() {
+                    bail!("{}", tr!("The connection stopped answering."));
+                }
                 tokio::time::timeout(Duration::from_secs(5), api.send("core.ping", json!([]))).await??;
             }
         }
@@ -4015,6 +4068,123 @@ mod tests {
             shell.await.unwrap();
             client.await.unwrap().unwrap();
             api_srv.abort();
+        });
+    }
+
+    /// A shell and its API connection on localhost, their keepalive every 60 ms.
+    async fn idle_shell() -> (
+        WsConn<tokio::net::TcpStream>,
+        WsConn<tokio::net::TcpStream>,
+        flume::Sender<Vec<u8>>,
+        tokio::task::JoinHandle<Result<()>>,
+    ) {
+        let (api_ws, control) = audit_pair("/api/current").await;
+        let (mut shell, peer) = audit_pair("/websocket/shell/").await;
+        shell.silence.every = Duration::from_millis(60);
+        let mut api = Rpc::handshake(api_ws, Flavor::JsonRpc).await.unwrap();
+        let (keys_tx, keys_rx) = flume::unbounded();
+        let client = tokio::spawn(async move {
+            let (screen_tx, _screen_rx) = flume::unbounded();
+            let (_resize_tx, resize_rx) = flume::unbounded();
+            let link = crate::session::Link::default();
+            let mut size = GridSize { cols: 80, rows: 24 };
+            run_shell(
+                shell, "", false, &mut api, &screen_tx, &keys_rx, &resize_rx, &mut size, &link,
+            )
+            .await
+        });
+        (control, peer, keys_tx, client)
+    }
+
+    /// Answer the calls of the API for `time`.
+    async fn answer_for(control: &mut WsConn<tokio::net::TcpStream>, time: Duration) {
+        let _ = tokio::time::timeout(time, async {
+            while let Ok(Some(WsMsg::Text(b))) = control.read_msg().await {
+                let v: Value = serde_json::from_slice(&b).unwrap();
+                let pong = json!({"jsonrpc": "2.0", "id": v["id"], "result": "pong"});
+                server_send_ws(&mut control.stream, 0x01, pong.to_string().as_bytes()).await;
+            }
+        })
+        .await;
+    }
+
+    #[test]
+    fn a_shell_is_down_only_when_nothing_answers_any_more() {
+        let time = Duration::from_millis(400);
+        runtime().block_on(async {
+            let dropped = |client: tokio::task::JoinHandle<Result<()>>| async move {
+                let end = tokio::time::timeout(Duration::from_secs(5), client).await;
+                let e = end.expect("still connected").unwrap().unwrap_err();
+                assert!(e.to_string().contains("stopped answering"), "{e:#}");
+            };
+            // The shell answers pings, then the network goes.
+            let (_control, mut peer, _keys, client) = idle_shell().await;
+            let _ = tokio::time::timeout(time, async { while peer.read_msg().await.is_ok() {} }).await;
+            assert!(!client.is_finished());
+            dropped(client).await;
+            // Only the API answers: an idle shell stays, until that stops too.
+            let (mut control, _peer, _keys, client) = idle_shell().await;
+            answer_for(&mut control, time).await;
+            assert!(!client.is_finished());
+            dropped(client).await;
+            // Nothing ever answered: nothing can be told.
+            let (_control, _peer, _keys, client) = idle_shell().await;
+            tokio::time::sleep(time).await;
+            assert!(!client.is_finished());
+            client.abort();
+        });
+    }
+
+    #[test]
+    fn long_pastes_reach_the_shell_in_pieces() {
+        runtime().block_on(async {
+            let (_control, mut peer, keys, client) = idle_shell().await;
+            let paste = "año\r".repeat(60_000).into_bytes();
+            keys.send(paste.clone()).unwrap();
+            let mut got = Vec::new();
+            while got.len() < paste.len() {
+                let msg = tokio::time::timeout(Duration::from_secs(5), peer.read_msg()).await;
+                let Some(WsMsg::Binary(b)) = msg.expect("the paste stopped").unwrap() else {
+                    panic!("expected keys");
+                };
+                assert!(b.len() <= crate::web::MAX_TYPED);
+                got.extend_from_slice(&b);
+            }
+            assert!(got == paste);
+            client.abort();
+        });
+    }
+
+    #[test]
+    fn a_machine_that_starts_is_polled_alone() {
+        let host = "nas-poll.test";
+        let (port, nas) = fake_nas(host, Nas::new(false));
+        runtime().block_on(async {
+            let mut api = open_quiet(host, port, TrueNasAuth::ApiKey, "admin", "1-key", None)
+                .await
+                .map_err(|_| ())
+                .unwrap();
+            let vm = parse_vm(&nas.lock().unwrap().vms[1]).unwrap();
+            nas.lock().unwrap().log.clear();
+            assert_eq!(poll_resource(&mut api, &vm).await.unwrap().unwrap().name, "db");
+            assert_eq!(nas.lock().unwrap().log, ["call:vm.query[filtered]"]);
+            // A version whose apps have no `id` to filter by.
+            let app = parse_app(&nas.lock().unwrap().apps[0]).unwrap();
+            nas.lock().unwrap().apps[0].as_object_mut().unwrap().remove("id");
+            assert_eq!(poll_resource(&mut api, &app).await.unwrap().unwrap().name, "plex");
+            // Gone.
+            nas.lock().unwrap().vms.pop();
+            assert!(poll_resource(&mut api, &vm).await.unwrap().is_none());
+            assert_eq!(
+                nas.lock().unwrap().log,
+                [
+                    "call:vm.query[filtered]",
+                    "call:app.query[filtered]",
+                    "call:app.query",
+                    "call:vm.query[filtered]",
+                    "call:vm.query"
+                ]
+            );
         });
     }
 

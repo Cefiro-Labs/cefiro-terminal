@@ -92,6 +92,30 @@ pub fn load_secrets(id: &str) -> Result<vpn::VpnSecrets, String> {
         .unwrap_or_default())
 }
 
+/// Keeps in the Keychain the next counter of gateway `id`'s HOTP token,
+/// unless the token was changed or is already further on.
+fn save_hotp_counter(id: &str, token: &str, counter: u64) -> Result<(), String> {
+    crate::keychain::try_update(&secrets_account(id), |json| {
+        let mut secrets: vpn::VpnSecrets = serde_json::from_str(&json).ok()?;
+        if !vpn::same_hotp_token(&secrets.token, token) {
+            return None;
+        }
+        secrets.token = vpn::hotp_advanced(&secrets.token, counter)?;
+        serde_json::to_string(&secrets).ok()
+    })
+}
+
+/// For the gateway editor, which is about to save the HOTP token it `loaded`
+/// without changes: the one in the Keychain (`current`, its JSON), which a
+/// connection may have advanced since.
+pub fn current_hotp_token(loaded: &str, current: Option<String>) -> String {
+    current
+        .and_then(|json| serde_json::from_str::<vpn::VpnSecrets>(&json).ok())
+        .map(|s| s.token)
+        .filter(|t| vpn::same_hotp_token(t, loaded))
+        .unwrap_or_else(|| loaded.to_string())
+}
+
 /// Entry point of `cefiro-terminal --vmd`: runs the daemon and exits.
 pub fn run_daemon() -> ! {
     let s = crate::settings::get();
@@ -500,9 +524,9 @@ impl IpsecFiles {
 /// The `vpn` object of the `gw_up` request for a gateway, from its Keychain
 /// entries, as the VM's agent takes it.
 fn vpn_request(gw: &Gateway, caps: &AgentCaps) -> Result<Value, String> {
-    // The tests' VM never needs what is in the Keychain.
+    // The tests' VM doesn't need a WireGuard configuration.
     #[cfg(test)]
-    if tests::FAKE_VM.with_borrow(Option::is_some) {
+    if tests::FAKE_VM.with_borrow(Option::is_some) && matches!(gw.kind, GatewayKind::Wireguard {}) {
         return Ok(vpn::wireguard_request(&gw.id));
     }
     let password = || crate::keychain::try_get(&password_account(&gw.id)).map(|o| o.unwrap_or_default());
@@ -619,6 +643,7 @@ fn vpn_request(gw: &Gateway, caps: &AgentCaps) -> Result<Value, String> {
 /// changed, is recreated. Without either it is the fingerprint of the
 /// configuration alone, as in earlier versions.
 fn vm_id(gw: &Gateway, req: &Value, parent: Option<&str>) -> String {
+    let req = &vpn::without_hotp_counter(req);
     let fingerprint = if parent.is_none() && gw.routing.is_default() {
         vpn::fingerprint(req)
     } else {
@@ -949,15 +974,42 @@ fn gateway_up_leader(
     {
         return (Err(e), false);
     }
-    let req = match vpn_request(gw, caps) {
+    let mut req = match vpn_request(gw, caps) {
         Ok(r) => r,
         Err(e) => return (Err(tr!("VPN “{}”: {e}", gw.name, e = e)), false),
     };
     let id = vm_id(gw, &req, parent);
+    // An HOTP code is valid once: the counter the VM got to is kept for the
+    // next connection, whether this one works or not. An older VM doesn't
+    // tell it. The token as it is now, or `None` without HOTP:
+    let hotp = std::cell::RefCell::new(vpn::hotp_token(&mut req).and_then(|t| t.as_str().map(String::from)));
+    let keep_hotp = |copy: &Value| {
+        let mut token = hotp.borrow_mut();
+        if let (Some(t), Some(counter)) = (token.as_deref(), copy["hotp_counter"].as_u64())
+            && let Some(next) = vpn::hotp_advanced(t, counter)
+        {
+            if let Err(e) = save_hotp_counter(&gw.id, t, counter) {
+                progress(&tr!("Could not save the counter of the VPN's OTP token: {}", e));
+            }
+            *token = Some(next);
+        }
+    };
+    let take_down = || {
+        if hotp.borrow().is_some() {
+            vm_gateways()
+                .iter()
+                .filter(|g| g["id"] == id.as_str())
+                .for_each(&keep_hotp);
+        }
+        let _ = request(&json!({ "op": "gw_down", "id": id }));
+    };
     let mut present = false;
     for g in vm_gateways() {
         let gid = g["id"].as_str().unwrap_or_default();
         let down = g["state"].as_str().is_some_and(|s| s.starts_with("down"));
+        if gid == id {
+            keep_hotp(&g);
+        }
         if gid == id && !down {
             present = true;
         } else if vm_id_matches(gid, &gw.id) {
@@ -970,6 +1022,9 @@ fn gateway_up_leader(
     }
     if !present {
         let mut up_req = req;
+        if let (Some(token), Some(now)) = (vpn::hotp_token(&mut up_req), hotp.borrow().as_deref()) {
+            *token = now.into();
+        }
         // FortiGate SAML: log in in the browser first; openfortivpn only
         // takes the resulting cookie. The VM id stays the one without it.
         if let GatewayKind::Fortivpn {
@@ -1027,11 +1082,14 @@ fn gateway_up_leader(
                 return (Err(tr!("connection to the VPN “{}” cancelled", gw.name)), true);
             }
             if we_started {
-                let _ = request(&json!({ "op": "gw_down", "id": id }));
+                take_down();
             }
             return (Err(tr!("connection to the VPN “{}” cancelled", gw.name)), false);
         }
         let g = vm_gateways().into_iter().find(|g| g["id"] == id.as_str());
+        if let Some(g) = &g {
+            keep_hotp(g);
+        }
         let state = g
             .as_ref()
             .and_then(|g| g["state"].as_str().map(str::to_string))
@@ -1057,7 +1115,7 @@ fn gateway_up_leader(
                     return (Err(tr!("VPN “{}”: {e}", gw.name, e = e)), true);
                 }
                 if we_started {
-                    let _ = request(&json!({ "op": "gw_down", "id": id }));
+                    take_down();
                 }
                 return (Err(tr!("VPN “{}”: {e}", gw.name, e = e)), false);
             }
@@ -1094,7 +1152,7 @@ fn gateway_up_leader(
                             return (Err(tr!("connection to the VPN “{}” cancelled", gw.name)), true);
                         }
                         if we_started {
-                            let _ = request(&json!({ "op": "gw_down", "id": id }));
+                            take_down();
                         }
                         return (Err(tr!("connection to the VPN “{}” cancelled", gw.name)), false);
                     }
@@ -1113,7 +1171,7 @@ fn gateway_up_leader(
                 crate::vm_text::down_reason(&sanitize_server_text(&state))
             } else {
                 // Clean up a stuck tunnel so retries work and the VM can still idle-exit.
-                let _ = request(&json!({ "op": "gw_down", "id": id }));
+                take_down();
                 tr!("no answer from the VPN server").into()
             };
             return (
@@ -1266,7 +1324,17 @@ pub fn console_session(gw: Gateway) -> crate::session::Session {
 pub async fn connect(gw: &Gateway, host: &str, port: u16, tty: &Tty) -> Result<Box<dyn Stream>, String> {
     let (gw, host, tty2) = (gw.clone(), host.to_string(), tty.clone());
     let std_stream = tokio::task::spawn_blocking(move || -> Result<UnixStream, String> {
-        let id = bring_up(&gw, &tty2)?;
+        // Only WireGuard signs in with nothing but keys: another VPN that doesn't
+        // come up may have refused the password, which must not be sent in a loop.
+        let id = bring_up(&gw, &tty2).inspect_err(|_| {
+            if !gw
+                .hops()
+                .iter()
+                .all(|g| matches!(g.kind, GatewayKind::Wireguard { .. }))
+            {
+                tty2.hold_retries();
+            }
+        })?;
         open_stream(&id, &host, port).map_err(|e| tr!("gateway “{}”: {e}", gw.name, e = e))
     })
     .await
@@ -2055,7 +2123,14 @@ mod tests {
                                 .iter()
                                 .find(|(id, _)| vm_id_matches(req["id"].as_str().unwrap(), id))
                                 .map_or("up", |(_, state)| state);
-                            up.push(json!({ "id": req["id"], "state": state }));
+                            let mut gw = json!({ "id": req["id"], "state": state });
+                            // Its client uses one code of the token.
+                            if req["vpn"]["options"]["token_mode"] == "hotp" {
+                                let token = req["vpn"]["options"]["token_secret"].as_str().unwrap();
+                                let next = token.rsplit_once(',').map_or(0, |(_, n)| n.parse().unwrap()) + 1;
+                                gw["hotp_counter"] = next.into();
+                            }
+                            up.push(gw);
                         }
                         "gw_down" => up.retain(|g| g["id"] != req["id"]),
                         _ => {}
@@ -2145,6 +2220,78 @@ mod tests {
         let e = connect_inside(&vm, "gwi5", "gwo5", "never").unwrap_err();
         assert!(e.contains("restart the VM"), "{e}");
         assert!(vm.changes().is_empty());
+    }
+
+    #[test]
+    fn an_hotp_token_goes_on_from_its_last_code() {
+        let hotp = |id: &str| Gateway {
+            kind: GatewayKind::Openconnect {
+                protocol: "anyconnect".into(),
+                server: "vpn.example".into(),
+                user: "ana".into(),
+                authgroup: String::new(),
+                saml: false,
+                options: vpn::OpenconnectOptions {
+                    token: "hotp".into(),
+                    ..Default::default()
+                },
+            },
+            ..vpn_gw(id, None)
+        };
+        let set = |id: &str, token: &str| {
+            let secrets = vpn::VpnSecrets {
+                token: token.into(),
+                psk: "kept".into(),
+                ..Default::default()
+            };
+            crate::keychain::try_set(&secrets_account(id), &serde_json::to_string(&secrets).unwrap()).unwrap();
+        };
+        let up = |gw: &Gateway, cancel: &dyn Fn() -> bool| chain_up(&[gw], &|_| {}, &|_| None, cancel);
+        let sent = |vm: &FakeVm| {
+            let asked = vm.asked.lock().unwrap();
+            let up = asked.iter().rfind(|r| r["op"] == "gw_up").unwrap();
+            up["vpn"]["options"]["token_secret"].as_str().unwrap().to_string()
+        };
+        let vm = FakeVm::start(
+            "hotp",
+            new_agent(),
+            &[("gwhotp2", "down (exit code 2)"), ("gwhotp3", "connecting")],
+        );
+        let gw = hotp("gwhotp1");
+        set(&gw.id, "0xaabb");
+        let id = up(&gw, &|| false).unwrap();
+        assert_eq!(sent(&vm), "0xaabb");
+        let saved = load_secrets(&gw.id).unwrap();
+        assert_eq!((saved.token.as_str(), saved.psk.as_str()), ("0xaabb,1", "kept"));
+        // Still the same gateway: it is not recreated.
+        assert_eq!(up(&gw, &|| false).unwrap(), id);
+        assert_eq!(vm.changes(), ["up gwhotp1"]);
+        disconnect(&gw);
+        assert_eq!(up(&gw, &|| false).unwrap(), id);
+        assert_eq!(sent(&vm), "0xaabb,1", "the first code isn't used twice");
+        assert_eq!(load_secrets(&gw.id).unwrap().token, "0xaabb,2");
+        // Another seed meanwhile keeps its own counter.
+        set(&gw.id, "0xccdd");
+        save_hotp_counter(&gw.id, "0xaabb,2", 3).unwrap();
+        assert_eq!(load_secrets(&gw.id).unwrap().token, "0xccdd");
+
+        // A connection that fails, or is cancelled, used its code too. The
+        // seed stays as it was typed.
+        let gw = hotp("gwhotp2");
+        set(&gw.id, "JBSWY3DP,5");
+        up(&gw, &|| false).unwrap_err();
+        assert_eq!(sent(&vm), "0x48656c6c6f,5");
+        assert_eq!(load_secrets(&gw.id).unwrap().token, "JBSWY3DP,6");
+        let gw = hotp("gwhotp3");
+        set(&gw.id, "0xaabb,5");
+        up(&gw, &|| vm.changes().contains(&"up gwhotp3".to_string())).unwrap_err();
+        assert_eq!(load_secrets(&gw.id).unwrap().token, "0xaabb,6");
+
+        // An editor opened before that doesn't take the counter back.
+        let current = |id: &str| crate::keychain::try_get(&secrets_account(id)).unwrap();
+        assert_eq!(current_hotp_token("0xaabb,5", current("gwhotp3")), "0xaabb,6");
+        assert_eq!(current_hotp_token("0xccdd", current("gwhotp3")), "0xccdd");
+        assert_eq!(current_hotp_token("0xaabb,5", None), "0xaabb,5");
     }
 
     #[test]

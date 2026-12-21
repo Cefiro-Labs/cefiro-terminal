@@ -231,6 +231,10 @@ pub struct GatewayInfo {
     /// Round trip through the tunnel (protocol 2).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub latency: Option<Latency>,
+    /// The next HOTP counter of openconnect's software token, once a code was
+    /// used: the host keeps it for the next connection.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hotp_counter: Option<u64>,
 }
 
 /// The last round-trip measurement through a tunnel: a DNS query to a

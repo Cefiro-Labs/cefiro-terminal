@@ -3,8 +3,9 @@
 //! desktop still lets through), when the remote may use the Mac's clipboard
 //! (`Remote::clipboard_open`), key tables (layouts in `remote/keyboard.rs`),
 //! where the picture is in the pane (`remote/picture.rs`), copying the text
-//! in it (`remote/ocr.rs`), and how a backend learns that its pane was closed (`until_closed`,
-//! `until_pane_gone`).
+//! in it (`remote/ocr.rs`), which failures are not worth trying again by
+//! itself (`Final`), and how a backend learns that its pane was closed
+//! (`until_closed`, `until_pane_gone`).
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -30,6 +31,78 @@ const MAX_SCREEN_DIM: u32 = 16_384;
 /// Allow 8K desktops while bounding a single BGRA surface at 256 MiB.
 pub fn screen_fits(w: u32, h: u32) -> bool {
     w <= MAX_SCREEN_DIM && h <= MAX_SCREEN_DIM && u64::from(w) * u64::from(h) <= 64 * 1024 * 1024
+}
+
+/// What a desktop that doesn't fit ([`screen_fits`]) says.
+pub(crate) fn too_large(w: u32, h: u32) -> anyhow::Error {
+    Final(tr!(
+        "The remote desktop is {w}×{h} pixels, more than can be shown here (64 megapixels in all, 16384 per side). Lower its resolution on the server.",
+        w = w,
+        h = h
+    ))
+    .into()
+}
+
+/// A failure that connecting again on its own would only repeat, or make
+/// worse: the server turned the credentials down, its key isn't the known
+/// one, the two can't agree on how to connect…
+#[derive(Debug)]
+pub(crate) struct Final(pub String);
+
+impl std::fmt::Display for Final {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Final {}
+
+/// [`Final`], keeping the message (with its causes) of `e`.
+pub(crate) fn final_error(e: anyhow::Error) -> anyhow::Error {
+    Final(format!("{e:#}")).into()
+}
+
+/// Whether it was the connection that broke or couldn't be made, rather than
+/// something the server said (what TLS refuses comes as `InvalidData`).
+pub(crate) fn is_io_trouble(e: &(dyn std::error::Error + 'static)) -> bool {
+    let mut next = Some(e);
+    while let Some(e) = next {
+        if let Some(io) = e.downcast_ref::<std::io::Error>() {
+            return io.kind() != std::io::ErrorKind::InvalidData;
+        }
+        next = e.source();
+    }
+    false
+}
+
+/// For the socket of a remote desktop: keys and mouse moves go out at once,
+/// and a link that died in silence is noticed (about a minute, also with
+/// something on its way), instead of showing a frozen desktop.
+pub(crate) fn tune_socket(tcp: &tokio::net::TcpStream) {
+    use std::os::fd::AsRawFd;
+    /// `<netinet/tcp.h>`: seconds retransmitting before the connection drops.
+    const TCP_RXT_CONNDROPTIME: libc::c_int = 0x80;
+    let _ = tcp.set_nodelay(true);
+    for (level, option, value) in [
+        (libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1),
+        (libc::IPPROTO_TCP, libc::TCP_KEEPALIVE, 30),
+        (libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, 10),
+        (libc::IPPROTO_TCP, libc::TCP_KEEPCNT, 3),
+        (libc::IPPROTO_TCP, TCP_RXT_CONNDROPTIME, 60),
+    ] {
+        let value: libc::c_int = value;
+        // SAFETY: the descriptor is open while `tcp` is borrowed, and the
+        // option is an int of the size given. Failing leaves the default.
+        unsafe {
+            libc::setsockopt(
+                tcp.as_raw_fd(),
+                level,
+                option,
+                (&raw const value).cast(),
+                size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+    }
 }
 
 impl Screen {
@@ -770,6 +843,42 @@ mod tests {
         assert!(r.cursor.lock().unwrap().is_none());
         assert_eq!(r.screen.lock().unwrap().bgra.capacity(), 0);
         assert!(!r.is_active());
+    }
+
+    #[test]
+    fn a_broken_connection_is_told_from_a_refusal() {
+        use std::io::{Error, ErrorKind};
+        let io = |kind| anyhow::Error::from(Error::from(kind)).context("TLS");
+        assert!(is_io_trouble(io(ErrorKind::ConnectionReset).as_ref()));
+        assert!(!is_io_trouble(io(ErrorKind::InvalidData).as_ref()));
+        assert!(!is_io_trouble(anyhow::anyhow!("wrong password").as_ref()));
+        assert!(final_error(io(ErrorKind::InvalidData)).is::<Final>());
+        assert!(too_large(16385, 1).to_string().contains("16385×1"));
+    }
+
+    #[test]
+    fn sockets_send_at_once_and_notice_a_dead_link() {
+        use std::os::fd::AsRawFd;
+        crate::ssh::runtime().block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let tcp = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            tune_socket(&tcp);
+            assert!(tcp.nodelay().unwrap());
+            let get = |level, option| {
+                let (mut value, mut len): (libc::c_int, _) = (0, size_of::<libc::c_int>() as libc::socklen_t);
+                let r =
+                    unsafe { libc::getsockopt(tcp.as_raw_fd(), level, option, (&raw mut value).cast(), &raw mut len) };
+                assert_eq!(r, 0);
+                value
+            };
+            assert_ne!(get(libc::SOL_SOCKET, libc::SO_KEEPALIVE), 0);
+            assert_eq!(get(libc::IPPROTO_TCP, libc::TCP_KEEPALIVE), 30);
+            assert_eq!(get(libc::IPPROTO_TCP, libc::TCP_KEEPINTVL), 10);
+            assert_eq!(get(libc::IPPROTO_TCP, libc::TCP_KEEPCNT), 3);
+            assert_eq!(get(libc::IPPROTO_TCP, 0x80), 60);
+        });
     }
 
     #[test]

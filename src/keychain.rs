@@ -203,11 +203,10 @@ pub fn try_get(id: &str) -> Result<Option<String>, String> {
     // A save may have published a new revision between resolving and
     // reading: resolve again, this time without letting another save in.
     let _guard = crate::profiles::writer_lock();
-    let now = account_unlocked(id)?;
-    if now == first {
+    if account_unlocked(id)? == first {
         return Ok(None);
     }
-    items::get(&now).map_err(read_error)?.map(decode).transpose()
+    try_get_locked(id)
 }
 
 pub fn get(id: &str) -> Option<String> {
@@ -233,6 +232,26 @@ pub async fn try_get_async(id: String) -> Result<Option<String>, String> {
 pub fn try_set(id: &str, password: &str) -> Result<(), String> {
     let _guard = crate::profiles::writer_lock();
     write_slot(&account_unlocked(id)?, password)
+}
+
+/// Change the item `id` in one step, so that a value saved meanwhile (by an
+/// editor) is never put back. `f` returns `None` to leave it as it is; a
+/// missing item is left missing.
+pub fn try_update(id: &str, f: impl FnOnce(String) -> Option<String>) -> Result<(), String> {
+    let _guard = crate::profiles::writer_lock();
+    match try_get_locked(id)?.and_then(f) {
+        Some(new) => write_slot(&account_unlocked(id)?, &new),
+        None => Ok(()),
+    }
+}
+
+/// `try_get` for a caller that holds the catalogue lock (inside
+/// `Store::edit_credentials`).
+pub fn try_get_locked(id: &str) -> Result<Option<String>, String> {
+    items::get(&account_unlocked(id)?)
+        .map_err(read_error)?
+        .map(decode)
+        .transpose()
 }
 
 /// Write the item `slot` (already resolved by the caller, who holds the catalogue lock).

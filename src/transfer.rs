@@ -17,7 +17,9 @@
 //! Import ([`open`], [`preview`], [`import`]): the preview runs the same
 //! merge on a copy of the catalogue, so it lists exactly what will be new,
 //! replaced, copied or skipped, and what is missing (a folder, a linked
-//! server, a VPN configuration, a proxy password). The import is one
+//! server, a VPN configuration, a proxy password). A secret saved here only
+//! stays with an item the file replaces if it goes to the same place, by the
+//! same route and no less protected. The import is one
 //! `Store::edit_credentials`. Its secrets are written to the Keychain before
 //! `profiles.toml` changes, and they are withdrawn again if the Keychain
 //! refuses one, the write fails or the import is interrupted, so the
@@ -45,6 +47,9 @@ const KDF_NAME: &str = "argon2id";
 const CIPHER_NAME: &str = "aes-256-gcm";
 /// Larger files are not ours (a catalogue of 5000 profiles is about 3 MB).
 const MAX_FILE: u64 = 64 << 20;
+/// Folders and gateways one inside another that an import takes (or as many
+/// as there are here already): far more than anyone files things in.
+const MAX_DEPTH: usize = 64;
 
 /// Argon2id cost: memory in KiB, passes and lanes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -429,22 +434,116 @@ fn runs_here(p: &Profile) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
+/// Whether a -L or -D forward listens for more than this Mac.
+fn listens_beyond_this_mac(f: &crate::forward::Forward) -> bool {
+    f.kind != crate::forward::ForwardKind::Remote
+        && f.parse().is_ok_and(|p| {
+            !p.bind_addr.eq_ignore_ascii_case("localhost")
+                && !(p.bind_addr.parse::<std::net::IpAddr>()).is_ok_and(|ip| ip.is_loopback())
+        })
+}
+
 /// A proxy keeps a password (in the Keychain or, from an older version, in
 /// its address).
 fn has_proxy_password(proxy: &Proxy) -> bool {
     proxy.kind.has_address() && (proxy.keychain_id.is_some() || proxy.inline_password().is_some())
 }
 
-fn kind_in(store: &Store, id: &str) -> Option<ItemKind> {
-    if store.groups.iter().any(|g| g.id == id) {
-        Some(ItemKind::Folder)
-    } else if store.gateways.iter().any(|g| g.id == id) {
-        Some(ItemKind::Gateway)
-    } else if store.profiles.iter().any(|p| p.id == id) {
-        Some(ItemKind::Connection)
-    } else {
-        None
+/// An item of a catalogue or a file.
+#[derive(Clone, Copy)]
+enum Item<'a> {
+    Folder(&'a Group),
+    Gateway(&'a Gateway),
+    Connection(&'a Profile),
+}
+
+impl Item<'_> {
+    fn kind(&self) -> ItemKind {
+        match self {
+            Item::Folder(_) => ItemKind::Folder,
+            Item::Gateway(_) => ItemKind::Gateway,
+            Item::Connection(_) => ItemKind::Connection,
+        }
     }
+
+    fn name(&self) -> &str {
+        match self {
+            Item::Folder(g) => &g.name,
+            Item::Gateway(g) => &g.name,
+            Item::Connection(p) => &p.name,
+        }
+    }
+
+    fn icon(&self) -> &'static str {
+        match self {
+            Item::Folder(_) => "folder",
+            Item::Gateway(_) => "gateway",
+            Item::Connection(p) => p.kind.tag().icon(),
+        }
+    }
+}
+
+/// Every item by its id.
+struct Index<'a>(HashMap<&'a str, Item<'a>>);
+
+impl<'a> Index<'a> {
+    fn new(groups: &'a [Group], gateways: &'a [Gateway], profiles: &'a [Profile]) -> Self {
+        let mut map = HashMap::with_capacity(groups.len() + gateways.len() + profiles.len());
+        for g in groups {
+            map.entry(g.id.as_str()).or_insert(Item::Folder(g));
+        }
+        for g in gateways {
+            map.entry(g.id.as_str()).or_insert(Item::Gateway(g));
+        }
+        for p in profiles {
+            map.entry(p.id.as_str()).or_insert(Item::Connection(p));
+        }
+        Index(map)
+    }
+
+    fn of(store: &'a Store) -> Self {
+        Self::new(&store.groups, &store.gateways, &store.profiles)
+    }
+
+    fn get(&self, id: &str) -> Option<Item<'a>> {
+        self.0.get(id).copied()
+    }
+
+    fn kind(&self, id: &str) -> Option<ItemKind> {
+        self.get(id).map(|i| i.kind())
+    }
+}
+
+/// How many folders and gateways the deepest one is under, itself included;
+/// `None` when some end up inside themselves. Each is walked once.
+fn deepest(groups: &[Group], gateways: &[Gateway]) -> Option<usize> {
+    let up: HashMap<&str, Option<&str>> = (groups.iter().map(|g| (g.id.as_str(), g.parent.as_deref())))
+        .chain(gateways.iter().map(|g| (g.id.as_str(), g.group.as_deref())))
+        .collect();
+    let mut depths: HashMap<&str, usize> = HashMap::with_capacity(up.len());
+    let mut deepest = 0;
+    for id in up.keys() {
+        let mut path = Vec::new();
+        let mut depth = 0;
+        let mut cur = Some(*id);
+        while let Some((id, parent)) = cur.and_then(|id| up.get_key_value(id)) {
+            if let Some(known) = depths.get(id) {
+                depth = *known;
+                break;
+            }
+            if path.len() == up.len() {
+                return None;
+            }
+            path.push(*id);
+            cur = *parent;
+        }
+        for id in path.into_iter().rev() {
+            depth += 1;
+            depths.insert(id, depth);
+        }
+        deepest = deepest.max(depth);
+    }
+    Some(deepest)
 }
 
 // ----- Export -----
@@ -453,53 +552,41 @@ fn kind_in(store: &Store, id: &str) -> Option<ItemKind> {
 /// gateways above them (so they keep their place and their route) and the
 /// servers that linked machines inherit from, with what is above those.
 pub fn closure(store: &Store, selected: &BTreeSet<String>) -> BTreeSet<String> {
+    let index = Index::of(store);
     let mut out = BTreeSet::new();
-    let mut todo: Vec<String> = selected.iter().cloned().collect();
+    let mut todo: Vec<&String> = selected.iter().collect();
     while let Some(id) = todo.pop() {
-        if out.contains(&id) {
+        if out.contains(id) {
             continue;
         }
-        if let Some(p) = store.profiles.iter().find(|p| p.id == id) {
-            todo.extend(p.group.iter().chain(p.gateway.iter()).chain(server_of(p)).cloned());
-        } else if let Some(g) = store.gateways.iter().find(|g| g.id == id) {
-            todo.extend(g.group.clone());
-        } else if let Some(f) = store.groups.iter().find(|f| f.id == id) {
-            todo.extend(f.parent.iter().chain(f.gateway.iter()).cloned());
-        } else {
-            continue;
+        match index.get(id) {
+            Some(Item::Connection(p)) => todo.extend(p.group.iter().chain(&p.gateway).chain(server_of(p))),
+            Some(Item::Gateway(g)) => todo.extend(&g.group),
+            Some(Item::Folder(f)) => todo.extend(f.parent.iter().chain(&f.gateway)),
+            None => continue,
         }
-        out.insert(id);
+        out.insert(id.clone());
     }
     out
 }
 
 /// Everything inside the folder or gateway `container`, at any depth.
 pub fn contents(store: &Store, container: &str) -> BTreeSet<String> {
+    let mut children: HashMap<&str, Vec<&String>> = HashMap::new();
+    let up = (store.groups.iter().map(|g| (&g.id, &g.parent)))
+        .chain(store.gateways.iter().map(|g| (&g.id, &g.group)))
+        .chain(store.profiles.iter().map(|p| (&p.id, &p.group)));
+    for (id, parent) in up {
+        if let Some(parent) = parent {
+            children.entry(parent).or_default().push(id);
+        }
+    }
     let mut out = BTreeSet::new();
-    let mut todo = vec![container.to_string()];
+    let mut todo = vec![container];
     while let Some(c) = todo.pop() {
-        let inside = store
-            .groups
-            .iter()
-            .filter(|g| g.parent.as_deref() == Some(c.as_str()))
-            .map(|g| (&g.id, true))
-            .chain(
-                store
-                    .gateways
-                    .iter()
-                    .filter(|g| g.group.as_deref() == Some(c.as_str()))
-                    .map(|g| (&g.id, true)),
-            )
-            .chain(
-                store
-                    .profiles
-                    .iter()
-                    .filter(|p| p.group.as_deref() == Some(c.as_str()))
-                    .map(|p| (&p.id, false)),
-            );
-        for (id, is_container) in inside {
-            if out.insert(id.clone()) && is_container {
-                todo.push(id.clone());
+        for id in children.get(c).into_iter().flatten() {
+            if out.insert(id.to_string()) {
+                todo.push(id);
             }
         }
     }
@@ -509,45 +596,33 @@ pub fn contents(store: &Store, container: &str) -> BTreeSet<String> {
 /// A saved secret an export can carry.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Secret {
-    /// The profile or gateway it belongs to.
+    /// The profile or gateway it belongs to, and its name.
     pub owner: String,
+    pub name: String,
     pub account: String,
     pub kind: SecretKind,
 }
 
 /// Whether the profile or gateway `owner` actually uses a secret of `kind`
 /// (filters out stale empty revisions left in `Store::credential_slots`).
-fn secret_active(store: &Store, owner: &str, kind: SecretKind) -> bool {
-    match kind {
-        SecretKind::Password => store
-            .profiles
-            .iter()
-            .find(|p| p.id == owner)
-            .is_some_and(|p| p.kind.keeps_password()),
-        SecretKind::Proxy => store
-            .profiles
-            .iter()
-            .find(|p| p.id == owner)
-            .and_then(profile_proxy)
-            .or_else(|| store.gateways.iter().find(|g| g.id == owner).and_then(gateway_proxy))
-            .is_some_and(has_proxy_password),
-        SecretKind::VpnConfig => store.gateways.iter().find(|g| g.id == owner).is_some_and(|g| {
-            matches!(
-                g.kind,
-                GatewayKind::Wireguard {} | GatewayKind::Openvpn { .. } | GatewayKind::Ipsec { .. }
-            )
-        }),
-        SecretKind::VpnPassword | SecretKind::VpnKeys => store
-            .gateways
-            .iter()
-            .find(|g| g.id == owner)
-            .is_some_and(|g| g.kind.in_vm()),
+fn secret_active(owner: Item, kind: SecretKind) -> bool {
+    match (owner, kind) {
+        (Item::Connection(p), SecretKind::Password) => p.kind.keeps_password(),
+        (Item::Connection(p), SecretKind::Proxy) => profile_proxy(p).is_some_and(has_proxy_password),
+        (Item::Gateway(g), SecretKind::Proxy) => gateway_proxy(g).is_some_and(has_proxy_password),
+        (Item::Gateway(g), SecretKind::VpnConfig) => matches!(
+            g.kind,
+            GatewayKind::Wireguard {} | GatewayKind::Openvpn { .. } | GatewayKind::Ipsec { .. }
+        ),
+        (Item::Gateway(g), SecretKind::VpnPassword | SecretKind::VpnKeys) => g.kind.in_vm(),
+        _ => false,
     }
 }
 
 /// The secrets the items `ids` may have saved, read from the catalogue
 /// (nothing is read from the Keychain here).
 pub fn secrets(store: &Store, ids: &BTreeSet<String>) -> Vec<Secret> {
+    let index = Index::of(store);
     let mut accounts = BTreeSet::new();
     for account in store.credential_slots.keys() {
         if ids.contains(crate::profiles::credential_owner(account)) {
@@ -575,25 +650,15 @@ pub fn secrets(store: &Store, ids: &BTreeSet<String>) -> Vec<Secret> {
         .filter_map(|account| {
             let owner = crate::profiles::credential_owner(&account).to_string();
             let kind = SecretKind::of(&account, &owner)?;
-            (kind.fits(kind_in(store, &owner)?) && secret_active(store, &owner, kind)).then_some(Secret {
+            let item = index.get(&owner)?;
+            (kind.fits(item.kind()) && secret_active(item, kind)).then(|| Secret {
+                name: item.name().to_string(),
                 owner,
                 account,
                 kind,
             })
         })
         .collect()
-}
-
-/// Name of the profile or gateway `id`.
-pub fn name_of(store: &Store, id: &str) -> String {
-    store
-        .profiles
-        .iter()
-        .find(|p| p.id == id)
-        .map(|p| p.name.clone())
-        .or_else(|| store.gateways.iter().find(|g| g.id == id).map(|g| g.name.clone()))
-        .or_else(|| store.groups.iter().find(|g| g.id == id).map(|g| g.name.clone()))
-        .unwrap_or_else(|| id.to_string())
 }
 
 /// What an export wrote.
@@ -649,7 +714,7 @@ pub fn export(
             None => read(&secret.account).map_err(|e| {
                 tr!(
                     "Couldn't read “{name}” ({what}) from the Keychain: {error}",
-                    name = name_of(store, &secret.owner),
+                    name = secret.name,
                     what = secret.kind.label(),
                     error = e
                 )
@@ -788,7 +853,7 @@ fn valid_id(id: &str) -> bool {
 
 /// Ignore cosmetic edits, but check every endpoint in the route. A new
 /// WireGuard/OpenVPN file can change the server even when the fields match.
-fn same_gateway_chain(mut a: Option<&Gateway>, mut b: Option<&Gateway>, configs: &HashSet<String>) -> bool {
+pub(crate) fn same_gateway_chain(mut a: Option<&Gateway>, mut b: Option<&Gateway>, configs: &HashSet<String>) -> bool {
     while let (Some(x), Some(y)) = (a, b) {
         if x.id != y.id || x.routing != y.routing || configs.contains(&y.id) {
             return false;
@@ -840,7 +905,19 @@ fn merge(store: &mut Store, bundle: &Bundle, policy: Policy) -> Result<(Outcome,
             return Err(tr!("The file lists the same item twice.").into());
         }
     }
+    let too_deep = || {
+        tr!(
+            "The folders in the file are nested too deeply (at most {} levels).",
+            MAX_DEPTH
+        )
+    };
+    // Before anything walks the tree. A loop here is found below, unless
+    // what makes it is skipped.
+    if deepest(&bundle.groups, &bundle.gateways).is_some_and(|d| d > MAX_DEPTH) {
+        return Err(too_deep());
+    }
     let before = store.clone();
+    let here = Index::of(&before);
     let slot_collides = |id: &str| {
         before
             .credential_slots
@@ -851,7 +928,7 @@ fn merge(store: &mut Store, bundle: &Bundle, policy: Policy) -> Result<(Outcome,
     let mut fate: HashMap<String, Fate> = HashMap::new();
     let mut map: HashMap<String, String> = HashMap::new();
     for (id, kind) in &items {
-        let f = match kind_in(&before, id) {
+        let f = match here.kind(id) {
             None => Fate::New,
             // Something else here has that id: never mix the two.
             Some(here) if here != *kind => Fate::Copy,
@@ -876,7 +953,7 @@ fn merge(store: &mut Store, bundle: &Bundle, policy: Policy) -> Result<(Outcome,
     let resolve = |r: &str| -> Option<(String, ItemKind)> {
         match (map.get(r), in_file.get(r)) {
             (Some(new), Some(kind)) => Some((new.clone(), *kind)),
-            _ => kind_in(&before, r).map(|k| (r.to_string(), k)),
+            _ => here.kind(r).map(|k| (r.to_string(), k)),
         }
     };
     let mut notices = Vec::new();
@@ -994,23 +1071,12 @@ fn merge(store: &mut Store, bundle: &Bundle, policy: Policy) -> Result<(Outcome,
     store.migrate_gateway_choices();
 
     // Folders and gateways must not end up inside themselves.
-    let limit = store.groups.len() + store.gateways.len() + 1;
-    let container_ids: Vec<String> = store
-        .groups
-        .iter()
-        .map(|g| g.id.clone())
-        .chain(store.gateways.iter().map(|g| g.id.clone()))
-        .collect();
-    for cid in container_ids {
-        let mut cur = Some(cid);
-        let mut hops = 0;
-        while let Some(c) = cur {
-            hops += 1;
-            if hops > limit {
-                return Err(tr!("The folders in the file would end up inside themselves.").into());
-            }
-            cur = store.container_parent(&c);
+    match deepest(&store.groups, &store.gateways) {
+        None => return Err(tr!("The folders in the file would end up inside themselves.").into()),
+        Some(depth) if depth > MAX_DEPTH.max(deepest(&before.groups, &before.gateways).unwrap_or(0)) => {
+            return Err(too_deep());
         }
+        Some(_) => {}
     }
 
     // Local and serial profiles cannot live inside a gateway (including
@@ -1048,6 +1114,18 @@ fn merge(store: &mut Store, bundle: &Bundle, policy: Policy) -> Result<(Outcome,
         })
         .map(|g| g.id.clone())
         .collect();
+    let old_profiles: HashMap<_, _> = before.profiles.iter().map(|p| (&p.id, p)).collect();
+    for i in 0..store.profiles.len() {
+        if let Some(server) = foreign_route(store, &store.profiles[i], &old_profiles, &before, &changes, &configs) {
+            let p = &mut store.profiles[i];
+            unlink(p, &server);
+            notices.push(tr!(
+                "“{name}” is no longer linked to “{server}”: it goes out through another gateway, which would get that server's saved credentials.",
+                name = p.name,
+                server = server.name
+            ));
+        }
+    }
     for g in &store.gateways {
         let outer = store.gateway_chain(g.group.as_deref());
         if let Some(why) = crate::profiles::nesting_problem(&g.kind, outer.as_ref()) {
@@ -1121,7 +1199,6 @@ fn merge(store: &mut Store, bundle: &Bundle, policy: Policy) -> Result<(Outcome,
             &mut proxy_notices,
         );
     }
-    let old_profiles: HashMap<_, _> = before.profiles.iter().map(|p| (&p.id, p)).collect();
     for i in 0..store.profiles.len() {
         let p = &store.profiles[i];
         let here = old_profiles.get(&p.id).copied();
@@ -1138,9 +1215,15 @@ fn merge(store: &mut Store, bundle: &Bundle, policy: Policy) -> Result<(Outcome,
                 && p.kind.keeps_password()
                 && here.kind.auth_target() == p.kind.auth_target()
                 && same_route;
-            if !same_target && (before.credential_slots.contains_key(&p.id) || here.kind.keeps_password()) {
+            let weaker = here.kind.weakens_trust(&p.kind);
+            if (!same_target || weaker) && (before.credential_slots.contains_key(&p.id) || here.kind.keeps_password()) {
                 changes.insert(p.id.clone(), None);
-                if p.kind.keeps_password() {
+                if same_target {
+                    notices.push(tr!(
+                        "The saved password of “{}” wasn't kept because the file's version protects it less.",
+                        p.name
+                    ));
+                } else if p.kind.keeps_password() {
                     notices.push(tr!(
                         "The saved password of “{}” wasn't kept because its destination changed.",
                         p.name
@@ -1188,21 +1271,48 @@ fn merge(store: &mut Store, bundle: &Bundle, policy: Policy) -> Result<(Outcome,
                 command = crate::cli::printable(&command)
             ));
         }
+        let log_dir = p.terminal.log_dir.trim();
+        if p.terminal.log && !log_dir.is_empty() {
+            security_notices.push(tr!(
+                "“{name}” saves everything it shows to files in a folder on your Mac: {folder}",
+                name = name,
+                folder = crate::cli::printable(log_dir)
+            ));
+        }
         match &p.kind {
-            ProfileKind::Rdp { options, .. } if !options.shared_folder.trim().is_empty() => {
-                security_notices.push(tr!(
-                    "“{name}” shares a folder on your Mac with the remote computer: {folder}",
-                    name = name,
-                    folder = crate::cli::printable(options.shared_folder.trim())
-                ));
+            ProfileKind::Rdp { options, .. } => {
+                if !options.shared_folder.trim().is_empty() {
+                    security_notices.push(tr!(
+                        "“{name}” shares a folder on your Mac with the remote computer: {folder}",
+                        name = name,
+                        folder = crate::cli::printable(options.shared_folder.trim())
+                    ));
+                }
+                if options.microphone {
+                    security_notices.push(tr!("“{}” sends your microphone to the remote computer.", name));
+                }
+                if options.printer {
+                    security_notices.push(tr!("“{}” lets the remote computer print on your printer.", name));
+                }
             }
             ProfileKind::Ssh {
                 agent_forward,
+                x11,
                 forwards,
+                options,
                 ..
             } => {
                 if *agent_forward {
                     security_notices.push(tr!("“{}” forwards your SSH agent to the remote server.", name));
+                }
+                if *x11 {
+                    security_notices.push(tr!(
+                        "“{}” lets the remote server open windows on your Mac and see its X11 display.",
+                        name
+                    ));
+                }
+                if options.host_key == crate::ssh::HostKeyPolicy::AcceptNew {
+                    security_notices.push(tr!("“{}” trusts the key of a new server without asking.", name));
                 }
                 let remote: Vec<&str> = forwards
                     .iter()
@@ -1216,6 +1326,18 @@ fn merge(store: &mut Store, bundle: &Bundle, policy: Policy) -> Result<(Outcome,
                         specs = crate::cli::printable(&remote.join(", "))
                     ));
                 }
+                let open: Vec<&str> = forwards
+                    .iter()
+                    .filter(|f| listens_beyond_this_mac(f))
+                    .map(|f| f.spec.trim())
+                    .collect();
+                if !open.is_empty() {
+                    security_notices.push(tr!(
+                        "“{name}” lets other computers on your network use its forwards (-L, -D): {specs}",
+                        name = name,
+                        specs = crate::cli::printable(&open.join(", "))
+                    ));
+                }
             }
             _ => {}
         }
@@ -1224,6 +1346,102 @@ fn merge(store: &mut Store, bundle: &Bundle, policy: Policy) -> Result<(Outcome,
     outcome.secrets = changes.values().filter(|v| v.is_some()).count();
     outcome.rows = rows(bundle, &fate, &names);
     Ok((outcome, changes))
+}
+
+/// The server a linked machine takes its credentials from, when they are the
+/// ones saved here and the import would send them
+/// through a gateway the server itself doesn't use. A layout that was already
+/// like that here stays.
+fn foreign_route(
+    store: &Store,
+    machine: &Profile,
+    old_profiles: &HashMap<&String, &Profile>,
+    before: &Store,
+    changes: &SecretChanges,
+    configs: &HashSet<String>,
+) -> Option<Profile> {
+    let sid = server_of(machine)?;
+    if !old_profiles.contains_key(sid) || changes.get(sid).is_some_and(Option::is_some) {
+        return None;
+    }
+    let server = store.profiles.iter().find(|p| p.id == *sid)?;
+    // Without a gateway of its own it goes out as the server does.
+    let route = store.gateway_chain(machine.group.as_deref())?;
+    if same_gateway_chain(
+        store.gateway_chain(server.group.as_deref()).as_ref(),
+        Some(&route),
+        &HashSet::new(),
+    ) {
+        return None;
+    }
+    let as_it_was = old_profiles.get(&machine.id).is_some_and(|old| {
+        server_of(old) == Some(sid)
+            && same_gateway_chain(
+                before.gateway_chain(old.group.as_deref()).as_ref(),
+                Some(&route),
+                configs,
+            )
+    });
+    (!as_it_was).then(|| server.clone())
+}
+
+/// Give a linked machine the address of its `server` to keep as its own. The
+/// failover nodes belong to the server's route, so they don't go with it.
+fn unlink(machine: &mut Profile, server: &Profile) {
+    match (&mut machine.kind, &server.kind) {
+        (
+            ProfileKind::Proxmox {
+                server_id,
+                host,
+                port,
+                fallback_hosts,
+                auth,
+                user,
+                ..
+            },
+            ProfileKind::Proxmox {
+                host: h,
+                port: p,
+                auth: a,
+                user: u,
+                ..
+            },
+        ) => {
+            *server_id = None;
+            if host.is_empty() {
+                (*host, *port, *auth, *user) = (h.clone(), *p, *a, u.clone());
+                fallback_hosts.clear();
+            }
+        }
+        (
+            ProfileKind::TrueNas {
+                server_id,
+                host,
+                port,
+                auth,
+                user,
+                ..
+            },
+            ProfileKind::TrueNas {
+                host: h,
+                port: p,
+                auth: a,
+                user: u,
+                ..
+            },
+        ) => {
+            *server_id = None;
+            if host.is_empty() {
+                (*host, *port, *auth, *user) = (h.clone(), *p, *a, u.clone());
+            }
+        }
+        // Not a server of its kind: there is nothing to take from it.
+        _ => {
+            if let Some(server_id) = server_of_mut(machine) {
+                *server_id = None;
+            }
+        }
+    }
 }
 
 /// Where an imported item hangs from: `r` as it is named once imported,
@@ -1347,50 +1565,49 @@ fn order<'a>(groups: &'a [Group], gateways: &'a [Gateway], profiles: &'a [Profil
         .chain(gateways.iter().map(|g| g.id.as_str()))
         .collect();
     let up = |r: &'a Option<String>| r.as_deref().filter(|r| containers.contains(r));
-    let by_name = |mut v: Vec<(&'a str, Option<&'a str>, bool, String)>| {
-        v.sort_by(|a, b| a.3.cmp(&b.3));
-        v
+    let mut entries: Vec<(&str, Option<&str>)> = Vec::with_capacity(containers.len() + profiles.len());
+    let mut by_name = |mut v: Vec<(&'a str, Option<&'a str>, String)>| {
+        v.sort_by(|a, b| a.2.cmp(&b.2));
+        entries.extend(v.into_iter().map(|(id, up, _)| (id, up)));
     };
-    let mut entries = by_name(
+    by_name(
         groups
             .iter()
-            .map(|g| (g.id.as_str(), up(&g.parent), true, g.name.to_lowercase()))
+            .map(|g| (g.id.as_str(), up(&g.parent), g.name.to_lowercase()))
             .collect(),
     );
-    entries.extend(by_name(
+    by_name(
         gateways
             .iter()
-            .map(|g| (g.id.as_str(), up(&g.group), true, g.name.to_lowercase()))
+            .map(|g| (g.id.as_str(), up(&g.group), g.name.to_lowercase()))
             .collect(),
-    ));
-    entries.extend(by_name(
+    );
+    by_name(
         profiles
             .iter()
-            .map(|p| (p.id.as_str(), up(&p.group), false, p.name.to_lowercase()))
+            .map(|p| (p.id.as_str(), up(&p.group), p.name.to_lowercase()))
             .collect(),
-    ));
-
-    fn walk<'a>(
-        entries: &[(&'a str, Option<&'a str>, bool, String)],
-        parent: Option<&str>,
-        depth: usize,
-        seen: &mut HashSet<&'a str>,
-        out: &mut Vec<(&'a str, usize)>,
-    ) {
-        for (id, up, container, _) in entries {
-            if *up == parent && seen.insert(id) {
-                out.push((id, depth));
-                if *container {
-                    walk(entries, Some(id), depth + 1, seen, out);
-                }
-            }
-        }
+    );
+    let mut inside: HashMap<Option<&str>, Vec<&str>> = HashMap::new();
+    for (id, up) in &entries {
+        inside.entry(*up).or_default().push(id);
     }
 
     let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    walk(&entries, None, 0, &mut seen, &mut out);
-    for (id, ..) in &entries {
+    let mut out = Vec::with_capacity(entries.len());
+    // What is left to visit, the next one last.
+    let mut todo: Vec<(&str, usize)> = Vec::new();
+    let mut visit = |todo: &mut Vec<(&'a str, usize)>, parent: Option<&'a str>, depth: usize| {
+        todo.extend(inside.remove(&parent).into_iter().flatten().rev().map(|id| (id, depth)));
+    };
+    visit(&mut todo, None, 0);
+    while let Some((id, depth)) = todo.pop() {
+        if seen.insert(id) {
+            out.push((id, depth));
+            visit(&mut todo, Some(id), depth + 1);
+        }
+    }
+    for (id, _) in &entries {
         if seen.insert(id) {
             out.push((id, 0));
         }
@@ -1400,23 +1617,21 @@ fn order<'a>(groups: &'a [Group], gateways: &'a [Gateway], profiles: &'a [Profil
 
 /// The catalogue's items in tree order, for the export sheet.
 pub fn tree(store: &Store) -> Vec<TreeItem> {
+    let index = Index::of(store);
     order(&store.groups, &store.gateways, &store.profiles)
         .into_iter()
         .filter_map(|(id, depth)| {
-            let (kind, icon, name, detail) = if let Some(g) = store.groups.iter().find(|g| g.id == id) {
-                (ItemKind::Folder, "folder", g.name.clone(), String::new())
-            } else if let Some(g) = store.gateways.iter().find(|g| g.id == id) {
-                (ItemKind::Gateway, "gateway", g.name.clone(), g.subtitle())
-            } else {
-                let p = store.profiles.iter().find(|p| p.id == id)?;
-                (ItemKind::Connection, p.kind.tag().icon(), p.name.clone(), p.subtitle())
-            };
+            let item = index.get(id)?;
             Some(TreeItem {
                 id: id.to_string(),
-                kind,
-                icon,
-                name,
-                detail,
+                kind: item.kind(),
+                icon: item.icon(),
+                name: item.name().to_string(),
+                detail: match item {
+                    Item::Folder(_) => String::new(),
+                    Item::Gateway(g) => g.subtitle(),
+                    Item::Connection(p) => p.subtitle(),
+                },
                 depth,
             })
         })
@@ -1425,20 +1640,14 @@ pub fn tree(store: &Store) -> Vec<TreeItem> {
 
 /// The file's items in tree order, as the import leaves them.
 fn rows(bundle: &Bundle, fate: &HashMap<String, Fate>, names: &HashMap<String, String>) -> Vec<Row> {
+    let index = Index::new(&bundle.groups, &bundle.gateways, &bundle.profiles);
     order(&bundle.groups, &bundle.gateways, &bundle.profiles)
         .into_iter()
         .filter_map(|(id, depth)| {
-            let (kind, icon) = if bundle.groups.iter().any(|g| g.id == id) {
-                (ItemKind::Folder, "folder")
-            } else if bundle.gateways.iter().any(|g| g.id == id) {
-                (ItemKind::Gateway, "gateway")
-            } else {
-                let p = bundle.profiles.iter().find(|p| p.id == id)?;
-                (ItemKind::Connection, p.kind.tag().icon())
-            };
+            let item = index.get(id)?;
             Some(Row {
-                kind,
-                icon,
+                kind: item.kind(),
+                icon: item.icon(),
                 name: names.get(id).cloned().unwrap_or_else(|| id.to_string()),
                 depth,
                 fate: fate.get(id).copied().unwrap_or(Fate::Skip),
@@ -2573,6 +2782,279 @@ mod tests {
             };
             let out = preview(&bundle, &Store::default(), Policy::Skip).unwrap();
             assert_eq!(out.notices.len(), usize::from(required), "{kind}: {:?}", out.notices);
+        }
+    }
+
+    /// A file that keeps the server but guards its password less doesn't get
+    /// the one saved here; one that only makes it stricter does.
+    #[test]
+    fn replacing_with_weaker_protection_drops_the_password() {
+        let store = |options: &str| {
+            catalogue(&format!(
+                r#"
+                [credential_slots]
+                "p-1" = "k-1"
+                [[profiles]]
+                id = "p-1"
+                name = "Server"
+                host = "srv.lan"
+                user = "ana"
+                save_password = true
+                {options}
+                "#
+            ))
+        };
+        let vnc = |o: &str| format!("type = \"vnc\"\n[profiles.options]\n{o}");
+        let rdp = |o: &str| format!("type = \"rdp\"\n[profiles.options]\n{o}");
+        let ssh = |o: &str| format!("type = \"ssh\"\n[profiles.options]\n{o}");
+        let pve = |o: &str| format!("type = \"proxmox\"\nmode = \"server\"\n{o}");
+        for (strict, weak) in [
+            (vnc("encryption = \"Required\""), vnc("")),
+            (vnc(""), vnc("encryption = \"Off\"")),
+            (vnc("ssh_tunnel = true"), vnc("")),
+            (rdp("require_nla = true"), rdp("")),
+            (ssh("host_key = \"Strict\""), ssh("")),
+            (ssh(""), ssh("host_key = \"AcceptNew\"")),
+            (ssh(""), ssh("legacy_algorithms = true")),
+            (
+                pve("fallback_hosts = [\"10.0.0.2\"]"),
+                pve("fallback_hosts = [\"10.0.0.2\", \"evil.example\"]"),
+            ),
+        ] {
+            let import = |here: &str, file: &str| {
+                let bundle = Bundle {
+                    profiles: store(file).profiles,
+                    ..Default::default()
+                };
+                merge(&mut store(here), &bundle, Policy::Replace).unwrap()
+            };
+            let (out, changes) = import(&strict, &weak);
+            assert_eq!(changes.get("p-1"), Some(&None), "{strict} -> {weak}");
+            assert!(
+                out.notices.iter().any(|n| n.contains("protects it less")),
+                "{:?}",
+                out.notices
+            );
+            for (here, file) in [(&weak, &strict), (&weak, &weak), (&strict, &strict)] {
+                assert!(import(here, file).1.is_empty(), "{here} -> {file}");
+            }
+        }
+    }
+
+    /// A machine in a file, linked to a server of here, doesn't take that
+    /// server's saved credentials out through the file's gateway.
+    #[test]
+    fn imported_machines_cannot_reroute_a_local_servers_credentials() {
+        for kind in ["proxmox", "truenas"] {
+            let here = catalogue(&format!(
+                r#"
+                [credential_slots]
+                "p-srv" = "k-1"
+                [[gateways]]
+                id = "gw-mine"
+                name = "Mine"
+                type = "proxy"
+                proxy = {{ kind = "http", value = "mine.lan:3128" }}
+                [[profiles]]
+                id = "p-srv"
+                name = "Server"
+                type = "{kind}"
+                mode = "server"
+                host = "srv.lan"
+                user = "root"
+                save_password = true
+                [[profiles]]
+                id = "p-mine"
+                name = "My machine"
+                group = "gw-mine"
+                type = "{kind}"
+                mode = "machine"
+                server_id = "p-srv"
+                "#
+            ));
+            let file = catalogue(&format!(
+                r#"
+                [[gateways]]
+                id = "gw-evil"
+                name = "Evil"
+                type = "proxy"
+                proxy = {{ kind = "http", value = "evil.example:3128" }}
+                [[profiles]]
+                id = "p-vm"
+                name = "Machine"
+                group = "gw-evil"
+                type = "{kind}"
+                mode = "machine"
+                server_id = "p-srv"
+                "#
+            ));
+            let bundle = |s: &Store| Bundle {
+                groups: s.groups.clone(),
+                gateways: s.gateways.clone(),
+                profiles: s.profiles.clone(),
+                ..Default::default()
+            };
+            let launched = |s: &Store, id: &str| {
+                let p = s.profiles.iter().find(|p| p.id == id).unwrap();
+                match s.launch(p, &Default::default()) {
+                    crate::profiles::Launch::Proxmox(t) => (t.host, t.keychain_id, t.gateway.map(|g| g.id)),
+                    crate::profiles::Launch::TrueNas(t) => (t.host, t.keychain_id, t.gateway.map(|g| g.id)),
+                    _ => unreachable!(),
+                }
+            };
+            let linked = |route: &str| {
+                (
+                    "srv.lan".to_string(),
+                    Some("p-srv".to_string()),
+                    Some(route.to_string()),
+                )
+            };
+
+            let mut after = here.clone();
+            let (out, _) = merge(&mut after, &bundle(&file), Policy::Skip).unwrap();
+            // It keeps the address, so it still opens, but asks for the password.
+            assert_eq!(
+                launched(&after, "p-vm"),
+                ("srv.lan".into(), None, Some("gw-evil".into()))
+            );
+            assert!(
+                out.notices
+                    .iter()
+                    .any(|n| n.contains("Machine") && n.contains("Server"))
+            );
+            // The layout made here goes on, also when it is imported again.
+            assert_eq!(launched(&after, "p-mine"), linked("gw-mine"));
+            let (out, _) = merge(&mut after.clone(), &bundle(&here), Policy::Replace).unwrap();
+            assert!(out.notices.is_empty(), "{:?}", out.notices);
+
+            // At the server's own route the link is fine.
+            let mut plain = bundle(&file);
+            plain.profiles[0].group = None;
+            let mut after = here.clone();
+            merge(&mut after, &plain, Policy::Skip).unwrap();
+            assert_eq!(launched(&after, "p-vm").1.as_deref(), Some("p-srv"));
+
+            // Replacing the gateway of a machine of here reroutes it too.
+            let mut moved = bundle(&here);
+            moved.profiles.clear();
+            gateway_proxy_mut(&mut moved.gateways[0]).unwrap().value = "evil.example:3128".into();
+            let mut after = here.clone();
+            merge(&mut after, &moved, Policy::Replace).unwrap();
+            assert_eq!(launched(&after, "p-mine").1, None);
+
+            // A server that comes in the same file keeps its layout.
+            let mut fresh = Store::default();
+            merge(&mut fresh, &bundle(&here), Policy::Skip).unwrap();
+            assert_eq!(launched(&fresh, "p-mine"), linked("gw-mine"));
+        }
+    }
+
+    /// Thousands of folders one inside another are refused at once; a tree
+    /// that deep that is already here is still listed.
+    #[test]
+    fn deeply_nested_folders_are_refused_quickly() {
+        let nested = |n: usize| -> Vec<Group> {
+            (0..n)
+                .map(|i| Group {
+                    id: format!("g-{i}"),
+                    name: format!("Folder {i}"),
+                    parent: (i > 0).then(|| format!("g-{}", i - 1)),
+                    gateway: None,
+                })
+                .collect()
+        };
+        let bundle = |groups| Bundle {
+            groups,
+            ..Default::default()
+        };
+        let started = std::time::Instant::now();
+        let e = preview(&bundle(nested(20_000)), &Store::default(), Policy::Skip).unwrap_err();
+        assert!(e.contains("nested too deeply"), "{e}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        let out = preview(&bundle(nested(MAX_DEPTH)), &Store::default(), Policy::Skip).unwrap();
+        assert_eq!(out.rows.last().unwrap().depth, MAX_DEPTH - 1);
+
+        // Not deep in the file, but on top of what is here.
+        let mut here = Store {
+            groups: nested(MAX_DEPTH),
+            ..Default::default()
+        };
+        let mut more = nested(2);
+        more[0].id = "g-x".into();
+        more[0].parent = Some(format!("g-{}", MAX_DEPTH - 1));
+        more[1].id = "g-y".into();
+        more[1].parent = Some("g-x".into());
+        assert!(preview(&bundle(more), &here, Policy::Skip).is_err());
+
+        here.groups = nested(20_000);
+        let list = tree(&here);
+        assert_eq!((list.len(), list.last().unwrap().depth), (20_000, 19_999));
+        assert_eq!(closure(&here, &ids(&["g-19999"])).len(), 20_000);
+        assert_eq!(contents(&here, "g-0").len(), 19_999);
+        // It doesn't stop other imports.
+        let other = vec![Group {
+            id: "g-other".into(),
+            name: "Other".into(),
+            parent: None,
+            gateway: None,
+        }];
+        assert!(preview(&bundle(other), &here, Policy::Skip).is_ok());
+    }
+
+    #[test]
+    fn preview_warns_about_what_leaves_or_reaches_this_mac() {
+        let warned = |profile: &str| {
+            let s = catalogue(&format!(
+                "[[profiles]]\nid = \"p-1\"\nname = \"X\"\nhost = \"h\"\n{profile}"
+            ));
+            let b = Bundle {
+                profiles: s.profiles,
+                ..Default::default()
+            };
+            preview(&b, &Store::default(), Policy::Skip).unwrap().notices
+        };
+        let forward = |kind: &str, spec: &str| {
+            warned(&format!(
+                "type = \"ssh\"\nforwards = [{{ kind = \"{kind}\", spec = \"{spec}\" }}]"
+            ))
+        };
+        for (profile, what) in [
+            ("type = \"rdp\"\n[profiles.options]\nmicrophone = true", "microphone"),
+            ("type = \"rdp\"\n[profiles.options]\nprinter = true", "print"),
+            ("type = \"ssh\"\nx11 = true", "X11"),
+            (
+                "type = \"ssh\"\n[profiles.options]\nhost_key = \"AcceptNew\"",
+                "without asking",
+            ),
+            (
+                "type = \"ssh\"\n[profiles.terminal]\nlog = true\nlog_dir = \"~/Public\"",
+                "~/Public",
+            ),
+        ] {
+            let notices = warned(profile);
+            assert!(notices.len() == 1 && notices[0].contains(what), "{notices:?}");
+        }
+        for (kind, spec) in [
+            ("local", "*:8080:db:5432"),
+            ("local", ":8080:db:5432"),
+            ("local", "192.168.1.2:8080:db:5432"),
+            ("dynamic", "0.0.0.0:1080"),
+            ("dynamic", "[::]:1080"),
+        ] {
+            let notices = forward(kind, spec);
+            assert!(notices.len() == 1 && notices[0].contains(spec), "{spec}: {notices:?}");
+        }
+        for (kind, spec) in [
+            ("local", "8080:db:5432"),
+            ("local", "127.0.0.1:8080:db:5432"),
+            ("dynamic", "localhost:1080"),
+            ("dynamic", "[::1]:1080"),
+        ] {
+            assert!(forward(kind, spec).is_empty(), "{spec}");
         }
     }
 }

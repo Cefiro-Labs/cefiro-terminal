@@ -90,10 +90,16 @@ pub fn anyconnect_login(
         .wait(saml::LOGIN_TIMEOUT, &saml::is_anyconnect_redirect, cancelled)
         .map_err(vm_text)?;
     progress(tr!("Signed in in the browser; handing it to the VPN…"));
-    let upstream = crate::vmd::open_stream(vm_id, "127.0.0.1", saml::ANYCONNECT_PORT)?;
+    let upstream = openconnect_listener(|host| crate::vmd::open_stream(vm_id, host, saml::ANYCONNECT_PORT))?;
     upstream.set_read_timeout(Some(Duration::from_secs(30))).ok();
     upstream.set_write_timeout(Some(Duration::from_secs(10))).ok();
     saml::relay(redirect, upstream).map_err(|e| tr!("couldn't hand the sign-in to the VPN: {e}", e = e))
+}
+
+/// Opens openconnect's own listener inside its gateway. Which loopback
+/// address it is on depends on its version: 9.12 listens only on `::1`.
+fn openconnect_listener<T>(open: impl Fn(&str) -> Result<T, String>) -> Result<T, String> {
+    open("::1").or_else(|_| open("127.0.0.1"))
 }
 
 /// `GET /remote/saml/auth_id?id=…` on the FortiGate, over TLS checked like
@@ -296,6 +302,17 @@ mod tests {
         assert_eq!(split_host_port("fw.example.com:10443"), ("fw.example.com", 10443));
         assert_eq!(split_host_port("[2001:db8::1]:8443"), ("2001:db8::1", 8443));
         assert_eq!(split_host_port("2001:db8::1"), ("2001:db8::1", 443));
+    }
+
+    #[test]
+    fn openconnect_is_found_on_either_loopback() {
+        for bound in ["::1", "127.0.0.1"] {
+            let listener = std::net::TcpListener::bind((bound, 0)).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let found =
+                openconnect_listener(|host| TcpStream::connect((host, port)).map_err(|e| e.to_string())).unwrap();
+            assert_eq!(found.peer_addr().unwrap(), listener.local_addr().unwrap());
+        }
     }
 
     #[test]

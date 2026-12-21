@@ -146,6 +146,10 @@ pub struct Settings {
     /// Automatically inject OSC 7 / OSC 133 hooks into local zsh, bash and fish shells.
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub shell_integration: bool,
+    /// Tell the shell of a machine behind a serial line the size of the pane
+    /// (`serial_fit`): it types `stty` at an empty prompt.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub fit_serial: bool,
     /// Notify when a command in an unfocused pane finishes after at least this many seconds (`0` = off).
     #[serde(default = "default_notify_secs", skip_serializing_if = "is_default_notify_secs")]
     pub notify_command_secs: u64,
@@ -221,6 +225,7 @@ impl Default for Settings {
             scrollback: 10_000,
             default_shell: String::new(),
             shell_integration: true,
+            fit_serial: true,
             notify_command_secs: default_notify_secs(),
             gradient_intensity: 0.30,
             gradient_effect: true,

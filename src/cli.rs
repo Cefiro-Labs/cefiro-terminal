@@ -148,7 +148,8 @@ fn has_control(s: &str) -> bool {
 pub fn printable(s: &str) -> String {
     let hidden = |c: char| {
         c.is_control()
-            || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
+            || matches!(c, '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{e0000}'..='\u{e007f}')
     };
     s.chars().map(|c| if hidden(c) { '�' } else { c }).collect()
 }
@@ -339,7 +340,8 @@ fn check_user(user: &str, scheme: Scheme) -> Result<(), String> {
     let space_ok = scheme == Scheme::Rdp;
     let bad = user.chars().count() > 128
         || user.starts_with('-')
-        || has_control(user)
+        // Control characters, and those that hide or reorder the rest.
+        || printable(user) != user
         || user
             .chars()
             .any(|c| matches!(c, '@' | ';' | '/' | '\\') || (c.is_whitespace() && !space_ok));
@@ -927,6 +929,25 @@ mod tests {
         ] {
             assert!(parse_ssh_spec(bad).is_err(), "{bad:?} should be rejected");
         }
+    }
+
+    /// Invisible characters, and those that turn the text around, could make
+    /// the confirmation name another user or host.
+    #[test]
+    fn users_with_hidden_characters_are_rejected() {
+        for hidden in ["%E2%80%AE", "%E2%80%8B", "%E2%81%A6", "%D8%9C", "%C2%AD", "%EF%BB%BF"] {
+            for link in [
+                format!("ssh://ro{hidden}ot@db.example"),
+                format!("vnc://ro{hidden}ot@db.example"),
+                format!("rdp://ro{hidden}ot@db.example"),
+                format!("rdp://full%20address=s:db.example&username=s:ro{hidden}ot"),
+            ] {
+                assert!(parse_link(&link).is_err(), "{link}");
+            }
+        }
+        assert!(parse_ssh_spec("ro\u{202e}ot@db.example").is_err());
+        let user = |link: &str| parse_link(link).unwrap().user;
+        assert_eq!(user("ssh://jos%C3%A9@db.example").as_deref(), Some("josé"));
     }
 
     #[test]

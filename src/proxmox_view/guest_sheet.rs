@@ -223,7 +223,10 @@ impl GuestSheet {
             let _ = tx.send(res);
         });
         cx.spawn(async move |this, cx| {
-            let Ok(res) = rx.recv_async().await else { return };
+            let res = rx.recv_async().await.unwrap_or_else(|_| {
+                let why = tr!("The request to the server ended unexpectedly.");
+                Err(ListError::Other(why.into()).into())
+            });
             let _ = this.update(cx, |s, cx| {
                 if s.load_seq != seq {
                     return;
@@ -466,16 +469,16 @@ impl GuestSheet {
             &[PromptButton::ok(button), PromptButton::cancel(tr!("Cancel"))],
             cx,
         );
-        cx.spawn_in(window, async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             if answer.await == Ok(0) {
-                let _ = this.update_in(cx, |s, window, cx| s.run(op, window, cx));
+                let _ = this.update(cx, |s, cx| s.run(op, cx));
             }
         })
         .detach();
     }
 
     /// Send `op` once and follow its task.
-    fn run(&mut self, op: GuestOp, window: &mut Window, cx: &mut Context<Self>) {
+    fn run(&mut self, op: GuestOp, cx: &mut Context<Self>) {
         if self.running.is_some() {
             return;
         }
@@ -520,9 +523,13 @@ impl GuestSheet {
         })
         .detach();
 
-        let dashboard = self.dashboard.clone();
-        cx.spawn_in(window, async move |this, cx| {
-            let Ok(res) = rx.recv_async().await else { return };
+        let (dashboard, guest) = (self.dashboard.clone(), self.guest.clone());
+        // Not tied to this window: it may close while the task runs.
+        cx.spawn(async move |this, cx| {
+            let res = rx.recv_async().await.unwrap_or_else(|_| {
+                let why = tr!("The request to the server ended unexpectedly.");
+                Err(ListError::Other(why.into()).into())
+            });
             let outcome: Result<String, AccessError> = match res {
                 Ok(TaskOutcome::Done { warnings: None }) => Ok(done),
                 Ok(TaskOutcome::Done { warnings: Some(w) }) => Ok(format!("{done} ({w})")),
@@ -562,15 +569,21 @@ impl GuestSheet {
                 .is_ok();
             // A rollback changes the guest's state; the sheet closed, the
             // dashboard says how it ended.
-            let _ = dashboard.update_in(cx, |v, window, cx| {
+            let _ = dashboard.update(cx, |v, cx| {
+                let rolled_back = matches!(op, GuestOp::Rollback { .. });
                 if !in_sheet {
                     match outcome {
                         Ok(text) => v.show_notice(text, cx),
-                        Err(e) => v.access_failed(e, window, cx),
+                        // Read again below, with the error in sight.
+                        Err(AccessError::List(ListError::Other(e))) if rolled_back => {
+                            v.dashboard.action_failed(e);
+                            cx.notify();
+                        }
+                        Err(e) => v.access_failed(e, false, cx),
                     }
                 }
-                if matches!(op, GuestOp::Rollback { .. }) && !v.dashboard.loading {
-                    v.refresh(window, cx);
+                if rolled_back {
+                    v.recheck(&guest, cx);
                 }
             });
         })

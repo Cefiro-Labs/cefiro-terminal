@@ -15,6 +15,9 @@ a WireGuard server and two web servers, then checks:
   code answered through the agent's prompt, and strongSwan (IKEv2, EAP and
   NAT traversal) against a second charon, both handing out the same subnet;
 - after a (simulated) wake-up, gw_kick renews the tunnels and they work;
+- the counter of openconnect's HOTP token, reported after each code it uses;
+- full-tunnel OpenVPN with a server given by name and persist-tun: the name is
+  resolved outside the tunnel at every reconnection, by the client only;
 - openfortivpn starts and fails with a clear log against a server that is
   not a FortiGate;
 - a VPN inside another: it comes up through it, a second one can go inside
@@ -36,13 +39,17 @@ Usage: OUT=/path/to/out ./test-e2e.py
 import base64
 import hashlib
 import hmac
+import http.server
 import json
 import os
+import re
 import socket
+import ssl
 import struct
 import tempfile
 import subprocess
 import sys
+import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -79,11 +86,14 @@ class Agent:
         return r["stdout"]
 
 
-def totp(secret, t=None):
-    counter = int((time.time() if t is None else t) // 30)
+def hotp(secret, counter):
     mac = hmac.new(secret, struct.pack(">Q", counter), hashlib.sha1).digest()
     off = mac[-1] & 0x0F
     return "%06d" % ((struct.unpack(">I", mac[off:off + 4])[0] & 0x7FFFFFFF) % 1000000)
+
+
+def totp(secret, t=None):
+    return hotp(secret, int((time.time() if t is None else t) // 30))
 
 
 def make_certs():
@@ -462,6 +472,126 @@ def nested_and_split(agent, check, spub, ckey, has_dns):
     http_get("wg", "10.66.0.1")
 
 
+def hotp_token(agent, check, certs, pin):
+    """openconnect against a server on this machine that takes a code (as a
+    second password, which ocserv doesn't ask for) and then refuses."""
+    codes = []
+
+    class Vpn(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers.get("Content-Length", 0))).decode()
+            code = re.search(r"<secondary_password>(\d+)<", body)
+            if code:
+                codes.append(code[1])
+                self.send_error(403)
+                return
+            form = (b'<?xml version="1.0"?><config-auth client="vpn" type="auth-request"><auth id="main"><form '
+                    b'method="post" action="/"><input type="password" name="secondary_password" label="Code:"/>'
+                    b'</form></auth></config-auth>')
+            self.send_response(200)
+            self.send_header("Content-Type", "text/xml")
+            self.send_header("Content-Length", str(len(form)))
+            self.end_headers()
+            self.wfile.write(form)
+
+        def log_message(self, *_):
+            pass
+
+    d = tempfile.mkdtemp()
+    for name in ("server.pem", "server.key"):
+        with open(os.path.join(d, name), "w") as f:
+            f.write(certs[name])
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.load_cert_chain(os.path.join(d, "server.pem"), os.path.join(d, "server.key"))
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Vpn)
+    server.socket = tls.wrap_socket(server.socket, server_side=True)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    token = f"0x{OTP_SECRET.hex()}"
+    for count in (1, 2):
+        # 10.0.2.2: this machine, from QEMU's network.
+        agent.ok("gw_up", id="hotp", vpn={"type": "openconnect", "protocol": "anyconnect",
+                                          "server": f"10.0.2.2:{server.server_port}", "servercert": pin,
+                                          "options": {"token_mode": "hotp", "token_secret": token}})
+        g = wait_gateway(agent, "hotp", lambda g: g["state"].startswith("down"))
+        check(f"openconnect: el contador HOTP tras {count} códigos", bool(g) and g.get("hotp_counter") == count
+              and codes == [hotp(OTP_SECRET, i) for i in range(count)], f"{g} {codes}\n{gw_log(agent, 'hotp')}")
+        token = f"0x{OTP_SECRET.hex()},{(g or {}).get('hotp_counter', 0)}"
+        agent.ok("gw_down", id="hotp")
+    server.shutdown()
+
+
+OVPN_SERVER = """dev tun
+proto udp4
+local 203.0.113.2
+port 1194
+topology subnet
+server 10.55.0.0 255.255.255.0
+ca /tmp/ov/ca.pem
+cert /tmp/ov/server.pem
+key /tmp/ov/server.key
+dh none
+verify-client-cert none
+script-security 3
+auth-user-pass-verify /usr/bin/true via-env
+duplicate-cn
+keepalive 5 60
+push "redirect-gateway def1"
+push "dhcp-option DNS 10.66.0.1"
+"""
+
+# The DNS server the VM was given by its uplink, as the lab needs it: it knows
+# the VPN server's name. And how many of the user's packets reach it.
+OVPN_SETUP = r"""
+set -e
+dns=$(sed -n 's/^nameserver //p' /etc/resolv.conf)
+ip netns exec inet dnsmasq -C /dev/null --no-resolv --no-hosts --address=/vpn.lab/203.0.113.2 \
+    --listen-address=203.0.113.2 --bind-interfaces --user=root --group=root --pid-file=/tmp/dns-up.pid
+nft add table ip updns
+nft add chain ip updns pre '{ type nat hook prerouting priority -100; }'
+nft add rule ip updns pre iifname "rgw*" ip daddr $dns meta l4proto { tcp, udp } th dport 53 dnat to 203.0.113.2
+nft add chain ip updns seen '{ type filter hook prerouting priority -200; }'
+nft add rule ip updns seen iifname "rgw*" ip daddr $dns udp dport 53 counter
+nft add rule ip updns seen iifname "rgw*" ip daddr $dns tcp dport 53 counter
+ip netns exec inet openvpn --daemon --config /tmp/ov/server.conf --log /tmp/ov/log
+echo $dns
+"""
+
+
+def openvpn_by_name(agent, check, certs):
+    """A full tunnel that must find its server again while its routes stay."""
+    put(agent, "/tmp/ov/server.conf", OVPN_SERVER)
+    for name in ("ca.pem", "server.pem", "server.key"):
+        put(agent, f"/tmp/ov/{name}", certs[name])
+    dns = agent.sh(OVPN_SETUP).strip()
+
+    def asked():
+        """Packets to the uplink's DNS server: (udp, tcp)."""
+        chain = json.loads(agent.sh("nft -j list chain ip updns seen"))
+        return tuple(e["counter"]["packets"] for r in chain["nftables"] if "rule" in r
+                     for e in r["rule"]["expr"] if "counter" in e)
+
+    conf = ("client\ndev tun\nproto udp4\nremote vpn.lab 1194\nnobind\npersist-tun\npersist-key\n"
+            f"auth-user-pass auth.txt\n<ca>\n{certs['ca.pem']}</ca>\n")
+    agent.ok("gw_up", id="ovpn", vpn={"type": "openvpn", "config": conf, "files": {"auth.txt": "alice\nsecreto\n"}})
+    g = wait_gateway(agent, "ovpn", lambda g: g["state"] != "starting")
+    ok, body = http_get("ovpn", "10.66.0.1")
+    check("OpenVPN: web privada nada más estar activo", bool(g) and g["state"] == "up" and ok
+          and "por-el-tunel" in body, f"{g} {body}\n{gw_log(agent, 'ovpn')}\n{agent.sh('tail -20 /tmp/ov/log')}")
+    check("OpenVPN: DNS de la VPN", bool(g) and g["dns"] == ["10.66.0.1"], g)
+    ok, err = http_get("ovpn", "203.0.113.2")
+    check("OpenVPN: kill switch, el servidor VPN no es accesible directo", not ok, err)
+    ok, err = http_get("ovpn", dns, 53)
+    check("OpenVPN: kill switch, el DNS de fuera tampoco", not ok and asked()[1] == 0, f"{err} {asked()}")
+    before = asked()[0]
+    kicked = agent.ok("gw_kick")["kicked"]
+    time.sleep(2)
+    g = wait_gateway(agent, "ovpn", lambda g: g["state"] == "up", 40)
+    ok, body = http_get("ovpn", "10.66.0.1")
+    check("OpenVPN: tras el reposo vuelve a encontrar su servidor por el nombre", "ovpn" in kicked and ok
+          and "por-el-tunel" in body and asked()[0] > before, f"{kicked} {g} {body} {asked()}\n{gw_log(agent, 'ovpn')}")
+    agent.ok("gw_down", id="ovpn")
+
+
 def main():
     env = dict(os.environ, PORT=str(PORT))
     test_rootfs = os.environ.get("ROOTFS", os.path.join(OUT, "rootfs-test.erofs"))
@@ -579,6 +709,10 @@ PersistentKeepalive = 5
             check("openconnect: DNS de la VPN", bool(g) and g["dns"] == ["10.66.0.1"], g)
             ok, err = http_get("oc", "203.0.113.2")
             check("openconnect: kill switch, el servidor VPN no es accesible directo", not ok, err)
+            # Where openconnect listens for the browser's SAML answer is ::1.
+            agent.sh(f"ip netns exec rgw{g['index']} httpd -p [::1]:29786 -h /tmp/www-pub")
+            ok, body = http_get("oc", "::1", 29786)
+            check("openconnect: se llega a su puerto local en ::1", ok and "internet-directo" in body, body)
         else:
             print("SKIP openconnect (no hay imagen de prueba con ocserv)")
 
@@ -629,6 +763,12 @@ PersistentKeepalive = 5
             ok, body = http_get("oc", "10.66.0.1")
             check("tras el reposo: openconnect vuelve a funcionar", ok and "por-el-tunel" in body,
                   f"{body}\n{gw_log(agent, 'oc')}")
+
+        hotp_token(agent, check, certs, pin)
+        if has_dns:
+            openvpn_by_name(agent, check, certs)
+        else:
+            print("SKIP OpenVPN (la imagen no trae dnsmasq)")
 
         agent.ok("gw_up", id="forti", vpn={"type": "openfortivpn", "server": "203.0.113.2:443",
                                            "user": "alice", "password": "x"})

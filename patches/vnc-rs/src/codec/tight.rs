@@ -6,23 +6,17 @@ use tracing::error;
 
 use super::{initialized_vec, zlib::ZlibReader};
 
-const MAX_PALETTE: usize = 256;
-
 #[derive(Default)]
 pub struct Decoder {
     zlibs: [Option<flate2::Decompress>; 4],
     ctrl: u8,
     filter: u8,
-    palette: Vec<u8>,
     alpha_shift: u32,
 }
 
 impl Decoder {
     pub fn new() -> Self {
-        let mut new = Self {
-            palette: Vec::with_capacity(MAX_PALETTE * 4),
-            ..Default::default()
-        };
+        let mut new = Self::default();
         for i in 0..4 {
             let decompressor = flate2::Decompress::new(true);
             new.zlibs[i] = Some(decompressor);
@@ -136,16 +130,16 @@ impl Decoder {
         let mut color = [0; 3];
         input.read_exact(&mut color).await?;
         let bpp = format.bits_per_pixel as usize / 8;
-        let mut image = Vec::with_capacity(rect.width as usize * rect.height as usize * bpp);
+        let true_color = to_true_color(format, self.alpha_shift, &color);
 
-        let true_color = self.to_true_color(format, &color);
-
-        for _ in 0..rect.width {
-            for _ in 0..rect.height {
+        for band in crate::limits::bands(*rect) {
+            let pixels = band.width as usize * band.height as usize;
+            let mut image = Vec::with_capacity(pixels * bpp);
+            for _ in 0..pixels {
                 image.extend_from_slice(&true_color);
             }
+            output_func(VncEvent::RawImage(band, image)).await?;
         }
-        output_func(VncEvent::RawImage(*rect, image)).await?;
         Ok(())
     }
 
@@ -223,24 +217,15 @@ impl Decoder {
         F: Fn(VncEvent) -> Fut,
         Fut: Future<Output = Result<(), VncError>>,
     {
-        let uncompressed_size = rect.width as usize * rect.height as usize * 3;
-        if uncompressed_size == 0 {
-            return Ok(());
-        };
-
-        let data = self
-            .read_tight_data(stream, input, uncompressed_size)
-            .await?;
-        let mut image = Vec::with_capacity(uncompressed_size / 3 * 4);
-        let mut j = 0;
-        while j < uncompressed_size {
-            image.extend_from_slice(&self.to_true_color(format, &data[j..j + 3]));
-            j += 3;
-        }
-
-        output_func(VncEvent::RawImage(*rect, image)).await?;
-
-        Ok(())
+        let alpha_shift = self.alpha_shift;
+        let row_size = rect.width as usize * 3;
+        self.decode_rows(stream, rect, row_size, input, output_func, |data, image| {
+            for color in data.chunks_exact(3) {
+                image.extend_from_slice(&to_true_color(format, alpha_shift, color));
+            }
+            Ok(())
+        })
+        .await
     }
 
     async fn palette_filter<S, F, Fut>(
@@ -260,97 +245,39 @@ impl Decoder {
         if num_colors < 2 {
             return Err(VncError::InvalidImageData);
         }
-        let palette_size = num_colors * 3;
+        let mut colors = initialized_vec(num_colors * 3);
+        input.read_exact(&mut colors).await?;
+        let palette: Vec<[u8; 4]> = colors
+            .chunks_exact(3)
+            .map(|color| to_true_color(format, self.alpha_shift, color))
+            .collect();
 
-        self.palette = initialized_vec(palette_size);
-        input.read_exact(&mut self.palette).await?;
-
-        let bpp = if num_colors <= 2 { 1 } else { 8 };
-        let row_size = (rect.width as usize * bpp).div_ceil(8);
-        let uncompressed_size = rect.height as usize * row_size;
-
-        if uncompressed_size == 0 {
-            return Ok(());
-        }
-
-        let data = self
-            .read_tight_data(stream, input, uncompressed_size)
-            .await?;
-
+        let width = rect.width as usize;
         if num_colors == 2 {
-            self.mono_rect(data, rect, format, output_func).await?
+            // One bit per pixel, each row padded to a whole byte.
+            let row_size = width.div_ceil(8);
+            self.decode_rows(stream, rect, row_size, input, output_func, |data, image| {
+                for row in data.chunks_exact(row_size) {
+                    for x in 0..width {
+                        let index = (row[x / 8] >> (7 - x % 8)) & 0x01;
+                        image.extend_from_slice(&palette[index as usize]);
+                    }
+                }
+                Ok(())
+            })
+            .await
         } else {
-            self.palette_rect(data, rect, format, output_func).await?
+            self.decode_rows(stream, rect, width, input, output_func, |data, image| {
+                for index in data {
+                    let color = palette
+                        .get(*index as usize)
+                        .ok_or(VncError::InvalidImageData)?;
+                    image.extend_from_slice(color);
+                }
+                Ok(())
+            })
+            .await
         }
-
-        Ok(())
-    }
-
-    async fn mono_rect<F, Fut>(
-        &mut self,
-        data: Vec<u8>,
-        rect: &Rect,
-        format: &PixelFormat,
-        output_func: &F,
-    ) -> Result<(), VncError>
-    where
-        F: Fn(VncEvent) -> Fut,
-        Fut: Future<Output = Result<(), VncError>>,
-    {
-        // Convert indexed (palette based) image data to RGB
-        let total = rect.width as usize * rect.height as usize;
-        let mut image = initialized_vec(total * 4);
-        let mut offset = 8_usize;
-        let mut index = -1_isize;
-        let mut dp = 0;
-        for i in 0..total {
-            if offset == 0 || i % rect.width as usize == 0 {
-                offset = 8;
-                index += 1;
-            }
-            offset -= 1;
-            let sp = ((data[index as usize] >> offset) & 0x01) as usize * 3;
-            let color = self
-                .palette
-                .get(sp..sp + 3)
-                .ok_or(VncError::InvalidImageData)?;
-            let true_color = self.to_true_color(format, color);
-            image[dp..dp + 4].copy_from_slice(&true_color);
-            dp += 4;
-        }
-        output_func(VncEvent::RawImage(*rect, image)).await?;
-        Ok(())
-    }
-
-    async fn palette_rect<F, Fut>(
-        &mut self,
-        data: Vec<u8>,
-        rect: &Rect,
-        format: &PixelFormat,
-        output_func: &F,
-    ) -> Result<(), VncError>
-    where
-        F: Fn(VncEvent) -> Fut,
-        Fut: Future<Output = Result<(), VncError>>,
-    {
-        // Convert indexed (palette based) image data to RGB
-        let total = rect.width as usize * rect.height as usize;
-        let mut image = initialized_vec(total * 4);
-        let mut i = 0;
-        let mut dp = 0;
-        while i < total {
-            let sp = data[i] as usize * 3;
-            let color = self
-                .palette
-                .get(sp..sp + 3)
-                .ok_or(VncError::InvalidImageData)?;
-            let true_color = self.to_true_color(format, color);
-            image[dp..dp + 4].copy_from_slice(&true_color);
-            dp += 4;
-            i += 1;
-        }
-        output_func(VncEvent::RawImage(*rect, image)).await?;
-        Ok(())
     }
 
     async fn gradient_filter<S, F, Fut>(
@@ -366,92 +293,87 @@ impl Decoder {
         F: Fn(VncEvent) -> Fut,
         Fut: Future<Output = Result<(), VncError>>,
     {
-        let uncompressed_size = rect.width as usize * rect.height as usize * 3;
-        if uncompressed_size == 0 {
-            return Ok(());
-        };
-        let data = self
-            .read_tight_data(stream, input, uncompressed_size)
-            .await?;
-        let mut image = initialized_vec(rect.width as usize * rect.height as usize * 4);
-
-        let row_len = rect.width as usize * 3 + 3;
-        let mut row_0 = vec![0_u16; row_len];
-        let mut row_1 = vec![0_u16; row_len];
+        let row_size = rect.width as usize * 3;
+        let row_len = row_size + 3;
+        // Kept from one band to the next.
+        let mut prev_row = vec![0_u16; row_len];
+        let mut this_row = vec![0_u16; row_len];
         let max = [format.red_max, format.green_max, format.blue_max];
         let shift = [format.red_shift, format.green_shift, format.blue_shift];
-        let mut sp = 0;
-        let mut dp = 0;
-
-        for y in 0..rect.height as usize {
-            let (this_row, prev_row) = match y & 1 {
-                0 => (&mut row_0, &mut row_1),
-                1 => (&mut row_1, &mut row_0),
-                _ => unreachable!(),
-            };
-            let mut x = 3;
-            while x < row_len {
-                let rgb = &data[sp..sp + 3];
-                let mut color = 0;
-                for index in 0..3 {
-                    let d = prev_row[index + x] as i32 + this_row[index + x - 3] as i32
-                        - prev_row[index + x - 3] as i32;
-                    let converted = if d < 0 {
-                        0
-                    } else if d > max[index] as i32 {
-                        max[index]
-                    } else {
-                        d as u16
-                    };
-                    this_row[index + x] = (converted + rgb[index] as u16) & max[index];
-                    color |= (this_row[x + index] as u32 & max[index] as u32) << shift[index];
+        self.decode_rows(stream, rect, row_size, input, output_func, |data, image| {
+            for row in data.chunks_exact(row_size) {
+                for (x, rgb) in (3..row_len).step_by(3).zip(row.chunks_exact(3)) {
+                    let mut color = 0;
+                    for index in 0..3 {
+                        let d = prev_row[index + x] as i32 + this_row[index + x - 3] as i32
+                            - prev_row[index + x - 3] as i32;
+                        let converted = d.clamp(0, max[index] as i32) as u16;
+                        this_row[index + x] = (converted + rgb[index] as u16) & max[index];
+                        color |= (this_row[x + index] as u32 & max[index] as u32) << shift[index];
+                    }
+                    image.extend_from_slice(&color.to_le_bytes());
                 }
-                image[dp..dp + 4].copy_from_slice(&color.to_le_bytes());
-                dp += 4;
-                sp += 3;
-                x += 3;
+                std::mem::swap(&mut prev_row, &mut this_row);
             }
-        }
-
-        output_func(VncEvent::RawImage(*rect, image)).await?;
-        Ok(())
+            Ok(())
+        })
+        .await
     }
 
-    async fn read_tight_data<S>(
+    /// Read the filtered rows of `rect` (`row_size` bytes each), and turn them
+    /// into pixels with `convert`, a band at a time: a small message can stand
+    /// for the whole desktop, which is never held at once.
+    async fn decode_rows<S, F, Fut, C>(
         &mut self,
         stream: u8,
+        rect: &Rect,
+        row_size: usize,
         input: &mut S,
-        uncompressed_size: usize,
-    ) -> Result<Vec<u8>, VncError>
+        output_func: &F,
+        mut convert: C,
+    ) -> Result<(), VncError>
     where
         S: AsyncRead + Unpin,
+        F: Fn(VncEvent) -> Fut,
+        Fut: Future<Output = Result<(), VncError>>,
+        C: FnMut(&[u8], &mut Vec<u8>) -> Result<(), VncError>,
     {
-        let mut data;
+        let pixels = |band: &Rect| band.width as usize * band.height as usize * 4;
+        let uncompressed_size = rect.height as usize * row_size;
         if uncompressed_size < 12 {
-            data = initialized_vec(uncompressed_size);
+            // Too short to be worth compressing.
+            let mut data = initialized_vec(uncompressed_size);
             input.read_exact(&mut data).await?;
-        } else {
-            let d = self.read_data(input).await?;
-            let mut reader = ZlibReader::new(
-                self.zlibs[stream as usize]
-                    .take()
-                    .ok_or(VncError::InvalidImageData)?,
-                &d,
-            );
-            data = initialized_vec(uncompressed_size);
+            let mut image = Vec::with_capacity(pixels(rect));
+            convert(&data, &mut image)?;
+            return output_func(VncEvent::RawImage(*rect, image)).await;
+        }
+        let compressed = self.read_data(input).await?;
+        let mut reader = ZlibReader::new(
+            self.zlibs[stream as usize]
+                .take()
+                .ok_or(VncError::InvalidImageData)?,
+            &compressed,
+        );
+        let mut data = Vec::new();
+        for band in crate::limits::bands(*rect) {
+            data.resize(band.height as usize * row_size, 0);
             reader.read_exact(&mut data)?;
-            self.zlibs[stream as usize] = Some(reader.into_inner()?);
-        };
-        Ok(data)
+            let mut image = Vec::with_capacity(pixels(&band));
+            convert(&data, &mut image)?;
+            output_func(VncEvent::RawImage(band, image)).await?;
+        }
+        self.zlibs[stream as usize] = Some(reader.into_inner()?);
+        Ok(())
     }
+}
 
-    fn to_true_color(&self, format: &PixelFormat, color: &[u8]) -> [u8; 4] {
-        let alpha = 255;
-        // always rgb
-        (((color[0] as u32 & format.red_max as u32) << format.red_shift)
-            | ((color[1] as u32 & format.green_max as u32) << format.green_shift)
-            | ((color[2] as u32 & format.blue_max as u32) << format.blue_shift)
-            | ((alpha as u32) << self.alpha_shift))
-            .to_le_bytes()
-    }
+fn to_true_color(format: &PixelFormat, alpha_shift: u32, color: &[u8]) -> [u8; 4] {
+    let alpha = 255;
+    // always rgb
+    (((color[0] as u32 & format.red_max as u32) << format.red_shift)
+        | ((color[1] as u32 & format.green_max as u32) << format.green_shift)
+        | ((color[2] as u32 & format.blue_max as u32) << format.blue_shift)
+        | ((alpha as u32) << alpha_shift))
+        .to_le_bytes()
 }

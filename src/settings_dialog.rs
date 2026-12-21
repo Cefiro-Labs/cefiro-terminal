@@ -1649,6 +1649,20 @@ impl SettingsDialog {
                             ),
                         )
                         .child(ui::divider())
+                        .child(
+                            div().w_full().min_w_0().px(px(14.)).py(px(11.)).child(
+                                ui::switch_row(
+                                    "fit-serial",
+                                    st.fit_serial,
+                                    tr!("Fit serial consoles to the pane"),
+                                    Some(tr!(
+                                        "Types stty at an empty shell prompt when the size changes, in VM consoles and serial ports"
+                                    )),
+                                )
+                                .on_click(|_, _, cx| change(|s| s.fit_serial = !s.fit_serial, cx)),
+                            ),
+                        )
+                        .child(ui::divider())
                         .child(setting_row_stacked(
                             tr!("Scrollback lines"),
                             Some(tr!("Scrollback memory per pane")),

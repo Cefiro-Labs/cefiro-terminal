@@ -289,6 +289,36 @@ pub fn encode(
     encoded
 }
 
+/// [`encode`] for a pane that repeats what is typed in another. There, a
+/// `None` leaves the key to macOS's text input, which writes it in the pane
+/// with the keyboard and in those that follow it; but if that pane encoded
+/// the key itself (Kitty's "report all keys"), no text comes, so here a key
+/// that writes something gives its text.
+pub fn encode_or_text(
+    encoder: &mut KeyEncoder,
+    term: &Terminal,
+    k: &Keystroke,
+    action: KeyAction,
+    option_as_meta: bool,
+    backspace_ctrl_h: bool,
+) -> Option<Vec<u8>> {
+    let m = &k.modifiers;
+    encode(encoder, term, k, action, option_as_meta, backspace_ctrl_h).or_else(|| {
+        if action == KeyAction::Release || m.control || m.platform || (option_as_meta && m.alt) {
+            return None;
+        }
+        k.key_char
+            .as_deref()
+            .filter(|t| {
+                !t.is_empty()
+                    && !t
+                        .chars()
+                        .any(|c| c.is_control() || ('\u{F700}'..='\u{F8FF}').contains(&c))
+            })
+            .map(|t| t.as_bytes().to_vec())
+    })
+}
+
 /// `count` presses (and releases, when the program asked for them) of a
 /// plain key such as `"left"`, encoded for the terminal's current modes
 /// (cursor-key mode, Kitty keyboard): what a ⌥-click at the prompt types.
@@ -356,6 +386,47 @@ mod tests {
         term.vt_write(b"\x1b[?1l\x1b[>3u");
         let both = encode_taps(&mut enc, &term, "left", 1, false, false);
         assert!(both.starts_with(b"\x1b[") && both.ends_with(b":3D"), "{both:?}");
+    }
+
+    /// Typing in a pane that encodes every key (Kitty) and following along in
+    /// one that does not: the letters are not lost, nor doubled or made up.
+    #[test]
+    fn followers_get_the_text_of_a_key() {
+        let (mut all, plain) = (make_term(), make_term());
+        all.vt_write(b"\x1b[>11u");
+        let mut enc = KeyEncoder::new();
+        let typed = |key: &str, text: &str| Keystroke {
+            key_char: Some(text.into()),
+            ..ks(key)
+        };
+        for (k, text) in [
+            (typed("a", "a"), "a"),
+            (typed("shift-a", "A"), "A"),
+            (typed("alt-g", "@"), "@"),
+            (typed("space", " "), " "),
+            (typed("ñ", "ñ"), "ñ"),
+        ] {
+            assert!(encode(&mut enc, &all, &k, KeyAction::Press, false, false).is_some());
+            assert_eq!(encode(&mut enc, &plain, &k, KeyAction::Press, false, false), None);
+            for action in [KeyAction::Press, KeyAction::Repeat] {
+                assert_eq!(
+                    encode_or_text(&mut enc, &plain, &k, action, false, false).as_deref(),
+                    Some(text.as_bytes()),
+                    "{k:?}"
+                );
+            }
+            assert_eq!(
+                encode_or_text(&mut enc, &plain, &k, KeyAction::Release, false, false),
+                None
+            );
+        }
+        // Special keys as always, and nothing for dead keys and shortcuts.
+        let mut follow = |k| encode_or_text(&mut enc, &plain, &k, KeyAction::Press, false, false);
+        assert_eq!(follow(typed("enter", "\n")), Some(b"\r".to_vec()));
+        assert_eq!(follow(typed("ctrl-c", "c")), Some(b"\x03".to_vec()));
+        for k in [typed("`", ""), typed("cmd-t", "t"), typed("ctrl-tab", "\t"), ks("f21")] {
+            assert_eq!(follow(k.clone()), None, "{k:?}");
+        }
     }
 
     #[test]

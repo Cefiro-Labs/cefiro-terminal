@@ -31,10 +31,12 @@ impl Decoder {
         // | width*height*bytesPerPixel | PIXEL array  | pixels      |
         // +----------------------------+--------------+-------------+
         let bpp = format.bits_per_pixel / 8;
-        let buffer_size = bpp as usize * rect.height as usize * rect.width as usize;
-        let mut pixels = initialized_vec(buffer_size);
-        input.read_exact(&mut pixels).await?;
-        output_func(VncEvent::RawImage(*rect, pixels)).await?;
+        for band in crate::limits::bands(*rect) {
+            let buffer_size = bpp as usize * band.height as usize * band.width as usize;
+            let mut pixels = initialized_vec(buffer_size);
+            input.read_exact(&mut pixels).await?;
+            output_func(VncEvent::RawImage(band, pixels)).await?;
+        }
         Ok(())
     }
 }

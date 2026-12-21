@@ -50,7 +50,11 @@ vm/
   going out over the regular network.
 - **DNS**: the agent resolves names with the VPN's servers
   (`DNS =` in WireGuard, `dhcp-option DNS` in OpenVPN, those the server provides
-  in openconnect, openfortivpn and IPsec), through the tunnel.
+  in openconnect, openfortivpn and IPsec), through the tunnel. The VPN client itself finds its
+  server with the DNS outside the tunnel, which each namespace reaches through `eth0` with a rule
+  for what is sent without a mark: a client that keeps its routes while it reconnects (OpenVPN's
+  `persist-tun`) would otherwise ask through the dead tunnel. The user's connections carry a mark
+  and never use that rule.
 - **Routing** (`routing` in `gw_up`): `routes` are the networks assigned to the tunnel. A
   connection to any other address is refused or, with `direct`, gets mark `0x2`, which a policy
   route sends out through `eth0` (inside another VPN, that is the outer tunnel). The kill switch
@@ -70,7 +74,8 @@ vm/
 - **WireGuard** is configured by the agent itself (wg-quick-style config). The
   other clients run with `cefiro-terminal-vm-agent nsrun`, in their own network,
   mount and PID namespaces, with private `/etc` and `/run`:
-  - **OpenVPN**, with the `cefiro-terminal-vm-agent ovpn-up` hook.
+  - **OpenVPN**, with the hooks `cefiro-terminal-vm-agent ovpn-up` (DNS), `ovpn-route-up` (the
+    tunnel is up only with its routes in place) and `ovpn-down`.
   - **openconnect** (AnyConnect, GlobalProtect, Ivanti/Pulse, Fortinet, F5,
     Array), with `cefiro-terminal-vm-agent vpnc-script` in place of vpnc-scripts.
   - **openfortivpn** with pppd.
@@ -80,6 +85,11 @@ vm/
 - **Client prompts**: if a client leaves a partial line ending
   in `:` or `?` and waits (password, OTP code, «push»), `gw_list` shows it
   as `prompt` and `gw_input` sends it the answer.
+- **HOTP tokens**: openconnect advances the counter with each code. `gw_list` gives it as
+  `hotp_counter`, also after the client has exited, and the app keeps it in the Keychain after the
+  seed (`seed,7`), because nothing in the VM lasts and a used code is never valid again.
+- **Logs**: the clients' output is only in each gateway's log (`gw_log`, in memory). The VM's
+  console goes to `console.log`, which the daemon cuts to its last 256 KiB when it passes 4 MiB.
 - The root is a read-only EROFS image; nothing persists between boots.
 
 ## Who can talk to the daemon
@@ -88,7 +98,7 @@ vm/
 each connection before reading from it (`vmm/src/bridge.rs`, `vmm/src/identity.rs`):
 
 - the peer has the same user id, from the kernel;
-- on macOS, its code signature: the audit token of the socket gives the running process, whose
+- on macOS, its code signature: the audit token of the socket gives a running process, whose
   signature must be valid and meet the daemon's own designated requirement. For a release this is
   the Developer ID team and the bundle identifier, so an updated app keeps access to a daemon that
   is already running and a program signed by anyone else has none. An ad hoc build has no team and
@@ -97,9 +107,17 @@ each connection before reading from it (`vmm/src/bridge.rs`, `vmm/src/identity.r
   accepts the executable whose SHA-256 it stamped when it was copied (never in a signed release).
 
 A per-session token was considered and rejected: a process of the same user could read it wherever
-the app keeps it, so it would add nothing to the signature. The check doesn't stop someone who
-can already run code inside the app itself (a debugger, for example, which the hardened runtime of
-releases refuses).
+the app keeps it, so it would add nothing to the signature.
+
+The boundary is the user, not the signature. The signature check keeps other programs (a script,
+`nc`) from using the socket by accident or without effort, but it is not a barrier against
+malicious code already running as the same user: the audit token of a Unix socket
+(`LOCAL_PEERTOKEN`) is that of the last process that used that end, not of the one that sent each
+message. A program can connect, start the real app with the socket inherited and be taken for it.
+Repeating the check around a random challenge does not fix it, since the program keeps its own copy
+of the socket and can answer between the two. It would take a channel that names the sender of
+every message (XPC). The app does not check the daemon either: the same program could put its own
+`control.sock` in that directory.
 
 ## Control protocol
 
@@ -114,7 +132,7 @@ a response `{"ok":true,…}` or `{"ok":false,"error":"…"}`:
 | `{"op":"gw_input","id":"a","text":"123456"}` | Answers the VPN client's pending prompt |
 | `{"op":"gw_down","id":"a"}` | Removes it |
 | `{"op":"gw_kick"}` | After the Mac sleeps or changes network: WireGuard changes its source port, openconnect and OpenVPN reconnect |
-| `{"op":"gw_list"}` | Gateway state. Optional `rx_bytes` and `tx_bytes` count traffic at the gateway end of the veth pair, including encapsulation. WireGuard reports `handshake_age_secs` for the oldest peer once all peers have a handshake. `parent` names the gateway it goes out through. `latency` has the round trip: `target` (`dns 10.0.0.53`), `rtt_us` and `age_secs` of the last answer and `error` if the last attempt had none. |
+| `{"op":"gw_list"}` | Gateway state. Optional `rx_bytes` and `tx_bytes` count traffic at the gateway end of the veth pair, including encapsulation. WireGuard reports `handshake_age_secs` for the oldest peer once all peers have a handshake. `parent` names the gateway it goes out through. `latency` has the round trip: `target` (`dns 10.0.0.53`), `rtt_us` and `age_secs` of the last answer and `error` if the last attempt had none. `hotp_counter` is the next counter of openconnect's HOTP token, once it has used a code. |
 | `{"op":"gw_log","id":"a"}` | Gateway log |
 | `{"op":"stats"}` | VM load for the Settings charts: accumulated CPU time (`cpu_total`, `cpu_idle`, in *ticks*) and memory (`mem_total_kib`, `mem_available_kib`) |
 | `{"op":"connect","gw":"a","host":"srv","port":22}` | Opens a TCP connection from the gateway; after the `ok` the connection becomes a byte pipe |
@@ -169,6 +187,7 @@ by an earlier version can still be there:
 | `routing` | `routing` | Refused, for the same reason |
 | `ipsec_spec` | `vpn.spec` | The app sends the `swanctl.conf` and files instead, made by the same code |
 | `latency` | `latency` in `gw_list` | Shown as not measured |
+| (none) | `hotp_counter` in `gw_list` | The counter is not kept: each connection starts from the one in the Keychain |
 
 A newer VM still takes everything version 1 sends, and an earlier app ignores the new fields of
 its answers. Unknown fields are ignored on both sides, so a new field that changes where traffic

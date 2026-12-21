@@ -98,7 +98,8 @@ pub(super) struct Editing {
     pub busy: bool,
     pub paused: bool,
     pub conflict: bool,
-    /// The last save failed because no file can be created next to it.
+    /// The last save failed because the server doesn't let a finished copy
+    /// take its place.
     pub no_room: bool,
     /// The user agreed to write straight into the file.
     pub in_place: bool,
@@ -134,7 +135,7 @@ impl Editing {
         lease.lock()?;
         let lease = Lease(lease);
         DirBuilder::new().mode(0o700).create(dir.join("data"))?;
-        let local = dir.join("data").join(name);
+        let local = dir.join("data").join(&*local_name(name));
         let record = Record {
             scope: scope.into(),
             profile_id: profile_id.map(str::to_owned),
@@ -267,7 +268,7 @@ impl Editing {
         let lease = Lease::try_acquire(&dir)?;
         let record: Record = serde_json::from_slice(&std::fs::read(dir.join("edit.json")).ok()?).ok()?;
         let name = validate_remote_name(record.remote.rsplit('/').next()?).ok()?;
-        let local = dir.join("data").join(name);
+        let local = dir.join("data").join(&*local_name(name));
         if !local.symlink_metadata().ok()?.is_file() || dir.join("data").is_symlink() {
             return None;
         }
@@ -301,6 +302,7 @@ pub(super) fn save_copy(from: &Path, to: &Path) -> std::io::Result<()> {
         crate::profiles::new_id("part")
     ));
     let mut dst = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    quarantine(&dst);
     let res = std::io::copy(&mut src, &mut dst)
         .and_then(|_| dst.sync_all())
         .and_then(|_| std::fs::rename(&tmp, to));
@@ -348,7 +350,7 @@ fn forget_profile_in(dirs: std::fs::ReadDir, profile_id: &str) {
         }
         let unsent = validate_remote_name(record.remote.rsplit('/').next().unwrap_or_default())
             .ok()
-            .map(|name| dir.join("data").join(name))
+            .map(|name| dir.join("data").join(&*local_name(name)))
             .is_some_and(|local| local.is_file() && mtime(&local) != record.modified);
         if unsent {
             record.orphaned = true;

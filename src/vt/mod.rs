@@ -57,6 +57,26 @@ const MAX_KITTY_PNG_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_CLIPBOARD_WRITE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CONTINUATION_BYTES: usize = 4096;
 
+/// Undoes what a program that is gone may have left on, so that the next
+/// shell starts clean: a sequence cut short, the alternate screen, mouse,
+/// focus, paste and keyboard modes, margins, charset, colors and cursor. The
+/// primary screen, its history and the cursor's place stay. Written as
+/// [`Terminal::reset_program`], or sent by a backend behind the last output.
+pub const PROGRAM_RESET: &[u8] = concat!(
+    // CAN ends an unfinished sequence. The Kitty flags belong to each screen.
+    "\x18\x1b[<99u\x1b[=0;1u",
+    // Back to the primary screen and the cursor it had; already there, that is
+    // the one just saved.
+    "\x1b7\x1b[?1049l\x1b[<99u\x1b[=0;1u\x1b[>4;0m",
+    "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?1015l\x1b[?1016l\x1b[?9l",
+    "\x1b[?1l\x1b[?66l\x1b[?1004l\x1b[?2004l\x1b[?2026l\x1b[?2031l\x1b[?2048l",
+    // Reverse video, wrapping, insert mode and margins (which move the cursor).
+    "\x1b[?5l\x1b[?7h\x1b[4l\x1b7\x1b[?69l\x1b[r\x1b8",
+    // Charset, link, attributes, cursor shape.
+    "\x1b(B\x0f\x1b]8;;\x1b\\\x1b[0m\x1b[0 q\x1b[?25h",
+)
+.as_bytes();
+
 /// Decodes a PNG into RGBA8 after enforcing dimension and total-byte caps
 /// before allocating pixel buffers.
 fn decode_png_rgba_bounded(slice: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
@@ -1341,6 +1361,26 @@ impl Terminal {
         self.vt_write(b"\x1b[3J");
     }
 
+    /// Clear the history and what is above the cursor's line, which moves to
+    /// the top as it is: for ⌘K while a program that cannot be asked to draw
+    /// again is running. A full-screen one keeps its screen.
+    pub fn clear_above_cursor(&mut self) {
+        if !self.is_alt_screen() {
+            let mut above = self.cursor_pos().1;
+            while above > 0
+                && self
+                    .grid_ref_at(sys::GHOSTTY_POINT_TAG_ACTIVE, 0, u32::from(above) - 1)
+                    .is_some_and(|r| Self::row_wraps(&r))
+            {
+                above -= 1;
+            }
+            if above > 0 {
+                self.vt_write(format!("\x1b[{above}S\x1b[{above}A").as_bytes());
+            }
+        }
+        self.clear_history();
+    }
+
     /// Untracked reference to the cell at `col`/`row` of the viewport. Valid
     /// only until the terminal is next modified: never keep it across writes.
     pub fn viewport_grid_ref(&self, col: u16, row: u16) -> Option<sys::GhosttyGridRef> {
@@ -1561,19 +1601,7 @@ impl Terminal {
                         (!matches!(wide, CellWide::SpacerTail | CellWide::SpacerHead)).then_some(sem)
                     })
                     .collect();
-                let mut wraps = false;
-                if let Some(r) = self.viewport_grid_ref(0, row) {
-                    let mut raw_row: sys::GhosttyRow = 0;
-                    if unsafe { sys::ghostty_grid_ref_row(&r, &mut raw_row) } == sys::GHOSTTY_SUCCESS {
-                        unsafe {
-                            let _ = sys::ghostty_row_get(
-                                raw_row,
-                                sys::GHOSTTY_ROW_DATA_WRAP,
-                                ptr::from_mut(&mut wraps).cast(),
-                            );
-                        }
-                    }
-                }
+                let wraps = self.viewport_grid_ref(0, row).is_some_and(|r| Self::row_wraps(&r));
                 PromptRow { cells, wraps }
             })
             .collect()
@@ -1629,6 +1657,16 @@ impl Terminal {
             }
         }
         None
+    }
+
+    /// Leave behind the modes of a program that is gone ([`PROGRAM_RESET`]).
+    pub fn reset_program(&mut self) {
+        self.vt_write(PROGRAM_RESET);
+        // Leaving origin mode sends the cursor home: put it back.
+        if self.mode(sys::GHOSTTY_MODE_ORIGIN) {
+            let (col, row) = self.cursor_pos();
+            self.vt_write(format!("\x1b[?6l\x1b[{};{}H", row + 1, col + 1).as_bytes());
+        }
     }
 
     /// Encode the complete terminal screen & scrollback into a binary snapshot.
@@ -1700,12 +1738,7 @@ impl Terminal {
         }
 
         // Leave alternate screen / dead-app input modes cleanly before the new shell starts.
-        if self.is_alt_screen() {
-            self.vt_write(b"\x1b[?1049l");
-        }
-        self.vt_write(
-            b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?1015l\x1b[?1016l\x1b[?9l\x1b[?1l\x1b[?66l\x1b[?1004l\x1b[?2004l\x1b[?2026l\x1b[?2031l\x1b[?2048l\x1b[>4;0m\x1b[<99u\x1b[=0;1u\x1b7\x1b[r\x1b8\x1b[0m\x1b[?25h",
-        );
+        self.reset_program();
         self.scroll_viewport(ScrollViewport::Bottom);
         self.set_selection(None);
         if self.cursor_pos().0 > 0 {
@@ -1816,10 +1849,65 @@ impl Terminal {
     /// Plain characters of a viewport row along with their starting column index,
     /// skipping wide-char spacer cells so URL detection maps cleanly to columns.
     pub fn viewport_row_chars(&self, row: u16) -> Vec<(usize, char)> {
+        self.row_chars(sys::GHOSTTY_POINT_TAG_VIEWPORT, u32::from(row))
+    }
+
+    /// [`Self::viewport_row_chars`] of a row counted from the top of the
+    /// viewport, also above it (negative) or below, and whether its line goes
+    /// on in the next one. `None` past the ends of the history.
+    pub fn wrapped_row(&self, row: i64) -> Option<(Vec<(usize, char)>, bool)> {
+        let (tag, y) = match u16::try_from(row) {
+            Ok(y) if y < self.rows() => (sys::GHOSTTY_POINT_TAG_VIEWPORT, u32::from(y)),
+            _ => {
+                let (_, top) = self.grid_ref_to_screen(&self.viewport_grid_ref(0, 0)?)?;
+                (sys::GHOSTTY_POINT_TAG_SCREEN, u32::try_from(i64::from(top) + row).ok()?)
+            }
+        };
+        let wraps = Self::row_wraps(&self.grid_ref_at(tag, 0, y)?);
+        Some((self.row_chars(tag, y), wraps))
+    }
+
+    /// The cursor's line up to the cursor, wherever the viewport is. `None`
+    /// with text at the cursor or after it, on a row that continues the one
+    /// above, or while a full-screen program or one that uses the mouse runs.
+    pub fn cursor_line(&self) -> Option<String> {
+        if self.is_alt_screen() || self.mouse_tracking() {
+            return None;
+        }
+        let (x, y) = self.cursor_pos();
+        if y > 0
+            && self
+                .grid_ref_at(sys::GHOSTTY_POINT_TAG_ACTIVE, 0, u32::from(y) - 1)
+                .is_some_and(|r| Self::row_wraps(&r))
+        {
+            return None;
+        }
+        let chars = self.row_chars(sys::GHOSTTY_POINT_TAG_ACTIVE, u32::from(y));
+        let at = chars.partition_point(|(c, _)| *c < usize::from(x));
+        let (before, after) = chars.split_at(at);
+        after
+            .iter()
+            .all(|(_, ch)| *ch == ' ')
+            .then(|| before.iter().map(|(_, ch)| *ch).collect())
+    }
+
+    /// Whether the line of a row goes on in the next one.
+    fn row_wraps(r: &sys::GhosttyGridRef) -> bool {
+        let mut wraps = false;
+        let mut raw_row: sys::GhosttyRow = 0;
+        if unsafe { sys::ghostty_grid_ref_row(r, &mut raw_row) } == sys::GHOSTTY_SUCCESS {
+            unsafe {
+                let _ = sys::ghostty_row_get(raw_row, sys::GHOSTTY_ROW_DATA_WRAP, ptr::from_mut(&mut wraps).cast());
+            }
+        }
+        wraps
+    }
+
+    fn row_chars(&self, tag: sys::GhosttyPointTag, row: u32) -> Vec<(usize, char)> {
         let cols = self.cols();
         let mut out = Vec::with_capacity(cols as usize);
         for c in 0..cols {
-            let Some(r) = self.viewport_grid_ref(c, row) else {
+            let Some(r) = self.grid_ref_at(tag, c, row) else {
                 continue;
             };
             let mut cell: sys::GhosttyCell = 0;
@@ -3394,11 +3482,11 @@ pub fn encode_color_scheme(is_dark: bool) -> Option<Vec<u8>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::mem::{align_of, size_of};
 
-    fn dummy_callbacks() -> TerminalCallbacks {
+    pub(crate) fn dummy_callbacks() -> TerminalCallbacks {
         TerminalCallbacks {
             write_pty: Box::new(|_| {}),
             on_bell: Box::new(|| {}),
@@ -3861,6 +3949,57 @@ mod tests {
         assert!(restored.scrollbar().total > 6);
         let text = restored.format_plain();
         assert!(text.contains("last-a") && text.contains("last-b"), "restored={text:?}");
+    }
+
+    #[test]
+    fn a_program_that_is_gone_leaves_no_modes() {
+        const MODES: &[u8] = b"\x1b[?1h\x1b[?66h\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1004h\x1b[?1006h\x1b[?2004h\x1b[?2031h\
+            \x1b[?2048h\x1b[?5h\x1b[?7l\x1b[4h\x1b[>4;2m\x1b[>31u\x1b[1;31m\x1b(0\x1b[5 q\x1b[?25l\x1b]8;;http://x\x1b\\\x1b[2;4r";
+        let fresh = |alt: bool| {
+            let mut t = Terminal::new(20, 6, dummy_callbacks());
+            t.set_scrollback_lines(100);
+            for i in 0..10 {
+                t.vt_write(format!("line {i}\r\n").as_bytes());
+            }
+            t.vt_write(b"$ prog");
+            if alt {
+                t.vt_write(b"\x1b[?1049h");
+            }
+            t.vt_write(MODES);
+            t
+        };
+        let check = |t: &mut Terminal, what: &str| {
+            t.reset_program();
+            assert!(!t.is_alt_screen() && !t.mouse_tracking(), "{what}");
+            assert_eq!(t.kitty_keyboard_flags(), 0, "{what}");
+            for m in [1, 5, 6, 66, 69, 1000, 1002, 1003, 1004, 1006, 2004, 2031, 2048] {
+                assert!(!t.mode(sys::ghostty_mode_new(m, false)), "{what}: {m}");
+            }
+            assert!(t.mode(sys::ghostty_mode_new(7, false)), "{what}");
+            assert!(!t.mode(sys::ghostty_mode_new(4, true)), "{what}");
+            assert!(t.mode(sys::GHOSTTY_MODE_CURSOR_VISIBLE), "{what}");
+            assert!(t.scrollbar().total > 6, "{what}");
+            // Text goes where the cursor was, plain, and scrolls the whole screen.
+            t.vt_write(b"\r\nlqk\r\n1\r\n2\r\n3");
+            let text = t.format_plain();
+            assert!(
+                text.contains("line 0\n") && text.ends_with("line 9\n$ prog\nlqk\n1\n2\n3"),
+                "{what}: {text:?}"
+            );
+            t.vt_write(b"\x1b[>1u\x1b[?1049h");
+            assert_eq!(t.kitty_keyboard_flags(), 0, "{what}: the other screen");
+        };
+        let mut t = fresh(true);
+        t.vt_write(b"\x1b[3;3Hinside\x1b]0;half");
+        check(&mut t, "alternate screen");
+        let mut t = fresh(false);
+        // Its margins sent the cursor home.
+        t.vt_write(b"\x1b[6;7H");
+        check(&mut t, "primary screen");
+        // Origin mode, whose end moves the cursor.
+        let mut t = fresh(false);
+        t.vt_write(b"\x1b[r\x1b[?6h\x1b[6;7H");
+        check(&mut t, "origin mode");
     }
 
     #[test]

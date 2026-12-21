@@ -33,8 +33,9 @@ use crate::ssh::{ChanReader, ChanWriter, Tty, runtime};
 pub use crate::web::AccessError;
 pub use crate::web::ListError;
 use crate::web::{
-    BoxStream, HttpResponse, Service, WsConn, WsMsg, connect_tls, host_header, http_request_keepalive, open_checked,
-    open_verified_tls, url_encode, verify_tofu_interactive, ws_into_byte_stream,
+    BoxStream, HttpResponse, Refused, Service, WsConn, WsMsg, WsNext, ask, connect_unchecked, error_body, host_header,
+    http_request_keepalive, next_typed, open_checked, open_verified, url_encode, verify_tofu_interactive,
+    ws_into_byte_stream,
 };
 
 /// Certificates of Proxmox servers are pinned in `~/.config/cefiro-terminal/proxmox_known_hosts`.
@@ -233,6 +234,48 @@ impl PowerAction {
     }
 }
 
+/// What a guest is doing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuestState {
+    Running,
+    /// Its CPUs are held; it goes on with [`PowerAction::Resume`].
+    Paused,
+    Stopped,
+    /// Proxmox can't tell (its node doesn't answer), or something in between.
+    Unknown,
+}
+
+impl GuestState {
+    fn of(status: &str) -> Self {
+        match status {
+            "running" => GuestState::Running,
+            "paused" | "prelaunch" | "suspended" => GuestState::Paused,
+            "stopped" => GuestState::Stopped,
+            _ => GuestState::Unknown,
+        }
+    }
+
+    /// The state in a `…/status/current` answer: the `status` of a paused VM
+    /// is `running`, and only `qmpstatus` tells.
+    fn current(data: &serde_json::Value) -> Self {
+        let text = |k: &str| data.get(k).and_then(|v| v.as_str());
+        let status = GuestState::of(text("status").unwrap_or_default());
+        match text("qmpstatus").map(GuestState::of) {
+            Some(GuestState::Paused) if status == GuestState::Running => GuestState::Paused,
+            _ => status,
+        }
+    }
+
+    fn status(self) -> &'static str {
+        match self {
+            GuestState::Running => "running",
+            GuestState::Paused => "paused",
+            GuestState::Stopped => "stopped",
+            GuestState::Unknown => "unknown",
+        }
+    }
+}
+
 /// One node in a Proxmox cluster or standalone host.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClusterNode {
@@ -426,6 +469,16 @@ pub struct ProxmoxResource {
     pub probe: ConsoleProbe,
 }
 
+impl ProxmoxResource {
+    pub fn state(&self) -> GuestState {
+        GuestState::of(&self.status)
+    }
+
+    pub fn set_state(&mut self, state: GuestState) {
+        self.status = state.status().into();
+    }
+}
+
 // ---- Session entry points ---------------------------------------------------
 
 struct TermResizer(flume::Sender<GridSize>);
@@ -495,6 +548,7 @@ pub fn connect_session_with_snapshot(target: ProxmoxTarget, snapshot: Option<&[u
     }
     session.remote = Some(remote.clone());
     session.link = remote.link.clone();
+    session.watch_screen(screen_tx.downgrade());
     let down = session.down.clone();
     let tty = Tty::new(screen_tx.clone(), keys_rx.clone());
     session.secret_prompt = tty.secret_prompt.clone();
@@ -502,6 +556,7 @@ pub fn connect_session_with_snapshot(target: ProxmoxTarget, snapshot: Option<&[u
     runtime().spawn(async move {
         use crate::session::{DownInfo, DownWait, set_down, set_down_wait};
         let mut last_size = GridSize { cols: 80, rows: 24 };
+        let mut auto = crate::session::AutoRetry::new(target.vnc_options.auto_reconnect);
         loop {
             crate::session::set_link(&remote.link, crate::session::LINK_CONNECTING);
             set_down(&down, None);
@@ -517,6 +572,7 @@ pub fn connect_session_with_snapshot(target: ProxmoxTarget, snapshot: Option<&[u
                 keys_rx.clone(),
                 resize_rx.clone(),
             );
+            tty.allow_retries();
             let sz_init = last_size;
             let r = match runtime()
                 .spawn(async move {
@@ -537,25 +593,30 @@ pub fn connect_session_with_snapshot(target: ProxmoxTarget, snapshot: Option<&[u
                 Err(e) => Err(anyhow!("{}", tr!("internal Proxmox connection error: {e}", e = e))),
             };
             remote.set_active(false);
-            let was_up = remote.link.load(Ordering::Relaxed) == crate::session::LINK_UP;
-            let why = match r {
+            let up_for = remote.link.up_for();
+            let e = match r {
                 Ok(()) => {
                     crate::session::set_link(&remote.link, crate::session::LINK_DOWN);
                     break;
                 }
-                Err(e) => format!("{e:#}"),
+                Err(e) => e,
             };
+            let why = format!("{e:#}");
             crate::session::set_link(&remote.link, crate::session::LINK_DOWN);
-            let auto = was_up && target.vnc_options.auto_reconnect;
-            let wait = if auto { DownWait::AutoRetry } else { DownWait::Choice };
-            set_down(&down, Some(DownInfo::new(&why, was_up, wait)));
+            let info = DownInfo::new(&why, up_for.is_some() || auto.is_retrying(), DownWait::Choice);
             tty.error(&format!("\n{why}"));
-            if auto {
-                tty.info(crate::i18n::tr(crate::session::AUTO_RECONNECT_HINT));
-                if crate::session::auto_reconnect_countdown(&tty.keys).await {
+            // Trying again must not repeat a refusal, nor a question.
+            let may_retry = !e.is::<Refused>() && (up_for.is_some() || !tty.retries_held());
+            if let Some(wait) = auto.after(up_for, may_retry) {
+                set_down(&down, Some(info.retry_in(wait)));
+                tty.info(&crate::session::auto_reconnect_hint(wait));
+                if crate::session::auto_reconnect_wait(&tty.keys, wait, up_for.is_none()).await {
                     continue;
                 }
                 set_down_wait(&down, DownWait::Choice);
+                auto.stop();
+            } else {
+                set_down(&down, Some(info));
             }
             tty.info(crate::i18n::tr(crate::session::RECONNECT_HINT));
             if !crate::session::wait_reconnect_choice_async(&tty.keys).await {
@@ -690,8 +751,8 @@ impl ApiClient {
             let reused = self.conn.is_some();
             if self.conn.is_none() {
                 let stream =
-                    open_verified_tls(&SERVICE, self.gateway.as_ref(), &self.host, self.port, &self.user, tty).await?;
-                self.conn = Some((Box::new(stream), Vec::with_capacity(2048)));
+                    open_verified(&SERVICE, self.gateway.as_ref(), &self.host, self.port, &self.user, tty).await?;
+                self.conn = Some((stream, Vec::with_capacity(2048)));
             }
             self.sent += 1;
             let (stream, buf) = self.conn.as_mut().unwrap();
@@ -739,34 +800,29 @@ impl AuthCreds {
 
 fn parse_pve_json(resp: &HttpResponse) -> Result<serde_json::Value> {
     if resp.status == 401 {
-        bail!(
-            "{}",
-            tr!(
-                "Proxmox authentication failed (HTTP 401: {})",
-                if resp.reason.is_empty() {
-                    "Unauthorized"
-                } else {
-                    &resp.reason
-                }
-            )
-        );
+        return Err(Refused(tr!(
+            "Proxmox authentication failed (HTTP 401: {})",
+            if resp.reason.is_empty() {
+                "Unauthorized"
+            } else {
+                &resp.reason
+            }
+        ))
+        .into());
     }
     if resp.status == 403 {
-        bail!(
-            "{}",
-            tr!(
-                "Proxmox permission denied (HTTP 403: {})",
-                if resp.reason.is_empty() {
-                    "Forbidden"
-                } else {
-                    &resp.reason
-                }
-            )
-        );
+        return Err(Refused(tr!(
+            "Proxmox permission denied (HTTP 403: {})",
+            if resp.reason.is_empty() {
+                "Forbidden"
+            } else {
+                &resp.reason
+            }
+        ))
+        .into());
     }
     if !(200..300).contains(&resp.status) {
-        let snippet = String::from_utf8_lossy(&resp.body);
-        let detail = snippet.trim();
+        let detail = error_body(&resp.body);
         if detail.is_empty() {
             bail!("Proxmox HTTP {} {}", resp.status, resp.reason);
         } else {
@@ -1141,7 +1197,7 @@ async fn open_interactive_client(target: &ProxmoxTarget, tty: &Tty) -> Result<Ap
                 host = host
             ));
         }
-        match connect_tls(
+        match connect_unchecked(
             &SERVICE,
             target.gateway.as_ref(),
             host,
@@ -1156,7 +1212,7 @@ async fn open_interactive_client(target: &ProxmoxTarget, tty: &Tty) -> Result<Ap
                 // Never fall back past a certificate mismatch or user refusal.
                 verify_tofu_interactive(&SERVICE, target.gateway.as_ref(), host, target.port, &obs, tty).await?;
                 let mut api = ApiClient::new(host.clone(), target.port, target.user.clone(), target.gateway.clone());
-                api.conn = Some((Box::new(stream), Vec::with_capacity(2048)));
+                api.conn = Some((stream, Vec::with_capacity(2048)));
                 api.used = connected;
                 return Ok(api);
             }
@@ -1166,11 +1222,10 @@ async fn open_interactive_client(target: &ProxmoxTarget, tty: &Tty) -> Result<Ap
     Err(last_err.unwrap_or_else(|| anyhow!("{}", tr!("Host is required"))))
 }
 
-async fn authenticate_interactive(
-    target: &ProxmoxTarget,
-    api: &mut ApiClient,
-    tty: &Tty,
-) -> Result<(AuthCreds, Option<String>)> {
+/// Sign in for a console, asking in the terminal for what is missing. A saved
+/// secret the server refuses is asked for again, and replaced in the Keychain
+/// only by one that works.
+async fn authenticate_interactive(target: &ProxmoxTarget, api: &mut ApiClient, tty: &Tty) -> Result<AuthCreds> {
     let saved = crate::keychain::get_async(target.keychain_id.clone()).await;
     let user = target.user.trim();
     if user.is_empty() {
@@ -1197,44 +1252,67 @@ async fn authenticate_interactive(
             {
                 let creds = renewed.creds();
                 keep_ticket(&slot, renewed);
-                return Ok((creds, None));
+                return Ok(creds);
             }
             forget_ticket(&slot);
         }
     }
-    let mut newly_typed: Option<String> = None;
-    let secret = match saved.clone() {
-        Some(s) if !s.is_empty() => s,
-        _ => {
-            let prompt = match target.auth {
-                ProxmoxAuth::ApiToken => tr!("API token secret for {}: ", user),
-                ProxmoxAuth::Password => tr!("Password for {} on {}: ", user, api.host),
-            };
-            let s = tty.read_line(&prompt, false).await?;
-            newly_typed = Some(s.clone());
-            s
-        }
+    let prompt = match target.auth {
+        ProxmoxAuth::ApiToken => tr!("API token secret for {}: ", user),
+        ProxmoxAuth::Password => tr!("Password for {} on {}: ", user, api.host),
     };
+    if let Some(secret) = saved.filter(|s| !s.is_empty()) {
+        match sign_in(target, api, &secret, tty).await? {
+            Some((creds, _)) => return Ok(creds),
+            // Kept: the server may be the one that is wrong (a realm that is
+            // down answers the same). One that works replaces it.
+            None => tty.error(tr!("Proxmox didn't accept the saved password or token secret.")),
+        }
+    }
+    let secret = ask(tty, &prompt, false).await?;
+    let secret = match target.auth {
+        ProxmoxAuth::ApiToken => secret.trim(),
+        ProxmoxAuth::Password => secret.as_str(),
+    };
+    let Some((creds, proved)) = sign_in(target, api, secret, tty).await? else {
+        return Err(Refused(tr!("Proxmox rejected the credentials.").into()).into());
+    };
+    if proved && let Some(id) = &target.keychain_id {
+        crate::keychain::set(id, secret);
+    }
+    Ok(creds)
+}
 
+/// Sign in to `api` with `secret`, asking for the one-time code if the account
+/// has 2FA: the credentials, and whether Proxmox did take them (a token is
+/// only known to be good once a request goes through). `None`: it refused them.
+async fn sign_in(
+    target: &ProxmoxTarget,
+    api: &mut ApiClient,
+    secret: &str,
+    tty: &Tty,
+) -> Result<Option<(AuthCreds, bool)>> {
+    let user = target.user.trim();
     match target.auth {
         ProxmoxAuth::ApiToken => {
-            let trimmed = secret.trim();
-            let newly_typed = newly_typed.map(|s| s.trim().to_string());
-            let header = format!("PVEAPIToken={user}={trimmed}");
-            Ok((AuthCreds::ApiToken { header }, newly_typed))
+            let creds = AuthCreds::ApiToken {
+                header: format!("PVEAPIToken={user}={}", secret.trim()),
+            };
+            // Any account may read the version.
+            let resp = api
+                .request_interactive("GET", "/api2/json/version", &creds.headers(false), "", tty)
+                .await?;
+            Ok((resp.status != 401).then_some((creds, (200..300).contains(&resp.status))))
         }
         ProxmoxAuth::Password => {
             let username = pve_username(user);
             let slot = TicketSlot::new(&username, &api.host, target.port, target.gateway.as_ref());
-            let body = format!("username={}&password={}", url_encode(&username), url_encode(&secret));
+            let body = format!("username={}&password={}", url_encode(&username), url_encode(secret));
             let resp = api
                 .request_interactive("POST", "/api2/json/access/ticket", &[], &body, tty)
                 .await?;
-            if resp.status == 401
-                && saved.is_some()
-                && let Some(id) = &target.keychain_id
-            {
-                crate::keychain::forget(id);
+            if resp.status == 401 {
+                return Ok(None);
             }
             let mut data = parse_pve_json(&resp)?;
 
@@ -1246,14 +1324,15 @@ async fn authenticate_interactive(
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| anyhow!("Proxmox TFA challenge missing ticket"))?;
                 if tfa_takes_code(challenge) == Some(false) {
-                    bail!(
-                        "{}",
+                    return Err(Refused(
                         tr!(
                             "This account's second factor is a security key (WebAuthn), which only a browser can use. Use an API token for the dashboard."
                         )
-                    );
+                        .into(),
+                    )
+                    .into());
                 }
-                let code = tty.read_line(tr!("Proxmox 2FA / TOTP code: "), true).await?;
+                let code = ask(tty, tr!("Proxmox 2FA / TOTP code: "), true).await?;
                 let body2 = format!(
                     "username={}&password={}&tfa-challenge={}",
                     url_encode(&username),
@@ -1266,11 +1345,11 @@ async fn authenticate_interactive(
                 data = parse_pve_json(&resp2)?;
             }
 
-            let ticket = ticket_from(&data, &username, secret_digest(&secret))?;
+            let ticket = ticket_from(&data, &username, secret_digest(secret))?;
             let creds = ticket.creds();
             // Kept for the dashboard and other consoles of this account and route.
             keep_ticket(&slot, ticket);
-            Ok((creds, newly_typed))
+            Ok(Some((creds, true)))
         }
     }
 }
@@ -1573,7 +1652,7 @@ async fn run_machine(
         r = open_interactive_client(target, tty) => r?,
         _ = crate::remote::until_closed(input) => return Ok(()),
     };
-    let (auth, mut newly_typed) = tokio::select! {
+    let auth = tokio::select! {
         r = authenticate_interactive(target, &mut api, tty) => r?,
         _ = crate::remote::until_closed(input) => return Ok(()),
     };
@@ -1582,7 +1661,6 @@ async fn run_machine(
     if node.is_empty() {
         bail!("{}", tr!("Proxmox node name is required"));
     }
-    let mut token_verified = false;
 
     // 1. Check live VM/LXC status, relocate if migrated in cluster, and offer to start if stopped.
     if let (Some(seg), Some(vmid)) = (resource_api_segment(target.resource), target.vmid) {
@@ -1590,14 +1668,6 @@ async fn run_machine(
         let mut resp = api
             .request_interactive("GET", &status_path(&node), &auth.headers(false), "", tty)
             .await?;
-        if resp.status == 401
-            && !token_verified
-            && matches!(target.auth, ProxmoxAuth::ApiToken)
-            && newly_typed.is_none()
-            && let Some(id) = &target.keychain_id
-        {
-            crate::keychain::forget(id);
-        }
         if resp.status == 401 {
             parse_pve_json(&resp)?;
         }
@@ -1618,60 +1688,52 @@ async fn run_machine(
         if (200..300).contains(&resp.status)
             && let Ok(data) = parse_pve_json(&resp)
         {
-            token_verified = true;
-            if let (Some(id), Some(secret)) = (&target.keychain_id, newly_typed.take()) {
-                crate::keychain::set(id, &secret);
-            }
-            let status = data.get("status").and_then(|v| v.as_str()).unwrap_or("");
-            if status == "stopped" || status == "paused" {
-                let action = if status == "paused" {
-                    PowerAction::Resume
-                } else {
-                    PowerAction::Start
-                };
-                let should_start = if target.auto_start {
-                    tty.info(&tr!("“{}” is stopped; starting it automatically…", target.label()));
+            let state = GuestState::current(&data);
+            let action = match state {
+                GuestState::Stopped => Some(PowerAction::Start),
+                GuestState::Paused => Some(PowerAction::Resume),
+                _ => None,
+            };
+            if let Some(action) = action {
+                let paused = state == GuestState::Paused;
+                let go = if target.auto_start {
+                    tty.info(&if paused {
+                        tr!("“{}” is paused; resuming it automatically…", target.label())
+                    } else {
+                        tr!("“{}” is stopped; starting it automatically…", target.label())
+                    });
                     true
                 } else {
-                    let prompt = tr!("“{}” is stopped. Start it now? (y/N) ", target.label());
+                    let prompt = if paused {
+                        tr!("“{}” is paused. Resume it now? (y/N) ", target.label())
+                    } else {
+                        tr!("“{}” is stopped. Start it now? (y/N) ", target.label())
+                    };
                     let ans = tokio::select! {
-                        r = tty.read_line(&prompt, true) => r?,
+                        r = ask(tty, &prompt, true) => r?,
                         _ = crate::remote::until_closed(input) => return Ok(()),
                     };
                     let a = ans.trim().to_ascii_lowercase();
                     matches!(a.as_str(), "y" | "yes" | "s" | "si" | "sí")
                 };
-                if !should_start {
-                    bail!("{}", tr!("The machine is stopped."));
-                }
-                let start_path = format!(
-                    "/api2/json/nodes/{}/{seg}/{vmid}/status/{}",
-                    url_encode(&node),
-                    action.api_segment()
-                );
-                let sresp = api
-                    .request_interactive("POST", &start_path, &auth.headers(true), "", tty)
-                    .await?;
-                parse_pve_json(&sresp)?;
-                tty.info(tr!("Waiting for the machine to start…"));
-                let deadline = std::time::Instant::now() + Duration::from_secs(45);
-                loop {
-                    tokio::select! {
-                        _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                if go {
+                    tty.info(tr!("Waiting for the machine to start…"));
+                    let mut pve = Pve {
+                        api,
+                        creds: auth.clone(),
+                        relogin: None,
+                    };
+                    let done = tokio::select! {
+                        r = run_power(&mut pve, target.resource, &node, vmid, action, POWER_TIMEOUT) => r,
                         _ = crate::remote::until_closed(input) => return Ok(()),
-                    }
-                    let poll = api
-                        .request_interactive("GET", &status_path(&node), &auth.headers(false), "", tty)
-                        .await?;
-                    if let Ok(d) = parse_pve_json(&poll)
-                        && d.get("status").and_then(|v| v.as_str()) == Some("running")
-                    {
-                        break;
-                    }
-                    if std::time::Instant::now() >= deadline {
-                        bail!("{}", tr!("Timed out waiting for the machine to start."));
-                    }
+                    };
+                    // Not tried again by itself: the machine was told once.
+                    done.map_err(|e| Refused(format!("{:#}", access_err(e))))?;
+                    api = pve.api;
+                } else if !paused {
+                    return Err(Refused(tr!("The machine is stopped.").into()).into());
                 }
+                // A paused machine left as it is still shows its screen.
             }
         }
     }
@@ -1692,7 +1754,6 @@ async fn run_machine(
                     && (200..300).contains(&cfg_resp.status)
                     && let Ok(cfg) = parse_pve_json(&cfg_resp)
                 {
-                    token_verified = true;
                     serial_device = analyze_qemu_config(&cfg).serial_device;
                 }
             }
@@ -1708,20 +1769,17 @@ async fn run_machine(
                 if (200..300).contains(&cfg_resp.status)
                     && let Ok(cfg) = parse_pve_json(&cfg_resp)
                 {
-                    token_verified = true;
                     let probe = match target.resource {
                         ResourceKind::Qemu => analyze_qemu_config(&cfg),
                         ResourceKind::Lxc => analyze_lxc_config(&cfg),
                         ResourceKind::Node => probe_for_node(),
                     };
                     if !probe.compatible {
-                        bail!(
-                            "{}",
-                            tr!(
-                                "This machine has no compatible console ({detail}).",
-                                detail = probe.detail
-                            )
-                        );
+                        return Err(Refused(tr!(
+                            "This machine has no compatible console ({detail}).",
+                            detail = probe.detail
+                        ))
+                        .into());
                     }
                     serial_device = probe.serial_device;
                     let chosen = probe.primary.unwrap_or(ResolvedConsole::Novnc);
@@ -1753,21 +1811,8 @@ async fn run_machine(
         let resp = api
             .request_interactive("POST", &proxy_path, &auth.headers(true), &proxy_body, tty)
             .await?;
-        if resp.status == 401
-            && !token_verified
-            && matches!(target.auth, ProxmoxAuth::ApiToken)
-            && newly_typed.is_none()
-            && let Some(id) = &target.keychain_id
-        {
-            crate::keychain::forget(id);
-        }
         match parse_pve_json(&resp) {
-            Ok(data) => {
-                if let (Some(id), Some(secret)) = (&target.keychain_id, newly_typed.take()) {
-                    crate::keychain::set(id, &secret);
-                }
-                (resolved, parse_proxy_ticket(&data)?)
-            }
+            Ok(data) => (resolved, parse_proxy_ticket(&data)?),
             Err(first_err) if allow_serial_fallback && resolved == ResolvedConsole::Novnc => {
                 tty.info(tr!("noVNC unavailable; switching automatically to serial terminal…"));
                 let (tp_path, base_tp_body) =
@@ -1783,18 +1828,16 @@ async fn run_machine(
                     .request_interactive("POST", &tp_path, &auth.headers(true), &tp_body, tty)
                     .await?;
                 let data2 = parse_pve_json(&resp2).map_err(|_| first_err)?;
-                if let (Some(id), Some(secret)) = (&target.keychain_id, newly_typed.take()) {
-                    crate::keychain::set(id, &secret);
-                }
                 (ResolvedConsole::Terminal, parse_proxy_ticket(&data2)?)
             }
             Err(e) => return Err(e),
         }
     };
 
+    let pings = active_console == ResolvedConsole::Terminal && takes_pings(&mut api, &auth, tty).await;
     let ws_path = ws_endpoint(target.resource, &node, target.vmid, &pt.port, &pt.ticket)?;
     api.conn.take();
-    let ws_tls = open_verified_tls(
+    let ws_tls = open_verified(
         &SERVICE,
         target.gateway.as_ref(),
         &api.host,
@@ -1803,7 +1846,8 @@ async fn run_machine(
         tty,
     )
     .await?;
-    let ws = WsConn::connect(ws_tls, &ws_path, &api.hh, &auth.headers(false), Some("binary")).await?;
+    let mut ws = WsConn::connect(ws_tls, &ws_path, &api.hh, &auth.headers(false), Some("binary")).await?;
+    ws.silence.pings = pings;
     match active_console {
         ResolvedConsole::Novnc => {
             let vnc_password = pt.password.or(Some(pt.ticket));
@@ -1814,11 +1858,15 @@ async fn run_machine(
             // Avoid accidentally triggering `active_console` mut warning while keeping match clean.
             active_console = ResolvedConsole::Terminal;
             let _ = active_console;
+            // The size sent to termproxy stops at the host's side of a VM's console.
+            remote.link.set_serial_line(target.resource == ResourceKind::Qemu);
             run_termproxy_ws(ws, &pt, screen_tx, keys_rx, resize_rx, last_size, &remote.link).await
         }
     }
 }
 
+/// Pump a `termproxy` console. A connection that stops answering pings is a
+/// dropped link.
 async fn run_termproxy_ws<S: AsyncRead + AsyncWrite + Unpin>(
     mut ws: WsConn<S>,
     pt: &ProxyTicket,
@@ -1859,39 +1907,45 @@ async fn run_termproxy_ws<S: AsyncRead + AsyncWrite + Unpin>(
     let resize_msg = format!("1:{}:{}:", last_size.cols, last_size.rows);
     ws.write_binary(resize_msg.as_bytes()).await?;
 
-    let mut keepalive = tokio::time::interval(Duration::from_secs(30));
+    let mut keepalive = tokio::time::interval(ws.silence.every);
     keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     keepalive.tick().await; // consume immediate tick
 
+    // Typed, not yet handed to the connection.
+    let mut typed: Vec<u8> = Vec::new();
     loop {
+        // One piece at a time, each a message of its own; `ws.next()` writes
+        // it while it reads, so neither end waits for the other.
+        if ws.idle() && !typed.is_empty() {
+            let piece = next_typed(&mut typed);
+            let mut msg = Vec::with_capacity(piece.len() + 16);
+            let _ = write!(msg, "0:{}:", piece.len());
+            msg.extend_from_slice(&piece);
+            ws.queue_binary(&msg);
+        }
         tokio::select! {
-            msg = ws.read_msg() => {
+            msg = ws.next() => {
                 // The shell ended: pveproxy sends no close frame.
                 if msg.as_ref().is_err_and(|e| e.is::<crate::web::ClosedWithoutFrame>()) {
                     return Ok(());
                 }
                 match msg? {
-                    Some(WsMsg::Binary(data) | WsMsg::Text(data)) => {
+                    WsNext::Msg(WsMsg::Binary(data) | WsMsg::Text(data)) => {
                         if !data.is_empty() && screen_tx.send_async(data).await.is_err() {
                             ws.write_close().await;
                             return Ok(());
                         }
                     }
-                    None => return Ok(()),
+                    WsNext::Written => {}
+                    WsNext::Closed => return Ok(()),
                 }
             }
-            keys = keys_rx.recv_async() => {
+            keys = keys_rx.recv_async(), if typed.is_empty() => {
                 let Ok(bytes) = keys else {
                     ws.write_close().await;
                     return Ok(());
                 };
-                if bytes.is_empty() {
-                    continue;
-                }
-                let mut frame = Vec::with_capacity(bytes.len() + 16);
-                let _ = write!(frame, "0:{}:", bytes.len());
-                frame.extend_from_slice(&bytes);
-                ws.write_binary(&frame).await?;
+                typed = bytes;
             }
             sz = resize_rx.recv_async() => {
                 let Ok(mut sz) = sz else { break };
@@ -1899,15 +1953,37 @@ async fn run_termproxy_ws<S: AsyncRead + AsyncWrite + Unpin>(
                     sz = newer;
                 }
                 *last_size = sz;
-                let msg = format!("1:{}:{}:", sz.cols, sz.rows);
-                ws.write_binary(msg.as_bytes()).await?;
+                ws.queue_binary(format!("1:{}:{}:", sz.cols, sz.rows).as_bytes());
             }
             _ = keepalive.tick() => {
-                ws.write_binary(b"2").await?;
+                ws.queue_binary(b"2");
+                if !ws.queue_ping() {
+                    bail!("{}", tr!("The connection stopped answering."));
+                }
             }
         }
     }
     Ok(())
+}
+
+/// Whether the server's WebSocket answers pings: Proxmox VE 6.2 and later
+/// (before, one closed the console).
+async fn takes_pings(api: &mut ApiClient, auth: &AuthCreds, tty: &Tty) -> bool {
+    let resp = api
+        .request_interactive("GET", "/api2/json/version", &auth.headers(false), "", tty)
+        .await;
+    resp.ok()
+        .and_then(|r| parse_pve_json(&r).ok())
+        .and_then(|v| v.get("version").and_then(|v| v.as_str()).map(version_takes_pings))
+        .unwrap_or(false)
+}
+
+/// `8.2.4`, `6.1-3`…
+fn version_takes_pings(version: &str) -> bool {
+    let mut parts = version
+        .split(|c: char| !c.is_ascii_digit())
+        .map(|n| n.parse::<u32>().unwrap_or(0));
+    (parts.next().unwrap_or(0), parts.next().unwrap_or(0)) >= (6, 2)
 }
 
 // ---- Non-interactive API helpers (Dashboard, Editor, Power Actions) ---------
@@ -2792,10 +2868,22 @@ async fn wait_task(
     }
 }
 
-/// Trigger a power action and poll its UPID task (reusing a single HTTP/1.1 connection),
-/// falling back to `status/current` on `403` or an empty UPID. The action is
-/// sent once: an expired session or a dropped connection never repeats it.
-#[allow(clippy::too_many_arguments)]
+/// How long a power action is followed (Proxmox goes on by itself after).
+pub const POWER_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// An API error as a console session reports it.
+fn access_err(e: AccessError) -> anyhow::Error {
+    match e.into_list(needs_code_message()) {
+        ListError::Other(m) => anyhow!("{m}"),
+        ListError::Rejected(m) => Refused(m).into(),
+        ListError::UntrustedCert { .. } => {
+            Refused(tr!("{product} TLS certificate mismatch", product = SERVICE.name)).into()
+        }
+    }
+}
+
+/// Trigger a power action from the dashboard and follow it (see
+/// [`run_power`]): the state the guest was left in, if the action ended.
 pub async fn power_action_and_wait(
     access: &Access<'_>,
     resource: ResourceKind,
@@ -2803,10 +2891,47 @@ pub async fn power_action_and_wait(
     vmid: u32,
     action: PowerAction,
     timeout: Duration,
-) -> std::result::Result<(), AccessError> {
+) -> std::result::Result<Option<GuestState>, AccessError> {
+    let mut pve = Pve::open(access).await?;
+    run_power(&mut pve, resource, node, vmid, action, timeout).await
+}
+
+/// The state of a guest now, from its own node (the inventory of the cluster
+/// is some seconds late); `None` if it can't be read soon.
+pub async fn guest_state(access: &Access<'_>, resource: ResourceKind, node: &str, vmid: u32) -> Option<GuestState> {
+    let read = async {
+        let mut pve = Pve::open(access).await.ok()?;
+        read_state(&mut pve, resource, node, vmid).await.ok()
+    };
+    tokio::time::timeout(Duration::from_secs(5), read).await.ok().flatten()
+}
+
+async fn read_state(
+    pve: &mut Pve,
+    resource: ResourceKind,
+    node: &str,
+    vmid: u32,
+) -> std::result::Result<GuestState, AccessError> {
+    let seg = resource_api_segment(resource).unwrap_or("qemu");
+    let path = format!("/api2/json/nodes/{}/{seg}/{vmid}/status/current", url_encode(node));
+    Ok(GuestState::current(&pve.get_json(&path).await?))
+}
+
+/// Send a power action and follow its UPID task on the same connection, with
+/// the task's exit status as the error, falling back to `status/current` on
+/// `403` or an empty UPID. The action is sent once: an expired session or a
+/// dropped connection never repeats it. Returns the state the guest was left
+/// in, if the action ended.
+async fn run_power(
+    pve: &mut Pve,
+    resource: ResourceKind,
+    node: &str,
+    vmid: u32,
+    action: PowerAction,
+    timeout: Duration,
+) -> std::result::Result<Option<GuestState>, AccessError> {
     let seg = resource_api_segment(resource)
         .ok_or_else(|| ListError::Other(tr!("Power actions apply only to VMs and containers.").into()))?;
-    let mut pve = Pve::open(access).await?;
     let act_path = format!(
         "/api2/json/nodes/{}/{seg}/{vmid}/status/{}",
         url_encode(node),
@@ -2816,16 +2941,19 @@ pub async fn power_action_and_wait(
     let upid = data.as_str().unwrap_or("").trim().to_string();
     let deadline = Instant::now() + timeout;
     let poll_status = matches!(action, PowerAction::Start | PowerAction::Resume);
-    wait_task(&mut pve, node, &upid, deadline, None).await?;
+    let outcome = wait_task(pve, node, &upid, deadline, None).await?;
     // A guest takes its time to shut down: Proxmox goes on by itself.
     if !poll_status {
-        return Ok(());
+        return Ok(match outcome {
+            TaskOutcome::Done { .. } => read_state(pve, resource, node, vmid).await.ok(),
+            _ => None,
+        });
     }
-    let path = format!("/api2/json/nodes/{}/{seg}/{vmid}/status/current", url_encode(node));
     loop {
-        let data = pve.get_json(&path).await.map_err(unverified)?;
-        if data.get("status").and_then(|v| v.as_str()) == Some("running") {
-            return Ok(());
+        let state = read_state(pve, resource, node, vmid).await.map_err(unverified)?;
+        // A VM may be set to start with its CPUs held.
+        if state == GuestState::Running || (action == PowerAction::Start && state == GuestState::Paused) {
+            return Ok(Some(state));
         }
         if Instant::now() >= deadline {
             return Err(ListError::Other(tr!("Timed out waiting for the machine to start.").into()).into());
@@ -3775,6 +3903,9 @@ mod tests {
         /// What `tasks/{upid}/status` answers, in turn (the last one stays).
         task: Vec<(&'static str, &'static str)>,
         task_polls: usize,
+        /// What `status/current` answers (`Null`: running); an action whose
+        /// task ends well changes it.
+        current: serde_json::Value,
         /// Expire every issued ticket right after answering a mutating request.
         expire_after_change: bool,
         /// Drop the connection when asked for `tasks/{upid}/status`.
@@ -3893,9 +4024,23 @@ mod tests {
                     if self.expire_after_change {
                         self.valid.clear();
                     }
+                    if self.task.last().is_some_and(|t| t.1 == "OK") {
+                        match parts.last() {
+                            Some(&"start" | &"resume") => {
+                                self.current = serde_json::json!({ "status": "running", "qmpstatus": "running" })
+                            }
+                            Some(&"stop" | &"shutdown") => {
+                                self.current = serde_json::json!({ "status": "stopped", "qmpstatus": "stopped" })
+                            }
+                            _ => {}
+                        }
+                    }
                     ok(serde_json::json!(format!(
                         "UPID:{n}:0000AAAA:0000BBBB:65000000:qmtask:{id}:root@pam:"
                     )))
+                }
+                ("GET", ["nodes", _, "qemu", _, "status", "current"]) if !self.current.is_null() => {
+                    ok(self.current.clone())
                 }
                 ("GET", ["nodes", _, "qemu", _, "status", "current"]) => ok(serde_json::json!({ "status": "running" })),
                 ("GET", ["nodes", _, "tasks", _, "status"]) => {
@@ -4150,6 +4295,303 @@ mod tests {
             );
             let sent = lines(&log).iter().filter(|l| l.ends_with("/status/shutdown")).count();
             assert_eq!(sent, 2);
+        });
+    }
+
+    #[test]
+    fn guest_states_are_told_apart() {
+        let state = |v: serde_json::Value| GuestState::current(&v);
+        assert_eq!(state(serde_json::json!({ "status": "running" })), GuestState::Running);
+        assert_eq!(
+            state(serde_json::json!({ "status": "running", "qmpstatus": "running" })),
+            GuestState::Running
+        );
+        for held in ["paused", "prelaunch", "suspended"] {
+            assert_eq!(
+                state(serde_json::json!({ "status": "running", "qmpstatus": held })),
+                GuestState::Paused
+            );
+        }
+        assert_eq!(
+            state(serde_json::json!({ "status": "stopped", "qmpstatus": "stopped" })),
+            GuestState::Stopped
+        );
+        assert_eq!(state(serde_json::json!({ "status": "unknown" })), GuestState::Unknown);
+        assert_eq!(state(serde_json::json!({})), GuestState::Unknown);
+    }
+
+    #[test]
+    fn a_finished_action_tells_the_state_it_left() {
+        let host = "pve-state.test";
+        let (port, sim, _log) = fake_pve(host, Duration::ZERO, Sim::new(1, 1));
+        let run = |action| async move {
+            power_action_and_wait(
+                &access(host, port, "pw", None),
+                ResourceKind::Qemu,
+                "pve1",
+                100,
+                action,
+                Duration::from_secs(5),
+            )
+            .await
+        };
+        runtime().block_on(async {
+            assert_eq!(run(PowerAction::Shutdown).await.unwrap(), Some(GuestState::Stopped));
+            // The inventory still has it running, as the real one does for a while.
+            assert!(sim.lock().unwrap().guests.iter().all(|g| g.0 == "pve1"));
+            assert_eq!(run(PowerAction::Start).await.unwrap(), Some(GuestState::Running));
+            // Not followed to its end: nothing is known.
+            sim.lock().unwrap().task = vec![("running", "")];
+            let a = access(host, port, "pw", None);
+            let slow = power_action_and_wait(
+                &a,
+                ResourceKind::Qemu,
+                "pve1",
+                100,
+                PowerAction::Shutdown,
+                Duration::from_millis(100),
+            );
+            assert_eq!(slow.await.unwrap(), None);
+        });
+    }
+
+    /// What a console prints, its keys and its end.
+    type Console = (
+        flume::Receiver<Vec<u8>>,
+        flume::Sender<Vec<u8>>,
+        tokio::task::JoinHandle<Result<()>>,
+    );
+
+    /// A machine session against the fake.
+    fn machine_session(target: ProxmoxTarget) -> Console {
+        let (stx, srx) = flume::unbounded();
+        let (ktx, krx) = flume::unbounded();
+        let task = runtime().spawn(async move {
+            let (ui_tx, _ui_rx) = flume::unbounded();
+            let (remote, input) = Remote::new(ui_tx);
+            let (_rtx, rrx) = flume::unbounded();
+            let tty = Tty::new(stx.clone(), krx.clone());
+            let mut size = GridSize { cols: 80, rows: 24 };
+            run_machine(&target, &tty, &remote, &input, &stx, &krx, &rrx, &mut size).await
+        });
+        (srx, ktx, task)
+    }
+
+    fn machine(host: &str, port: u16, id: &str) -> ProxmoxTarget {
+        ProxmoxTarget {
+            mode: ProxmoxMode::Machine,
+            host: host.into(),
+            port,
+            node: "pve1".into(),
+            resource: ResourceKind::Qemu,
+            vmid: Some(100),
+            auth: ProxmoxAuth::Password,
+            user: "root".into(),
+            keychain_id: Some(id.into()),
+            ..Default::default()
+        }
+    }
+
+    /// Wait until the session has printed `text`.
+    async fn printed(screen: &flume::Receiver<Vec<u8>>, text: &str) {
+        let mut seen = String::new();
+        while !seen.contains(text) {
+            let more = tokio::time::timeout(Duration::from_secs(5), screen.recv_async())
+                .await
+                .unwrap_or_else(|_| panic!("no “{text}” in {seen:?}"))
+                .unwrap_or_else(|_| panic!("ended without “{text}”: {seen:?}"));
+            seen.push_str(&String::from_utf8_lossy(&more));
+        }
+    }
+
+    #[test]
+    fn a_machine_that_does_not_start_says_why() {
+        let host = "pve-nostart.test";
+        let id = crate::profiles::new_id("pve-nostart");
+        crate::keychain::set(&id, "pw");
+        let mut sim = Sim::new(1, 1);
+        sim.current = serde_json::json!({ "status": "stopped" });
+        sim.task = vec![
+            ("running", ""),
+            ("stopped", "volume 'local-lvm:vm-100-disk-0' does not exist"),
+        ];
+        let (port, _sim, log) = fake_pve(host, Duration::ZERO, sim);
+        runtime().block_on(async {
+            let target = ProxmoxTarget {
+                auto_start: true,
+                ..machine(host, port, &id)
+            };
+            let (_screen, _keys, task) = machine_session(target);
+            let e = task.await.unwrap().unwrap_err();
+            assert!(e.to_string().contains("vm-100-disk-0' does not exist"), "{e:#}");
+            assert!(e.is::<Refused>(), "it is not started over and over by itself");
+            let starts = lines(&log).iter().filter(|l| l.ends_with("/status/start")).count();
+            assert_eq!(starts, 1);
+        });
+    }
+
+    /// Proxmox says `running` of a paused VM.
+    #[test]
+    fn a_paused_machine_is_resumed() {
+        let host = "pve-paused.test";
+        let id = crate::profiles::new_id("pve-paused");
+        crate::keychain::set(&id, "pw");
+        let mut sim = Sim::new(1, 1);
+        sim.current = serde_json::json!({ "status": "running", "qmpstatus": "paused" });
+        let (port, _sim, log) = fake_pve(host, Duration::ZERO, sim);
+        runtime().block_on(async {
+            let (screen, keys, task) = machine_session(machine(host, port, &id));
+            printed(&screen, "is paused").await;
+            keys.send(b"y\r".to_vec()).unwrap();
+            // The fake has no consoles: it gets as far as asking for one.
+            let e = task.await.unwrap().unwrap_err();
+            assert!(e.to_string().contains("not in the fake") && !e.is::<Refused>(), "{e:#}");
+            let lines = lines(&log);
+            assert_eq!(lines.iter().filter(|l| l.ends_with("/status/resume")).count(), 1);
+            assert!(!lines.iter().any(|l| l.ends_with("/status/start")));
+        });
+    }
+
+    #[test]
+    fn a_refused_saved_password_is_replaced_only_by_one_that_works() {
+        let host = "pve-saved.test";
+        let id = crate::profiles::new_id("pve-saved");
+        crate::keychain::set(&id, "old");
+        let mut sim = Sim::new(1, 1);
+        sim.passwords = vec!["new".into()];
+        sim.current = serde_json::json!({ "status": "stopped" });
+        let (port, sim, _log) = fake_pve(host, Duration::ZERO, sim);
+        runtime().block_on(async {
+            for (typed, kept) in [("bad\r", "old"), ("new\r", "new")] {
+                let (screen, keys, task) = machine_session(machine(host, port, &id));
+                printed(&screen, "Password for root").await;
+                keys.send(typed.into()).unwrap();
+                if kept == "new" {
+                    printed(&screen, "Start it now?").await;
+                    keys.send(b"n\r".to_vec()).unwrap();
+                }
+                assert!(task.await.unwrap().unwrap_err().is::<Refused>());
+                assert_eq!(crate::keychain::get(&id).as_deref(), Some(kept));
+            }
+            // An API token is only known to be good once it is used.
+            sim.lock().unwrap().valid.clear();
+            let token = ProxmoxTarget {
+                auth: ProxmoxAuth::ApiToken,
+                user: "root@pam!t".into(),
+                ..machine(host, port, &id)
+            };
+            let (screen, keys, task) = machine_session(token);
+            printed(&screen, "API token secret").await;
+            keys.send(b"wrong\r".to_vec()).unwrap();
+            assert!(task.await.unwrap().unwrap_err().is::<Refused>());
+            assert_eq!(crate::keychain::get(&id).as_deref(), Some("new"));
+        });
+    }
+
+    #[test]
+    fn versions_that_answer_pings() {
+        for (version, pings) in [
+            ("5.4-15", false),
+            ("6.1-3", false),
+            ("6.2-4", true),
+            ("8.2.4", true),
+            ("", false),
+        ] {
+            assert_eq!(version_takes_pings(version), pings, "{version}");
+        }
+    }
+
+    /// A connected `termproxy` console on localhost, its keepalive every 60 ms.
+    async fn termproxy_console() -> (
+        WsConn<tokio::net::TcpStream>,
+        flume::Receiver<Vec<u8>>,
+        flume::Sender<Vec<u8>>,
+        tokio::task::JoinHandle<Result<()>>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let sock = tokio::net::TcpStream::connect(&addr).await.unwrap();
+        let (peer, _) = listener.accept().await.unwrap();
+        let (ws, (_, _, mut server)) = tokio::join!(
+            WsConn::connect(sock, "/ws", &addr, &[], Some("binary")),
+            accept_ws(peer)
+        );
+        let mut ws = ws.unwrap();
+        ws.silence.every = Duration::from_millis(60);
+        let (screen_tx, screen_rx) = flume::bounded(32);
+        let (keys_tx, keys_rx) = flume::unbounded();
+        let client = tokio::spawn(async move {
+            let (_rtx, resize_rx) = flume::unbounded();
+            let pt = ProxyTicket {
+                port: "5900".into(),
+                ticket: "T".into(),
+                password: None,
+                user: "root@pam".into(),
+            };
+            let link = crate::session::Link::default();
+            let mut size = GridSize { cols: 80, rows: 24 };
+            run_termproxy_ws(ws, &pt, &screen_tx, &keys_rx, &resize_rx, &mut size, &link).await
+        });
+        let Some(WsMsg::Binary(_)) = server.read_msg().await.unwrap() else {
+            panic!("expected the ticket");
+        };
+        server_send_ws_bin(&mut server.stream, b"OK").await;
+        (server, screen_rx, keys_tx, client)
+    }
+
+    #[test]
+    fn long_pastes_go_in_messages_pveproxy_takes() {
+        runtime().block_on(async {
+            let (mut server, _screen, keys, client) = termproxy_console().await;
+            let paste: String = (0..40_000).map(|i| format!("{i:04} ñ\r")).collect();
+            assert!(paste.len() > 256 * 1024);
+            keys.send(paste.clone().into_bytes()).unwrap();
+            let mut got = Vec::new();
+            while got.len() < paste.len() {
+                let msg = tokio::time::timeout(Duration::from_secs(5), server.read_msg()).await;
+                let Some(WsMsg::Binary(b)) = msg.expect("the paste stopped").unwrap() else {
+                    panic!("expected a message");
+                };
+                assert!(b.len() < 64 * 1024, "{} bytes in a message", b.len());
+                let Some(rest) = b.strip_prefix(b"0:") else { continue };
+                let colon = rest.iter().position(|c| *c == b':').unwrap();
+                let len: usize = std::str::from_utf8(&rest[..colon]).unwrap().parse().unwrap();
+                let data = &rest[colon + 1..];
+                assert_eq!(data.len(), len);
+                std::str::from_utf8(data).expect("whole characters");
+                got.extend_from_slice(data);
+            }
+            assert!(got == paste.as_bytes());
+            drop(keys);
+            client.await.unwrap().unwrap();
+        });
+    }
+
+    #[test]
+    fn a_console_that_stops_answering_is_a_dropped_link() {
+        runtime().block_on(async {
+            let (mut server, _screen, _keys, client) = termproxy_console().await;
+            // It answers for a while (reading does), then the network goes.
+            let _ = tokio::time::timeout(Duration::from_millis(200), async {
+                while server.read_msg().await.is_ok() {}
+            })
+            .await;
+            assert!(!client.is_finished());
+            let end = tokio::time::timeout(Duration::from_secs(5), client).await;
+            let e = end.expect("still connected").unwrap().unwrap_err();
+            assert!(e.to_string().contains("stopped answering"), "{e:#}");
+        });
+    }
+
+    #[test]
+    fn an_idle_console_whose_server_ignores_pings_stays() {
+        runtime().block_on(async {
+            let (mut server, screen, _keys, client) = termproxy_console().await;
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            assert!(!client.is_finished());
+            server_send_ws_bin(&mut server.stream, b"still here").await;
+            assert_eq!(screen.recv_async().await.unwrap(), b"still here");
+            client.abort();
         });
     }
 

@@ -23,7 +23,7 @@ use std::time::Duration;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 
-use crate::dashboard::{Outcome, Refresh, UntrustedPrompt};
+use crate::dashboard::{Outcome, Refresh, Row, Rows, UntrustedPrompt};
 use crate::menu::{Entry, context_menu_at};
 use crate::profiles::{Profile, ProfileKind, Store, new_id};
 use crate::session::Link;
@@ -83,6 +83,8 @@ const ACTION_COL_W: f32 = 160.;
 const MORE_BTN: f32 = 28.;
 
 pub struct TrueNasView {
+    /// The window it is in, only to give the focus to its fields.
+    window: AnyWindowHandle,
     target: TrueNasTarget,
     link: Link,
     dashboard: Refresh,
@@ -98,6 +100,9 @@ pub struct TrueNasView {
     busy: HashMap<Key, PowerAction>,
     /// `(type, name)` of machine profiles already linked to this server.
     saved: HashSet<(ResourceKind, String)>,
+    /// Those whose profile is being saved.
+    saving: HashSet<(ResourceKind, String)>,
+    rows: Rows,
     menu: Option<RowMenu>,
     /// The live connection (dropping it ends it), which one it is, the
     /// request waiting for its next full reading, and how it is doing.
@@ -246,21 +251,29 @@ impl TrueNasView {
             }
             cx.notify();
         }));
-        subs.push(
-            cx.subscribe_in(secret_input, window, |v, _, ev: &InputEvent, window, cx| {
-                if matches!(ev, InputEvent::Submit) {
-                    v.submit_secret(window, cx);
-                } else if matches!(ev, InputEvent::Changed) && v.dashboard.error.take().is_some() {
-                    cx.notify();
-                }
-            }),
-        );
+        subs.push(cx.subscribe_in(secret_input, window, |v, _, ev: &InputEvent, _, cx| {
+            if matches!(ev, InputEvent::Submit) {
+                v.submit_secret(cx);
+            } else if matches!(ev, InputEvent::Changed) && v.dashboard.error.take().is_some() {
+                cx.notify();
+            }
+        }));
         subs
     }
 
     /// The dashboard's tab moved to another window.
     pub fn rebind_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.window = window.window_handle();
         self._subs = Self::bind_inputs(&self.search, &self.secret_input, window, cx);
+    }
+
+    /// Give the focus to the secret's field, in whichever window the dashboard
+    /// is now.
+    fn focus_secret(&self, cx: &mut Context<Self>) {
+        let (window, input) = (self.window, self.secret_input.clone());
+        cx.defer(move |cx| {
+            let _ = window.update(cx, |_, window, cx| input.read(cx).focus(window));
+        });
     }
 
     pub fn new(target: TrueNasTarget, link: Link, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -274,6 +287,7 @@ impl TrueNasView {
         let subs = Self::bind_inputs(&search, &secret_input, window, cx);
 
         let mut this = Self {
+            window: window.window_handle(),
             target,
             link,
             dashboard: Refresh::default(),
@@ -286,6 +300,8 @@ impl TrueNasView {
             status_filter: StatusFilter::All,
             busy: HashMap::new(),
             saved: HashSet::new(),
+            saving: HashSet::new(),
+            rows: Rows::default(),
             menu: None,
             live: None,
             live_gen: 0,
@@ -297,7 +313,7 @@ impl TrueNasView {
             _subs: subs,
         };
         this.refresh_saved();
-        this.refresh(window, cx);
+        this.refresh(cx);
         this
     }
 
@@ -340,7 +356,7 @@ impl TrueNasView {
         .detach();
     }
 
-    fn submit_secret(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn submit_secret(&mut self, cx: &mut Context<Self>) {
         let text = self.secret_input.read(cx).text();
         let s = match self.target.auth {
             TrueNasAuth::ApiKey => text.trim(),
@@ -360,7 +376,7 @@ impl TrueNasView {
         }
         let remember = self.save_secret && self.keychain_target().is_some();
         self.dashboard.submit(s, remember);
-        self.refresh(window, cx);
+        self.refresh(cx);
     }
 
     /// Where a typed secret is saved: the profile's Keychain entry, or the
@@ -397,7 +413,7 @@ impl TrueNasView {
 
     /// Read everything again: on the live connection when there is one,
     /// else on a new one (which then follows the server's events).
-    fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn refresh(&mut self, cx: &mut Context<Self>) {
         let req_id = self.dashboard.start(&self.link);
         cx.notify();
         if let Some(tx) = &self.live
@@ -406,7 +422,7 @@ impl TrueNasView {
             self.live_req = Some(req_id);
             return;
         }
-        self.start_live(req_id, window, cx);
+        self.start_live(req_id, cx);
     }
 
     /// Changes to what `api` lists arrive by themselves.
@@ -415,7 +431,7 @@ impl TrueNasView {
     }
 
     /// Open the live connection; its first reading answers request `req_id`.
-    fn start_live(&mut self, req_id: u64, window: &mut Window, cx: &mut Context<Self>) {
+    fn start_live(&mut self, req_id: u64, cx: &mut Context<Self>) {
         self.live_gen += 1;
         let generation = self.live_gen;
         self.live_req = Some(req_id);
@@ -446,14 +462,17 @@ impl TrueNasView {
             crate::truenas::watch(target, secret, etx, cmd_rx).await;
             let _ = forward.await;
         });
-        cx.spawn_in(window, async move |this, cx| {
+        // Not tied to a window: the tab may move to another one meanwhile.
+        cx.spawn(async move |this, cx| {
+            let mut answered = false;
             while let Ok(msg) = rx.recv_async().await {
+                answered |= matches!(msg, LiveMsg::Event(_));
                 let go_on = this
-                    .update_in(cx, |v, window, cx| {
+                    .update(cx, |v, cx| {
                         if v.live_gen != generation {
                             return false;
                         }
-                        v.on_live(msg, window, cx);
+                        v.on_live(msg, cx);
                         true
                     })
                     .unwrap_or(false);
@@ -462,12 +481,20 @@ impl TrueNasView {
                 }
             }
             // The watch ended (without events, or it failed): refreshes by hand.
-            let _ = this.update_in(cx, |v, window, cx| {
+            let _ = this.update(cx, |v, cx| {
                 if v.live_gen == generation {
                     v.live = None;
-                    // Asked for just as it was ending.
-                    if let Some(req) = v.live_req.take() {
-                        v.start_live(req, window, cx);
+                    let pending = v.live_req.take();
+                    if let Some(req) = pending.filter(|_| !answered) {
+                        // It broke before saying anything: no use trying again.
+                        let why = ListError::Other(tr!("The request to the server ended unexpectedly.").into());
+                        let outcome = v
+                            .dashboard
+                            .finish(req, &v.link, v.snapshot.is_some(), Err(Some(why.into())));
+                        v.after_outcome(outcome, cx);
+                    } else if let Some(req) = pending {
+                        // Asked for just as it was ending.
+                        v.start_live(req, cx);
                     }
                     cx.notify();
                 }
@@ -485,7 +512,7 @@ impl TrueNasView {
         }
     }
 
-    fn on_live(&mut self, msg: LiveMsg, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_live(&mut self, msg: LiveMsg, cx: &mut Context<Self>) {
         match msg {
             LiveMsg::Secret(s) => self.live_secret = Some(s),
             LiveMsg::NoSecret => {
@@ -494,7 +521,7 @@ impl TrueNasView {
                 let outcome = self
                     .dashboard
                     .finish(req, &self.link, self.snapshot.is_some(), Err(None));
-                self.after_outcome(outcome, window, cx);
+                self.after_outcome(outcome, cx);
             }
             LiveMsg::Event(LiveEvent::Snapshot {
                 snapshot,
@@ -508,7 +535,7 @@ impl TrueNasView {
                         let outcome =
                             self.dashboard
                                 .finish(req, &self.link, self.snapshot.is_some(), Ok((snapshot, used)));
-                        self.after_outcome(outcome, window, cx);
+                        self.after_outcome(outcome, cx);
                     }
                     // Back after a drop: what was missed meanwhile.
                     None => {
@@ -555,7 +582,7 @@ impl TrueNasView {
                                 self.snapshot.is_some(),
                                 Err(Some(ListError::Other(why).into())),
                             );
-                            self.after_outcome(outcome, window, cx);
+                            self.after_outcome(outcome, cx);
                         }
                         crate::session::set_link(&self.link, crate::session::LINK_CONNECTING)
                     }
@@ -563,7 +590,7 @@ impl TrueNasView {
                         self.live = None;
                         // A refresh it was asked for reads the lists by itself.
                         if let Some(req) = self.live_req.take() {
-                            self.start_live(req, window, cx);
+                            self.start_live(req, cx);
                             return;
                         }
                     }
@@ -578,7 +605,7 @@ impl TrueNasView {
                 let outcome = self
                     .dashboard
                     .finish(req, &self.link, self.snapshot.is_some(), Err(Some(e.into())));
-                self.after_outcome(outcome, window, cx);
+                self.after_outcome(outcome, cx);
             }
         }
         cx.notify();
@@ -586,7 +613,8 @@ impl TrueNasView {
 
     /// Show what a reading found.
     fn show_snapshot(&mut self, snap: ServerSnapshot) {
-        if !snap.unavailable.is_empty() {
+        // Why an action failed goes first.
+        if !snap.unavailable.is_empty() && self.dashboard.error.is_none() {
             self.dashboard.error = Some(tr!(
                 "Incomplete inventory. Unavailable services: {}",
                 snap.unavailable.join(", ")
@@ -601,7 +629,7 @@ impl TrueNasView {
         self.snapshot = Some(snap);
     }
 
-    fn after_outcome(&mut self, outcome: Outcome<ServerSnapshot>, window: &mut Window, cx: &mut Context<Self>) {
+    fn after_outcome(&mut self, outcome: Outcome<ServerSnapshot>, cx: &mut Context<Self>) {
         match outcome {
             Outcome::Obsolete => {}
             Outcome::Ready(snap, used_secret) => {
@@ -614,13 +642,13 @@ impl TrueNasView {
                     i.select_all();
                     cx.notify();
                 });
-                self.secret_input.read(cx).focus(window);
+                self.focus_secret(cx);
             }
             Outcome::Code | Outcome::Failed => {}
         }
     }
 
-    fn trust_cert_and_retry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn trust_cert_and_retry(&mut self, cx: &mut Context<Self>) {
         let Some(u) = self.dashboard.untrusted.take() else {
             return;
         };
@@ -634,7 +662,7 @@ impl TrueNasView {
             cx.notify();
             return;
         }
-        self.refresh(window, cx);
+        self.refresh(cx);
     }
 
     fn open_console(
@@ -684,7 +712,7 @@ impl TrueNasView {
         });
     }
 
-    fn open_display_in_browser(&mut self, res: TrueNasResource, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_display_in_browser(&mut self, res: TrueNasResource, cx: &mut Context<Self>) {
         let target = self.target.clone();
         let (cached, keychain_id) = self.secret_source();
         let (tx, rx) = flume::bounded(1);
@@ -725,7 +753,7 @@ impl TrueNasView {
             .await;
             let _ = tx.send(r);
         });
-        cx.spawn_in(window, async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             let Ok(r) = rx.recv_async().await else { return };
             let _ = this.update(cx, |v, cx| match r {
                 Ok((url, tunnel)) => {
@@ -768,14 +796,7 @@ impl TrueNasView {
         .detach();
     }
 
-    fn trigger_power(
-        &mut self,
-        res: TrueNasResource,
-        action: PowerAction,
-        auto_connect: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn trigger_power(&mut self, res: TrueNasResource, action: PowerAction, auto_connect: bool, cx: &mut Context<Self>) {
         let key = key_of(&res);
         if self.busy.contains_key(&key) {
             return;
@@ -807,9 +828,12 @@ impl TrueNasView {
             let _ = tx.send(act);
         });
 
-        cx.spawn_in(window, async move |this, cx| {
-            let Ok(result) = rx.recv_async().await else { return };
-            let _ = this.update_in(cx, |v, window, cx| {
+        cx.spawn(async move |this, cx| {
+            let result = rx.recv_async().await.unwrap_or_else(|_| {
+                let why = tr!("The request to the server ended unexpectedly.");
+                Err(ListError::Other(why.into()))
+            });
+            let _ = this.update(cx, |v, cx| {
                 v.busy.remove(&key);
                 match result {
                     Ok(()) => {
@@ -826,12 +850,16 @@ impl TrueNasView {
                         }
                         // Live, the change arrives by itself.
                         if !v.follows(res.api) {
-                            v.refresh(window, cx);
+                            v.refresh(cx);
                         }
                     }
-                    Err(ListError::Other(e) | ListError::Rejected(e)) => {
-                        v.dashboard.error = Some(e);
+                    // It may have been carried out, in part or later: read the
+                    // list again, with the error in sight.
+                    Err(ListError::Other(e)) => {
+                        v.dashboard.action_failed(e);
+                        v.refresh(cx);
                     }
+                    Err(ListError::Rejected(e)) => v.dashboard.error = Some(e),
                     Err(ListError::UntrustedCert {
                         host,
                         key_id,
@@ -895,7 +923,7 @@ impl TrueNasView {
                 },
                 tr!("Restart"),
             ),
-            PowerAction::Start | PowerAction::Resume => return self.trigger_power(res, action, false, window, cx),
+            PowerAction::Start | PowerAction::Resume => return self.trigger_power(res, action, false, cx),
         };
         let answer = window.prompt(
             PromptLevel::Warning,
@@ -904,23 +932,25 @@ impl TrueNasView {
             &[PromptButton::ok(confirm), PromptButton::cancel(tr!("Cancel"))],
             cx,
         );
-        cx.spawn_in(window, async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             if answer.await == Ok(0) {
-                let _ = this.update_in(cx, |v, window, cx| v.trigger_power(res, action, false, window, cx));
+                let _ = this.update(cx, |v, cx| v.trigger_power(res, action, false, cx));
             }
         })
         .detach();
     }
 
     fn save_as_machine_profile(&mut self, res: &TrueNasResource, cx: &mut Context<Self>) {
+        let key = (res.kind, res.name.clone());
+        if !self.saving.insert(key.clone()) {
+            return;
+        }
+        cx.notify();
         let linked = self.target.server_id.clone();
-        let parent_group = linked
-            .as_deref()
-            .and_then(|sid| Store::load().ok()?.profiles.into_iter().find(|p| p.id == sid)?.group);
         let profile = Profile {
             id: new_id("p"),
             name: res.name.clone(),
-            group: parent_group,
+            group: None,
             color: None,
             login_script: Vec::new(),
             terminal: Default::default(),
@@ -949,21 +979,26 @@ impl TrueNasView {
                 vnc_options: self.target.vnc_options.clone(),
             },
         };
-        let save_res = Store::edit(|s| {
-            s.upsert(profile.clone());
-            Ok(())
-        });
-        match save_res {
-            Ok(()) => {
-                self.saved.insert((res.kind, res.name.clone()));
-                cx.emit(TrueNasViewEvent::ProfilesChanged);
-                self.show_notice(tr!("Saved profile “{}”.", res.name), cx);
-            }
-            Err(e) => {
-                self.dashboard.error = Some(tr!("Couldn't save: {e}", e = e));
+        // Off the UI thread: writing the profiles may wait for the Keychain.
+        let saved = cx
+            .background_executor()
+            .spawn(async move { crate::dashboard::save_machine_profile(profile, linked.as_deref()) });
+        cx.spawn(async move |this, cx| {
+            let saved = saved.await;
+            let _ = this.update(cx, |v, cx| {
+                v.saving.remove(&key);
+                match saved {
+                    Ok(()) => {
+                        cx.emit(TrueNasViewEvent::ProfilesChanged);
+                        v.show_notice(tr!("Saved profile “{}”.", key.1), cx);
+                        v.saved.insert(key);
+                    }
+                    Err(e) => v.dashboard.error = Some(tr!("Couldn't save: {e}", e = e)),
+                }
                 cx.notify();
-            }
-        }
+            });
+        })
+        .detach();
     }
 
     /// One machine: name, console badge, type and size; state; its one
@@ -1034,8 +1069,8 @@ impl TrueNasView {
                 b.opacity(0.55).cursor_default().into_any_element()
             } else {
                 let r = res.clone();
-                b.on_click(cx.listener(move |v, _, window, cx| {
-                    v.trigger_power(r.clone(), act, false, window, cx);
+                b.on_click(cx.listener(move |v, _, _, cx| {
+                    v.trigger_power(r.clone(), act, false, cx);
                 }))
                 .into_any_element()
             }
@@ -1274,7 +1309,7 @@ impl TrueNasView {
             items.push(
                 Entry::item(
                     if paused { tr!("Resume") } else { tr!("Start") },
-                    row_action(&view, res, move |v, r, w, cx| v.trigger_power(r, act, false, w, cx)),
+                    row_action(&view, res, move |v, r, _, cx| v.trigger_power(r, act, false, cx)),
                 )
                 .icon("play")
                 .enabled(!busy),
@@ -1287,7 +1322,7 @@ impl TrueNasView {
                         } else {
                             tr!("Start & connect")
                         },
-                        row_action(&view, res, move |v, r, w, cx| v.trigger_power(r, act, true, w, cx)),
+                        row_action(&view, res, move |v, r, _, cx| v.trigger_power(r, act, true, cx)),
                     )
                     .icon(console_icon(probe.primary))
                     .enabled(!busy),
@@ -1298,7 +1333,7 @@ impl TrueNasView {
             items.push(
                 Entry::item(
                     tr!("Open display in the browser"),
-                    row_action(&view, res, |v, r, w, cx| v.open_display_in_browser(r, w, cx)),
+                    row_action(&view, res, |v, r, _, cx| v.open_display_in_browser(r, cx)),
                 )
                 .icon("link")
                 .enabled(running && !busy),
@@ -1310,7 +1345,10 @@ impl TrueNasView {
             row_action(&view, res, |v, r, _, cx| v.save_as_machine_profile(&r, cx)),
         )
         .icon("plus");
-        items.push(if self.saved.contains(&(res.kind, res.name.clone())) {
+        let name = (res.kind, res.name.clone());
+        items.push(if self.saving.contains(&name) {
+            save.shortcut(tr!("Saving…")).enabled(false)
+        } else if self.saved.contains(&name) {
             save.shortcut(tr!("Saved"))
         } else {
             save
@@ -1504,9 +1542,9 @@ impl Render for TrueNasView {
                         )
                         .when(self.dashboard.loading, |d| d.opacity(0.55).cursor_default())
                         .when_some(refresh_tip, |d, tip| d.tooltip(crate::ui::tooltip(tip)))
-                        .on_click(cx.listener(|v, _, window, cx| {
+                        .on_click(cx.listener(|v, _, _, cx| {
                             if !v.dashboard.loading {
-                                v.refresh(window, cx);
+                                v.refresh(cx);
                             }
                         })),
                     )
@@ -1611,7 +1649,7 @@ impl Render for TrueNasView {
                                         ButtonKind::Primary
                                     },
                                 )
-                                .on_click(cx.listener(|v, _, window, cx| v.trust_cert_and_retry(window, cx))),
+                                .on_click(cx.listener(|v, _, _, cx| v.trust_cert_and_retry(cx))),
                             ),
                         ),
                 )
@@ -1673,7 +1711,7 @@ impl Render for TrueNasView {
                         .child(
                             div().flex().justify_end().child(
                                 crate::ui::btn("tn-dash-login", tr!("Connect"), ButtonKind::Primary)
-                                    .on_click(cx.listener(|v, _, window, cx| v.submit_secret(window, cx))),
+                                    .on_click(cx.listener(|v, _, _, cx| v.submit_secret(cx))),
                             ),
                         ),
                 )
@@ -1697,8 +1735,8 @@ impl Render for TrueNasView {
             let kind_total = all.iter().filter(in_kind).count();
             let stopped_count = kind_total - running_count;
 
-            let matches = |r: &&TrueNasResource| -> bool {
-                if !in_kind(r) {
+            let matches = |r: &TrueNasResource| -> bool {
+                if !in_kind(&r) {
                     return false;
                 }
                 match self.status_filter {
@@ -1722,7 +1760,33 @@ impl Render for TrueNasView {
                 }
                 true
             };
-            let filtered: Vec<&TrueNasResource> = all.iter().filter(matches).collect();
+            let mut rows = Vec::new();
+            let listed: Vec<usize> = (0..all.len()).filter(|i| matches(&all[*i])).collect();
+            for kind in [ResourceKind::Vm, ResourceKind::Container, ResourceKind::App] {
+                let of_kind: Vec<Row> = listed
+                    .iter()
+                    .filter(|i| all[**i].kind == kind)
+                    .map(|i| Row::Machine(*i))
+                    .collect();
+                let n = of_kind.len();
+                if n == 0 {
+                    continue;
+                }
+                rows.push(Row::Heading(match kind {
+                    ResourceKind::Vm => tr!("VIRTUAL MACHINES ({n})", n = n),
+                    ResourceKind::Container => tr!("CONTAINERS ({n})", n = n),
+                    _ => tr!("APPS ({n})", n = n),
+                }));
+                rows.extend(of_kind);
+            }
+            if rows.is_empty() {
+                rows.push(Row::Empty(if all.is_empty() {
+                    tr!("No VMs, containers or apps on this server.")
+                } else {
+                    tr!("No matching machines.")
+                }));
+            }
+            self.rows.show(&rows);
 
             let mut status_chips = div()
                 .flex()
@@ -1802,56 +1866,22 @@ impl Render for TrueNasView {
                 .child(status_chips)
                 .child(self.search.clone());
 
-            let section_heading = |title: String| {
-                div()
-                    .flex_none()
-                    .pt(px(14.))
-                    .pb(px(6.))
-                    .text_size(px(11.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(muted)
-                    .child(title)
-            };
-
-            let mut list = div()
-                .id("tn-dashboard-scroll")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .px(px(22.))
-                .pb(px(14.))
-                .flex()
-                .flex_col();
-            for kind in [ResourceKind::Vm, ResourceKind::Container, ResourceKind::App] {
-                let rows: Vec<&TrueNasResource> = filtered.iter().copied().filter(|r| r.kind == kind).collect();
-                if rows.is_empty() {
-                    continue;
-                }
-                let n = rows.len();
-                list = list.child(section_heading(match kind {
-                    ResourceKind::Vm => tr!("VIRTUAL MACHINES ({n})", n = n),
-                    ResourceKind::Container => tr!("CONTAINERS ({n})", n = n),
-                    _ => tr!("APPS ({n})", n = n),
-                }));
-                for r in rows {
-                    list = list.child(self.render_row(r, cx));
-                }
-            }
-            if filtered.is_empty() {
-                list = list.child(
-                    div()
-                        .py(px(36.))
-                        .flex()
-                        .justify_center()
-                        .text_size(px(12.5))
-                        .text_color(muted)
-                        .child(if all.is_empty() {
-                            tr!("No VMs, containers or apps on this server.")
-                        } else {
-                            tr!("No matching machines.")
-                        }),
-                );
-            }
+            // Only the rows in sight are built.
+            let view = cx.entity();
+            let list = list(self.rows.state.clone(), move |i, _, cx| {
+                view.update(cx, |v, cx| match rows.get(i) {
+                    Some(Row::Machine(at)) => {
+                        let machine = v.snapshot.as_ref().and_then(|s| s.resources.get(*at));
+                        crate::dashboard::list_row().children(machine.map(|r| v.render_row(r, cx)))
+                    }
+                    Some(row) => crate::dashboard::plain_row(row),
+                    None => div(),
+                })
+                .into_any_element()
+            })
+            .flex_1()
+            .min_h_0()
+            .pb(px(14.));
             div()
                 .flex_1()
                 .min_h_0()
@@ -1882,16 +1912,16 @@ impl Render for TrueNasView {
                         .child(
                             // When the saved key or password is the problem.
                             crate::ui::btn("tn-sign-in-again", tr!("Sign in again…"), ButtonKind::Secondary).on_click(
-                                cx.listener(|v, _, window, cx| {
+                                cx.listener(|v, _, _, cx| {
                                     v.dashboard.sign_in_again();
-                                    v.secret_input.read(cx).focus(window);
+                                    v.focus_secret(cx);
                                     cx.notify();
                                 }),
                             ),
                         )
                         .child(
                             crate::ui::btn("tn-retry-empty", tr!("Retry"), ButtonKind::Primary)
-                                .on_click(cx.listener(|v, _, window, cx| v.refresh(window, cx))),
+                                .on_click(cx.listener(|v, _, _, cx| v.refresh(cx))),
                         ),
                 )
                 .into_any_element()

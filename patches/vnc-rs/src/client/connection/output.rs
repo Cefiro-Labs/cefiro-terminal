@@ -6,17 +6,17 @@ pub(super) async fn report_error(
     output: &Sender<VncEvent>,
     stop: &mut oneshot::Receiver<()>,
 ) {
-    let message = match &error {
+    let event = match &error {
         // The network bridge closes with EOF on normal disconnection.
         VncError::IoError(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return,
-        VncError::IoError(error) => error.to_string(),
-        error => error.to_string(),
+        VncError::DesktopTooLarge(width, height) => VncEvent::DesktopTooLarge((*width, *height).into()),
+        error => VncEvent::Error(error.to_string()),
     };
     tracing::error!("Error occurs during the decoding {:?}", error);
     tokio::select! {
         biased;
         _ = stop => {},
-        _ = output.send(VncEvent::Error(message)) => {},
+        _ = output.send(event) => {},
     }
 }
 

@@ -52,7 +52,9 @@ use gpui::prelude::FluentBuilder;
 use gpui::*;
 
 use crate::gateway::{DIRECT, Gateway, GatewayKind};
-use crate::profile_editor::{FolderPicker, folder_selector_control, render_folder_picker};
+use crate::profile_editor::{
+    FolderPicker, check_jump, check_proxy_password, folder_selector_control, render_folder_picker,
+};
 use crate::profiles::{COLORS, Group, Store};
 use crate::proxy::{Proxy, ProxyKind};
 use crate::text_input::{InputEvent, TextInput};
@@ -581,7 +583,8 @@ pub struct GatewayDialog {
     oc: OpenconnectOptions,
     forti: FortivpnOptions,
     ipsec: IpsecOptions,
-    /// Certificate and key files; the text secrets are in `inputs`.
+    /// Certificate and key files; the text secrets are in `inputs`, and
+    /// `token` is the one last loaded or saved.
     secrets: VpnSecrets,
     /// VPNs: minutes without connections before it disconnects (0: never).
     idle_minutes: u32,
@@ -950,6 +953,7 @@ impl GatewayDialog {
                         && !secrets.cert_label.starts_with("File ")
                         && !secrets.cert_label.starts_with("Archivo ");
                     d.secrets = VpnSecrets {
+                        token: secrets.token,
                         cert: secrets.cert,
                         key: secrets.key,
                         cert_label: secrets.cert_label,
@@ -993,7 +997,8 @@ impl GatewayDialog {
             last_jump: if kind.is_vpn() { Kind::Ssh } else { kind },
             page: Page::General,
             color: gw.color,
-            group: gw.group.filter(|id| groups.iter().any(|g| &g.id == id)),
+            // Also one that is gone: at the root it would connect without the missing hop.
+            group: gw.group,
             groups,
             folder_picker: None,
             route_store,
@@ -1624,8 +1629,23 @@ impl GatewayDialog {
             } else {
                 password.clone()
             };
+            let proxy = Proxy {
+                kind: ProxyKind::Socks5,
+                value: addr.clone(),
+                keychain_id: None,
+            };
+            if let Err(e) = check_proxy_password(&proxy, &typed) {
+                self.value.read(cx).focus(window);
+                return self.fail(Page::General, e, cx);
+            }
             (addr, typed)
         } else {
+            if self.kind == Kind::Ssh
+                && let Err(e) = check_jump(&value)
+            {
+                self.value.read(cx).focus(window);
+                return self.fail(Page::General, e, cx);
+            }
             (value, String::new())
         };
         let kind = self.kind;
@@ -1699,7 +1719,10 @@ impl GatewayDialog {
             }
             _ => Some(None),
         };
+        // Unchanged, an HOTP token may have gone on in the Keychain meanwhile.
+        let advances = fields.oc.token == "hotp" && fields.secrets.token == self.secrets.token;
         let secrets = fields.secrets;
+        let token = secrets.token.clone();
         let ipsec_files = crate::vmd::IpsecFiles {
             ca: self.ipsec_files.ca.clone(),
             p12: self.ipsec_files.p12.clone(),
@@ -1716,6 +1739,7 @@ impl GatewayDialog {
         };
         let forget_old_vpn = self.initial_was_vpn && !kind.is_vpn();
         let old_gw = self.original_gateway.clone();
+        let opened_in = old_gw.as_ref().and_then(|g| g.group.clone());
 
         self.saving = true;
         self.saved_older = false;
@@ -1766,10 +1790,20 @@ impl GatewayDialog {
                             refused = Some(Failed::Name);
                             return Err(tr!("A gateway named “{name}” already exists.", name = name));
                         }
+                        gw.group = match s.settle_location(&gw.id, opened_in.as_deref(), gw.group.take()) {
+                            Ok(group) => group,
+                            Err(e) => {
+                                refused = Some(|e| Failed::At(Page::General, e));
+                                return Err(e);
+                            }
+                        };
                         // Where it hangs: never inside itself, and not every
-                        // kind can go out through another gateway.
+                        // kind can go out through another gateway. One whose
+                        // place is gone doesn't connect until it is moved.
                         let place = if gw.group.as_deref().is_some_and(|p| s.is_descendant(p, &gw.id)) {
                             Some(tr!("A gateway can't go inside itself.").to_string())
+                        } else if gw.group.as_deref().is_some_and(|p| !s.container_exists(p)) {
+                            None
                         } else {
                             let outer = s.gateway_chain(gw.group.as_deref());
                             crate::profiles::nesting_problem(&gw.kind, outer.as_ref())
@@ -1795,12 +1829,18 @@ impl GatewayDialog {
                                     (!password.is_empty()).then(|| password.clone()),
                                 );
                             }
+                            let account = crate::vmd::secrets_account(&gw.id);
+                            let mut secrets = secrets.clone();
+                            if advances {
+                                let current = crate::keychain::try_get_locked(&account)?;
+                                secrets.token = crate::vmd::current_hotp_token(&secrets.token, current);
+                            }
                             let value = if secrets.is_empty() {
                                 None
                             } else {
                                 Some(serde_json::to_string(&secrets).map_err(|e| e.to_string())?)
                             };
-                            changes.insert(crate::vmd::secrets_account(&gw.id), value);
+                            changes.insert(account, value);
                         }
                         if forget_old_vpn {
                             crate::profiles::clear_vpn_credentials(&gw.id, changes);
@@ -1841,6 +1881,7 @@ impl GatewayDialog {
                             d.initial_was_vpn = saved.kind.in_vm();
                             d.original_gateway = Some(saved);
                             d.has_password = has_password_after;
+                            d.secrets.token = token;
                             d.saved_servers = saved_servers;
                             d.initial_fp = saved_fp;
                             d.saved_older = true;
@@ -3168,7 +3209,14 @@ impl GatewayDialog {
         let typed = self.name.read(cx).text().trim();
         let name = if typed.is_empty() { self.kind.label() } else { typed };
         let outer = self.route_store.gateway_chain(self.group.as_deref());
-        let problem = self.kind.nesting_problem(self.saml, outer.as_ref());
+        let gone = (self.group.as_deref()).is_some_and(|id| !self.groups.iter().any(|g| g.id == id));
+        let problem = if gone {
+            Some(
+                tr!("The place it was in no longer exists: it won't connect until you choose another location.").into(),
+            )
+        } else {
+            self.kind.nesting_problem(self.saml, outer.as_ref())
+        };
         let explanation = if self.kind.is_vpn() {
             tr!(
                 "The tunnel runs isolated in the micro-VM. Everything that hangs from it in the sidebar goes out through it; the rest keeps its route."
@@ -4634,10 +4682,8 @@ impl Render for GatewayDialog {
                                     }
                                     let g = g.clone();
                                     if let Some(ws) = d.workspace.upgrade() {
-                                        ws.update(cx, |ws, cx| {
-                                            ws.close_modal(window, cx);
-                                            ws.delete_gateway(g, window, cx);
-                                        });
+                                        // It closes this editor once confirmed.
+                                        ws.update(cx, |ws, cx| ws.delete_gateway(g, window, cx));
                                     }
                                 })),
                         )

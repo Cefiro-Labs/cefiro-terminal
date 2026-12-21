@@ -591,9 +591,11 @@ impl EntityInputHandler for TextInput {
         _w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.edit(false, |this| {
+        if self.edit(false, |this| {
             this.delete_selection();
-        });
+        }) {
+            self.changed(cx);
+        }
         self.marked = (!new_text.is_empty()).then(|| new_text.to_string());
         cx.notify();
     }
@@ -814,6 +816,74 @@ impl Render for TextInput {
                         .child(crate::ui::icon(eye_icon, 13.5, to_hsla(t.muted))),
                 )
             })
+    }
+}
+
+/// Have macOS forget the compositions (a dead key, an input method's text)
+/// that our views no longer show as theirs. Its text input keeps them per
+/// window, so one left half way in a pane would end up in the next key typed
+/// anywhere else in it.
+pub fn discard_abandoned_compositions(cx: &App) {
+    // Not now: AppKit asks the views what they are composing, and they need
+    // the app this is called from.
+    #[cfg(target_os = "macos")]
+    cx.spawn(async move |_| mac_input::discard_abandoned()).detach();
+}
+
+#[cfg(target_os = "macos")]
+mod mac_input {
+    use std::ffi::{CStr, c_char, c_void};
+
+    type Id = *mut c_void;
+    type Sel = *mut c_void;
+
+    #[link(name = "AppKit", kind = "framework")]
+    #[link(name = "objc")]
+    unsafe extern "C" {
+        fn sel_registerName(name: *const c_char) -> Sel;
+        fn objc_msgSend();
+        /// Null until there is an application (tests have none).
+        static NSApp: Id;
+    }
+
+    fn sel(name: &CStr) -> Sel {
+        // SAFETY: a NUL-terminated selector name.
+        unsafe { sel_registerName(name.as_ptr()) }
+    }
+
+    /// `discardMarkedText` for the first responder of each window, unless it
+    /// is composing something.
+    pub fn discard_abandoned() {
+        // SAFETY: on the main thread (gpui's foreground executor); plain
+        // property reads and a method without arguments, sent only to
+        // objects that respond to them, none kept.
+        unsafe {
+            let id_fn: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc_msgSend as *const c_void);
+            let at_fn: unsafe extern "C" fn(Id, Sel, usize) -> Id = std::mem::transmute(objc_msgSend as *const c_void);
+            let count_fn: unsafe extern "C" fn(Id, Sel) -> usize = std::mem::transmute(objc_msgSend as *const c_void);
+            let bool_fn: unsafe extern "C" fn(Id, Sel) -> bool = std::mem::transmute(objc_msgSend as *const c_void);
+            let has_fn: unsafe extern "C" fn(Id, Sel, Sel) -> bool = std::mem::transmute(objc_msgSend as *const c_void);
+            let void_fn: unsafe extern "C" fn(Id, Sel) = std::mem::transmute(objc_msgSend as *const c_void);
+            if NSApp.is_null() {
+                return;
+            }
+            let windows = id_fn(NSApp, sel(c"windows"));
+            for i in 0..count_fn(windows, sel(c"count")) {
+                let view = id_fn(at_fn(windows, sel(c"objectAtIndex:"), i), sel(c"firstResponder"));
+                let responds = |name| has_fn(view, sel(c"respondsToSelector:"), sel(name));
+                if view.is_null()
+                    || !responds(c"hasMarkedText")
+                    || !responds(c"inputContext")
+                    || bool_fn(view, sel(c"hasMarkedText"))
+                {
+                    continue;
+                }
+                let context = id_fn(view, sel(c"inputContext"));
+                if !context.is_null() {
+                    void_fn(context, sel(c"discardMarkedText"));
+                }
+            }
+        }
     }
 }
 

@@ -1,7 +1,7 @@
 //! Who is on the other end of the daemon's control socket, by its code
-//! signature (macOS): the peer is identified by its audit token, which,
-//! unlike a pid, cannot be reused by another process, and Security.framework
-//! checks its running code against a requirement.
+//! signature (macOS): the audit token of the socket, which, unlike a pid,
+//! cannot be reused by another process, gives a running process, and
+//! Security.framework checks its code against a requirement.
 //!
 //! [`check`] lets a peer in when its code satisfies the daemon's own
 //! designated requirement:
@@ -20,9 +20,12 @@
 //! the token would have to sit in a file that any process of the same user
 //! can read, which adds nothing to the same-user check.
 //!
-//! Every process of the same user can still ask for the VM's services
-//! through the real app; what this stops is other programs (a script, `nc`)
-//! talking to the socket directly.
+//! What this stops is other programs (a script, `nc`) talking to the socket
+//! directly. It is not a barrier against malicious code of the same user: the
+//! token names the last process that used that end of the socket, so a program
+//! that connects and starts the real app with the socket inherited is taken
+//! for it, and a challenge between two checks doesn't change that (it keeps
+//! its own copy to answer with). See `vm/README.md`.
 
 use std::ffi::c_void;
 use std::os::unix::net::UnixStream;
@@ -137,7 +140,7 @@ impl Code {
             .flatten()
     }
 
-    /// The process on the other end of `s`, by its audit token.
+    /// The process that last used the other end of `s`, by its audit token.
     pub fn peer(s: &UnixStream) -> Option<Code> {
         let fd = std::os::fd::AsRawFd::as_raw_fd(s);
         let mut token = [0u32; 8];

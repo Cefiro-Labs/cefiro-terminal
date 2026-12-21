@@ -276,9 +276,45 @@ pub fn expand_command(cmd: &str, host: &str, port: u16, user: &str) -> String {
     out
 }
 
+/// Why there is no stream through a proxy.
+#[derive(Debug)]
+pub struct Failure {
+    pub why: String,
+    /// Trying again alone would only repeat it: the proxy refused the user or
+    /// the destination, or something in its settings is wrong.
+    pub lasting: bool,
+}
+
+impl Failure {
+    fn lasting(why: impl Into<String>) -> Self {
+        Failure {
+            why: why.into(),
+            lasting: true,
+        }
+    }
+}
+
+impl From<String> for Failure {
+    fn from(why: String) -> Self {
+        Failure { why, lasting: false }
+    }
+}
+
+impl From<&str> for Failure {
+    fn from(why: &str) -> Self {
+        why.to_string().into()
+    }
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.why)
+    }
+}
+
 /// Open a stream to host:port through the proxy.
 #[cfg(test)]
-pub async fn connect(proxy: &Proxy, host: &str, port: u16, user: &str) -> Result<Box<dyn Stream>, String> {
+pub async fn connect(proxy: &Proxy, host: &str, port: u16, user: &str) -> Result<Box<dyn Stream>, Failure> {
     connect_logged(proxy, host, port, user, |_| {}).await
 }
 
@@ -290,14 +326,18 @@ pub async fn connect_logged(
     port: u16,
     user: &str,
     on_stderr: impl Fn(String) + Send + 'static,
-) -> Result<Box<dyn Stream>, String> {
+) -> Result<Box<dyn Stream>, Failure> {
     let io = |e: std::io::Error| e.to_string();
     match proxy.kind {
-        ProxyKind::None => Ok(Box::new(TcpStream::connect((host, port)).await.map_err(io)?)),
+        ProxyKind::None => {
+            let s = TcpStream::connect((host, port)).await.map_err(io)?;
+            let _ = s.set_nodelay(true);
+            Ok(Box::new(s))
+        }
         ProxyKind::Command => {
-            validate_host(host)?;
+            validate_host(host).map_err(Failure::lasting)?;
             if proxy.value.contains("%r") {
-                validate_user(user)?;
+                validate_user(user).map_err(Failure::lasting)?;
             }
             // `exec`, like OpenSSH, so no idle shell is left wrapping the command.
             let cmd = format!("exec {}", expand_command(&proxy.value, host, port, user));
@@ -334,13 +374,16 @@ pub async fn connect_logged(
             }))
         }
         ProxyKind::Socks5 | ProxyKind::Http => {
-            validate_host(host)?;
-            let (ph, pp, _) = split_addr(&proxy.value)?;
+            validate_host(host).map_err(Failure::lasting)?;
+            let (ph, pp, _) = split_addr(&proxy.value).map_err(Failure::lasting)?;
             // Before connecting: a Keychain prompt must not keep the proxy waiting.
-            let cred = credentials(proxy, crate::keychain::try_get_async).await?;
+            let cred = credentials(proxy, crate::keychain::try_get_async)
+                .await
+                .map_err(Failure::lasting)?;
             let s = TcpStream::connect((ph.as_str(), pp))
                 .await
                 .map_err(|e| format!("proxy: {e}"))?;
+            let _ = s.set_nodelay(true);
             request(proxy, Box::new(s), host, port, cred).await
         }
     }
@@ -353,9 +396,16 @@ pub fn proxy_addr(proxy: &Proxy) -> Result<(String, u16), String> {
 
 /// Ask a SOCKS5 or HTTP CONNECT proxy, already reached over `s`, for a
 /// stream to `host:port`.
-pub async fn connect_over(proxy: &Proxy, s: Box<dyn Stream>, host: &str, port: u16) -> Result<Box<dyn Stream>, String> {
-    validate_host(host)?;
-    let cred = credentials(proxy, crate::keychain::try_get_async).await?;
+pub async fn connect_over(
+    proxy: &Proxy,
+    s: Box<dyn Stream>,
+    host: &str,
+    port: u16,
+) -> Result<Box<dyn Stream>, Failure> {
+    validate_host(host).map_err(Failure::lasting)?;
+    let cred = credentials(proxy, crate::keychain::try_get_async)
+        .await
+        .map_err(Failure::lasting)?;
     request(proxy, s, host, port, cred).await
 }
 
@@ -366,9 +416,9 @@ async fn request(
     host: &str,
     port: u16,
     cred: Option<(String, String)>,
-) -> Result<Box<dyn Stream>, String> {
+) -> Result<Box<dyn Stream>, Failure> {
     let io = |e: std::io::Error| e.to_string();
-    validate_host(host)?;
+    validate_host(host).map_err(Failure::lasting)?;
     match proxy.kind {
         ProxyKind::Socks5 => {
             socks5_connect(&mut s, host, port, cred).await?;
@@ -399,19 +449,24 @@ async fn request(
             }
             let status = String::from_utf8_lossy(&head);
             let line = status.lines().next().unwrap_or("");
-            if line.split_whitespace().nth(1) != Some("200") {
+            let code = line.split_whitespace().nth(1);
+            if code != Some("200") {
                 let safe: String = crate::ssh::sanitize_server_text(line)
                     .replace(['\r', '\n'], " ")
                     .chars()
                     .take(256)
                     .collect();
-                return Err(tr!("the HTTP proxy answered: {line}", line = safe));
+                return Err(Failure {
+                    why: tr!("the HTTP proxy answered: {line}", line = safe),
+                    // 4xx is about what was asked (a wrong password, a destination not allowed).
+                    lasting: code.is_some_and(|c| c.starts_with('4') && c != "408" && c != "429"),
+                });
             }
             Ok(s)
         }
-        ProxyKind::None | ProxyKind::Command => {
-            Err(tr!("only a SOCKS5 or HTTP proxy can go inside another gateway").into())
-        }
+        ProxyKind::None | ProxyKind::Command => Err(Failure::lasting(tr!(
+            "only a SOCKS5 or HTTP proxy can go inside another gateway"
+        ))),
     }
 }
 
@@ -441,7 +496,7 @@ async fn socks5_connect(
     host: &str,
     port: u16,
     cred: Option<(String, String)>,
-) -> Result<(), String> {
+) -> Result<(), Failure> {
     let io = |e: std::io::Error| e.to_string();
     let methods: &[u8] = if cred.is_some() { &[0, 2] } else { &[0] };
     s.write_all(&[5, methods.len() as u8]).await.map_err(io)?;
@@ -449,13 +504,13 @@ async fn socks5_connect(
     let mut r = [0u8; 2];
     s.read_exact(&mut r).await.map_err(io)?;
     if r[0] != 5 {
-        return Err(tr!("SOCKS5: unexpected version ({})", r[0]));
+        return Err(tr!("SOCKS5: unexpected version ({})", r[0]).into());
     }
     match (r[1], &cred) {
         (0, _) => {}
         (2, Some((u, p))) => {
             if u.len() > 255 || p.len() > 255 {
-                return Err(tr!("SOCKS5: user or password too long (>255 bytes)").into());
+                return Err(Failure::lasting(tr!("SOCKS5: user or password too long (>255 bytes)")));
             }
             let mut m = vec![1, u.len() as u8];
             m.extend(u.as_bytes());
@@ -464,10 +519,14 @@ async fn socks5_connect(
             s.write_all(&m).await.map_err(io)?;
             s.read_exact(&mut r).await.map_err(io)?;
             if r[1] != 0 {
-                return Err(tr!("SOCKS5: wrong user or password").into());
+                return Err(Failure::lasting(tr!("SOCKS5: wrong user or password")));
             }
         }
-        _ => return Err(tr!("SOCKS5: the proxy asks for an unsupported authentication method").into()),
+        _ => {
+            return Err(Failure::lasting(tr!(
+                "SOCKS5: the proxy asks for an unsupported authentication method"
+            )));
+        }
     }
     let mut req = vec![5, 1, 0];
     match host.parse::<std::net::IpAddr>() {
@@ -481,7 +540,7 @@ async fn socks5_connect(
         }
         Err(_) => {
             if host.len() > 255 {
-                return Err(tr!("SOCKS5: host name too long (>255 bytes)").into());
+                return Err(Failure::lasting(tr!("SOCKS5: host name too long (>255 bytes)")));
             }
             req.push(3);
             req.push(host.len() as u8);
@@ -493,16 +552,20 @@ async fn socks5_connect(
     let mut hdr = [0u8; 4];
     s.read_exact(&mut hdr).await.map_err(io)?;
     if hdr[0] != 5 {
-        return Err(tr!("SOCKS5: invalid answer (version {})", hdr[0]));
+        return Err(tr!("SOCKS5: invalid answer (version {})", hdr[0]).into());
     }
     if hdr[1] != 0 {
-        return Err(tr!("SOCKS5: connection refused (code {})", hdr[1]));
+        return Err(Failure {
+            why: tr!("SOCKS5: connection refused (code {})", hdr[1]),
+            // Not allowed by the proxy's rules.
+            lasting: hdr[1] == 2,
+        });
     }
     let skip = match hdr[3] {
         1 => 4,
         4 => 16,
         3 => s.read_u8().await.map_err(io)? as usize,
-        other => return Err(tr!("SOCKS5: unknown address type ({other})", other = other)),
+        other => return Err(tr!("SOCKS5: unknown address type ({other})", other = other).into()),
     } + 2;
     let mut rest = vec![0u8; skip];
     s.read_exact(&mut rest).await.map_err(io)?;
@@ -582,6 +645,46 @@ mod tests {
         assert!(validate_host("-oProxyCommand=id").is_err());
         assert!(validate_user("ana").is_ok());
         assert!(validate_user("ana$(id)").is_err());
+    }
+
+    /// A refusal is told from a proxy that may answer better later.
+    #[test]
+    fn refusals_are_lasting() {
+        async fn answer(kind: ProxyKind, reply: &'static [u8]) -> Failure {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let value = format!("127.0.0.1:{}", l.local_addr().unwrap().port());
+            tokio::spawn(async move {
+                let (mut s, _) = l.accept().await.unwrap();
+                s.write_all(reply).await.unwrap();
+                let _ = tokio::io::copy(&mut s, &mut tokio::io::sink()).await;
+            });
+            let p = Proxy {
+                kind,
+                value,
+                ..Default::default()
+            };
+            connect(&p, "web", 22, "ana").await.err().unwrap()
+        }
+        crate::ssh::runtime().block_on(async {
+            for (kind, reply, lasting) in [
+                (ProxyKind::Http, &b"HTTP/1.1 407 Who are you\r\n\r\n"[..], true),
+                (ProxyKind::Http, b"HTTP/1.1 403 Forbidden\r\n\r\n", true),
+                (ProxyKind::Http, b"HTTP/1.1 503 Not now\r\n\r\n", false),
+                (ProxyKind::Socks5, b"\x05\xff", true),
+                (ProxyKind::Socks5, b"\x05\x00\x05\x02\x00\x01", true),
+                (ProxyKind::Socks5, b"\x05\x00\x05\x05\x00\x01", false),
+            ] {
+                let f = answer(kind, reply).await;
+                assert_eq!(f.lasting, lasting, "{f}");
+            }
+            let p = Proxy {
+                kind: ProxyKind::Socks5,
+                value: "127.0.0.1:1".into(),
+                ..Default::default()
+            };
+            assert!(!connect(&p, "web", 22, "ana").await.err().unwrap().lasting);
+            assert!(connect(&p, "bad;host", 22, "ana").await.err().unwrap().lasting);
+        });
     }
 
     /// SOCKS5 client against our own SOCKS server, HTTP CONNECT against a fake proxy,

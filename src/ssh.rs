@@ -135,13 +135,16 @@ pub const KEEPALIVES: [u32; 6] = [0, 15, 30, 60, 120, 300];
 pub const CONNECT_TIMEOUTS: [u32; 5] = [5, 10, 15, 30, 60];
 pub const TERM_NAMES: [&str; 5] = ["xterm-256color", "xterm", "vt100", "vt220", "linux"];
 
-/// Optional OpenSSH settings. Keep the environment reference until we dial.
+/// Optional OpenSSH settings. Keep the variables and `%` tokens until we dial.
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct IdentityOptions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub certificates: Vec<PathBuf>,
+    /// The agent to forward when it isn't the one used to sign in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forward_agent: Option<String>,
 }
 
 /// Where to connect. `alias` is the ~/.ssh/config Host name (or profile name).
@@ -181,7 +184,8 @@ pub struct SshTarget {
 impl SshTarget {
     /// Resolve "alias", "user@host" or "user@host:port" against ~/.ssh/config.
     pub fn resolve(spec: &str, cfg: &SshConfig) -> Self {
-        let (user, rest) = match spec.split_once('@') {
+        // The last `@`: a user name may have one (`ana@corp.example@host`).
+        let (user, rest) = match spec.rsplit_once('@') {
             Some((u, r)) => (Some(u.to_string()), r),
             None => (None, spec),
         };
@@ -196,11 +200,15 @@ impl SshTarget {
                 .or(r.user)
                 .or_else(|| std::env::var("USER").ok())
                 .unwrap_or_else(|| "root".into()),
-            identity_files: r.identity_files,
-            identity: (r.identity_agent.is_some() || !r.certificate_files.is_empty()).then(|| {
+            identity_files: with_name(r.identity_files, name),
+            identity: (r.identity_agent.is_some()
+                || !r.certificate_files.is_empty()
+                || r.forward_agent_socket.is_some())
+            .then(|| {
                 Box::new(IdentityOptions {
-                    agent: r.identity_agent,
-                    certificates: r.certificate_files,
+                    agent: r.identity_agent.map(|a| fill_name(&a, name)),
+                    certificates: with_name(r.certificate_files, name),
+                    forward_agent: r.forward_agent_socket.map(|a| fill_name(&a, name)),
                 })
             }),
             proxy_jump: r.proxy_jump,
@@ -226,28 +234,55 @@ impl SshTarget {
         }
     }
 
+    /// The agent used to sign in.
     fn agent_socket(&self) -> Option<PathBuf> {
-        let spec = self
-            .identity
-            .as_ref()
-            .and_then(|i| i.agent.as_deref())
-            .unwrap_or("SSH_AUTH_SOCK");
-        if spec.eq_ignore_ascii_case("none") {
-            return None;
+        match self.identity.as_ref().and_then(|i| i.agent.as_deref()) {
+            None | Some("SSH_AUTH_SOCK") => std::env::var_os("SSH_AUTH_SOCK")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute()),
+            Some(spec) if spec.eq_ignore_ascii_case("none") => None,
+            Some(spec) => self.socket(spec),
         }
-        let path = if spec == "SSH_AUTH_SOCK" {
-            PathBuf::from(std::env::var_os(spec)?)
-        } else if let Some(name) = spec.strip_prefix('$').filter(|n| !n.starts_with('{')) {
+    }
+
+    /// The agent the server may use: the one `ForwardAgent` names or, if it
+    /// just says yes, the one used to sign in.
+    fn forwarded_agent(&self) -> Option<PathBuf> {
+        match self.identity.as_ref().and_then(|i| i.forward_agent.as_deref()) {
+            Some(spec) => self.socket(spec),
+            None => self.agent_socket(),
+        }
+    }
+
+    /// The socket an `IdentityAgent` or `ForwardAgent` value names: a path or
+    /// a `$VARIABLE`. `None` if the variable isn't set or a token is wrong.
+    fn socket(&self, spec: &str) -> Option<PathBuf> {
+        let path = if let Some(name) = spec.strip_prefix('$').filter(|n| !n.starts_with('{')) {
             PathBuf::from(std::env::var_os(name)?)
         } else {
-            expand_tilde(&self.expand_agent(spec)?)
+            expand_tilde(&self.expand(spec)?)
         };
         path.is_absolute().then_some(path)
     }
 
-    /// The `${VAR}` and `%` tokens OpenSSH takes in `IdentityAgent`; `None`
-    /// if a variable isn't set or a token isn't one it knows.
-    fn expand_agent(&self, spec: &str) -> Option<String> {
+    /// Key or certificate files with their variables and tokens expanded. One
+    /// that exists as written, or that can't be expanded, stays as it is.
+    fn expand_files(&self, files: &[PathBuf]) -> Vec<PathBuf> {
+        files
+            .iter()
+            .map(|p| match p.to_str() {
+                Some(s) if s.contains(['$', '%']) && !p.exists() => self.expand(s).map_or(p.clone(), PathBuf::from),
+                _ => p.clone(),
+            })
+            .collect()
+    }
+
+    /// The `${VAR}` and `%` tokens OpenSSH takes in `IdentityFile`,
+    /// `CertificateFile`, `IdentityAgent` and `ForwardAgent`; `None` if a
+    /// variable isn't set or a token isn't one it knows.
+    fn expand(&self, spec: &str) -> Option<String> {
+        let name = || self.alias.as_deref().unwrap_or(&self.host);
+        let jump = || self.proxy_jump.as_deref().unwrap_or_default();
         let mut out = String::new();
         let mut rest = spec;
         while let Some(i) = rest.find(['$', '%']) {
@@ -266,10 +301,18 @@ impl SshTarget {
             }
             match chars.next()? {
                 '%' => out.push('%'),
+                'C' => {
+                    use sha1::Digest as _;
+                    let all = format!("{}{}{}{}{}", local_host()?, self.host, self.port, self.user, jump());
+                    out.extend(sha1::Sha1::digest(all).iter().map(|b| format!("{b:02x}")));
+                }
                 'd' => out.push_str(dirs::home_dir()?.to_str()?),
                 'h' => out.push_str(&self.host),
                 'i' => out.push_str(&unsafe { libc::getuid() }.to_string()),
-                'n' => out.push_str(self.alias.as_deref().unwrap_or(&self.host)),
+                'j' => out.push_str(jump()),
+                'k' | 'n' => out.push_str(name()),
+                'L' => out.push_str(local_host()?.split('.').next()?),
+                'l' => out.push_str(&local_host()?),
                 'p' => out.push_str(&self.port.to_string()),
                 'r' => out.push_str(&self.user),
                 'u' => out.push_str(&std::env::var("USER").ok()?),
@@ -318,6 +361,42 @@ impl SshTarget {
     }
 }
 
+/// The name of this Mac, as `gethostname` gives it.
+fn local_host() -> Option<String> {
+    let mut buf = [0u8; 256];
+    // SAFETY: the buffer is writable for its whole length; one byte is kept for the final NUL.
+    let r = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len() - 1) };
+    let end = buf.iter().position(|b| *b == 0)?;
+    (r == 0).then(|| String::from_utf8_lossy(&buf[..end]).into_owned())
+}
+
+/// Fill in the tokens for the name the host was asked by (`%n`, `%k`): a
+/// profile has its own name by the time the others are expanded.
+fn fill_name(spec: &str, name: &str) -> String {
+    let mut out = String::with_capacity(spec.len());
+    let mut chars = spec.chars();
+    while let Some(c) = chars.next() {
+        match (c, if c == '%' { chars.next() } else { None }) {
+            ('%', Some('n' | 'k')) => out.push_str(&name.replace('%', "%%")),
+            (c, token) => {
+                out.push(c);
+                out.extend(token);
+            }
+        }
+    }
+    out
+}
+
+fn with_name(files: Vec<PathBuf>, name: &str) -> Vec<PathBuf> {
+    files
+        .into_iter()
+        .map(|p| match p.to_str() {
+            Some(s) => fill_name(s, name).into(),
+            None => p,
+        })
+        .collect()
+}
+
 /// Split "host", "host:port", "[v6]", "[v6]:port" or a bare IPv6 address.
 /// A bare IPv6 address has several colons and never carries a port.
 fn split_host_port(rest: &str) -> (&str, Option<u16>) {
@@ -351,6 +430,8 @@ pub(crate) struct Tty {
     screen: Screen,
     pub(crate) keys: flume::Receiver<Vec<u8>>,
     pub(crate) secret_prompt: Arc<std::sync::atomic::AtomicBool>,
+    /// See [`Tty::hold_retries`].
+    held: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Tty {
@@ -359,7 +440,24 @@ impl Tty {
             screen: Screen::Strong(screen),
             keys,
             secret_prompt: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            held: Default::default(),
         }
+    }
+
+    /// If this attempt to connect fails, don't try again without the user: it
+    /// asked something, or was turned down in a way that would only repeat
+    /// (and repeating a refused sign-in can lock the account).
+    pub(crate) fn hold_retries(&self) {
+        self.held.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// A new attempt starts.
+    pub(crate) fn allow_retries(&self) {
+        self.held.store(false, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn retries_held(&self) -> bool {
+        self.held.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Send raw bytes to the screen; false once the tab is gone.
@@ -400,6 +498,7 @@ impl Tty {
             screen,
             keys: self.keys.clone(),
             secret_prompt: self.secret_prompt.clone(),
+            held: self.held.clone(),
         }
     }
 
@@ -422,6 +521,7 @@ impl Tty {
 
     /// Read a line typed by the user. Ctrl-C / Ctrl-D cancel.
     pub(crate) async fn read_line(&self, prompt: &str, echo: bool) -> Result<String> {
+        self.hold_retries();
         struct SecretGuard(Option<Arc<std::sync::atomic::AtomicBool>>);
         impl Drop for SecretGuard {
             fn drop(&mut self) {
@@ -488,6 +588,23 @@ impl Tty {
     }
 }
 
+/// `fut`, given up when the tab closes.
+async fn until_closed<T>(tty: &Tty, fut: impl Future<Output = Result<T>>) -> Result<T> {
+    // One that was never open ("Test connection") has nothing to wait for.
+    if tty.is_closed() {
+        return fut.await;
+    }
+    let closed = async {
+        while !tty.is_closed() {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    };
+    tokio::select! {
+        r = fut => r,
+        _ = closed => bail!("{}", tr!("Cancelled")),
+    }
+}
+
 // ---- russh client handler ----------------------------------------------------
 
 pub struct Client {
@@ -501,6 +618,9 @@ pub struct Client {
     host_key: HostKeyPolicy,
     /// The gateway's own known_hosts; `None` = `~/.ssh/known_hosts`.
     known_hosts: Option<PathBuf>,
+    /// Set when the server says it is hanging up (e.g. too many wrong
+    /// passwords), to tell that from a network that drops.
+    hung_up: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Tracks whether the handshake is blocked on the user (host-key question),
@@ -785,6 +905,16 @@ impl client::Handler for Client {
         }
     }
 
+    async fn disconnected(&mut self, reason: client::DisconnectReason<Self::Error>) -> Result<(), Self::Error> {
+        match reason {
+            client::DisconnectReason::ReceivedDisconnect(_) => {
+                self.hung_up.store(true, std::sync::atomic::Ordering::Release);
+                Ok(())
+            }
+            client::DisconnectReason::Error(e) => Err(e),
+        }
+    }
+
     async fn auth_banner(&mut self, banner: &str, _s: &mut client::Session) -> Result<(), Self::Error> {
         self.tty.print(&sanitize_server_text(banner));
         Ok(())
@@ -813,8 +943,12 @@ impl client::Handler for Client {
         reply.accept().await;
         let extras = self.extras.clone();
         let task = tokio::spawn(async move {
+            // A stream closes its channel when it is dropped, also if there is
+            // nobody to connect to.
+            let remote = channel.into_stream();
             if let Ok(t) = tokio::net::TcpStream::connect((host.as_str(), port)).await {
-                crate::forward::pipe(t, channel.into_stream()).await;
+                let _ = t.set_nodelay(true);
+                crate::forward::pipe(t, remote).await;
             }
         });
         if let Some(e) = extras {
@@ -842,8 +976,9 @@ impl client::Handler for Client {
         };
         reply.accept().await;
         tokio::spawn(async move {
+            let remote = channel.into_stream();
             if let Ok(agent) = tokio::net::UnixStream::connect(sock).await {
-                crate::forward::pipe(agent, channel.into_stream()).await;
+                crate::forward::pipe(agent, remote).await;
             }
         });
         Ok(())
@@ -918,6 +1053,7 @@ async fn x11_bridge(display: &crate::x11::Display, channel: russh::Channel<clien
             )
             .await
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "X11 connect timed out"))??;
+            let _ = s.set_nodelay(true);
             tokio::time::timeout(Duration::from_secs(10), s.write_all(&setup))
                 .await
                 .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "X11 write timed out"))??;
@@ -1011,6 +1147,8 @@ fn client_config(target: &SshTarget) -> Arc<client::Config> {
         inactivity_timeout: None,
         keepalive_interval: (o.keepalive_secs > 0).then(|| std::time::Duration::from_secs(u64::from(o.keepalive_secs))),
         keepalive_max: 4,
+        // Each key is a packet: don't hold it until the last one is acknowledged.
+        nodelay: true,
         preferred,
         ..Default::default()
     })
@@ -1063,9 +1201,11 @@ fn connect_and_auth<'a>(
 ) -> ConnectFut<'a> {
     Box::pin(async move {
         if depth > 8 {
+            tty.hold_retries();
             bail!("{}", tr!("too many ProxyJump hops"));
         }
         let user_wait = Arc::new(UserWait::default());
+        let hung_up = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let handler = Client {
             host: target.host.clone(),
             port: target.port,
@@ -1074,6 +1214,7 @@ fn connect_and_auth<'a>(
             user_wait: user_wait.clone(),
             host_key: target.options.host_key,
             known_hosts: target.gateway.as_ref().map(|g| g.known_hosts_path()),
+            hung_up: hung_up.clone(),
         };
         let timeout = std::time::Duration::from_secs(u64::from(target.options.connect_timeout_secs.max(1)));
         let late = || anyhow!("{}", tr!("timed out connecting to {}:{}", target.host, target.port));
@@ -1083,6 +1224,7 @@ fn connect_and_auth<'a>(
             // through the ones before it, which replace its own ProxyJump.
             let hops: Vec<&str> = jump.split(',').map(str::trim).filter(|h| !h.is_empty()).collect();
             let Some((last, earlier)) = hops.split_last() else {
+                tty.hold_retries();
                 bail!("{}", tr!("empty ProxyJump"));
             };
             let cfg = tokio::task::spawn_blocking(SshConfig::load_default)
@@ -1160,7 +1302,12 @@ fn connect_and_auth<'a>(
             )
             .await
             .map_err(|_| late())?
-            .map_err(|e| anyhow!("{e}"))?;
+            .map_err(|e| {
+                if e.lasting {
+                    tty.hold_retries();
+                }
+                anyhow!("{e}")
+            })?;
             timeout_excluding_prompts(
                 timeout,
                 &user_wait,
@@ -1169,9 +1316,18 @@ fn connect_and_auth<'a>(
             .await
             .ok_or_else(late)??
         };
-        authenticate(&mut handle, target, tty).await?;
+        authenticate(&mut handle, target, tty, &hung_up, AUTH_STEP).await?;
         Ok((handle, jumps))
     })
+}
+
+/// Whether trying again alone would only end the same way: the server's key
+/// was refused, or there is no algorithm in common.
+fn refused_for_good(e: &anyhow::Error) -> bool {
+    matches!(
+        e.downcast_ref::<russh::Error>(),
+        Some(russh::Error::UnknownKey | russh::Error::NoCommonAlgo { .. })
+    )
 }
 
 /// A stream to `host:port` opened by an SSH server, as `ssh -J` does: the
@@ -1186,8 +1342,20 @@ pub(crate) async fn open_tunnel(
     via: Option<&crate::gateway::Gateway>,
     tty: &Tty,
 ) -> Result<Box<dyn crate::proxy::Stream>> {
+    until_closed(tty, tunnel(jump, host, port, host_key, via, tty)).await
+}
+
+async fn tunnel(
+    jump: &str,
+    host: &str,
+    port: u16,
+    host_key: HostKeyPolicy,
+    via: Option<&crate::gateway::Gateway>,
+    tty: &Tty,
+) -> Result<Box<dyn crate::proxy::Stream>> {
     let hops: Vec<&str> = jump.split(',').map(str::trim).filter(|h| !h.is_empty()).collect();
     let Some((last, earlier)) = hops.split_last() else {
+        tty.hold_retries();
         bail!("{}", tr!("the gateway's SSH server is missing"));
     };
     let cfg = tokio::task::spawn_blocking(SshConfig::load_default)
@@ -1201,7 +1369,11 @@ pub(crate) async fn open_tunnel(
     // A jump gateway that hangs from another gateway is reached through it.
     jt.gateway = via.cloned();
     tty.info(&tr!("Jumping through {}…", jt.label()));
-    let (jh, hops) = connect_and_auth(&jt, tty, 1, None).await?;
+    let (jh, hops) = connect_and_auth(&jt, tty, 1, None).await.inspect_err(|e| {
+        if refused_for_good(e) {
+            tty.hold_retries();
+        }
+    })?;
     let ch = tokio::time::timeout(
         std::time::Duration::from_secs(20),
         jh.channel_open_direct_tcpip(host.to_string(), u32::from(port), "127.0.0.1", 0),
@@ -1267,6 +1439,8 @@ impl tokio::io::AsyncWrite for Tunnel {
 struct AgentKey<'a> {
     agent: &'a mut russh::keys::agent::client::AgentClient<tokio::net::UnixStream>,
     identity: &'a russh::keys::agent::AgentIdentity,
+    /// The agent may ask the user (a touch, a fingerprint) before it signs.
+    user_wait: &'a Arc<UserWait>,
 }
 
 impl russh::Signer for AgentKey<'_> {
@@ -1277,6 +1451,7 @@ impl russh::Signer for AgentKey<'_> {
         hash: Option<HashAlg>,
         bytes: Vec<u8>,
     ) -> Result<Vec<u8>, Self::Error> {
+        let _waiting = UserWaitGuard::new(self.user_wait);
         self.agent.auth_sign(self.identity, hash, bytes).await
     }
 }
@@ -1314,86 +1489,272 @@ async fn load_key(path: &std::path::Path, pass: Option<String>) -> Result<russh:
         .map_err(std::io::Error::other)?
 }
 
-async fn authenticate(handle: &mut Handle<Client>, target: &SshTarget, tty: &Tty) -> Result<()> {
-    let user = target.user.clone();
-    let rsa_hash = handle.best_supported_rsa_hash().await.ok().flatten().flatten();
+/// How long the server may take to answer each step of signing in: enough to
+/// approve it on a phone. The time the user takes to type is not counted.
+const AUTH_STEP: Duration = Duration::from_secs(120);
 
-    let m = target.auth;
-    let use_agent = matches!(m, AuthMethod::Auto | AuthMethod::Agent);
-    let use_keys = matches!(m, AuthMethod::Auto | AuthMethod::Key);
-    let use_password = matches!(m, AuthMethod::Auto | AuthMethod::Password);
-    // A saved password is tried once, silently, before asking. The Keychain
-    // can block (it may show a dialog), so it is read off the async threads.
-    let mut saved = crate::keychain::get_async(target.keychain_id.clone().filter(|_| use_password)).await;
-    let remember = |pass: &str| {
-        if let Some(id) = &target.keychain_id {
-            crate::keychain::set(id, pass);
-        }
+/// `fut`, a step of signing in that the server has to answer.
+async fn within<F: Future>(limit: Duration, fut: F) -> Result<F::Output> {
+    tokio::time::timeout(limit, fut).await.map_err(|_| unanswered())
+}
+
+fn unanswered() -> anyhow::Error {
+    anyhow!("{}", tr!("the server stopped answering while signing in"))
+}
+
+/// What came of offering the server something to sign in with.
+#[derive(Clone, Copy, PartialEq)]
+enum Factor {
+    /// Signed in.
+    Done,
+    /// Accepted, and the server wants something else too.
+    Partial,
+    Refused,
+}
+
+/// Sign in, with as many factors as the server asks for: after each one it
+/// accepts, whatever it still wants, even if it isn't the method chosen in
+/// the profile. `limit` is for each answer of the server.
+async fn authenticate(
+    handle: &mut Handle<Client>,
+    target: &SshTarget,
+    tty: &Tty,
+    hung_up: &std::sync::atomic::AtomicBool,
+    limit: Duration,
+) -> Result<()> {
+    let rsa_hash = within(limit, handle.best_supported_rsa_hash())
+        .await?
+        .ok()
+        .flatten()
+        .flatten();
+    let mut login = Login {
+        handle,
+        target,
+        tty,
+        hung_up,
+        limit,
+        rsa_hash,
+        allowed: None,
+        keys: None,
+        offered: Vec::new(),
+        offered_certs: Vec::new(),
+        tried: Vec::new(),
+        saved: None,
+        saved_read: false,
+        password_accepted: false,
     };
-
-    // Servers count every rejected key against MaxAuthTries (6 by default),
-    // so the keys configured for this host go first and the rest of the agent
-    // is capped, leaving room for the key files and the password.
-    const MAX_AGENT_TRIES: usize = 5;
-    let identities_only = target.options.identities_only;
-    let mut files = target.identity_files.clone();
-    if files.is_empty() {
-        for name in ["id_ed25519", "id_ecdsa", "id_rsa"] {
-            files.push(expand_tilde(&format!("~/.ssh/{name}")));
+    let none = within(limit, login.handle.authenticate_none(&target.user)).await?;
+    let mut last = login.judge(none.ok())?;
+    // More than any server asks for: one that never has enough stops here.
+    for _ in 0..8 {
+        if last == Factor::Done {
+            return Ok(());
+        }
+        last = login.factor(last == Factor::Partial).await?;
+        if last == Factor::Refused {
+            break;
         }
     }
-    let (configured, certs) = if use_keys || use_agent {
-        let paths = files.clone();
-        let explicit = target
+    if last == Factor::Done {
+        Ok(())
+    } else {
+        Err(login.failed())
+    }
+}
+
+/// The key files of a connection.
+struct Keys {
+    files: Vec<PathBuf>,
+    /// Those whose public half can be read.
+    public: Vec<(PathBuf, russh::keys::PublicKey)>,
+    certs: Vec<russh::keys::Certificate>,
+}
+
+/// A sign-in under way.
+struct Login<'a> {
+    handle: &'a mut Handle<Client>,
+    target: &'a SshTarget,
+    tty: &'a Tty,
+    hung_up: &'a std::sync::atomic::AtomicBool,
+    limit: Duration,
+    rsa_hash: Option<HashAlg>,
+    /// What the server says it still takes; `None` = it hasn't said.
+    allowed: Option<russh::MethodSet>,
+    keys: Option<Arc<Keys>>,
+    /// Plain keys and certificates the server has answered to.
+    offered: Vec<russh::keys::PublicKey>,
+    offered_certs: Vec<russh::keys::Certificate>,
+    /// Key files already read: their passphrase isn't asked for again.
+    tried: Vec<PathBuf>,
+    /// The saved password, until it is used: it is tried once, silently,
+    /// before asking.
+    saved: Option<String>,
+    saved_read: bool,
+    /// A password was one of the factors accepted: what is typed later is
+    /// another thing, not to be saved in its place.
+    password_accepted: bool,
+}
+
+impl Login<'_> {
+    /// Offer one factor, by the methods chosen in the profile that the server
+    /// takes. Once it has accepted one (`further`), also by those it asks for.
+    async fn factor(&mut self, further: bool) -> Result<Factor> {
+        use russh::MethodKind;
+        let m = self.target.auth;
+        let asked = |l: &Self, k: MethodKind| further && l.allowed.as_ref().is_some_and(|ms| ms.contains(&k));
+
+        let extra = m == AuthMethod::Password && asked(self, MethodKind::PublicKey);
+        // Once for both: some servers stop listing a method after a refusal.
+        let keys = self.allows(MethodKind::PublicKey);
+        if keys && (matches!(m, AuthMethod::Auto | AuthMethod::Agent) || extra) {
+            match self.agent().await? {
+                Factor::Refused => {}
+                f => return Ok(f),
+            }
+        }
+        if keys && (matches!(m, AuthMethod::Auto | AuthMethod::Key) || extra) {
+            match self.key_files().await? {
+                Factor::Refused => {}
+                f => return Ok(f),
+            }
+        }
+        // Keyboard-interactive covers most password + 2FA setups.
+        let password = matches!(m, AuthMethod::Auto | AuthMethod::Password);
+        if (password || asked(self, MethodKind::KeyboardInteractive)) && self.allows(MethodKind::KeyboardInteractive) {
+            match self.keyboard().await? {
+                Factor::Refused => {}
+                f => return Ok(f),
+            }
+        }
+        if (password || asked(self, MethodKind::Password)) && self.allows(MethodKind::Password) {
+            return self.password().await;
+        }
+        Ok(Factor::Refused)
+    }
+
+    /// Whether to try `method`: the server lists it, or has said nothing.
+    fn allows(&self, method: russh::MethodKind) -> bool {
+        !self.handle.is_closed()
+            && self
+                .allowed
+                .as_ref()
+                .is_none_or(|ms| ms.is_empty() || ms.contains(&method))
+    }
+
+    /// The connection dropped, without the server saying it was hanging up.
+    fn lost(&self) -> bool {
+        self.handle.is_closed() && !self.hung_up.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Read the server's answer. `None` is an offer that couldn't be made
+    /// (e.g. the agent didn't sign), which counts as refused. A connection
+    /// that drops is an error: it says nothing about what was offered.
+    fn judge(&mut self, answer: Option<AuthResult>) -> Result<Factor> {
+        match answer {
+            Some(AuthResult::Success) => Ok(Factor::Done),
+            _ if self.lost() => bail!("{}", tr!("The connection was lost.")),
+            Some(AuthResult::Failure {
+                remaining_methods,
+                partial_success,
+            }) => {
+                self.allowed = Some(remaining_methods);
+                Ok(if partial_success {
+                    Factor::Partial
+                } else {
+                    Factor::Refused
+                })
+            }
+            None => Ok(Factor::Refused),
+        }
+    }
+
+    fn failed(&self) -> anyhow::Error {
+        if self.lost() {
+            return anyhow!("{}", tr!("The connection was lost."));
+        }
+        self.tty.hold_retries();
+        let (user, host, m) = (&self.target.user, &self.target.host, self.target.auth);
+        if matches!(m, AuthMethod::Auto | AuthMethod::Password) {
+            anyhow!("{}", tr!("authentication failed for {user}@{}", user = user, host))
+        } else {
+            anyhow!(
+                "{}",
+                tr!(
+                    "authentication failed for {user}@{} (method: {})",
+                    user = user,
+                    host,
+                    m.label()
+                )
+            )
+        }
+    }
+
+    async fn keys(&mut self) -> Result<Arc<Keys>> {
+        if let Some(k) = &self.keys {
+            return Ok(k.clone());
+        }
+        let mut files = self.target.expand_files(&self.target.identity_files);
+        if files.is_empty() {
+            for name in ["id_ed25519", "id_ecdsa", "id_rsa"] {
+                files.push(expand_tilde(&format!("~/.ssh/{name}")));
+            }
+        }
+        let explicit = self
+            .target
             .identity
             .as_ref()
-            .map(|i| i.certificates.clone())
+            .map(|i| self.target.expand_files(&i.certificates))
             .unwrap_or_default();
-        tokio::task::spawn_blocking(move || {
-            let configured = paths
+        let keys = tokio::task::spawn_blocking(move || Keys {
+            public: files
                 .iter()
                 .filter_map(|p| public_half(p).map(|key| (p.clone(), key)))
-                .collect::<Vec<_>>();
-            (configured, user_certificates(&explicit, &paths))
+                .collect(),
+            certs: user_certificates(&explicit, &files),
+            files,
         })
-        .await?
-    } else {
-        Default::default()
-    };
-    let is_configured = |k: &russh::keys::PublicKey| configured.iter().any(|(_, c)| c.key_data() == k.key_data());
-    let mut partial = false;
-    // Keys the server already turned down through the agent.
-    let mut rejected: Vec<russh::keys::PublicKey> = Vec::new();
+        .await?;
+        Ok(self.keys.insert(Arc::new(keys)).clone())
+    }
 
-    let mut allowed_methods = match handle.authenticate_none(&user).await {
-        Ok(AuthResult::Success) => return Ok(()),
-        Ok(AuthResult::Failure { remaining_methods, .. }) => Some(remaining_methods),
-        Err(_) => None,
-    };
-
-    // 1. ssh-agent. Prioritize configured certificates, then their
-    // matching plain keys. A refused certificate does not reject the key.
-    use russh::keys::agent::AgentIdentity;
-    if use_agent
-        && let Some(socket) = target.agent_socket()
-        && let Ok(mut agent) = russh::keys::agent::client::AgentClient::connect_uds(socket).await
-        && let Ok(ids) = agent.request_identities().await
-    {
+    /// The keys of ssh-agent. Prioritize configured certificates, then their
+    /// matching plain keys. A refused certificate does not reject the key.
+    async fn agent(&mut self) -> Result<Factor> {
+        use russh::keys::agent::AgentIdentity;
+        use russh::keys::agent::client::AgentClient;
+        // Servers count every rejected key against MaxAuthTries (6 by default),
+        // so the keys configured for this host go first and the rest of the agent
+        // is capped, leaving room for the key files and the password.
+        const MAX_AGENT_TRIES: usize = 5;
+        let Some(socket) = self.target.agent_socket() else {
+            return Ok(Factor::Refused);
+        };
+        let open = async {
+            let mut agent = AgentClient::connect_uds(socket).await.ok()?;
+            let ids = agent.request_identities().await.ok()?;
+            Some((agent, ids))
+        };
+        // An agent that doesn't answer leaves the other ways to sign in.
+        let Ok(Some((mut agent, ids))) = within(self.limit, open).await else {
+            return Ok(Factor::Refused);
+        };
+        let keys = self.keys().await?;
         let mut offers = Vec::new();
-        for cert in &certs {
+        for cert in &keys.certs {
             if let Some(id) = ids.iter().find(|id| id.public_key().key_data() == cert.public_key()) {
                 offers.push((id, Some(cert), true));
             }
         }
         for id in &ids {
-            let configured = is_configured(&id.public_key());
-            if identities_only && !configured {
+            let key = id.public_key();
+            let configured = keys.public.iter().any(|(_, c)| c.key_data() == key.key_data());
+            if self.target.options.identities_only && !configured {
                 continue;
             }
             let cert = match id {
                 AgentIdentity::Certificate { certificate, .. } => {
                     if certificate.cert_type() != russh::keys::ssh_key::certificate::CertType::User
-                        || certs.contains(certificate)
+                        || keys.certs.contains(certificate)
                     {
                         continue;
                     }
@@ -1403,141 +1764,169 @@ async fn authenticate(handle: &mut Handle<Client>, target: &SshTarget, tty: &Tty
             };
             offers.push((id, cert, configured));
         }
+        // What an earlier factor used up.
+        offers.retain(|(id, cert, _)| match cert {
+            Some(cert) => !self.offered_certs.contains(cert),
+            None => !self.was_offered(&id.public_key()),
+        });
         offers.sort_by_key(|(_, cert, configured)| (!configured, cert.is_none()));
-        let limit = if m == AuthMethod::Agent {
-            offers.len()
-        } else {
-            MAX_AGENT_TRIES
-        };
-        for (id, cert, _) in offers.into_iter().take(limit) {
-            let key = id.public_key().into_owned();
-            let result = if let Some(cert) = cert {
-                handle
-                    .authenticate_certificate_with(
-                        &user,
-                        cert.clone(),
-                        rsa_hash,
-                        &mut AgentKey {
-                            agent: &mut agent,
-                            identity: id,
-                        },
-                    )
-                    .await
-            } else {
-                handle
-                    .authenticate_publickey_with(&user, key.clone(), rsa_hash, &mut agent)
-                    .await
+        if self.target.auth != AuthMethod::Agent {
+            offers.truncate(MAX_AGENT_TRIES);
+        }
+        for (identity, cert, _) in offers {
+            if self.handle.is_closed() {
+                break;
+            }
+            let key = identity.public_key().into_owned();
+            let user_wait = Arc::new(UserWait::default());
+            let mut signer = AgentKey {
+                agent: &mut agent,
+                identity,
+                user_wait: &user_wait,
             };
-            if let Ok(result) = result {
-                match result {
-                    AuthResult::Success => return Ok(()),
-                    AuthResult::Failure {
-                        remaining_methods,
-                        partial_success,
-                    } => {
-                        allowed_methods = Some(remaining_methods);
-                        if partial_success {
-                            partial = true;
-                            break;
-                        }
-                        if cert.is_none() {
-                            rejected.push(key);
-                        }
+            let (user, hash) = (&self.target.user, self.rsa_hash);
+            let answer = timeout_excluding_prompts(self.limit, &user_wait, async {
+                match cert {
+                    Some(cert) => {
+                        self.handle
+                            .authenticate_certificate_with(user, cert.clone(), hash, &mut signer)
+                            .await
+                    }
+                    None => {
+                        self.handle
+                            .authenticate_publickey_with(user, key.clone(), hash, &mut signer)
+                            .await
                     }
                 }
+            })
+            .await
+            .ok_or_else(unanswered)?;
+            if answer.is_ok() {
+                match cert {
+                    Some(cert) => self.offered_certs.push(cert.clone()),
+                    None => self.offered.push(key),
+                }
+            }
+            match self.judge(answer.ok())? {
+                Factor::Refused => {}
+                f => return Ok(f),
             }
         }
+        Ok(Factor::Refused)
     }
 
-    // 2. Key files (configured ones, else the usual defaults)
-    'files: for path in files
-        .iter()
-        .filter(|p| use_keys && !partial && !p.extension().is_some_and(|e| e == "pub") && p.as_os_str() != "none")
-    {
-        // Same key the agent already offered: no point asking for its passphrase.
-        if certs.is_empty()
-            && let Some((_, public)) = configured.iter().find(|(p, _)| p == path)
-            && rejected.iter().any(|r| r.key_data() == public.key_data())
+    /// Whether the server has already answered to this plain key.
+    fn was_offered(&self, key: &russh::keys::PublicKey) -> bool {
+        self.offered.iter().any(|k| k.key_data() == key.key_data())
+    }
+
+    /// Key files (configured ones, else the usual defaults).
+    async fn key_files(&mut self) -> Result<Factor> {
+        let keys = self.keys().await?;
+        for path in keys
+            .files
+            .iter()
+            .filter(|p| !p.extension().is_some_and(|e| e == "pub") && p.as_os_str() != "none")
         {
-            continue;
-        }
-        let key = match load_key(path, None).await {
-            Ok(k) => k,
-            Err(russh::keys::Error::KeyIsEncrypted) => {
-                let mut key = None;
-                for _ in 0..3 {
-                    let pass = tty
-                        .read_line(&tr!("Passphrase for {}: ", path.display()), false)
-                        .await?;
-                    match load_key(path, Some(pass)).await {
-                        Ok(k) => {
-                            key = Some(k);
-                            break;
-                        }
-                        Err(_) => tty.error(tr!("Wrong passphrase.")),
-                    }
-                }
-                match key {
-                    Some(k) => k,
-                    None => continue,
-                }
+            if self.handle.is_closed() {
+                break;
             }
-            Err(_) => continue,
-        };
-        let key = Arc::new(key);
-        for cert in certs.iter().filter(|c| c.public_key() == key.public_key().key_data()) {
-            match handle
-                .authenticate_openssh_cert(&user, key.clone(), cert.clone())
-                .await?
+            if self.tried.contains(path) {
+                continue;
+            }
+            // Same key the agent already offered: no point asking for its passphrase.
+            if keys.certs.is_empty()
+                && let Some((_, public)) = keys.public.iter().find(|(p, _)| p == path)
+                && self.was_offered(public)
             {
-                AuthResult::Success => return Ok(()),
-                AuthResult::Failure {
-                    remaining_methods,
-                    partial_success,
-                } => {
-                    allowed_methods = Some(remaining_methods);
-                    if partial_success {
-                        break 'files;
-                    }
+                continue;
+            }
+            self.tried.push(path.clone());
+            let Some(key) = self.unlock(path).await? else {
+                continue;
+            };
+            let key = Arc::new(key);
+            let user = &self.target.user;
+            for cert in &keys.certs {
+                if cert.public_key() != key.public_key().key_data() || self.offered_certs.contains(cert) {
+                    continue;
+                }
+                let offer = self.handle.authenticate_openssh_cert(user, key.clone(), cert.clone());
+                let answer = within(self.limit, offer).await?;
+                self.offered_certs.push(cert.clone());
+                match self.judge(answer.ok())? {
+                    Factor::Refused => {}
+                    f => return Ok(f),
                 }
             }
-        }
-        if rejected.iter().any(|r| r.key_data() == key.public_key().key_data()) {
-            continue;
-        }
-        let key = PrivateKeyWithHashAlg::new(key, rsa_hash);
-        match handle.authenticate_publickey(&user, key).await {
-            Ok(AuthResult::Success) => return Ok(()),
-            Ok(AuthResult::Failure {
-                remaining_methods,
-                partial_success,
-            }) => {
-                allowed_methods = Some(remaining_methods);
-                if partial_success {
-                    break;
-                }
+            if self.was_offered(key.public_key()) || self.handle.is_closed() {
+                continue;
             }
-            Err(_) => {}
+            self.offered.push(key.public_key().clone());
+            let offer = self
+                .handle
+                .authenticate_publickey(user, PrivateKeyWithHashAlg::new(key, self.rsa_hash));
+            let answer = within(self.limit, offer).await?;
+            match self.judge(answer.ok())? {
+                Factor::Refused => {}
+                f => return Ok(f),
+            }
+        }
+        Ok(Factor::Refused)
+    }
+
+    /// The private key in `path`, asking for its passphrase if it has one.
+    async fn unlock(&self, path: &std::path::Path) -> Result<Option<russh::keys::PrivateKey>> {
+        match load_key(path, None).await {
+            Ok(k) => return Ok(Some(k)),
+            Err(russh::keys::Error::KeyIsEncrypted) => {}
+            Err(_) => return Ok(None),
+        }
+        for _ in 0..3 {
+            let pass = self
+                .tty
+                .read_line(&tr!("Passphrase for {}: ", path.display()), false)
+                .await?;
+            match load_key(path, Some(pass)).await {
+                Ok(k) => return Ok(Some(k)),
+                Err(_) => self.tty.error(tr!("Wrong passphrase.")),
+            }
+        }
+        Ok(None)
+    }
+
+    /// Read the saved password, the first time one is needed. The Keychain can
+    /// block (it may show a dialog), so it is read off the async threads.
+    async fn read_saved(&mut self) {
+        if !std::mem::replace(&mut self.saved_read, true) {
+            self.saved = crate::keychain::get_async(self.target.keychain_id.clone()).await;
         }
     }
 
-    if !use_password {
-        bail!(
-            "{}",
-            tr!(
-                "authentication failed for {user}@{} (method: {})",
-                user = user,
-                target.host,
-                m.label()
-            )
-        );
+    /// Save the password the server has just accepted.
+    fn remember(&self, pass: &str) {
+        if let Some(id) = self.target.keychain_id.as_ref().filter(|_| !self.password_accepted) {
+            crate::keychain::set(id, pass);
+        }
     }
 
-    // 3. Keyboard-interactive (covers most password + 2FA setups)
-    let kbd_allowed = allowed_methods
-        .as_ref()
-        .is_none_or(|ms| ms.contains(&russh::MethodKind::KeyboardInteractive));
-    if kbd_allowed && let Ok(mut resp) = handle.authenticate_keyboard_interactive_start(&user, None).await {
+    /// The server didn't take the saved password.
+    fn forget_saved(&self) {
+        if let Some(id) = &self.target.keychain_id {
+            crate::keychain::forget(id);
+        }
+        self.tty.error(tr!("The saved password is no longer valid."));
+    }
+
+    async fn keyboard(&mut self) -> Result<Factor> {
+        self.read_saved().await;
+        let (user, host) = (&self.target.user, &self.target.host);
+        let held = self.tty.retries_held();
+        let mut resp = within(
+            self.limit,
+            self.handle.authenticate_keyboard_interactive_start(user, None),
+        )
+        .await?;
         let mut info_count = 0;
         let mut prompt_rounds = 0;
         // The answer to a lone hidden prompt is the password: keep it to save it.
@@ -1548,154 +1937,146 @@ async fn authenticate(handle: &mut Handle<Client>, target: &SshTarget, tty: &Tty
         let mut saved_judged = false;
         let mut password_prompt = String::new();
         loop {
-            match resp {
-                KeyboardInteractiveAuthResponse::Success => {
-                    if let Some(p) = &typed {
-                        remember(p);
-                    }
-                    return Ok(());
-                }
-                KeyboardInteractiveAuthResponse::Failure {
-                    remaining_methods,
-                    partial_success,
-                } => {
-                    allowed_methods = Some(remaining_methods);
-                    if partial_success {
-                        if let Some(p) = &typed {
-                            remember(p);
-                        }
-                    } else if used_saved && !saved_judged {
-                        // The saved password is stale.
-                        if let Some(id) = &target.keychain_id {
-                            crate::keychain::forget(id);
-                        }
-                        tty.error(tr!("The saved password is no longer valid."));
-                    }
-                    break;
-                }
-                KeyboardInteractiveAuthResponse::InfoRequest {
+            let answer = match resp {
+                Ok(KeyboardInteractiveAuthResponse::InfoRequest {
                     name,
                     instructions,
                     prompts,
-                } => {
+                }) => {
                     info_count += 1;
                     if info_count > 16 {
-                        break;
+                        return Ok(Factor::Refused);
                     }
                     if !name.is_empty() {
-                        tty.print(&format!("{}\n", sanitize_server_text(&name)));
+                        self.tty.print(&format!("{}\n", sanitize_server_text(&name)));
                     }
                     if !instructions.is_empty() {
-                        tty.print(&format!("{}\n", sanitize_server_text(&instructions)));
-                    }
-                    if prompts.is_empty() {
-                        resp = handle.authenticate_keyboard_interactive_respond(Vec::new()).await?;
-                        continue;
-                    }
-                    prompt_rounds += 1;
-                    if prompt_rounds > 6 {
-                        break;
-                    }
-                    let low = prompts[0].prompt.to_ascii_lowercase();
-                    let is_second_factor = asks_second_factor(&prompts[0].prompt, &user, &target.host);
-                    let looks_like_password = prompts.len() == 1
-                        && !prompts[0].echo
-                        && !is_second_factor
-                        && (prompts[0].prompt.is_empty() || low.contains("password") || low.contains("passphrase"));
-                    let mut retyping = false;
-                    if used_saved && !saved_judged {
-                        saved_judged = true;
-                        if looks_like_password && prompts[0].prompt == password_prompt {
-                            // Asked for the password again: the saved one was wrong.
-                            if let Some(id) = &target.keychain_id {
-                                crate::keychain::forget(id);
-                            }
-                            tty.error(tr!("The saved password is no longer valid."));
-                            retyping = true;
-                        }
+                        self.tty.print(&format!("{}\n", sanitize_server_text(&instructions)));
                     }
                     let mut answers = Vec::new();
-                    if looks_like_password
-                        && prompt_rounds == 1
-                        && let Some(p) = saved.take()
-                    {
-                        used_saved = true;
-                        password_prompt = prompts[0].prompt.clone();
-                        answers.push(p);
-                    }
-                    if answers.is_empty() {
-                        for p in prompts {
-                            let label = if p.prompt.is_empty() {
-                                format!("{user}@{} password: ", target.host)
-                            } else {
-                                sanitize_server_text(&p.prompt)
-                            };
-                            answers.push(tty.read_line(&label, p.echo).await?);
+                    if !prompts.is_empty() {
+                        prompt_rounds += 1;
+                        if prompt_rounds > 6 {
+                            return Ok(Factor::Refused);
                         }
-                        if (prompt_rounds == 1 || retyping) && looks_like_password {
-                            typed = Some(answers[0].clone());
+                        let low = prompts[0].prompt.to_ascii_lowercase();
+                        let is_second_factor = asks_second_factor(&prompts[0].prompt, user, host);
+                        let looks_like_password = prompts.len() == 1
+                            && !prompts[0].echo
+                            && !is_second_factor
+                            && (prompts[0].prompt.is_empty() || low.contains("password") || low.contains("passphrase"));
+                        let mut retyping = false;
+                        if used_saved && !saved_judged {
+                            saved_judged = true;
+                            if looks_like_password && prompts[0].prompt == password_prompt {
+                                // Asked for the password again: the saved one was wrong.
+                                self.forget_saved();
+                                retyping = true;
+                            }
+                        }
+                        if looks_like_password
+                            && prompt_rounds == 1
+                            && let Some(p) = self.saved.take()
+                        {
+                            used_saved = true;
+                            password_prompt = prompts[0].prompt.clone();
+                            answers.push(p);
+                            self.tty.hold_retries();
+                        }
+                        if answers.is_empty() {
+                            for p in prompts {
+                                let label = if p.prompt.is_empty() {
+                                    format!("{user}@{host} password: ")
+                                } else {
+                                    sanitize_server_text(&p.prompt)
+                                };
+                                answers.push(self.tty.read_line(&label, p.echo).await?);
+                            }
+                            if (prompt_rounds == 1 || retyping) && looks_like_password {
+                                typed = Some(answers[0].clone());
+                            }
                         }
                     }
-                    resp = handle.authenticate_keyboard_interactive_respond(answers).await?;
+                    resp = within(
+                        self.limit,
+                        self.handle.authenticate_keyboard_interactive_respond(answers),
+                    )
+                    .await?;
+                    continue;
                 }
+                Ok(KeyboardInteractiveAuthResponse::Success) => Some(AuthResult::Success),
+                Ok(KeyboardInteractiveAuthResponse::Failure {
+                    remaining_methods,
+                    partial_success,
+                }) => Some(AuthResult::Failure {
+                    remaining_methods,
+                    partial_success,
+                }),
+                Err(_) => None,
+            };
+            let f = self.judge(answer)?;
+            if f == Factor::Refused {
+                if used_saved && !saved_judged {
+                    self.forget_saved();
+                }
+            } else {
+                if let Some(p) = &typed {
+                    self.remember(p);
+                }
+                self.password_accepted |= typed.is_some() || used_saved;
+                self.release(held || prompt_rounds > usize::from(used_saved));
             }
+            return Ok(f);
         }
     }
 
-    // 4. Plain password (only if server lists Password as an allowed method).
-    let password_allowed = allowed_methods
-        .as_ref()
-        .is_none_or(|ms| ms.contains(&russh::MethodKind::Password));
-    if !password_allowed {
-        bail!(
-            "{}",
-            tr!("authentication failed for {user}@{}", user = user, target.host)
-        );
-    }
-    if let Some(pass) = saved.take() {
-        match handle.authenticate_password(&user, pass.clone()).await? {
-            AuthResult::Success => return Ok(()),
-            AuthResult::Failure {
-                partial_success: true, ..
-            } => {
-                remember(&pass);
-                bail!(
-                    "{}",
-                    tr!("authentication failed for {user}@{}", user = user, target.host)
-                );
-            }
-            AuthResult::Failure { .. } => {
-                if let Some(id) = &target.keychain_id {
-                    crate::keychain::forget(id);
-                }
-                tty.error(tr!("The saved password is no longer valid."));
-            }
+    /// What was sent was accepted: trying again alone is fine, unless this
+    /// attempt has already asked the user something.
+    fn release(&self, held: bool) {
+        if !held {
+            self.tty.allow_retries();
         }
     }
-    for _ in 0..3 {
-        let pass = tty
-            .read_line(&format!("{user}@{}'s password: ", target.host), false)
-            .await?;
-        match handle.authenticate_password(&user, pass.clone()).await? {
-            AuthResult::Success => {
-                remember(&pass);
-                return Ok(());
+
+    async fn send_password(&mut self, pass: &str) -> Result<Factor> {
+        let held = self.tty.retries_held();
+        self.tty.hold_retries();
+        let answer = within(self.limit, self.handle.authenticate_password(&self.target.user, pass)).await?;
+        let f = self.judge(answer.ok())?;
+        if f != Factor::Refused {
+            self.release(held);
+        }
+        Ok(f)
+    }
+
+    async fn password(&mut self) -> Result<Factor> {
+        self.read_saved().await;
+        if let Some(pass) = self.saved.take() {
+            match self.send_password(&pass).await? {
+                Factor::Refused => self.forget_saved(),
+                f => {
+                    self.password_accepted = true;
+                    return Ok(f);
+                }
             }
-            AuthResult::Failure {
-                partial_success: true, ..
-            } => {
-                remember(&pass);
+        }
+        for _ in 0..3 {
+            if self.handle.is_closed() {
                 break;
             }
-            AuthResult::Failure { .. } => {
-                tty.error(tr!("Permission denied, please try again."));
+            let prompt = format!("{}@{}'s password: ", self.target.user, self.target.host);
+            let pass = self.tty.read_line(&prompt, false).await?;
+            match self.send_password(&pass).await? {
+                Factor::Refused => self.tty.error(tr!("Permission denied, please try again.")),
+                f => {
+                    self.remember(&pass);
+                    self.password_accepted = true;
+                    return Ok(f);
+                }
             }
         }
+        Ok(Factor::Refused)
     }
-    bail!(
-        "{}",
-        tr!("authentication failed for {user}@{}", user = user, target.host)
-    )
 }
 
 /// Public key of an identity file, from itself if `*.pub` or from its `.pub` sibling.
@@ -1728,6 +2109,11 @@ pub(crate) struct PollReads(bool);
 impl PollReads {
     pub(crate) fn start() -> Self {
         Self(POLL_READS.replace(true))
+    }
+
+    /// Whether this thread's reads give up, for readers of other modules.
+    pub(crate) fn active() -> bool {
+        POLL_READS.get()
     }
 }
 
@@ -1834,6 +2220,7 @@ fn start_session(target: SshTarget, snapshot: Option<&[u8]>, group: Arc<Group>) 
     );
     session.launch = Some(Launch::Ssh(target.clone()));
     session.watch_backlog(backlog);
+    session.watch_screen(screen_tx.downgrade());
     session.forwards = Some(group.forwards.clone());
     let handle_slot = session.ssh_handle.clone();
     register_group(&handle_slot, &group);
@@ -1843,31 +2230,47 @@ fn start_session(target: SshTarget, snapshot: Option<&[u8]>, group: Arc<Group>) 
     session.secret_prompt = tty.secret_prompt.clone();
 
     runtime().spawn(async move {
-        use crate::session::{DownInfo, DownWait, LINK_CONNECTING, LINK_DOWN, set_down, set_down_wait, set_link};
+        use crate::session::{
+            AutoRetry, DownInfo, DownWait, LINK_CONNECTING, LINK_DOWN, auto_reconnect_hint, set_down, set_down_wait,
+            set_link,
+        };
         let mut size = (initial, 0, 0);
+        let mut retry = AutoRetry::new(target.options.auto_reconnect);
         loop {
             set_link(&link, LINK_CONNECTING);
             set_down(&down, None);
+            tty.allow_retries();
             let result = run_shell(&target, &group, &tty, &resize_rx, &mut size, &handle_slot, &link).await;
             *handle_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            let was_up = link.load(std::sync::atomic::Ordering::Relaxed) == crate::session::LINK_UP;
+            let up_for = link.up_for();
+            let was_up = up_for.is_some();
             let why = match result {
                 Ok(End::Exited) | Ok(End::TabClosed) => break,
                 Ok(End::Lost) => tr!("The connection was lost.").to_string(),
                 Err(e) => format!("{e:#}"),
             };
+            if tty.is_closed() {
+                break;
+            }
             set_link(&link, LINK_DOWN);
-            let auto = was_up && target.options.auto_reconnect;
-            let wait = if auto { DownWait::AutoRetry } else { DownWait::Choice };
             let why = sanitize_server_text(&why).replace('\r', " ");
-            set_down(&down, Some(DownInfo::new(&why, was_up, wait)));
+            let info = DownInfo::new(&why, was_up || retry.is_retrying(), DownWait::Choice);
+            let again = retry.after(up_for, was_up || !tty.retries_held());
+            set_down(
+                &down,
+                Some(match again {
+                    Some(wait) => info.retry_in(wait),
+                    None => info,
+                }),
+            );
             tty.error(&format!("\n{why}"));
-            if auto {
-                tty.info(crate::i18n::tr(crate::session::AUTO_RECONNECT_HINT));
-                if crate::session::auto_reconnect_countdown(&tty.keys).await {
+            if let Some(wait) = again {
+                tty.info(&auto_reconnect_hint(wait));
+                if crate::session::auto_reconnect_wait(&tty.keys, wait, !was_up).await {
                     tty.print("\n");
                     continue;
                 }
+                retry.stop();
                 set_down_wait(&down, DownWait::Choice);
             }
             tty.info(crate::i18n::tr(crate::session::RECONNECT_HINT));
@@ -1942,9 +2345,8 @@ impl Conn {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         // Only disconnect if no SFTP panel still holds the connection.
         if Arc::strong_count(&handle) <= 1 {
-            let _ = handle.disconnect(Disconnect::ByApplication, "", "es").await;
-            for jh in jumps {
-                let _ = jh.disconnect(Disconnect::ByApplication, "", "es").await;
+            for h in std::iter::once(&*handle).chain(&jumps) {
+                say_goodbye(h).await;
             }
         } else if !jumps.is_empty() {
             // Still in use (SFTP): the jump hosts carry it, so they stay up
@@ -1955,12 +2357,21 @@ impl Conn {
                 while in_use.strong_count() > 0 {
                     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                 }
-                for jh in jumps {
-                    let _ = jh.disconnect(Disconnect::ByApplication, "", "es").await;
+                for jh in &jumps {
+                    say_goodbye(jh).await;
                 }
             });
         }
     }
+}
+
+/// How long closing may wait for a connection that is stuck (say, a network
+/// that is gone): dropping its handle ends it anyway.
+const GOODBYE: Duration = Duration::from_secs(2);
+
+async fn say_goodbye(handle: &Handle<Client>) {
+    let bye = handle.disconnect(Disconnect::ByApplication, "", "es");
+    let _ = tokio::time::timeout(GOODBYE, bye).await;
 }
 
 /// The tabs that can share a connection: the one opened from the profile and
@@ -2098,16 +2509,29 @@ async fn connection(target: &SshTarget, group: &Group, tty: &Tty) -> Result<(Arc
     } else {
         None
     };
+    let agent_socket = target.forwarded_agent().filter(|_| target.agent_forward);
+    if let Some(named) = target.identity.as_ref().and_then(|i| i.forward_agent.as_deref())
+        && target.agent_forward
+        && agent_socket.is_none()
+    {
+        tty.error(&tr!(
+            "Not forwarding the agent: “{agent}” isn't set or isn't a path.",
+            agent = named
+        ));
+    }
     let extras = Arc::new(Extras {
         forwards: group.forwards.clone(),
         agent: std::sync::atomic::AtomicBool::new(target.agent_forward),
-        agent_socket: target.agent_socket(),
+        agent_socket,
         x11: std::sync::Mutex::new(x11),
         host_key: std::sync::Mutex::new(None),
     });
-    let (handle, jumps) = match connect_and_auth(target, tty, 0, Some(extras.clone())).await {
+    let (handle, jumps) = match until_closed(tty, connect_and_auth(target, tty, 0, Some(extras.clone()))).await {
         Ok(c) => c,
         Err(e) => {
+            if refused_for_good(&e) {
+                tty.hold_retries();
+            }
             extras.agent.store(false, std::sync::atomic::Ordering::Release);
             *extras.x11.lock().unwrap_or_else(|e| e.into_inner()) = None;
             return Err(e);
@@ -2177,7 +2601,14 @@ async fn shell_on(
     while let Ok(s) = resize_rx.try_recv() {
         *size = s;
     }
-    let mut channel = handle.channel_open_session().await?;
+    let limit = Duration::from_secs(u64::from(target.options.connect_timeout_secs.max(1)));
+    let channel = until_closed(tty, async {
+        tokio::time::timeout(limit, handle.channel_open_session())
+            .await
+            .map_err(|_| anyhow!("{}", tr!("timed out connecting to {}:{}", target.host, target.port)))?
+            .map_err(anyhow::Error::from)
+    })
+    .await?;
     // Only now: a shared connection may be up and take no more shells.
     crate::session::set_link(link, crate::session::LINK_UP);
     channel
@@ -2223,13 +2654,37 @@ async fn shell_on(
         }
     }
 
+    let (mut output, input) = channel.split();
+    // Apart from reading: a long paste waits for the server to take it, and the
+    // server may be waiting for its own output to be read first.
+    let typing = async {
+        while let Ok(bytes) = tty.keys.recv_async().await {
+            let sent = input.data_bytes(bytes);
+            tokio::pin!(sent);
+            loop {
+                match tokio::time::timeout(Duration::from_millis(100), &mut sent).await {
+                    Ok(Ok(())) => break,
+                    Ok(Err(_)) => return End::Lost,
+                    Err(_) if tty.is_closed() => return End::TabClosed,
+                    Err(_) => {}
+                }
+            }
+        }
+        End::TabClosed
+    };
+    tokio::pin!(typing);
+
     let mut exited = false;
     let end = loop {
+        // A terminal that is behind only delays reading.
+        let next = async {
+            tty.wait_room().await;
+            output.wait().await
+        };
         tokio::select! {
-            msg = channel.wait() => match msg {
+            msg = next => match msg {
                 Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
                     if !tty.send(data.to_vec()) { break End::TabClosed; }
-                    tty.wait_room().await;
                 }
                 Some(ChannelMsg::ExitStatus { .. }) | Some(ChannelMsg::ExitSignal { .. }) => exited = true,
                 Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => {
@@ -2237,27 +2692,21 @@ async fn shell_on(
                 }
                 _ => {}
             },
-            keys = tty.keys.recv_async() => match keys {
-                Ok(bytes) => {
-                    if channel.data(&bytes[..]).await.is_err() { break End::Lost; }
-                }
-                Err(_) => break End::TabClosed,
-            },
-            r = resize_rx.recv_async() => {
-                if let Ok((s, w, h)) = r { *size=(s,w,h);
-                    let _ = channel
-                        .window_change(
-                            s.cols as u32,
-                            s.rows as u32,
-                            (s.cols as u32) * (w as u32),
-                            (s.rows as u32) * (h as u32),
-                        )
-                        .await;
-                }
+            end = &mut typing => break end,
+            Ok((s, w, h)) = resize_rx.recv_async() => {
+                *size = (s, w, h);
+                let _ = input
+                    .window_change(
+                        s.cols as u32,
+                        s.rows as u32,
+                        (s.cols as u32) * (w as u32),
+                        (s.rows as u32) * (h as u32),
+                    )
+                    .await;
             }
         }
     };
-    let _ = channel.close().await;
+    let _ = tokio::time::timeout(GOODBYE, input.close()).await;
     Ok(end)
 }
 
@@ -2292,7 +2741,7 @@ mod options_tests {
                 user: "ana".into(),
                 identity: Some(Box::new(super::IdentityOptions {
                     agent: Some(spec.into()),
-                    certificates: vec![],
+                    ..Default::default()
                 })),
                 ..Default::default()
             };
@@ -2308,6 +2757,129 @@ mod options_tests {
         assert_eq!(agent("/run/%z/a"), None);
         let plain = SshTarget::resolve("plain", &config);
         assert!(!toml::to_string(&plain).unwrap().contains("[identity]"));
+    }
+
+    #[test]
+    fn the_user_ends_at_the_last_at() {
+        let cfg = crate::ssh_config::SshConfig::parse("Host web\n User other\n");
+        let t = SshTarget::resolve("ana@corp.example@web:2222", &cfg);
+        assert_eq!(
+            (t.user.as_str(), t.host.as_str(), t.port),
+            ("ana@corp.example", "web", 2222)
+        );
+    }
+
+    /// As `ssh -G` (10.6) expands the same tokens.
+    #[test]
+    fn key_files_take_the_tokens_of_openssh() {
+        let cfg = crate::ssh_config::SshConfig::parse(
+            "Host 100%\n HostName 10.0.0.1\n Port 2222\n User ana\n ProxyJump gw\n IdentityFile ~/k/%n-%r@%h:%p-%j%%\n \
+             IdentityFile %d/${CEFIRO_NOT_SET}/k\n IdentityFile /k/%C\n CertificateFile /c/%k-%L\n",
+        );
+        let mut t = SshTarget::resolve("100%", &cfg);
+        // A profile has its own name; `%n` is the one in ~/.ssh/config.
+        t.alias = Some("Production".into());
+        let home = dirs::home_dir().unwrap();
+        let files = t.expand_files(&t.identity_files);
+        assert_eq!(files[0], home.join("k/100%-ana@10.0.0.1:2222-gw%"));
+        // One that can't be expanded stays, so that no other key is offered instead.
+        assert_eq!(files[1], t.identity_files[1]);
+        let hash = files[2].file_name().unwrap().to_str().unwrap();
+        assert!(
+            hash.len() == 40 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
+            "{hash}"
+        );
+        let mac = super::local_host().unwrap();
+        let certs = t.expand_files(&t.identity.as_ref().unwrap().certificates);
+        assert_eq!(
+            certs,
+            [std::path::PathBuf::from(format!(
+                "/c/100%-{}",
+                mac.split('.').next().unwrap()
+            ))]
+        );
+        // A file really called like that is used as it is.
+        let odd = std::env::temp_dir().join(crate::profiles::new_id("key-%h"));
+        std::fs::write(&odd, b"").unwrap();
+        let odd = [odd];
+        assert_eq!(t.expand_files(&odd), odd);
+        std::fs::remove_file(&odd[0]).unwrap();
+    }
+
+    #[test]
+    fn forward_agent_uses_the_agent_it_names() {
+        let cfg = crate::ssh_config::SshConfig::parse(
+            "Host path\n IdentityAgent /run/mine\n ForwardAgent /run/%n.sock\nHost var\n ForwardAgent $HOME\n\
+             Host unset\n IdentityAgent /run/mine\n ForwardAgent $CEFIRO_NOT_SET\n\
+             Host yes\n IdentityAgent /run/mine\n ForwardAgent yes\n",
+        );
+        let agent = |h: &str| {
+            let t = SshTarget::resolve(h, &cfg);
+            assert!(t.agent_forward, "{h}");
+            let restored: SshTarget = toml::from_str(&toml::to_string(&t).unwrap()).unwrap();
+            assert_eq!(restored, t);
+            t.forwarded_agent()
+        };
+        assert_eq!(agent("path"), Some("/run/path.sock".into()));
+        assert_eq!(agent("var"), dirs::home_dir());
+        assert_eq!(agent("unset"), None, "never another agent instead");
+        assert_eq!(agent("yes"), Some("/run/mine".into()));
+    }
+
+    /// A server that goes silent while signing in, and closing the tab then.
+    #[test]
+    fn a_silent_server_does_not_hang_the_sign_in() {
+        use std::time::{Duration, Instant};
+        if !crate::ssh_tests::isolated_home("silent") {
+            return;
+        }
+        let port = crate::ssh_tests::silent_server();
+        let target = SshTarget {
+            host: "127.0.0.1".into(),
+            port,
+            user: "silent".into(),
+            options: SshOptions {
+                host_key: super::HostKeyPolicy::AcceptNew,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let (screen, _shown) = flume::unbounded();
+        let (keys_tx, keys) = flume::unbounded();
+        let tty = super::Tty::new(screen, keys);
+        super::runtime().block_on(async {
+            let hung_up = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let handler = super::Client {
+                host: target.host.clone(),
+                port,
+                tty: tty.weak(),
+                extras: None,
+                user_wait: Default::default(),
+                host_key: target.options.host_key,
+                known_hosts: None,
+                hung_up: hung_up.clone(),
+            };
+            let mut handle = super::client::connect(client_config(&target), ("127.0.0.1", port), handler)
+                .await
+                .unwrap();
+            let e = super::authenticate(&mut handle, &target, &tty, &hung_up, Duration::from_millis(300))
+                .await
+                .unwrap_err();
+            assert!(e.to_string().contains("stopped answering"), "{e}");
+            assert!(!tty.retries_held(), "it may be back later");
+
+            let start = Instant::now();
+            let closing = async {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                drop(keys_tx);
+            };
+            let (r, ()) = tokio::join!(
+                super::until_closed(&tty, super::connect_and_auth(&target, &tty, 0, None)),
+                closing
+            );
+            assert!(r.is_err());
+            assert!(start.elapsed() < Duration::from_secs(5));
+        });
     }
 
     #[test]
@@ -2350,6 +2922,7 @@ mod options_tests {
         };
         let c = client_config(&t);
         assert_eq!(c.keepalive_interval, Some(std::time::Duration::from_secs(30)));
+        assert!(c.nodelay);
         assert_eq!(c.preferred.compression[0], russh::compression::NONE);
         assert!(!c.preferred.cipher.contains(&russh::cipher::AES_128_CBC));
 

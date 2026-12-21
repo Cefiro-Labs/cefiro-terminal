@@ -49,6 +49,10 @@ const MAX_FONT_SIZE: f32 = 36.0;
 const ZOOM_STEP: f32 = 1.0;
 /// Time the find bar may spend searching per frame (see `Search::refresh`).
 const SEARCH_FRAME_BUDGET: std::time::Duration = std::time::Duration::from_millis(4);
+/// Rows a soft-wrapped address is followed for, up and down from the pointer.
+const MAX_LINK_ROWS: i64 = 64;
+/// How often a selection dragged past the top or bottom scrolls.
+const DRAG_SCROLL_EVERY: std::time::Duration = std::time::Duration::from_millis(50);
 /// Reading text from a remote desktop for longer than this shows a hint.
 const OCR_SLOW: std::time::Duration = std::time::Duration::from_secs(3);
 
@@ -238,8 +242,36 @@ enum PromptPhase {
 /// A program's clipboard write held for the user (the pane was not focused).
 struct PendingClipboard {
     text: String,
+    /// What the card shows, worked out once: the text can take megabytes.
+    count: usize,
+    preview: String,
     /// The connection it came from: a reconnect drops it.
     epoch: u64,
+}
+
+impl PendingClipboard {
+    fn new(text: String, epoch: u64) -> Self {
+        PendingClipboard {
+            count: text.chars().count(),
+            preview: display_uri(&text.split_whitespace().collect::<Vec<_>>().join(" "), 80),
+            text,
+            epoch,
+        }
+    }
+}
+
+/// Last focus report (DEC mode 1004) sent, so that a window that stops being
+/// active, which is both a blur and a deactivation, says so only once.
+#[derive(Default)]
+struct FocusReport(Option<(u64, bool)>);
+
+impl FocusReport {
+    /// Whether `focused` has to be reported on connection `epoch`. `wants`:
+    /// the program asked for it; one that did not starts over.
+    fn due(&mut self, wants: bool, epoch: u64, focused: bool) -> bool {
+        let now = wants.then_some((epoch, focused));
+        std::mem::replace(&mut self.0, now) != now && wants
+    }
 }
 
 /// The part of [`PaneStatus`] that can change without new output, to emit
@@ -260,6 +292,8 @@ pub struct TerminalView {
     pub(crate) sftp_panel: Option<Entity<crate::sftp_panel::SftpPanel>>,
     focus: FocusHandle,
     scroll_accum: f32,
+    /// The same sideways (only remote desktops scroll that way).
+    scroll_accum_x: f32,
     pub title: SharedString,
     /// The name the pane was opened with (profile or connection), which,
     /// unlike `title`, the program inside cannot change.
@@ -274,6 +308,8 @@ pub struct TerminalView {
     /// Mouse button held down while reporting to the app (vim, htop...).
     reporting_button: Option<MouseButton>,
     selecting: bool,
+    /// When the selection being dragged last scrolled the pane.
+    drag_scrolled: Option<std::time::Instant>,
     /// Selection anchor: a tracked reference that follows its cell while
     /// output scrolls, history is evicted or the pane reflows.
     sel_anchor: Option<TrackedRef>,
@@ -376,6 +412,10 @@ pub struct TerminalView {
     running_cmd: Option<(std::time::Instant, String)>,
     /// True while this pane has focus inside the active window.
     is_pane_focused: bool,
+    focus_report: FocusReport,
+    /// Drawn in the last frame of its window, instead of in a hidden tab or
+    /// behind a zoomed pane (see [`Self::leave_screen`]).
+    on_screen: bool,
     /// Owner token for balanced macOS Secure Keyboard Input tracking.
     secure_id: u64,
     /// True while Carbon Secure Keyboard Input is actively held by this pane.
@@ -391,6 +431,8 @@ pub struct TerminalView {
     last_status: Option<StatusSig>,
     _window_subs: Vec<Subscription>,
     _entity_subs: Vec<Subscription>,
+    /// Waits for the pane to go quiet to fit a serial console.
+    fit: Option<Task<()>>,
     _events: Task<()>,
     _compress: Task<()>,
 }
@@ -468,6 +510,8 @@ struct PendingPaste {
     text: String,
     bracketed: bool,
     has_escape: bool,
+    /// Characters that cannot be seen or reorder the text (`hidden_chars`).
+    has_hidden: bool,
     line_count: usize,
     /// Who receives it: the pane's name and address, taken when the card
     /// opens so they cannot change under it.
@@ -485,6 +529,7 @@ impl PendingPaste {
             peers: Vec::new(),
             epoch: 0,
             has_escape: text.contains("\x1b[201~") || text.contains("\u{009b}201~"),
+            has_hidden: has_hidden_chars(&text),
             line_count: normalized.lines().count().max(1),
             text,
             bracketed,
@@ -537,11 +582,18 @@ struct Search {
     _sub: Subscription,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct Link {
+/// The part of a link in one row of the viewport, `end` not included.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LinkSpan {
     row: usize,
     start: usize,
     end: usize,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Link {
+    /// From top to bottom, only what is on screen: never empty.
+    spans: Vec<LinkSpan>,
     uri: String,
     /// Set by the program (OSC 8) rather than found in the text.
     osc8: bool,
@@ -550,6 +602,12 @@ pub struct Link {
 }
 
 impl Link {
+    fn contains(&self, row: usize, col: usize) -> bool {
+        self.spans
+            .iter()
+            .any(|s| s.row == row && (s.start..s.end).contains(&col))
+    }
+
     /// Whether it may be opened or copied (see [`is_safe_url`]).
     fn allowed(&self) -> bool {
         is_safe_url(&self.uri)
@@ -606,7 +664,47 @@ fn is_deceptive_char(c: char) -> bool {
     matches!(c,
         '\u{00AD}' | '\u{034F}' | '\u{061C}' | '\u{115F}' | '\u{1160}' | '\u{17B4}' | '\u{17B5}'
         | '\u{180B}'..='\u{180F}' | '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{206F}'
-        | '\u{3164}' | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}' | '\u{FFA0}' | '\u{FFF9}'..='\u{FFFB}')
+        | '\u{3164}' | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}' | '\u{FFA0}' | '\u{FFF9}'..='\u{FFFB}'
+        | '\u{E0000}'..='\u{E0FFF}')
+}
+
+/// Characters drawn as emoji, or that can be with a variation selector.
+fn is_emoji(c: char) -> bool {
+    matches!(c,
+        '©' | '®' | '\u{203C}' | '\u{2049}' | '\u{2122}' | '\u{2139}' | '\u{2194}'..='\u{21AA}'
+        | '\u{231A}'..='\u{23FF}' | '\u{24C2}' | '\u{25AA}'..='\u{27BF}' | '\u{2934}' | '\u{2935}'
+        | '\u{2B05}'..='\u{2B55}' | '\u{3030}' | '\u{303D}' | '\u{3297}' | '\u{3299}'
+        | '\u{1F000}'..='\u{1FAFF}')
+}
+
+/// The characters of `text`, each with whether it is one that hides or
+/// reorders what a paste shows ([`is_deceptive_char`]). Those that make up an
+/// emoji do not count: the joiner between two (👩‍💻), and the selector that
+/// draws one in color (❤️) or as a keycap (1️⃣). In running text they do, also
+/// where a language uses them (Persian's non-joiner): the preview shows them
+/// and it is up to the user.
+fn hidden_chars(text: &str) -> impl Iterator<Item = (char, bool)> {
+    let mut prev = None;
+    let mut chars = text.chars().peekable();
+    std::iter::from_fn(move || {
+        let c = chars.next()?;
+        let next = chars.peek().copied();
+        let in_emoji = match c {
+            '\u{200D}' => prev.is_some_and(|p| p == '\u{FE0F}' || is_emoji(p)) && next.is_some_and(is_emoji),
+            '\u{FE0E}' | '\u{FE0F}' => {
+                prev.is_some_and(is_emoji)
+                    || (next == Some('\u{20E3}') && prev.is_some_and(|p| matches!(p, '0'..='9' | '#' | '*')))
+            }
+            _ => false,
+        };
+        prev = Some(c);
+        Some((c, is_deceptive_char(c) && !in_emoji))
+    })
+}
+
+fn has_hidden_chars(text: &str) -> bool {
+    // Most pastes are plain ASCII, which has none.
+    !text.is_ascii() && hidden_chars(text).any(|(_, hidden)| hidden)
 }
 
 /// Only allow safe web/mail URI schemes to be launched via macOS LaunchServices
@@ -729,6 +827,105 @@ fn misleading_host(text: &str, uri: &str) -> Option<String> {
     (shown != real && !real.ends_with(&format!(".{shown}"))).then_some(shown)
 }
 
+/// Characters no URL found in the text goes past.
+fn ends_url(c: char) -> bool {
+    c.is_whitespace() || "<>\"'`|".contains(c)
+}
+
+/// What [`find_wrapped_url`] finds: `(row, start, end)` in each row, and the URL.
+type UrlRows = (Vec<(i64, usize, usize)>, String);
+
+/// The URL at column `col` of `row`, followed across the rows its line was
+/// soft-wrapped into: where it is in each one, as `(row, start, end)`, and
+/// whole. `read` gives a row's `(col, char)` pairs and whether its line goes
+/// on in the next; only rows the text under the pointer reaches are read.
+/// One that goes on past [`MAX_LINK_ROWS`] is refused rather than cut short.
+fn find_wrapped_url(
+    row: i64,
+    col: usize,
+    cols: usize,
+    mut read: impl FnMut(i64) -> Option<(Vec<(usize, char)>, bool)>,
+) -> Option<UrlRows> {
+    let ends = |chars: &[(usize, char)]| chars.iter().any(|(_, c)| ends_url(*c));
+    let (chars, mut wraps) = read(row)?;
+    let at = chars.iter().rposition(|(c, _)| *c <= col)?;
+    let (mut up, mut down) = (!ends(&chars[..=at]), !ends(&chars[at..]));
+    let mut rows = std::collections::VecDeque::from([chars]);
+    let (mut first, mut last) = (row, row);
+    while up && let Some((chars, true)) = read(first - 1) {
+        if row - first == MAX_LINK_ROWS {
+            return None;
+        }
+        up = !ends(&chars);
+        rows.push_front(chars);
+        first -= 1;
+    }
+    while down
+        && wraps
+        && let Some((chars, more)) = read(last + 1)
+    {
+        if last - row == MAX_LINK_ROWS {
+            return None;
+        }
+        down = !ends(&chars);
+        wraps = more;
+        rows.push_back(chars);
+        last += 1;
+    }
+    // Columns of one long row.
+    let line: Vec<(usize, char)> = rows
+        .iter()
+        .enumerate()
+        .flat_map(|(i, chars)| chars.iter().map(move |&(c, ch)| (i * cols + c, ch)))
+        .collect();
+    let (start, end, uri) = find_url_cols(&line, (row - first) as usize * cols + col)?;
+    let spans = (start / cols..=(end - 1) / cols)
+        .map(|i| {
+            let from = i * cols;
+            (first + i as i64, start.max(from) - from, end.min(from + cols) - from)
+        })
+        .collect();
+    Some((spans, uri))
+}
+
+/// The link at a viewport cell: the program's own (OSC 8) or an address in
+/// the text.
+fn link_in(term: &crate::vt::Terminal, row: usize, col: usize) -> Option<Link> {
+    let (rows, cols) = (term.rows() as usize, term.cols() as usize);
+    if row >= rows || col >= cols {
+        return None;
+    }
+    if let Some((start, end, uri)) = term.osc8_link_at(col as u16, row as u16) {
+        // Kept even when its scheme is refused, so the menu and the
+        // hover pill can say where it would go instead of hiding it.
+        let text = term
+            .viewport_row_chars(row as u16)
+            .iter()
+            .filter(|(c, _)| (start..end).contains(c))
+            .map(|(_, ch)| *ch)
+            .collect();
+        return Some(Link {
+            spans: vec![LinkSpan { row, start, end }],
+            uri,
+            osc8: true,
+            text,
+        });
+    }
+    let (spans, uri) = find_wrapped_url(row as i64, col, cols, |r| term.wrapped_row(r))?;
+    Some(Link {
+        spans: spans
+            .into_iter()
+            .filter_map(|(r, start, end)| {
+                let row = usize::try_from(r).ok().filter(|r| *r < rows)?;
+                Some(LinkSpan { row, start, end })
+            })
+            .collect(),
+        text: uri.clone(),
+        uri,
+        osc8: false,
+    })
+}
+
 /// URL around column `col` of a row of `(col, char)` pairs (wide-char safe).
 pub fn find_url_cols(row: &[(usize, char)], col: usize) -> Option<(usize, usize, String)> {
     let text: String = row.iter().map(|&(_, c)| c).collect();
@@ -739,7 +936,7 @@ pub fn find_url_cols(row: &[(usize, char)], col: usize) -> Option<(usize, usize,
             let bstart = from + pos;
             let start_i = idx.iter().position(|&b| b == bstart)?;
             let mut end_i = start_i;
-            while end_i < row.len() && !row[end_i].1.is_whitespace() && !"<>\"'`|".contains(row[end_i].1) {
+            while end_i < row.len() && !ends_url(row[end_i].1) {
                 end_i += 1;
             }
             while end_i > start_i && ".,;:!?".contains(row[end_i - 1].1) {
@@ -780,6 +977,46 @@ fn cell_axis(raw: f32, area: f32, exact: f32, cell: u32, cells: u16) -> (u32, f3
     let at = raw * (cell as f32 / exact);
     let at = if raw < area { at.min(size as f32 - 0.5) } else { at };
     (size, at)
+}
+
+/// Whether these events need a new frame. Drawing one takes the whole window,
+/// so output alone does not while the pane is hidden: it draws what is there
+/// when it is shown. What the tab bar shows of it comes with other events, or
+/// through [`TerminalEvent`]s.
+fn needs_redraw(batch: &[SessionEvent], on_screen: bool) -> bool {
+    on_screen || batch.iter().any(|e| !matches!(e, SessionEvent::Wakeup))
+}
+
+/// Whole lines (or columns) scrolled once `delta` is added to what was left
+/// over, which keeps the rest: slow scrolling comes in fractions.
+fn whole_steps(accum: &mut f32, delta: f32) -> i32 {
+    *accum += delta;
+    let whole = accum.trunc();
+    *accum -= whole;
+    whole as i32
+}
+
+/// Lines to scroll (negative: up into history) while a selection is dragged
+/// with the pointer at `y` of a grid of that `height`: none until it is well
+/// into the padding, and more the farther it goes.
+fn drag_scroll_lines(y: f32, height: f32, line_h: f32) -> isize {
+    let edge = PADDING_Y / 2.0;
+    let past = if y < -edge {
+        y + edge
+    } else {
+        (y - height - edge).max(0.0)
+    };
+    if past == 0.0 {
+        return 0;
+    }
+    let lines = (1.0 + past.abs() / (2.0 * line_h.max(1.0))).min(10.0) as isize;
+    if past < 0.0 { -lines } else { lines }
+}
+
+/// Whether ⌘K also sends ^L, for the shell to clear the screen and draw its
+/// prompt again. Not into a password, nor to a program that is running.
+fn clear_sends_form_feed(password: bool, phase: PromptPhase) -> bool {
+    !password && phase != PromptPhase::Running
 }
 
 impl TerminalView {
@@ -832,6 +1069,7 @@ impl TerminalView {
                     if std::mem::replace(&mut view.held_epoch, epoch) != epoch {
                         view.remote_held = Default::default();
                     }
+                    let redraw = needs_redraw(&batch, view.on_screen);
                     for ev in batch {
                         match ev {
                             SessionEvent::Wakeup => {}
@@ -898,7 +1136,7 @@ impl TerminalView {
                                 }
                                 SemanticPromptEvent::InputStart => view.prompt_phase = PromptPhase::Editing,
                             },
-                            SessionEvent::ZmodemPick => view.pick_zmodem_files(cx),
+                            SessionEvent::ZmodemPick(id) => view.pick_zmodem_files(id, cx),
                             SessionEvent::Exited => {
                                 view.pending_paste = None;
                                 view.pending_clipboard = None;
@@ -928,7 +1166,10 @@ impl TerminalView {
                         view.picture = None;
                     }
                     view.sync_status(cx);
-                    cx.notify();
+                    view.schedule_fit(cx);
+                    if redraw {
+                        cx.notify();
+                    }
                     !view.exited
                 });
                 if !matches!(keep_going, Ok(true)) {
@@ -1044,6 +1285,7 @@ impl TerminalView {
             _window_subs: window_subs,
             _entity_subs: entity_subs,
             scroll_accum: 0.0,
+            scroll_accum_x: 0.0,
             origin: title.clone(),
             title,
             exited: false,
@@ -1053,6 +1295,7 @@ impl TerminalView {
             metrics: None,
             reporting_button: None,
             selecting: false,
+            drag_scrolled: None,
             sel_anchor: None,
             sel_init_span: None,
             prompt_phase: PromptPhase::Unknown,
@@ -1110,16 +1353,19 @@ impl TerminalView {
             mouse_hidden: false,
             running_cmd: None,
             is_pane_focused: false,
+            focus_report: FocusReport::default(),
+            on_screen: false,
             secure_id,
             secure_input_on: false,
             profile_missing: false,
+            fit: None,
             _events: task,
             _compress: compress,
         }
     }
 
     /// Report focus gained/lost when the running program enabled DEC mode 1004.
-    fn send_focus(&self, focused: bool) {
+    fn send_focus(&mut self, focused: bool) {
         if self.active_remote().is_some() {
             return;
         }
@@ -1129,9 +1375,17 @@ impl TerminalView {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .mode(sys::GHOSTTY_MODE_FOCUS_EVENT);
-        if wants && let Some(seq) = crate::vt::encode_focus(focused) {
+        if self.focus_report.due(wants, self.session.link.epoch(), focused)
+            && let Some(seq) = crate::vt::encode_focus(focused)
+        {
             self.session.write(seq);
         }
+    }
+
+    /// The window is about to be drawn: a pane that is in it says so when its
+    /// turn comes (`render`). Called by the workspace for all of its panes.
+    pub fn leave_screen(&mut self) {
+        self.on_screen = false;
     }
 
     /// Bell from the program: sound or a short flash, as the profile says.
@@ -1203,10 +1457,7 @@ impl TerminalView {
             }
             ClipboardPolicy::Ask => {
                 // Only the latest request waits: each one replaces the last.
-                self.pending_clipboard = Some(PendingClipboard {
-                    text: write.text,
-                    epoch: self.session.link.epoch(),
-                });
+                self.pending_clipboard = Some(PendingClipboard::new(write.text, self.session.link.epoch()));
                 cx.notify();
             }
             ClipboardPolicy::Deny => {
@@ -1241,8 +1492,6 @@ impl TerminalView {
         th: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let count = p.text.chars().count();
-        let preview = display_uri(&p.text.split_whitespace().collect::<Vec<_>>().join(" "), 80);
         div()
             .absolute()
             .bottom(bottom)
@@ -1281,7 +1530,7 @@ impl TerminalView {
                                     .text_size(px(12.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(to_hsla(th.foreground))
-                                    .child(tr!("A program in this pane wants to copy {} characters", count)),
+                                    .child(tr!("A program in this pane wants to copy {} characters", p.count)),
                             )
                             .child(
                                 div()
@@ -1289,7 +1538,7 @@ impl TerminalView {
                                     .font_family(crate::theme::mono_font())
                                     .text_size(px(11.))
                                     .text_color(to_hsla(th.muted))
-                                    .child(preview),
+                                    .child(p.preview.clone()),
                             ),
                     )
                     .child(
@@ -1327,7 +1576,10 @@ impl TerminalView {
     }
 
     /// `rz` on the other side: ask which files to send.
-    fn pick_zmodem_files(&mut self, cx: &mut Context<Self>) {
+    fn pick_zmodem_files(&mut self, id: u64, cx: &mut Context<Self>) {
+        if !self.session.zmodem_asks(id) {
+            return; // Already cancelled with ⌃C.
+        }
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -1336,7 +1588,7 @@ impl TerminalView {
         });
         cx.spawn(async move |this, cx| {
             let files = rx.await.ok().and_then(|r| r.ok()).flatten();
-            let _ = this.update(cx, |v, _| v.session.zmodem_answer(files));
+            let _ = this.update(cx, |v, _| v.session.zmodem_answer(id, files));
         })
         .detach();
     }
@@ -1358,15 +1610,49 @@ impl TerminalView {
         self.progress
     }
 
+    /// Once the pane has been quiet for a moment, tell the machine behind a
+    /// serial line its size (see `serial_fit`). At most one wait at a time.
+    fn schedule_fit(&mut self, cx: &mut Context<Self>) {
+        if self.fit.is_some() || !self.session.link.is_serial_line() {
+            return;
+        }
+        let mut seen = self.session.activity();
+        self.fit = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(crate::serial_fit::QUIET).await;
+                let quiet = this.update(cx, |v, _| {
+                    let now = v.session.activity();
+                    if std::mem::replace(&mut seen, now) != now {
+                        return false;
+                    }
+                    v.fit = None;
+                    if !v.read_only
+                        && !v.exited
+                        && v.pending_paste.is_none()
+                        && v.marked.is_none()
+                        && crate::settings::get().fit_serial
+                    {
+                        v.session.fit_serial_guest();
+                    }
+                    true
+                });
+                if !matches!(quiet, Ok(false)) {
+                    return;
+                }
+            }
+        }));
+    }
+
     pub fn toggle_read_only(&mut self, cx: &mut Context<Self>) {
         self.read_only = !self.read_only;
+        self.schedule_fit(cx);
         if self.read_only {
             if let Some(group) = self.broadcast.upgrade() {
                 group.stopped.set(true);
             }
             self.pending_paste = None;
             self.pending_clipboard = None;
-            self.marked = None;
+            self.drop_composition(cx);
         }
         self.sync_clipboard_gate();
         self.sync_status(cx);
@@ -1532,6 +1818,7 @@ impl TerminalView {
             if r.typing_paste.load(std::sync::atomic::Ordering::Relaxed) {
                 Self::send_remote(r, RemoteInput::CancelType);
             }
+            self.drop_composition(cx);
             self.release_remote_input();
         }
         self.sync_remote_cursor(r, window.mouse_position(), window.is_window_active(), cx);
@@ -1671,6 +1958,8 @@ impl TerminalView {
                 view.set_pane_focused(false);
                 view.mouse_hidden = false;
                 view.ocr_drag = None;
+                view.stop_selecting();
+                view.drop_composition(cx);
                 view.release_remote_input();
                 view.send_focus(false);
                 view.sync_secure_input(false);
@@ -1682,6 +1971,8 @@ impl TerminalView {
                 if !active {
                     view.ocr_drag = None;
                     view.remote_toolbar_hovered = false;
+                    view.stop_selecting();
+                    view.drop_composition(cx);
                     view.release_remote_input();
                     if view.remote_over_video {
                         view.remote_over_video = false;
@@ -1706,6 +1997,7 @@ impl TerminalView {
     /// Rebind focus/activation subscriptions when this pane moves to another window.
     pub fn rebind_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.release_images(cx, Some(window));
+        self.drop_composition(cx);
         self._window_subs = Self::bind_window_subs(&self.focus, window, cx);
         if let Some(panel) = &self.sftp_panel {
             panel.update(cx, |p, cx| p.rebind_window(window, cx));
@@ -2175,11 +2467,18 @@ impl TerminalView {
         cx.stop_propagation();
     }
 
+    /// Forget a composition (an accent waiting for its letter, an input
+    /// method) left half way: while there is one, Return and ⌃C are not sent.
+    /// macOS has to forget it too, or it would go into the next key typed.
+    fn drop_composition(&mut self, cx: &mut Context<Self>) {
+        if self.marked.take().is_some() {
+            crate::text_input::discard_abandoned_compositions(cx);
+        }
+    }
+
     /// Let go of every key and modifier held on the remote desktop.
     fn release_remote_input(&mut self) {
         let Some(r) = self.session.remote.clone() else { return };
-        // A composition left half way would hold back the next keys.
-        self.marked = None;
         for input in self.remote_held.release_all() {
             Self::send_remote(&r, input);
         }
@@ -2223,6 +2522,12 @@ impl TerminalView {
         }
         for input in self.remote_held.set_modifiers(m.shift, m.control) {
             Self::send_remote(r, input);
+        }
+        // macOS doesn't say which keys are released while ⌘ is down.
+        if m.platform {
+            for input in self.remote_held.release_keys() {
+                Self::send_remote(r, input);
+            }
         }
     }
 
@@ -2398,36 +2703,7 @@ impl TerminalView {
     // ---- links ---------------------------------------------------------------
 
     fn link_at(&self, row: usize, col: usize) -> Option<Link> {
-        let term = self.session.term.lock().unwrap_or_else(|e| e.into_inner());
-        if row >= term.rows() as usize || col >= term.cols() as usize {
-            return None;
-        }
-        let chars = term.viewport_row_chars(row as u16);
-        if let Some((start, end, uri)) = term.osc8_link_at(col as u16, row as u16) {
-            // Kept even when its scheme is refused, so the menu and the
-            // hover pill can say where it would go instead of hiding it.
-            let text = chars
-                .iter()
-                .filter(|(c, _)| (start..end).contains(c))
-                .map(|(_, ch)| *ch)
-                .collect();
-            return Some(Link {
-                row,
-                start,
-                end,
-                uri,
-                osc8: true,
-                text,
-            });
-        }
-        find_url_cols(&chars, col).map(|(start, end, uri)| Link {
-            row,
-            start,
-            end,
-            text: uri.clone(),
-            uri,
-            osc8: false,
-        })
+        link_in(&self.session.term.lock().unwrap_or_else(|e| e.into_inner()), row, col)
     }
 
     /// ⌥-click at an editable shell prompt: move the line editor's cursor to
@@ -2475,7 +2751,7 @@ impl TerminalView {
         self.menu_link = self
             .hover_link
             .clone()
-            .filter(|l| l.row == row && (l.start..l.end).contains(&col))
+            .filter(|l| l.contains(row, col))
             .or_else(|| self.link_at(row, col));
         self.menu = Some(pos);
         cx.notify();
@@ -2628,12 +2904,19 @@ impl TerminalView {
         if self.read_only || self.pending_paste.is_some() {
             return;
         }
-        self.session
-            .term
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear_history();
-        self.input(b"\x0c".to_vec());
+        let password = self.session.is_password_prompt() || self.cached_password_input;
+        let form_feed = clear_sends_form_feed(password, self.prompt_phase);
+        {
+            let mut t = self.session.term.lock().unwrap_or_else(|e| e.into_inner());
+            if form_feed {
+                t.clear_history();
+            } else {
+                t.clear_above_cursor();
+            }
+        }
+        if form_feed {
+            self.input(b"\x0c".to_vec());
+        }
         cx.notify();
     }
 
@@ -2709,7 +2992,7 @@ impl TerminalView {
             peer.update(cx, |v, cx| {
                 let encoded = {
                     let term = v.session.term.lock().unwrap_or_else(|e| e.into_inner());
-                    keys::encode(
+                    keys::encode_or_text(
                         &mut v.key_encoder,
                         &term,
                         key,
@@ -2847,7 +3130,7 @@ impl TerminalView {
         }
         let bracketed = self.bracketed_paste();
         let peers = self.paste_peers(cx);
-        if !peers.is_empty() || crate::vt::paste_needs_confirm(&text, bracketed) {
+        if !peers.is_empty() || crate::vt::paste_needs_confirm(&text, bracketed) || has_hidden_chars(&text) {
             self.pending_paste = Some(PendingPaste {
                 peers,
                 epoch: self.session.link.epoch(),
@@ -2949,6 +3232,11 @@ impl TerminalView {
             (
                 tr!("Paste potentially unsafe text?").into(),
                 tr!("This text contains an escape sequence that can end bracketed paste early.").into(),
+            )
+        } else if p.has_hidden {
+            (
+                tr!("Paste potentially unsafe text?").into(),
+                tr!("This text contains characters that are invisible or change the order it is read in. Here they are shown as codes.").into(),
             )
         } else if p.is_plain_line() {
             (
@@ -3105,7 +3393,7 @@ impl TerminalView {
                                     } else {
                                         tr!("Paste").into()
                                     },
-                                    if p.has_escape {
+                                    if p.has_escape || p.has_hidden {
                                         crate::ui::ButtonKind::Danger
                                     } else {
                                         crate::ui::ButtonKind::Primary
@@ -3157,7 +3445,7 @@ impl TerminalView {
             .map(|g| format!(" · {}", tr!("via {}", g.route_label())));
         let first_line = info.reason.lines().next().unwrap_or_default().to_string();
         let body: String = match (info.wait, &self.session.launch) {
-            (DownWait::AutoRetry, _) => crate::i18n::tr(crate::session::AUTO_RECONNECT_HINT).into(),
+            (DownWait::AutoRetry, _) => crate::session::auto_reconnect_hint(info.retry_in),
             (DownWait::Device, Some(Launch::Serial { device, .. })) => tr!(
                 "Waiting for {device} to come back… · Esc to stop waiting.",
                 device = device
@@ -3572,58 +3860,95 @@ impl TerminalView {
         }
         if ev.pressed_button.is_none() && self.wants_mouse(&ev.modifiers) {
             self.report_mouse_event(sys::GHOSTTY_MOUSE_ACTION_MOTION, None, ev.position, &ev.modifiers);
+        }
+    }
+
+    /// The mouse moved anywhere, in the pane or out of it (even out of the
+    /// window), while selecting: extend the selection, and scroll when it is
+    /// above or below. gpui repeats the last move about every 16 ms while the
+    /// button is down, so holding the pointer still past the edge goes on
+    /// scrolling, and nothing is left running when the selection ends.
+    fn on_selection_drag(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if !self.selecting {
             return;
         }
-        if self.selecting && ev.pressed_button == Some(MouseButton::Left) {
-            let mut t = self.session.term.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(end_ref) = t.viewport_grid_ref(col as u16, row as u16) {
-                let end_screen = t.grid_ref_to_screen(&end_ref);
-                // Still on the word or line that was clicked: it stays whole.
-                let span = self.sel_init_span.as_ref().and_then(|(s0, e0)| {
-                    let (s, e) = (t.tracked_to_screen(s0)?, t.tracked_to_screen(e0)?);
-                    let cur = end_screen.map(|c| (c.1, c.0))?;
-                    ((s.1, s.0) <= cur && cur <= (e.1, e.0)).then(|| t.resolve(s0).zip(t.resolve(e0)))?
-                });
-                if let Some((start, end)) = span {
-                    if self.sel_dragged {
-                        t.set_selection(Some(&Selection(sys::GhosttySelection {
-                            start,
-                            end,
-                            rectangle: false,
-                        })));
-                    }
-                    drop(t);
-                    cx.notify();
-                    return;
-                }
-                let anchor_ref = match (&self.sel_init_span, end_screen) {
-                    (Some((s0, e0)), Some(cur))
-                        if matches!(self.sel_kind, SelectionKind::Word | SelectionKind::Line) =>
-                    {
-                        match t.tracked_to_screen(s0) {
-                            Some(s) if (cur.1, cur.0) < (s.1, s.0) => t.resolve(e0),
-                            _ => t.resolve(s0),
-                        }
-                    }
-                    _ => self.sel_anchor.as_ref().and_then(|a| t.resolve(a)),
-                };
-                if let Some(anchor) = anchor_ref {
-                    if anchor != end_ref {
-                        self.sel_dragged = true;
-                    }
-                    if self.sel_dragged {
-                        let sel = Selection(sys::GhosttySelection {
-                            start: anchor,
-                            end: end_ref,
-                            rectangle: self.sel_kind == SelectionKind::Block,
-                        });
-                        t.set_selection(Some(&sel));
-                    }
+        if ev.pressed_button.is_none() || self.active_remote().is_some() {
+            // Released where nobody said so.
+            self.stop_selecting();
+            return;
+        }
+        if ev.pressed_button != Some(MouseButton::Left) {
+            return;
+        }
+        let Some(m) = self.metrics else { return };
+        let y = f32::from(ev.position.y - self.grid_origin.y);
+        let lines = drag_scroll_lines(y, self.grid_size_px.height.into(), m.line_h.into());
+        if lines != 0 && self.drag_scrolled.is_none_or(|t| t.elapsed() >= DRAG_SCROLL_EVERY) {
+            self.drag_scrolled = Some(std::time::Instant::now());
+            self.session
+                .term
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .scroll_viewport(ScrollViewport::Delta(lines));
+        }
+        if let Some((row, col)) = self.cell_at(ev.position) {
+            self.extend_selection(row, col);
+        }
+        cx.notify();
+    }
+
+    /// Select from where the press was to that cell of the viewport.
+    fn extend_selection(&mut self, row: usize, col: usize) {
+        let mut t = self.session.term.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(end_ref) = t.viewport_grid_ref(col as u16, row as u16) else {
+            return;
+        };
+        let end_screen = t.grid_ref_to_screen(&end_ref);
+        // Still on the word or line that was clicked: it stays whole.
+        let span = self.sel_init_span.as_ref().and_then(|(s0, e0)| {
+            let (s, e) = (t.tracked_to_screen(s0)?, t.tracked_to_screen(e0)?);
+            let cur = end_screen.map(|c| (c.1, c.0))?;
+            ((s.1, s.0) <= cur && cur <= (e.1, e.0)).then(|| t.resolve(s0).zip(t.resolve(e0)))?
+        });
+        if let Some((start, end)) = span {
+            if self.sel_dragged {
+                t.set_selection(Some(&Selection(sys::GhosttySelection {
+                    start,
+                    end,
+                    rectangle: false,
+                })));
+            }
+            return;
+        }
+        let anchor_ref = match (&self.sel_init_span, end_screen) {
+            (Some((s0, e0)), Some(cur)) if matches!(self.sel_kind, SelectionKind::Word | SelectionKind::Line) => {
+                match t.tracked_to_screen(s0) {
+                    Some(s) if (cur.1, cur.0) < (s.1, s.0) => t.resolve(e0),
+                    _ => t.resolve(s0),
                 }
             }
-            drop(t);
-            cx.notify();
+            _ => self.sel_anchor.as_ref().and_then(|a| t.resolve(a)),
+        };
+        if let Some(anchor) = anchor_ref {
+            if anchor != end_ref {
+                self.sel_dragged = true;
+            }
+            if self.sel_dragged {
+                t.set_selection(Some(&Selection(sys::GhosttySelection {
+                    start: anchor,
+                    end: end_ref,
+                    rectangle: self.sel_kind == SelectionKind::Block,
+                })));
+            }
         }
+    }
+
+    /// The mouse no longer extends the selection, which stays as it is.
+    fn stop_selecting(&mut self) {
+        self.selecting = false;
+        self.drag_scrolled = None;
+        self.sel_anchor = None;
+        self.sel_init_span = None;
     }
 
     fn on_mouse_up(&mut self, ev: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -3684,9 +4009,7 @@ impl TerminalView {
             return;
         }
         if self.selecting {
-            self.selecting = false;
-            self.sel_anchor = None;
-            self.sel_init_span = None;
+            self.stop_selecting();
             let click = self.sel_click.take();
             if ev.button == MouseButton::Left
                 && self.sel_kind == SelectionKind::Block
@@ -3721,13 +4044,11 @@ impl TerminalView {
         let delta = ev.delta.pixel_delta(m.line_h);
         let dy: f32 = delta.y.into();
         let dx: f32 = delta.x.into();
-        self.scroll_accum += dy / f32::from(m.line_h);
-        let lines = self.scroll_accum.trunc() as i32;
-        let cols_dx = (dx / f32::from(m.cell_w).max(1.0)).trunc() as i32;
+        let lines = whole_steps(&mut self.scroll_accum, dy / f32::from(m.line_h));
+        let cols_dx = whole_steps(&mut self.scroll_accum_x, dx / f32::from(m.cell_w).max(1.0));
         if lines == 0 && cols_dx == 0 {
             return;
         }
-        self.scroll_accum -= lines as f32;
         if let Some(r) = self.active_remote() {
             if let Some((x, y)) = self.remote_point(&r, ev.position) {
                 Self::send_remote(
@@ -4009,15 +4330,15 @@ fn format_paste_preview(text: &str) -> String {
     let mut lines = 0usize;
     let mut chars = 0usize;
     let mut truncated = false;
-    let mut chars_it = text.chars().peekable();
-    while let Some(ch) = chars_it.next() {
+    let mut chars_it = hidden_chars(text).peekable();
+    while let Some((ch, hidden)) = chars_it.next() {
         if chars >= MAX_CHARS {
             truncated = true;
             break;
         }
         match ch {
             '\r' => {
-                if chars_it.peek() == Some(&'\n') {
+                if chars_it.peek() == Some(&('\n', false)) {
                     continue;
                 }
                 lines += 1;
@@ -4046,6 +4367,11 @@ fn format_paste_preview(text: &str) -> String {
                 out.push((b'@' + (c as u8 & 0x1f)) as char);
                 chars += 2;
             }
+            c if hidden => {
+                let code = format!("\\u{{{:04X}}}", c as u32);
+                chars += code.len();
+                out.push_str(&code);
+            }
             c => {
                 out.push(c);
                 chars += 1;
@@ -4067,7 +4393,25 @@ fn blend(a: Rgb, b: Rgb, t: f32) -> Rgb {
     }
 }
 
-/// Overlay highlights for a single row (search matches + profile highlighted words).
+/// Highlights on screen in row order, to get each row's without going
+/// through all of them.
+struct SpansByRow(Vec<ViewportSpan>);
+
+impl SpansByRow {
+    fn new(spans: &[ViewportSpan]) -> Self {
+        let mut spans = spans.to_vec();
+        spans.sort_by_key(|s| s.row);
+        SpansByRow(spans)
+    }
+
+    fn row(&self, row: usize) -> &[ViewportSpan] {
+        let from = self.0.partition_point(|s| s.row < row);
+        let rest = &self.0[from..];
+        &rest[..rest.partition_point(|s| s.row == row)]
+    }
+}
+
+/// Overlay highlights of a single row (search matches + profile highlighted words).
 struct RowOverlays<'a> {
     words: &'a [ViewportSpan],
     matches: &'a [ViewportSpan],
@@ -4075,23 +4419,37 @@ struct RowOverlays<'a> {
     link: Option<(usize, usize)>,
 }
 
-fn span_contains_col(spans: &[ViewportSpan], row: usize, col: usize) -> bool {
-    spans
-        .iter()
-        .any(|s| s.row == row && col >= s.start_col && col <= s.end_col)
+/// What covers a cell, in [`RowOverlays::columns`].
+const ON_WORD: u8 = 1;
+const ON_MATCH: u8 = 2;
+const ON_CURRENT: u8 = 4;
+
+impl RowOverlays<'_> {
+    /// The highlights over each of the row's `cols` columns.
+    fn columns(&self, cols: usize) -> Vec<u8> {
+        let mut out = vec![0; cols];
+        for (spans, flag) in [
+            (self.words, ON_WORD),
+            (self.matches, ON_MATCH),
+            (self.current, ON_CURRENT),
+        ] {
+            for s in spans {
+                for col in out.iter_mut().take(s.end_col + 1).skip(s.start_col) {
+                    *col |= flag;
+                }
+            }
+        }
+        out
+    }
 }
 
-fn hash_row_overlays(row: usize, ov: &RowOverlays<'_>) -> u64 {
+fn hash_row_overlays(ov: &RowOverlays<'_>) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    for s in ov.words.iter().filter(|s| s.row == row) {
-        (0u8, s.start_col, s.end_col).hash(&mut h);
-    }
-    for s in ov.matches.iter().filter(|s| s.row == row) {
-        (1u8, s.start_col, s.end_col).hash(&mut h);
-    }
-    for s in ov.current.iter().filter(|s| s.row == row) {
-        (2u8, s.start_col, s.end_col).hash(&mut h);
+    for (kind, spans) in [(0u8, ov.words), (1, ov.matches), (2, ov.current)] {
+        for s in spans {
+            (kind, s.start_col, s.end_col).hash(&mut h);
+        }
     }
     ov.link.hash(&mut h);
     h.finish()
@@ -4257,7 +4615,11 @@ impl TerminalView {
         let rows = (f32::from(bounds.size.height) / f32::from(m.line_h)).floor().max(1.0) as u16;
         let cell_w_px = (f32::from(m.cell_w) * m.scale).round().max(1.0) as u16;
         let cell_h_px = (f32::from(m.line_h) * m.scale).round().max(1.0) as u16;
+        let before = self.session.size();
         self.session.resize(GridSize { cols, rows }, cell_w_px, cell_h_px);
+        if settings_changed || self.session.size() != before {
+            self.schedule_fit(cx);
+        }
 
         // Synchronized output (DEC mode 2026): keep showing the previous complete frame.
         if self.session.is_render_held() && !self.row_cache.is_empty() && !font_or_theme_changed {
@@ -4323,7 +4685,7 @@ impl TerminalView {
         if revision != self.hover_revision {
             self.hover_revision = revision;
             if let Some(old) = self.hover_link.take() {
-                self.hover_link = self.link_at(old.row, old.start);
+                self.hover_link = old.spans.first().and_then(|s| self.link_at(s.row, s.start));
                 if self.hover_link.as_ref() != Some(&old) {
                     self.redraw_in(std::time::Duration::ZERO, cx);
                 }
@@ -4428,8 +4790,9 @@ impl TerminalView {
         let mut base_font = font(family);
         base_font.weight = st.font_weight.to_gpui();
         let fsize = px(font_size);
-        let search_visible: &[ViewportSpan] = self.search.as_ref().map(|s| s.visible.as_slice()).unwrap_or(&[]);
-        let search_current: &[ViewportSpan] = self.search.as_ref().map(|s| s.current.as_slice()).unwrap_or(&[]);
+        let words = SpansByRow::new(&self.words_visible);
+        let search_visible = SpansByRow::new(self.search.as_ref().map_or(&[], |s| &s.visible));
+        let search_current = SpansByRow::new(self.search.as_ref().map_or(&[], |s| &s.current));
 
         for (r, row) in self.row_cache.iter_mut().enumerate() {
             let cursor_inv = self.cached_cursor.and_then(|c| {
@@ -4439,15 +4802,15 @@ impl TerminalView {
             let link_span = self
                 .hover_link
                 .as_ref()
-                .filter(|l| l.row == r)
-                .map(|l| (l.start, l.end));
+                .and_then(|l| l.spans.iter().find(|s| s.row == r))
+                .map(|s| (s.start, s.end));
             let ov = RowOverlays {
-                words: &self.words_visible,
-                matches: search_visible,
-                current: search_current,
+                words: words.row(r),
+                matches: search_visible.row(r),
+                current: search_current.row(r),
                 link: link_span,
             };
-            let ov_hash = hash_row_overlays(r, &ov);
+            let ov_hash = hash_row_overlays(&ov);
 
             if !row.shaped_dirty
                 && row.last_cursor_inv == cursor_inv
@@ -4464,7 +4827,6 @@ impl TerminalView {
 
             rebuild_cached_row(
                 row,
-                r,
                 th,
                 colors.background,
                 st.minimum_contrast,
@@ -4503,7 +4865,6 @@ fn build_kitty_render_image(full: &image::RgbaImage, key: KittyImageKey) -> Opti
 #[allow(clippy::too_many_arguments)]
 fn rebuild_cached_row(
     row: &mut CachedRow,
-    r: usize,
     theme: &Theme,
     default_bg: Rgb,
     min_contrast: f32,
@@ -4525,6 +4886,7 @@ fn rebuild_cached_row(
     // Effective per-cell colors (applying selection, word highlight, search highlight).
     let mut eff_bg: Vec<Rgb> = Vec::with_capacity(n);
     let mut eff_fg: Vec<Rgb> = Vec::with_capacity(n);
+    let highlights = ov.columns(n);
     for (c, cell) in row.cells.iter().enumerate() {
         let orig_bg = cell.bg;
         let mut bg = cell.bg;
@@ -4532,14 +4894,14 @@ fn rebuild_cached_row(
         if cell.selected {
             bg = theme.selection;
         }
-        if span_contains_col(ov.words, r, c) {
+        if highlights[c] & ON_WORD != 0 {
             bg = theme.ansi[5];
             fg = default_bg;
         }
-        if span_contains_col(ov.current, r, c) {
+        if highlights[c] & ON_CURRENT != 0 {
             bg = theme.ansi[3];
             fg = default_bg;
-        } else if span_contains_col(ov.matches, r, c) {
+        } else if highlights[c] & ON_MATCH != 0 {
             bg = blend(default_bg, theme.ansi[3], 0.35);
         }
         if cursor_inv == Some(c) {
@@ -4963,6 +5325,7 @@ fn paint_cached_rows(
 
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.on_screen = true;
         if let Some(browser) = self.proxmox_browser.clone() {
             if self.sync_secure_input(false) {
                 cx.defer_in(window, |v, _, cx| v.sync_status(cx));
@@ -5443,6 +5806,11 @@ impl Render for TerminalView {
                             },
                             move |bounds, (m, frame, opts), window, cx| {
                                 window.handle_input(&focus, ElementInputHandler::new(bounds, entity.clone()), cx);
+                                window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+                                    if phase == DispatchPhase::Capture {
+                                        entity.update(cx, |v, cx| v.on_selection_drag(ev, cx));
+                                    }
+                                });
                                 paint_cached_rows(frame, bounds, m, focused, th, &opts, window, cx);
                             },
                         )
@@ -6120,11 +6488,248 @@ mod pasteboard {
 #[cfg(test)]
 mod tests {
     use super::{
-        Link, PendingPaste, abbreviate_home, cell_axis, display_uri, find_url, format_paste_preview, is_safe_url,
-        misleading_host, paste_address, reconnect_key, url_host,
+        FocusReport, Link, LinkSpan, MAX_LINK_ROWS, ON_CURRENT, ON_MATCH, ON_WORD, PendingClipboard, PendingPaste,
+        PromptPhase, RowOverlays, SpansByRow, abbreviate_home, cell_axis, clear_sends_form_feed, display_uri,
+        drag_scroll_lines, find_url, find_wrapped_url, format_paste_preview, has_hidden_chars, hash_row_overlays,
+        is_safe_url, link_in, misleading_host, needs_redraw, paste_address, reconnect_key, url_host, whole_steps,
     };
-    use crate::session::{GridSize, Session};
-    use crate::vt::Search as VtSearch;
+    use crate::session::{GridSize, Session, SessionEvent};
+    use crate::vt::{ScrollViewport, Search as VtSearch, ViewportSpan};
+
+    struct NoResize;
+    impl crate::session::Resizer for NoResize {
+        fn resize(&self, _: GridSize, _: u16, _: u16) {}
+    }
+
+    /// A session of that size with `text` on its screen.
+    fn screen(cols: u16, rows: u16, text: &str) -> Session {
+        let s = Session::from_streams(
+            GridSize { cols, rows },
+            Box::new(std::io::empty()),
+            Box::new(std::io::sink()),
+            Box::new(NoResize),
+        );
+        s.write_to_screen(text);
+        s
+    }
+
+    type Spans = Vec<(usize, usize, usize)>;
+
+    fn link_on(s: &Session, row: usize, col: usize) -> Option<(String, Spans)> {
+        link_in(&s.term.lock().unwrap(), row, col)
+            .map(|l| (l.uri, l.spans.iter().map(|s| (s.row, s.start, s.end)).collect()))
+    }
+
+    /// An address the terminal wrapped is the whole one from any of its rows,
+    /// underlined in each; a line break written by the program ends it.
+    #[test]
+    fn links_follow_soft_wrapped_rows() {
+        let url = "https://example.com/a/long/path?with=a&query=1";
+        let s = screen(20, 8, &format!("go to {url}. ok\r\nhttps://example.com/\r\nnext\r\n"));
+        let spans = vec![(0, 6, 20), (1, 0, 20), (2, 0, 12)];
+        for (row, col) in [(0, 6), (0, 19), (1, 0), (1, 10), (2, 0), (2, 11)] {
+            assert_eq!(link_on(&s, row, col), Some((url.into(), spans.clone())), "{row},{col}");
+        }
+        for (row, col) in [(0, 0), (0, 5), (2, 12), (2, 14), (4, 0), (9, 0), (0, 20)] {
+            assert_eq!(link_on(&s, row, col), None, "{row},{col}");
+        }
+        assert_eq!(
+            link_on(&s, 3, 4),
+            Some(("https://example.com/".into(), vec![(3, 0, 20)]))
+        );
+    }
+
+    /// Also when part of it scrolled out of the viewport: only what is on
+    /// screen is underlined, but the address is whole.
+    #[test]
+    fn links_reach_past_the_viewport() {
+        let url = "https://example.com/a/long/path?with=a&query=1";
+        let s = screen(20, 2, url);
+        assert_eq!(link_on(&s, 0, 3), Some((url.into(), vec![(0, 0, 20), (1, 0, 6)])));
+        s.term.lock().unwrap().scroll_viewport(ScrollViewport::Top);
+        assert_eq!(link_on(&s, 1, 3), Some((url.into(), vec![(0, 0, 20), (1, 0, 20)])));
+    }
+
+    #[test]
+    fn wrapped_links_with_wide_characters_and_osc8() {
+        // «語» does not fit in the last column and goes to the next row.
+        let url = "https://a.example/日本語/x";
+        let s = screen(23, 4, url);
+        assert_eq!(s.term.lock().unwrap().viewport_row_chars(1)[0], (0, '語'));
+        let spans = vec![(0, 0, 23), (1, 0, 4)];
+        for (row, col) in [(0, 0), (0, 18), (0, 19), (0, 22), (1, 0), (1, 1), (1, 3)] {
+            assert_eq!(link_on(&s, row, col), Some((url.into(), spans.clone())), "{row},{col}");
+        }
+
+        let s = screen(20, 4, "\x1b]8;;https://real.example/\x1b\\bank.com\x1b]8;;\x1b\\ x");
+        let link = link_in(&s.term.lock().unwrap(), 0, 3).unwrap();
+        assert!(link.osc8 && link.uri == "https://real.example/" && link.text == "bank.com");
+        assert_eq!(
+            link.spans,
+            [LinkSpan {
+                row: 0,
+                start: 0,
+                end: 8
+            }]
+        );
+        assert!(link.contains(0, 7) && !link.contains(0, 8) && !link.contains(1, 0));
+    }
+
+    /// Text that never ends is neither read whole nor opened cut short.
+    #[test]
+    fn endless_links_are_refused() {
+        let mut read = 0;
+        let mut row = |r: i64| {
+            read += 1;
+            let text = if r == 0 {
+                "https://a.example/"
+            } else {
+                "xxxxxxxxxxxxxxxxxx"
+            };
+            (r >= 0).then(|| (text.chars().enumerate().collect(), true))
+        };
+        assert_eq!(find_wrapped_url(1, 0, 18, &mut row), None);
+        assert!(read <= MAX_LINK_ROWS + 5, "{read}");
+    }
+
+    /// Output in a hidden pane does not draw its window; anything else does.
+    #[test]
+    fn hidden_panes_do_not_draw_output() {
+        let output = || SessionEvent::Wakeup;
+        assert!(needs_redraw(&[output()], true));
+        assert!(!needs_redraw(&[output(), output()], false));
+        assert!(needs_redraw(&[output(), SessionEvent::Bell], false));
+        assert!(needs_redraw(&[SessionEvent::Title("x".into())], false));
+        assert!(needs_redraw(&[SessionEvent::Exited], false));
+    }
+
+    #[test]
+    fn highlights_by_row_and_column() {
+        let span = |row, start_col, end_col| ViewportSpan {
+            row,
+            start_col,
+            end_col,
+        };
+        // Out of order, side by side, and past the last column.
+        let words = [span(2, 0, 1), span(0, 3, 5), span(2, 8, 20)];
+        let matches = [span(0, 4, 4), span(1, 0, 9), span(0, 7, 8)];
+        let current = [span(0, 7, 8)];
+        let (w, m, c) = (
+            SpansByRow::new(&words),
+            SpansByRow::new(&matches),
+            SpansByRow::new(&current),
+        );
+        let covers = |spans: &[ViewportSpan], row, col| {
+            spans
+                .iter()
+                .any(|s| s.row == row && (s.start_col..=s.end_col).contains(&col))
+        };
+        let mut hashes = std::collections::HashSet::new();
+        for row in 0..4 {
+            let ov = RowOverlays {
+                words: w.row(row),
+                matches: m.row(row),
+                current: c.row(row),
+                link: None,
+            };
+            let columns = ov.columns(10);
+            assert_eq!(columns.len(), 10);
+            for (col, flags) in columns.into_iter().enumerate() {
+                assert_eq!(flags & ON_WORD != 0, covers(&words, row, col), "{row},{col}");
+                assert_eq!(flags & ON_MATCH != 0, covers(&matches, row, col), "{row},{col}");
+                assert_eq!(flags & ON_CURRENT != 0, covers(&current, row, col), "{row},{col}");
+            }
+            assert!(hashes.insert(hash_row_overlays(&ov)));
+        }
+    }
+
+    /// Losing the window is both a blur and a deactivation: one report.
+    #[test]
+    fn focus_is_reported_once() {
+        let mut f = FocusReport::default();
+        assert!(f.due(true, 1, true));
+        assert!(f.due(true, 1, false));
+        assert!(!f.due(true, 1, false));
+        assert!(f.due(true, 1, true));
+        assert!(!f.due(true, 1, true));
+        // Another connection, or the mode off and on again.
+        assert!(f.due(true, 2, true));
+        assert!(!f.due(false, 2, true));
+        assert!(f.due(true, 2, true));
+    }
+
+    #[test]
+    fn slow_scrolling_adds_up() {
+        let mut left = 0.0;
+        let steps: Vec<i32> = (0..8).map(|_| whole_steps(&mut left, 0.25)).collect();
+        assert_eq!(steps, [0, 0, 0, 1, 0, 0, 0, 1]);
+        assert_eq!(whole_steps(&mut left, -2.5), -2);
+        assert_eq!(left, -0.5);
+    }
+
+    #[test]
+    fn selections_past_the_edge_scroll() {
+        let lines = |y| drag_scroll_lines(y, 400.0, 16.0);
+        for inside in [-5.0, 0.0, 200.0, 400.0, 405.0] {
+            assert_eq!(lines(inside), 0, "{inside}");
+        }
+        assert_eq!((lines(-10.0), lines(410.0)), (-1, 1));
+        assert!(lines(-120.0) < -2 && lines(520.0) > 2);
+        assert_eq!((lines(-9000.0), lines(9000.0)), (-10, 10));
+    }
+
+    /// ⌘K types nothing into a password or a running program, and still
+    /// clears what is above the cursor's line, wrapped or not.
+    #[test]
+    fn clearing_without_typing() {
+        assert!(clear_sends_form_feed(false, PromptPhase::Unknown));
+        assert!(clear_sends_form_feed(false, PromptPhase::Editing));
+        assert!(!clear_sends_form_feed(false, PromptPhase::Running));
+        assert!(!clear_sends_form_feed(true, PromptPhase::Unknown));
+
+        let s = screen(10, 4, "1\r\n2\r\n3\r\n4\r\n5\r\nPassword: ab");
+        let mut t = s.term.lock().unwrap();
+        t.clear_above_cursor();
+        assert_eq!(t.format_plain().trim_end(), "Password:\nab");
+        assert_eq!(t.cursor_pos(), (2, 1));
+        t.scroll_viewport(ScrollViewport::Top);
+        assert!(!t.scrollbar().is_scrolled_up());
+        // A full-screen program keeps its screen.
+        t.vt_write(b"\x1b[?1049h\x1b[Htop\r\nrow");
+        t.clear_above_cursor();
+        assert_eq!(t.format_plain().trim_end(), "top\nrow");
+    }
+
+    #[test]
+    fn clipboard_card_is_worked_out_once() {
+        let p = PendingClipboard::new("añ\n  b\u{202e}".into(), 3);
+        assert_eq!((p.count, p.preview.as_str(), p.epoch), (7, "añ b\\u{202E}", 3));
+        assert_eq!(p.text, "añ\n  b\u{202e}");
+        assert_eq!(PendingClipboard::new("x".repeat(9000), 0).preview.chars().count(), 80);
+    }
+
+    /// What a paste hides is shown and asked about, but not emoji.
+    #[test]
+    fn paste_shows_hidden_characters() {
+        for (text, shown) in [
+            ("ls \u{202e}fr- mr", "ls \\u{202E}fr- mr"),
+            ("a\u{200b}b\u{200d}c", "a\\u{200B}b\\u{200D}c"),
+            ("x\u{fe0f}", "x\\u{FE0F}"),
+            ("👩\u{200d}x", "👩\\u{200D}x"),
+            ("❤\u{fe0f}\u{fe0f}", "❤\u{fe0f}\\u{FE0F}"),
+            ("ok\u{e0041}", "ok\\u{E0041}"),
+        ] {
+            assert!(has_hidden_chars(text), "{text:?}");
+            assert_eq!(format_paste_preview(text), shown);
+            let p = PendingPaste::new(text.into(), true, ("web".into(), String::new()));
+            assert!(p.has_hidden && !p.has_escape);
+        }
+        for text in ["ls -la", "¡años! 日本語 العربية", "👩‍💻 👩🏽‍💻 ❤️ ❤️‍🔥 1️⃣ 🏳️‍🌈 ✔︎ 🇪🇸", "a\r\n\tb"]
+        {
+            assert!(!has_hidden_chars(text), "{text:?}");
+        }
+        assert_eq!(format_paste_preview("👩‍💻\r\n❤️"), "👩‍💻\n❤️");
+    }
 
     /// Cells of 7.8 points, rounded to 8 pixels: the last columns still get
     /// their clicks, and what is outside the grid stays outside.
@@ -6234,9 +6839,11 @@ mod tests {
         assert_eq!(url_host("mailto:a@b.c"), None);
 
         let link = |text: &str, uri: &str| Link {
-            row: 0,
-            start: 0,
-            end: 1,
+            spans: vec![LinkSpan {
+                row: 0,
+                start: 0,
+                end: 1,
+            }],
             uri: uri.into(),
             osc8: true,
             text: text.into(),
@@ -6254,17 +6861,7 @@ mod tests {
     /// Stepping through matches walks upwards (older first), then down again.
     #[test]
     fn search_navigation() {
-        struct NoResize;
-        impl crate::session::Resizer for NoResize {
-            fn resize(&self, _: GridSize, _: u16, _: u16) {}
-        }
-        let s = Session::from_streams(
-            GridSize { cols: 40, rows: 10 },
-            Box::new(std::io::empty()),
-            Box::new(std::io::sink()),
-            Box::new(NoResize),
-        );
-        s.write_to_screen("uno error\r\ndos\r\ntres Error\r\ncuatro\r\n");
+        let s = screen(40, 10, "uno error\r\ndos\r\ntres Error\r\ncuatro\r\n");
         let mut search = VtSearch::new(s.term.clone());
         search.set_needle("error");
         search.run();

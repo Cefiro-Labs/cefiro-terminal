@@ -7,8 +7,14 @@
 //! Saving leaves passwords out of every proxy address, loading gives a pane
 //! opened from a profile the proxy credentials that profile has now, and a
 //! session file written by an older version is rewritten without them.
+//!
+//! The layout is saved on every tab switch, so it is written on a thread of
+//! its own ([`save_layout`]); full saves, with the panes' snapshots, are
+//! written by the caller ([`save_generation`]). A file that can't be read or
+//! decoded is kept as `session.toml.invalid`, with the snapshots it names, and
+//! what does decode of it is restored ([`load`]).
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -35,6 +41,9 @@ pub struct SavedWindow {
     pub bounds: Option<[f32; 4]>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub maximized: bool,
+    /// The display `bounds` is relative to (its UUID); the main one if absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display: Option<String>,
     #[serde(default = "yes")]
     pub show_sidebar: bool,
 }
@@ -89,6 +98,29 @@ pub fn path() -> Option<PathBuf> {
 /// Serializes writes of `session.toml` (the interface saving, and the
 /// background clean-up of an old file).
 static SESSION_WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Layouts waiting for the writer thread: the newest for each file (the app
+/// has one; each test, its own).
+static PENDING: std::sync::Mutex<BTreeMap<PathBuf, SavedState>> = std::sync::Mutex::new(BTreeMap::new());
+
+fn pending() -> std::sync::MutexGuard<'static, BTreeMap<PathBuf, SavedState>> {
+    PENDING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Wakes the writer thread. One wake-up waiting is enough: it writes
+/// whatever is newest when it gets there.
+static WAKE_WRITER: std::sync::LazyLock<flume::Sender<()>> = std::sync::LazyLock::new(|| {
+    let (tx, rx) = flume::bounded(1);
+    std::thread::Builder::new()
+        .name("session-writer".into())
+        .spawn(move || {
+            while rx.recv().is_ok() {
+                flush();
+            }
+        })
+        .expect("session writer thread");
+    tx
+});
 
 /// Every proxy a launch carries: its own (SSH) and those of its gateways.
 fn proxies_mut(launch: &mut Launch, mut f: impl FnMut(&mut crate::proxy::Proxy)) {
@@ -305,21 +337,58 @@ pub fn discard_staged(staged: &HashSet<String>) {
     }
 }
 
-/// A layout-only save leaves the snapshot collection alone. For a full save,
-/// publish the manifest before garbage collecting the previous generation.
-pub fn save_generation(state: &SavedState, staged: Option<&HashSet<String>>) -> Result<(), String> {
-    if let Err(e) = save(state) {
-        if let Some(ids) = staged {
-            discard_staged(ids);
+/// Where a session file that can't be decoded is kept.
+fn invalid_path(session: &Path) -> PathBuf {
+    let mut p = session.as_os_str().to_owned();
+    p.push(".invalid");
+    p.into()
+}
+
+/// Save the layout without touching the snapshot collection: written soon, on
+/// the writer thread (a durable write takes milliseconds, too long for the
+/// interface thread on each tab switch).
+pub fn save_layout(state: SavedState) -> Result<(), String> {
+    let p = path().ok_or_else(|| tr!("No session folder.").to_string())?;
+    pending().insert(p, state);
+    let _ = WAKE_WRITER.try_send(());
+    Ok(())
+}
+
+/// Write the layouts still waiting for the writer thread, now.
+pub fn flush() {
+    // Taken with the writer lock held: a layout never lands on a newer save.
+    let _guard = SESSION_WRITER.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        let Some((p, state)) = pending().pop_first() else {
+            return;
+        };
+        if let Err(e) = write(&p, &state) {
+            eprintln!("cefiro-terminal: session.toml: {e}");
         }
+    }
+}
+
+/// A full save: publish the manifest, then collect the snapshots it leaves
+/// behind (all but `staged`, the ones it names).
+pub fn save_generation(state: &SavedState, staged: &HashSet<String>) -> Result<(), String> {
+    let p = path().ok_or_else(|| tr!("No session folder.").to_string())?;
+    let _guard = SESSION_WRITER.lock().unwrap_or_else(|e| e.into_inner());
+    if let Err(e) = write(&p, state) {
+        discard_staged(staged);
         return Err(e);
     }
-    if let Some(ids) = staged
-        && let Some(entries) = snapshots_dir().and_then(|dir| std::fs::read_dir(dir).ok())
-    {
+    // Older than this one.
+    pending().remove(&p);
+    // A session file kept because it didn't decode still names its own.
+    let kept = match std::fs::read(invalid_path(&p)) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(_) => return Ok(()),
+    };
+    if let Some(entries) = snapshots_dir().and_then(|dir| std::fs::read_dir(dir).ok()) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if snapshot_name(&path).is_some_and(|id| !ids.contains(id)) {
+            if snapshot_name(&path).is_some_and(|id| !staged.contains(id) && !kept.contains(id)) {
                 let _ = std::fs::remove_file(path);
             }
         }
@@ -327,10 +396,31 @@ pub fn save_generation(state: &SavedState, staged: Option<&HashSet<String>>) -> 
     Ok(())
 }
 
+/// The saved session, or `None` if there is none. From a damaged file, what
+/// can be decoded; the file itself is kept aside first, since the next save
+/// replaces it.
 pub fn load() -> Option<SavedState> {
+    flush();
     let file = path()?;
-    let text = std::fs::read_to_string(&file).ok()?;
-    let mut state: SavedState = codec::from_str(&text)?;
+    let bytes = match std::fs::read(&file) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            keep_invalid(&file, None, &e.to_string());
+            return None;
+        }
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let whole = std::str::from_utf8(&bytes)
+        .map_err(|e| e.to_string())
+        .and_then(codec::parse);
+    let mut state: SavedState = match whole {
+        Ok(state) => state,
+        Err(e) => {
+            keep_invalid(&file, Some(&bytes), &e);
+            salvage(&text)?
+        }
+    };
     if let Ok(store) = crate::profiles::Store::load() {
         refresh_proxies(&mut state, &store);
     }
@@ -342,13 +432,78 @@ pub fn load() -> Option<SavedState> {
     Some(state)
 }
 
-fn save(state: &SavedState) -> Result<(), String> {
-    let p = path().ok_or_else(|| tr!("No session folder.").to_string())?;
+/// Keep a session file that can't be used (its `bytes`, if they were read) as
+/// `session.toml.invalid`, private.
+fn keep_invalid(file: &Path, bytes: Option<&[u8]>, why: &str) {
+    let keep = invalid_path(file);
+    let copied = bytes.is_some_and(|b| atomic_write_bytes_private(&keep, b).is_ok());
+    // Not even readable: move it out of the way of the next save.
+    let kept = copied || std::fs::rename(file, &keep).is_ok();
+    eprintln!("cefiro-terminal: could not read {} ({why})", file.display());
+    if kept {
+        eprintln!("cefiro-terminal: kept at {}", keep.display());
+    }
+}
+
+/// The windows, tabs and panes of a damaged session file that do decode, if
+/// any: a pane this version doesn't know must not cost the others.
+fn salvage(text: &str) -> Option<SavedState> {
+    let root: toml::Table = toml::from_str(text).ok()?;
+    let windows = root.get("state")?.get("windows")?.as_array()?;
+    let windows: Vec<SavedWindow> = windows.iter().filter_map(salvage_window).collect();
+    (!windows.is_empty()).then_some(SavedState { windows })
+}
+
+fn salvage_window(value: &toml::Value) -> Option<SavedWindow> {
+    let mut frame = value.as_table()?.clone();
+    let saved = frame.remove("tabs");
+    let mut window = toml::Value::Table(frame).try_into().unwrap_or(SavedWindow {
+        show_sidebar: true,
+        ..Default::default()
+    });
+    let mut active = 0;
+    for (i, tab) in saved?.as_array()?.iter().enumerate() {
+        let Some(root) = tab.get("root").and_then(salvage_pane) else {
+            continue;
+        };
+        if i <= window.active {
+            active = window.tabs.len();
+        }
+        let field = |key: &str| tab.get(key).cloned();
+        window.tabs.push(SavedTab {
+            title: field("title").and_then(|v| v.try_into().ok()),
+            color: field("color").and_then(|v| v.try_into().ok()),
+            root,
+        });
+    }
+    window.active = active;
+    (!window.tabs.is_empty()).then_some(window)
+}
+
+fn salvage_pane(value: &toml::Value) -> Option<SavedPane> {
+    if let Ok(pane) = value.clone().try_into() {
+        return Some(pane);
+    }
+    // A split with a pane that doesn't decode leaves the other one.
+    let side = |key: &str| value.get(key).and_then(salvage_pane);
+    match (side("a"), side("b")) {
+        (Some(a), Some(b)) => Some(SavedPane::Split {
+            row: value.get("row").and_then(toml::Value::as_bool).unwrap_or(true),
+            ratio: value.get("ratio").and_then(toml::Value::as_float).unwrap_or(0.5) as f32,
+            a: Box::new(a),
+            b: Box::new(b),
+        }),
+        (one, other) => one.or(other),
+    }
+}
+
+/// Write `state` to `p`, without any proxy password. The caller holds
+/// [`SESSION_WRITER`].
+fn write(p: &Path, state: &SavedState) -> Result<(), String> {
     let mut clean = state.clone();
     scrub(&mut clean);
     let text = codec::to_string(&clean).ok_or_else(|| tr!("Could not encode the session.").to_string())?;
-    let _guard = SESSION_WRITER.lock().unwrap_or_else(|e| e.into_inner());
-    crate::profiles::atomic_write_private(&p, &text)
+    crate::profiles::atomic_write_private(p, &text)
 }
 
 /// A deliberate purge reports failures, unlike background garbage collection.
@@ -382,7 +537,13 @@ mod codec {
     }
 
     pub fn from_str<T: DeserializeOwned>(s: &str) -> Option<T> {
-        toml::from_str::<Wrap<T>>(s).ok().map(|w| w.state)
+        parse(s).ok()
+    }
+
+    pub fn parse<T: DeserializeOwned>(s: &str) -> Result<T, String> {
+        toml::from_str::<Wrap<T>>(s)
+            .map(|w| w.state)
+            .map_err(|e| e.message().to_string())
     }
 }
 
@@ -397,6 +558,7 @@ mod tests {
         let s: SavedState = codec::from_str("[state]\n[[state.windows]]\nactive = 0\n").unwrap();
         assert!(s.windows[0].show_sidebar);
         assert_eq!(s.windows[0].bounds, None);
+        assert_eq!(s.windows[0].display, None);
     }
 
     /// Sessions saved before panes knew their profile still load.
@@ -443,6 +605,7 @@ mod tests {
             windows: vec![SavedWindow {
                 bounds: Some([10.0, 20.0, 900.0, 600.0]),
                 maximized: false,
+                display: Some("37D8832A-2D66-02CA-B9F7-8F30A301B230".into()),
                 show_sidebar: false,
                 active: 1,
                 tabs: vec![
@@ -566,7 +729,7 @@ mod tests {
     fn sessions_never_store_proxy_passwords() {
         let _dir = crate::profiles::test_dir::fresh("session-scrub");
         let state = one_window(proxied_leaf(None));
-        save(&state).unwrap();
+        save_generation(&state, &HashSet::new()).unwrap();
         let text = std::fs::read_to_string(path().unwrap()).unwrap();
         assert!(!text.contains("synthetic"), "{text}");
         assert!(text.contains("ana@10.0.0.9:3128"), "{text}");
@@ -625,5 +788,154 @@ mod tests {
         // A file saved meanwhile is newer: the clean-up leaves it alone.
         scrub_file_at(&file);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+    }
+
+    fn local_leaf(name: &str, snapshot: Option<&str>) -> SavedPane {
+        SavedPane::Leaf {
+            title: name.into(),
+            color: [1, 2, 3],
+            launch: Launch::Local(LocalOpts::default()),
+            script: vec![],
+            terminal: Default::default(),
+            snapshot: snapshot.map(Into::into),
+            profile: None,
+        }
+    }
+
+    fn titles(w: &SavedWindow) -> Vec<String> {
+        fn walk(p: &SavedPane, out: &mut Vec<String>) {
+            match p {
+                SavedPane::Leaf { title, .. } => out.push(title.clone()),
+                SavedPane::Split { a, b, .. } => {
+                    walk(a, out);
+                    walk(b, out);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        w.tabs.iter().for_each(|t| walk(&t.root, &mut out));
+        out
+    }
+
+    /// W2: a session with a pane this version can't decode (a newer kind of
+    /// connection, a damaged value) brings back the rest, and the file is kept
+    /// aside, private, with the snapshots it names, whatever is saved next.
+    #[test]
+    fn a_damaged_session_is_kept_and_the_rest_restored() {
+        use std::os::unix::fs::PermissionsExt;
+        let _dir = crate::profiles::test_dir::fresh("session-damaged");
+        let tab = |root| SavedTab {
+            title: None,
+            color: None,
+            root,
+        };
+        let split = SavedPane::Split {
+            row: false,
+            ratio: 0.3,
+            a: Box::new(local_leaf("lost-pane", Some("snap-lost"))),
+            b: Box::new(local_leaf("neighbour", None)),
+        };
+        let state = SavedState {
+            windows: vec![
+                SavedWindow {
+                    active: 2,
+                    bounds: Some([1.0, 2.0, 900.0, 600.0]),
+                    tabs: vec![
+                        tab(local_leaf("lost-tab", None)),
+                        tab(split),
+                        tab(local_leaf("fine", Some("snap-fine"))),
+                    ],
+                    ..Default::default()
+                },
+                SavedWindow {
+                    tabs: vec![tab(local_leaf("lost-window", None))],
+                    ..Default::default()
+                },
+            ],
+        };
+        let mut damaged: toml::Table = toml::from_str(&codec::to_string(&state).unwrap()).unwrap();
+        fn damage(v: &mut toml::Value) {
+            match v {
+                toml::Value::Table(t) => {
+                    if t.get("title")
+                        .and_then(|t| t.as_str())
+                        .is_some_and(|t| t.starts_with("lost"))
+                    {
+                        t.insert("launch".into(), toml::Value::String("from the future".into()));
+                    }
+                    t.iter_mut().for_each(|(_, v)| damage(v));
+                }
+                toml::Value::Array(a) => a.iter_mut().for_each(damage),
+                _ => {}
+            }
+        }
+        damaged.iter_mut().for_each(|(_, v)| damage(v));
+        let damaged = toml::to_string(&damaged).unwrap();
+        let file = path().unwrap();
+        crate::profiles::atomic_write_private(&file, &damaged).unwrap();
+        write_snapshot("snap-lost", b"history").unwrap();
+        write_snapshot("snap-orphan", b"history").unwrap();
+
+        let loaded = load().unwrap();
+        assert_eq!(loaded.windows.len(), 1);
+        assert_eq!(titles(&loaded.windows[0]), ["neighbour", "fine"]);
+        assert_eq!(loaded.windows[0].active, 1, "the same tab stays active");
+        assert_eq!(loaded.windows[0].bounds, Some([1.0, 2.0, 900.0, 600.0]));
+
+        save_generation(&loaded, &HashSet::new()).unwrap();
+        let kept = invalid_path(&file);
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), damaged);
+        assert_eq!(std::fs::metadata(&kept).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(read_snapshot("snap-lost").is_some(), "named by the kept file");
+        assert!(read_snapshot("snap-orphan").is_none());
+    }
+
+    /// W2: a file that isn't TOML, or can't even be read, is not "no session":
+    /// it is kept before anything replaces it.
+    #[test]
+    fn an_unreadable_session_is_kept() {
+        use std::os::unix::fs::PermissionsExt;
+        let _dir = crate::profiles::test_dir::fresh("session-unreadable");
+        let file = path().unwrap();
+        let kept = invalid_path(&file);
+        assert_eq!(load(), None);
+        assert!(!kept.exists(), "no session at all: nothing to keep");
+
+        std::fs::write(&file, "[state\nnot toml").unwrap();
+        assert_eq!(load(), None);
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "[state\nnot toml");
+
+        std::fs::write(&file, "locked").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        assert_eq!(load(), None);
+        save_generation(&SavedState::default(), &HashSet::new()).unwrap();
+        std::fs::set_permissions(&kept, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "locked");
+    }
+
+    /// Layouts are written behind the interface thread, the newest one only,
+    /// and never over a full save made after them.
+    #[test]
+    fn layouts_never_land_on_a_newer_save() {
+        let _dir = crate::profiles::test_dir::fresh("session-order");
+        let named = |name: &str| one_window(local_leaf(name, None));
+        let saved = || titles(&load().unwrap().windows[0]);
+        // With the writer held up, as by a slow disk.
+        let slow = SESSION_WRITER.lock().unwrap_or_else(|e| e.into_inner());
+        for name in ["one", "two", "three"] {
+            save_layout(named(name)).unwrap();
+        }
+        assert_eq!(pending().get(&path().unwrap()), Some(&named("three")));
+        assert!(!path().unwrap().exists());
+        drop(slow);
+        assert_eq!(saved(), ["three"]);
+
+        let slow = SESSION_WRITER.lock().unwrap_or_else(|e| e.into_inner());
+        save_layout(named("older")).unwrap();
+        drop(slow);
+        save_generation(&named("full"), &HashSet::new()).unwrap();
+        assert!(!pending().contains_key(&path().unwrap()));
+        flush();
+        assert_eq!(saved(), ["full"]);
     }
 }

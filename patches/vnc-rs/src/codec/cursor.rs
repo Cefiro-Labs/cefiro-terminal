@@ -25,7 +25,7 @@ impl Decoder {
     {
         format.validate()?;
         if rect.width != 0 && rect.height != 0 {
-            crate::limits::dimensions(rect.width, rect.height)?;
+            crate::limits::cursor(rect.width, rect.height)?;
         }
         if rect.width == 0 || rect.height == 0 {
             return output_func(VncEvent::SetCursor(*rect, Vec::new())).await;

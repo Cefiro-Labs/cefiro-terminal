@@ -11,10 +11,13 @@
 //! missing and how many secrets go to the Keychain, with a choice for the
 //! items that are already here. Nothing changes until «Import»; if the
 //! connections changed meanwhile, the import stops and the preview is
-//! redone.
+//! redone. The preview is worked out off the interface thread too.
 
+use std::cell::Cell;
 use std::collections::BTreeSet;
+use std::ops::Range;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder;
@@ -23,9 +26,15 @@ use gpui::*;
 use crate::profiles::Store;
 use crate::text_input::{InputEvent, TextInput};
 use crate::theme::{accent_text, hairline_strong, on_accent, theme, to_hsla};
-use crate::transfer::{self, Bundle, Exported, Fate, Outcome, Policy, TreeItem};
+use crate::transfer::{self, Bundle, Exported, Fate, Outcome, Policy, Secret, TreeItem};
 use crate::ui::{self, ButtonKind};
 use crate::workspace::Workspace;
+
+const SHEET_H: f32 = 560.;
+/// Height of a list row, with the line above it.
+const ROW_H: f32 = 35.;
+/// Rows drawn beyond each edge of what is in sight.
+const OVERSCAN: usize = 8;
 
 /// Which sheet.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -39,6 +48,8 @@ pub enum Mode {
 enum Busy {
     Exporting,
     Opening,
+    /// Working out what the import would do.
+    Checking,
     Importing,
 }
 
@@ -62,10 +73,16 @@ pub struct TransferDialog {
     workspace: WeakEntity<Workspace>,
     mode: Mode,
     /// The catalogue as it was read (export list; import preview).
-    store: Store,
+    store: Arc<Store>,
     /// Export: ticked items and ticked secrets (Keychain accounts).
     selected: BTreeSet<String>,
     chosen: BTreeSet<String>,
+    /// Export: the list, and the positions in it that match the filter.
+    items: Vec<TreeItem>,
+    shown: Vec<usize>,
+    /// Export: what goes in the file for `selected`, and its saved secrets.
+    needed: BTreeSet<String>,
+    secrets: Vec<Secret>,
     filter: Entity<TextInput>,
     password: Entity<TextInput>,
     confirm: Entity<TextInput>,
@@ -81,6 +98,10 @@ pub struct TransferDialog {
     done: Option<Done>,
     /// Bumped by whatever makes the answer of a running task stale.
     seq: u64,
+    scroll: ScrollHandle,
+    item_list: ListTop,
+    secret_list: ListTop,
+    plan_list: ListTop,
     focus: FocusHandle,
     _subs: Vec<Subscription>,
 }
@@ -95,7 +116,9 @@ impl TransferDialog {
     ) -> Self {
         let store = Store::load().unwrap_or_default();
         let mut selected = BTreeSet::new();
-        if let Some(id) = preselect.filter(|id| transfer::name_of(&store, id) != *id) {
+        if let Some(id) =
+            preselect.filter(|id| store.container_exists(id) || store.profiles.iter().any(|p| p.id == *id))
+        {
             selected.extend(transfer::contents(&store, &id));
             selected.insert(id);
         }
@@ -120,7 +143,10 @@ impl TransferDialog {
         subs.push(
             cx.subscribe_in(&filter, window, |d, _, ev: &InputEvent, window, cx| match ev {
                 InputEvent::Cancel => d.close(window, cx),
-                InputEvent::Changed => cx.notify(),
+                InputEvent::Changed => {
+                    d.filter_items(cx);
+                    cx.notify();
+                }
                 _ => {}
             }),
         );
@@ -129,12 +155,20 @@ impl TransferDialog {
         if mode == Mode::Import {
             cx.defer_in(window, |d, window, cx| d.choose_file(window, cx));
         }
-        Self {
+        let items = match mode {
+            Mode::Export => transfer::tree(&store),
+            Mode::Import => Vec::new(),
+        };
+        let mut this = Self {
             workspace,
             mode,
-            store,
+            store: Arc::new(store),
             selected,
             chosen: BTreeSet::new(),
+            shown: (0..items.len()).collect(),
+            items,
+            needed: BTreeSet::new(),
+            secrets: Vec::new(),
             filter,
             password,
             confirm,
@@ -147,9 +181,15 @@ impl TransferDialog {
             error: None,
             done: None,
             seq: 0,
+            scroll: ScrollHandle::new(),
+            item_list: ListTop::default(),
+            secret_list: ListTop::default(),
+            plan_list: ListTop::default(),
             focus,
             _subs: subs,
-        }
+        };
+        this.selection_changed();
+        this
     }
 
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -197,6 +237,26 @@ impl TransferDialog {
 
     // ----- Export -----
 
+    /// `selected` changed: what goes with it is worked out once, not per frame.
+    fn selection_changed(&mut self) {
+        self.needed = transfer::closure(&self.store, &self.selected);
+        self.secrets = transfer::secrets(&self.store, &self.needed);
+    }
+
+    fn filter_items(&mut self, cx: &App) {
+        let query = self.query(cx);
+        self.shown = (self.items.iter().enumerate())
+            .filter(|(_, i)| {
+                query.is_empty() || i.name.to_lowercase().contains(&query) || i.detail.to_lowercase().contains(&query)
+            })
+            .map(|(ix, _)| ix)
+            .collect();
+    }
+
+    fn query(&self, cx: &App) -> String {
+        self.filter.read(cx).text().trim().to_lowercase()
+    }
+
     /// Tick or untick `id` with everything inside it.
     fn toggle(&mut self, id: &str, cx: &mut Context<Self>) {
         if self.busy.is_some() {
@@ -211,6 +271,7 @@ impl TransferDialog {
         } else {
             self.selected.extend(ids);
         }
+        self.selection_changed();
         self.error = None;
         cx.notify();
     }
@@ -229,7 +290,7 @@ impl TransferDialog {
         if self.busy.is_some() {
             return;
         }
-        if transfer::closure(&self.store, &self.selected).is_empty() {
+        if self.needed.is_empty() {
             self.fail(tr!("Choose what to export.").into(), None, window, cx);
             return;
         }
@@ -292,6 +353,7 @@ impl TransferDialog {
                 match result {
                     Ok((path, summary)) => {
                         d.done = Some(Done::Exported(path, summary));
+                        d.scroll = ScrollHandle::new();
                         d.clear_passwords(cx);
                     }
                     Err(e) => d.error = Some(e),
@@ -331,6 +393,7 @@ impl TransferDialog {
                 d.file = Some(path);
                 d.bundle = None;
                 d.plan = None;
+                d.scroll = ScrollHandle::new();
                 d.error = None;
                 d.password.read(cx).focus(window);
                 cx.notify();
@@ -358,11 +421,13 @@ impl TransferDialog {
         self.busy = Some(Busy::Opening);
         self.error = None;
         cx.notify();
+        let policy = self.policy;
         let task = cx.background_executor().spawn(async move {
             let text = transfer::read_file(&path)?;
             let bundle = transfer::open(&text, &password)?;
             let store = Store::load().map_err(transfer::OpenError::Io)?;
-            Ok::<_, transfer::OpenError>((bundle, store))
+            let plan = transfer::preview(&bundle, &store, policy);
+            Ok::<_, transfer::OpenError>((bundle, store, plan))
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
@@ -372,11 +437,12 @@ impl TransferDialog {
                 }
                 d.busy = None;
                 match result {
-                    Ok((bundle, store)) => {
+                    Ok((bundle, store, plan)) => {
                         d.bundle = Some(Arc::new(bundle));
-                        d.store = store;
+                        d.store = Arc::new(store);
+                        d.scroll = ScrollHandle::new();
                         d.clear_passwords(cx);
-                        d.refresh_plan();
+                        d.take_plan(plan);
                         window.focus(&d.focus);
                     }
                     Err(e) => {
@@ -390,24 +456,51 @@ impl TransferDialog {
         .detach();
     }
 
-    fn refresh_plan(&mut self) {
+    fn take_plan(&mut self, plan: Result<Outcome, String>) {
         self.plan = None;
-        if let Some(bundle) = &self.bundle {
-            match transfer::preview(bundle, &self.store, self.policy) {
-                Ok(plan) => self.plan = Some(plan),
-                Err(e) => self.error = Some(e),
-            }
+        match plan {
+            Ok(plan) => self.plan = Some(plan),
+            // Why the import itself failed, if it did, says more.
+            Err(e) => self.error = Some(self.error.take().unwrap_or(e)),
         }
     }
 
+    /// Work the preview out again, off the interface thread. The old one
+    /// stays in sight, but can't be imported, until the new one is ready.
+    fn refresh_plan(&mut self, cx: &mut Context<Self>) {
+        let Some(bundle) = self.bundle.clone() else {
+            return;
+        };
+        self.seq += 1;
+        let seq = self.seq;
+        self.busy = Some(Busy::Checking);
+        cx.notify();
+        let (store, policy) = (self.store.clone(), self.policy);
+        let task = cx
+            .background_executor()
+            .spawn(async move { transfer::preview(&bundle, &store, policy) });
+        cx.spawn(async move |this, cx| {
+            let plan = task.await;
+            let _ = this.update(cx, |d, cx| {
+                // Another file or another choice meanwhile.
+                if d.seq != seq {
+                    return;
+                }
+                d.busy = None;
+                d.take_plan(plan);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn set_policy(&mut self, policy: Policy, cx: &mut Context<Self>) {
-        if self.busy.is_some() || self.policy == policy {
+        if self.busy.is_some_and(|b| b != Busy::Checking) || self.policy == policy {
             return;
         }
         self.policy = policy;
         self.error = None;
-        self.refresh_plan();
-        cx.notify();
+        self.refresh_plan(cx);
     }
 
     fn import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -443,13 +536,16 @@ impl TransferDialog {
                 }
                 d.busy = None;
                 if let Ok(store) = store {
-                    d.store = store;
+                    d.store = Arc::new(store);
                 }
                 match result {
-                    Ok(outcome) => d.done = Some(Done::Imported(outcome)),
+                    Ok(outcome) => {
+                        d.done = Some(Done::Imported(outcome));
+                        d.scroll = ScrollHandle::new();
+                    }
                     Err(e) => {
-                        d.refresh_plan();
                         d.error = Some(e);
+                        d.refresh_plan(cx);
                     }
                 }
                 cx.notify();
@@ -460,28 +556,58 @@ impl TransferDialog {
 
     // ----- Drawing -----
 
+    /// A card with `total` rows of the same height, of which only those in
+    /// sight are built: the lists scroll with the whole sheet, and a
+    /// catalogue may have thousands.
+    fn rows_card(&self, top: &ListTop, total: usize, mut row: impl FnMut(usize) -> Stateful<Div>) -> Div {
+        let viewport = f32::from(self.scroll.bounds().size.height);
+        let above = -f32::from(self.scroll.offset().y) - top.0.get();
+        let range = rows_in_sight(total, above, viewport);
+        let (scroll, top) = (self.scroll.clone(), top.0.clone());
+        let mut card = ui::card()
+            .relative()
+            .child(
+                canvas(
+                    move |bounds, window, _| {
+                        let now = f32::from(bounds.top() - scroll.offset().y - scroll.bounds().top());
+                        // Something above it changed size: draw again with the right rows.
+                        if (now - top.replace(now)).abs() > 1. {
+                            window.request_animation_frame();
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
+            )
+            .child(div().flex_none().h(px(range.start as f32 * ROW_H)));
+        for ix in range.clone() {
+            card = card.child(
+                div()
+                    .flex_none()
+                    .h(px(ROW_H))
+                    .flex()
+                    .flex_col()
+                    .child(ui::divider().when(ix == 0, |d| d.invisible()))
+                    .child(row(ix).flex_1()),
+            );
+        }
+        card.child(div().flex_none().h(px((total - range.end) as f32 * ROW_H)))
+    }
+
     fn render_export(&self, cx: &mut Context<Self>) -> Div {
         let t = theme();
-        let needed = transfer::closure(&self.store, &self.selected);
-        let items = transfer::tree(&self.store);
-        let query = self.filter.read(cx).text().trim().to_lowercase();
-        let shown: Vec<&TreeItem> = items
-            .iter()
-            .filter(|i| {
-                query.is_empty() || i.name.to_lowercase().contains(&query) || i.detail.to_lowercase().contains(&query)
-            })
-            .collect();
         let busy = self.busy.is_some();
-
-        let mut list = ui::card();
-        for (ix, item) in shown.iter().enumerate() {
-            let on = self.selected.contains(&item.id);
-            let with = !on && needed.contains(&item.id);
-            let id = item.id.clone();
-            if ix > 0 {
-                list = list.child(ui::divider());
-            }
-            list = list.child(
+        let what = if self.items.is_empty() {
+            note(tr!("There are no saved connections yet."))
+        } else if self.shown.is_empty() {
+            note(tr!("Nothing matches “{}”.", self.query(cx)))
+        } else {
+            self.rows_card(&self.item_list, self.shown.len(), |ix| {
+                let item = &self.items[self.shown[ix]];
+                let on = self.selected.contains(&item.id);
+                let with = !on && self.needed.contains(&item.id);
+                let id = item.id.clone();
                 item_row(
                     ("tx-item", ix),
                     Some(tick(on, with)),
@@ -502,27 +628,20 @@ impl TransferDialog {
                         "Goes with what you ticked: it holds it, or a linked machine takes its settings."
                     )))
                 })
-                .when(!busy, |d| d.on_click(cx.listener(move |d, _, _, cx| d.toggle(&id, cx)))),
-            );
-        }
-        let what = if items.is_empty() {
-            note(tr!("There are no saved connections yet."))
-        } else if shown.is_empty() {
-            note(tr!("Nothing matches “{}”.", query))
-        } else {
-            list
+                .when(!busy, |d| d.on_click(cx.listener(move |d, _, _, cx| d.toggle(&id, cx))))
+            })
         };
-        let all_ids: BTreeSet<String> = items.iter().map(|i| i.id.clone()).collect();
         let heading = div()
             .flex()
             .items_center()
             .gap(px(6.))
             .child(div().flex_1().child(ui::section_heading(tr!("WHAT TO EXPORT"))))
-            .when(!items.is_empty(), |d| {
+            .when(!self.items.is_empty(), |d| {
                 d.child(
                     ui::btn("tx-all", tr!("Select all"), ButtonKind::Ghost).when(!busy, |b| {
-                        b.on_click(cx.listener(move |d, _, _, cx| {
-                            d.selected = all_ids.clone();
+                        b.on_click(cx.listener(|d, _, _, cx| {
+                            d.selected = d.items.iter().map(|i| i.id.clone()).collect();
+                            d.selection_changed();
                             cx.notify();
                         }))
                     }),
@@ -531,33 +650,32 @@ impl TransferDialog {
                     ui::btn("tx-none", tr!("Select none"), ButtonKind::Ghost).when(!busy, |b| {
                         b.on_click(cx.listener(|d, _, _, cx| {
                             d.selected.clear();
+                            d.selection_changed();
                             cx.notify();
                         }))
                     }),
                 )
             });
 
-        let secrets = transfer::secrets(&self.store, &needed);
-        let mut secret_list = ui::card();
-        for (ix, s) in secrets.iter().enumerate() {
-            let account = s.account.clone();
-            if ix > 0 {
-                secret_list = secret_list.child(ui::divider());
-            }
-            secret_list = secret_list.child(
+        let secret_list = if self.secrets.is_empty() {
+            note(tr!("Nothing you're exporting has a saved secret."))
+        } else {
+            self.rows_card(&self.secret_list, self.secrets.len(), |ix| {
+                let s = &self.secrets[ix];
+                let account = s.account.clone();
                 item_row(
                     ("tx-secret", ix),
                     Some(tick(self.chosen.contains(&s.account), false)),
                     "key",
-                    &transfer::name_of(&self.store, &s.owner),
+                    &s.name,
                     s.kind.label(),
                     0,
                 )
                 .when(!busy, |d| {
                     d.on_click(cx.listener(move |d, _, _, cx| d.toggle_secret(&account, cx)))
-                }),
-            );
-        }
+                })
+            })
+        };
 
         div()
             .flex()
@@ -569,7 +687,7 @@ impl TransferDialog {
                     .flex_col()
                     .gap(px(6.))
                     .child(heading)
-                    .when(items.len() > 10, |d| d.child(self.filter.clone()))
+                    .when(self.items.len() > 10, |d| d.child(self.filter.clone()))
                     .child(what),
             )
             .child(
@@ -581,11 +699,7 @@ impl TransferDialog {
                     .child(muted(tr!(
                         "Passwords and keys go in the file only if you tick them, encrypted like the rest."
                     )))
-                    .child(if secrets.is_empty() {
-                        note(tr!("Nothing you're exporting has a saved secret."))
-                    } else {
-                        secret_list
-                    }),
+                    .child(secret_list),
             )
             .child(
                 div()
@@ -654,16 +768,13 @@ impl TransferDialog {
             return div();
         };
 
-        let mut rows = ui::card();
-        for (ix, row) in plan.rows.iter().enumerate() {
-            if ix > 0 {
-                rows = rows.child(ui::divider());
-            }
-            rows = rows
-                .child(item_row(("tx-row", ix), None, row.icon, &row.name, "", row.depth).child(fate_pill(row.fate)));
-        }
+        let rows = self.rows_card(&self.plan_list, plan.rows.len(), |ix| {
+            let row = &plan.rows[ix];
+            item_row(("tx-row", ix), None, row.icon, &row.name, "", row.depth).child(fate_pill(row.fate))
+        });
+        let locked = busy && self.busy != Some(Busy::Checking);
         let policy_chip = |id: &'static str, label: &'static str, p: Policy| {
-            ui::chip(id, label, self.policy == p).when(!busy, |c| {
+            ui::chip(id, label, self.policy == p).when(!locked, |c| {
                 c.on_click(cx.listener(move |d, _, _, cx| d.set_policy(p, cx)))
             })
         };
@@ -789,6 +900,21 @@ impl TransferDialog {
     }
 }
 
+/// Where a list starts in the scrolling body, measured on its last frame.
+#[derive(Default)]
+struct ListTop(Rc<Cell<f32>>);
+
+/// The rows of a list of `total` to draw when `above` pixels of it (negative:
+/// it starts lower) are scrolled out of a `viewport` pixels tall.
+fn rows_in_sight(total: usize, above: f32, viewport: f32) -> Range<usize> {
+    let viewport = if viewport > 0. { viewport } else { SHEET_H };
+    let count = (viewport / ROW_H).ceil() as usize + 1 + 2 * OVERSCAN;
+    let first = (above / ROW_H).max(0.) as usize;
+    // A list that got shorter is drawn from its end, where the scroll stops.
+    let start = first.saturating_sub(OVERSCAN).min(total.saturating_sub(count));
+    start..(start + count).min(total)
+}
+
 /// The save panel can authorize replacement only for the path it returned.
 /// A filename we complete ourselves (“office-2026.12” has no extension of
 /// ours) must still be free at publication time.
@@ -832,7 +958,6 @@ fn item_row(
         .gap(px(9.))
         .pr(px(12.))
         .pl(px(12. + 16. * depth.min(8) as f32))
-        .py(px(7.))
         .when(lead.is_some(), |d| {
             d.cursor_pointer().hover(|d| d.bg(to_hsla(t.surface_hover)))
         })
@@ -951,23 +1076,21 @@ impl Render for TransferDialog {
                 busy.is_none(),
             ),
             (None, Mode::Import) => (
-                if busy == Some(Busy::Importing) {
-                    tr!("Importing…")
-                } else {
-                    tr!("Import")
+                match busy {
+                    Some(Busy::Importing) => tr!("Importing…"),
+                    Some(Busy::Checking) => tr!("Checking…"),
+                    _ => tr!("Import"),
                 },
                 busy.is_none() && self.plan.as_ref().is_some_and(Outcome::changes_anything),
             ),
         };
         let summary = (self.done.is_none() && self.mode == Mode::Export).then(|| {
-            let needed = transfer::closure(&self.store, &self.selected);
-            let secrets = transfer::secrets(&self.store, &needed)
-                .into_iter()
+            let secrets = (self.secrets.iter())
                 .filter(|s| self.chosen.contains(&s.account))
                 .count();
             tr!(
                 "{items} item(s) · {secrets} secret(s)",
-                items = needed.len(),
+                items = self.needed.len(),
                 secrets = secrets
             )
         });
@@ -1018,7 +1141,7 @@ impl Render for TransferDialog {
 
         ui::sheet_frame(600.)
             .id("transfer-dialog")
-            .h(px(560.))
+            .h(px(SHEET_H))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|d, ev: &KeyDownEvent, window, cx| {
                 if ev.keystroke.key == "escape" {
@@ -1041,6 +1164,7 @@ impl Render for TransferDialog {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
                     .p(px(18.))
                     .child(body),
             )
@@ -1051,9 +1175,31 @@ impl Render for TransferDialog {
 
 #[cfg(test)]
 mod tests {
-    use super::{transfer, write_export};
+    use super::{OVERSCAN, ROW_H, rows_in_sight, transfer, write_export};
     use std::fs;
     use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[test]
+    fn lists_draw_only_the_rows_in_sight() {
+        let view = 400.;
+        let seen = |above: f32| {
+            let first = (above / ROW_H).max(0.) as usize;
+            first..(((above + view) / ROW_H).ceil() as usize)
+        };
+        for above in [-80., 0., 1000., 5000. * ROW_H - view] {
+            let (drawn, seen) = (rows_in_sight(5000, above, view), seen(above));
+            assert!(drawn.start <= seen.start && drawn.end >= seen.end, "{above}: {drawn:?}");
+            assert!(drawn.len() <= 14 + 2 * OVERSCAN, "{above}: {drawn:?}");
+        }
+        assert_eq!(rows_in_sight(3, 0., view), 0..3);
+        assert_eq!(rows_in_sight(0, 0., view), 0..0);
+        // Filtered while scrolled far down: its end shows until the scroll catches up.
+        assert_eq!(rows_in_sight(3, 9000., view), 0..3);
+        assert_eq!(rows_in_sight(100, 9000., view).end, 100);
+        // Before the first frame.
+        assert_eq!(rows_in_sight(5000, 0., 0.).start, 0);
+        assert!(rows_in_sight(5000, 0., 0.).len() >= 16);
+    }
 
     #[test]
     fn adding_an_extension_cannot_overwrite_an_unconfirmed_export() {

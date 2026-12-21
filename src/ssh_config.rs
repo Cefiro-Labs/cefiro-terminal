@@ -1,5 +1,7 @@
 //! Minimal ~/.ssh/config reader: Host blocks, wildcards, Include, and the
 //! options Cefiro Terminal uses (HostName, User, Port, IdentityFile, IdentityAgent, CertificateFile, ProxyJump).
+//! Lines are read as OpenSSH reads them (quotes, comments, first value wins);
+//! `%` tokens are left for `SshTarget`, which knows the user and port.
 
 use std::path::{Path, PathBuf};
 
@@ -31,6 +33,9 @@ pub struct Resolved {
     pub proxy_jump: Option<String>,
     pub proxy_command: Option<String>,
     pub forward_agent: Option<bool>,
+    /// The agent `ForwardAgent` names (a socket or a `$VARIABLE`), instead of
+    /// the one used to sign in.
+    pub forward_agent_socket: Option<String>,
     pub forward_x11: Option<bool>,
     pub identities_only: Option<bool>,
     /// LocalForward / RemoteForward / DynamicForward, all accumulated.
@@ -92,7 +97,8 @@ fn block_matches(patterns: &[String], host: &str) -> bool {
     matched
 }
 
-fn split_line(line: &str) -> Option<(String, String)> {
+/// A keyword and the rest of its line, as written.
+fn split_line(line: &str) -> Option<(String, &str)> {
     let line = line.trim();
     if line.is_empty() || line.starts_with('#') {
         return None;
@@ -101,47 +107,56 @@ fn split_line(line: &str) -> Option<(String, String)> {
     let key = line[..idx].to_ascii_lowercase();
     let rest = line[idx..].trim_start();
     // OpenSSH allows at most one `=` separator between keyword and arguments.
-    let raw = rest.strip_prefix('=').map_or(rest, str::trim_start).trim();
-    let value = if matches!(
-        key.as_str(),
-        "host" | "include" | "localforward" | "remoteforward" | "dynamicforward"
-    ) {
-        raw.to_string()
-    } else if let Some(inner) = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
-        && !inner.contains('"')
-    {
-        inner.to_string()
-    } else {
-        raw.to_string()
-    };
-    Some((key, value))
+    Some((key, rest.strip_prefix('=').map_or(rest, str::trim_start)))
 }
 
-fn tokenize_quoted(s: &str) -> Vec<String> {
+/// The arguments of a line as OpenSSH splits them (`argv_split`): `'` and `"`
+/// quote, a backslash escapes a quote, itself or (unquoted) a space, and a
+/// `#` that starts a word begins a comment.
+fn split_args(s: &str) -> Vec<String> {
     let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut in_tok = false;
-    let mut quote = false;
-    for c in s.chars() {
-        if c == '"' {
-            quote = !quote;
-            in_tok = true;
-            continue;
-        }
-        if !quote && c.is_whitespace() {
-            if in_tok {
-                out.push(std::mem::take(&mut cur));
-                in_tok = false;
+    let mut cur: Option<String> = None;
+    let mut quote = None;
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            c if quote.is_none() && c.is_whitespace() => out.extend(cur.take()),
+            '#' if quote.is_none() && cur.is_none() => break,
+            '\\' if chars
+                .peek()
+                .is_some_and(|n| matches!(n, '\'' | '"' | '\\') || (*n == ' ' && quote.is_none())) =>
+            {
+                cur.get_or_insert_default().extend(chars.next());
             }
-            continue;
+            '"' | '\'' if quote.is_none_or(|q| q == c) => {
+                quote = if quote.is_some() { None } else { Some(c) };
+                cur.get_or_insert_default();
+            }
+            c => cur.get_or_insert_default().push(c),
         }
-        in_tok = true;
-        cur.push(c);
     }
-    if in_tok {
-        out.push(cur);
-    }
+    out.extend(cur);
     out
+}
+
+/// The value of an option. A ProxyCommand is the rest of the line as it is
+/// (`#` included: it is for the shell); the others are arguments.
+fn option_value(key: &str, raw: &str) -> Option<String> {
+    if key == "proxycommand" {
+        let quoted = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"'));
+        return Some(quoted.filter(|s| !s.contains('"')).unwrap_or(raw).to_string());
+    }
+    let args = split_args(raw);
+    // OpenSSH refuses unquoted spaces; taking them has always worked here.
+    (!args.is_empty()).then(|| args.join(" "))
+}
+
+fn is_yes(v: &str) -> bool {
+    v.eq_ignore_ascii_case("yes") || v.eq_ignore_ascii_case("true")
+}
+
+fn is_no(v: &str) -> bool {
+    v.eq_ignore_ascii_case("no") || v.eq_ignore_ascii_case("false")
 }
 
 fn expand_percent_h(v: &str, host: &str) -> String {
@@ -246,7 +261,7 @@ impl SshConfig {
             match key.as_str() {
                 "host" => self.blocks.push(Block {
                     parents: Vec::new(),
-                    patterns: tokenize_quoted(&value),
+                    patterns: split_args(value),
                     options: vec![],
                 }),
                 // Match blocks are not supported: skip their options.
@@ -259,7 +274,7 @@ impl SshConfig {
                     // The block the Include line sits in; options that follow
                     // the include belong to it, not to the included file's last Host.
                     let enclosing = self.blocks.last().map(|b| b.patterns.clone());
-                    for inc in tokenize_quoted(&value) {
+                    for inc in split_args(value) {
                         let p = expand_tilde(&inc);
                         let p = if p.is_relative() { root_base.join(p) } else { p };
                         let (files, dirs) = expand_include(&p);
@@ -286,7 +301,7 @@ impl SshConfig {
                     }
                 }
                 _ => {
-                    if let Some(b) = self.blocks.last_mut() {
+                    if let (Some(b), Some(value)) = (self.blocks.last_mut(), option_value(&key, value)) {
                         b.options.push((key, value));
                     }
                 }
@@ -336,8 +351,9 @@ impl SshConfig {
     /// First value wins, like OpenSSH (IdentityFile accumulates).
     pub fn resolve(&self, host: &str) -> Resolved {
         let mut r = Resolved::default();
-        // "none" is a real first value: it wins and blocks later ProxyJump /
-        // ProxyCommand lines (e.g. a bastion opting out of a `Host *` jump).
+        // Whichever of ProxyJump and ProxyCommand comes first wins. A "none" is
+        // a value too (e.g. a bastion opting out of a `Host *` jump), except
+        // that OpenSSH still takes a ProxyCommand after `ProxyJump none`.
         let (mut jump_set, mut command_set) = (false, false);
         let mut matches = self.patterns.clone();
         if let Some(ids) = self.exact.get(&host.to_ascii_lowercase()) {
@@ -357,25 +373,24 @@ impl SshConfig {
                     "identityfile" => r.identity_files.push(expand_tilde(v)),
                     "identityagent" if r.identity_agent.is_none() => r.identity_agent = Some(v.clone()),
                     "certificatefile" => r.certificate_files.push(expand_tilde(v)),
-                    "proxyjump" if !jump_set => {
+                    "proxyjump" if !jump_set && !command_set => {
                         jump_set = true;
                         if !v.eq_ignore_ascii_case("none") {
                             r.proxy_jump = Some(v.clone());
                         }
                     }
-                    "proxycommand" if !command_set => {
+                    "proxycommand" if !command_set && r.proxy_jump.is_none() => {
                         command_set = true;
                         if !v.eq_ignore_ascii_case("none") {
                             r.proxy_command = Some(v.clone());
                         }
                     }
                     "forwardagent" if r.forward_agent.is_none() => {
-                        r.forward_agent = Some(v.eq_ignore_ascii_case("yes"))
+                        r.forward_agent = Some(!is_no(v));
+                        r.forward_agent_socket = (!is_yes(v) && !is_no(v)).then(|| v.clone());
                     }
-                    "identitiesonly" if r.identities_only.is_none() => {
-                        r.identities_only = Some(v.eq_ignore_ascii_case("yes"))
-                    }
-                    "forwardx11" if r.forward_x11.is_none() => r.forward_x11 = Some(v.eq_ignore_ascii_case("yes")),
+                    "identitiesonly" if r.identities_only.is_none() => r.identities_only = Some(is_yes(v)),
+                    "forwardx11" if r.forward_x11.is_none() => r.forward_x11 = Some(is_yes(v)),
                     "localforward" | "remoteforward" | "dynamicforward" => {
                         use crate::forward::{Forward, ForwardKind};
                         let kind = match k.as_str() {
@@ -514,7 +529,73 @@ Host *
         assert_eq!(b.proxy_command, None);
         let other = cfg.resolve("web");
         assert_eq!(other.proxy_jump.as_deref(), Some("bastion"));
-        assert_eq!(other.proxy_command.as_deref(), Some("nc %h %p"));
+        assert_eq!(other.proxy_command, None, "the ProxyJump came first");
+    }
+
+    /// As `ssh -G` (10.6) gives them.
+    #[test]
+    fn the_first_of_jump_and_command_wins() {
+        let cfg = SshConfig::parse(
+            "Host jump\n ProxyJump bastion\nHost cmd\n ProxyCommand nc %h %p # raw\nHost direct\n ProxyCommand none\n\
+             Host nojump\n ProxyJump none\n\
+             Host *\n ProxyCommand other %h\n ProxyJump other\n",
+        );
+        let route = |h| {
+            let r = cfg.resolve(h);
+            (r.proxy_jump, r.proxy_command)
+        };
+        assert_eq!(route("jump"), (Some("bastion".into()), None));
+        assert_eq!(route("cmd"), (None, Some("nc %h %p # raw".into())));
+        assert_eq!(route("direct"), (None, None));
+        assert_eq!(route("nojump"), (None, Some("other %h".into())));
+        assert_eq!(route("else"), (None, Some("other %h".into())));
+    }
+
+    /// As `ssh -G` (10.6) reads the same lines.
+    #[test]
+    fn comments_and_quotes_as_openssh() {
+        let c = SshConfig::parse(
+            r##"Host web "two words" # prod
+ HostName 1.1.1.1 # office
+ Port 2222 # alt
+ User "ana # b" # x
+ IdentityFile /k/lit#eral
+ IdentityFile '/k/q x' # z
+ IdentityFile /k/c\ d
+ IdentityFile /k/plain space
+ LocalForward 8080 db:80 # e
+ ProxyJump bastion # f
+ ForwardX11 true # g"##,
+        );
+        assert_eq!(c.hosts(), ["web", "two words"]);
+        let r = c.resolve("web");
+        assert_eq!(r.hostname.as_deref(), Some("1.1.1.1"));
+        assert_eq!(r.port, Some(2222));
+        assert_eq!(r.user.as_deref(), Some("ana # b"));
+        assert_eq!(
+            r.identity_files,
+            ["/k/lit#eral", "/k/q x", "/k/c d", "/k/plain space"].map(PathBuf::from)
+        );
+        assert_eq!(r.forwards[0].spec, "8080:db:80");
+        assert_eq!(r.proxy_jump.as_deref(), Some("bastion"));
+        assert_eq!(r.forward_x11, Some(true));
+    }
+
+    #[test]
+    fn forward_agent_may_name_an_agent() {
+        let c = SshConfig::parse(
+            "Host path\n ForwardAgent ~/work.sock\nHost var\n ForwardAgent $WORK_AGENT\nHost on\n ForwardAgent YES\n\
+             Host off\n ForwardAgent no # never\nHost *\n ForwardAgent yes\n",
+        );
+        let agent = |h| {
+            let r = c.resolve(h);
+            (r.forward_agent, r.forward_agent_socket)
+        };
+        assert_eq!(agent("path"), (Some(true), Some("~/work.sock".into())));
+        assert_eq!(agent("var"), (Some(true), Some("$WORK_AGENT".into())));
+        assert_eq!(agent("on"), (Some(true), None));
+        assert_eq!(agent("off"), (Some(false), None));
+        assert_eq!(agent("other"), (Some(true), None));
     }
 
     #[test]

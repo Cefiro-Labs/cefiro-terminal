@@ -199,7 +199,9 @@ async fn open(report: &mut Report, route: Route<'_>, host: &str, port: u16, user
             Route::Gateway(g) => {
                 crate::gateway::connect_with_policy(g, host, port, user, crate::ssh::HostKeyPolicy::Strict, &tty).await
             }
-            Route::Proxy(p) => crate::proxy::connect_logged(p, host, port, user, |_| {}).await,
+            Route::Proxy(p) => crate::proxy::connect_logged(p, host, port, user, |_| {})
+                .await
+                .map_err(|e| e.why),
         }
     })
     .await
@@ -557,10 +559,10 @@ mod tests {
     #[test]
     fn refused_port_fails_at_the_connection_step() {
         crate::ssh::runtime().block_on(async {
-            let port = {
-                let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-                l.local_addr().unwrap().port()
-            };
+            // Taken but not listening, so that no other test gets it.
+            let taken = tokio::net::TcpSocket::new_v4().unwrap();
+            taken.bind(([127, 0, 0, 1], 0).into()).unwrap();
+            let port = taken.local_addr().unwrap().port();
             let r = probe(ssh(port)).await;
             assert!(!r.passed());
             assert!(r.checks[0].ok, "the route is fine");

@@ -607,7 +607,9 @@ fn is_zero(n: &u32) -> bool {
 #[serde(default)]
 pub struct VpnSecrets {
     /// Seed of the software token (base32, or hex with `0x`) that generates
-    /// the OTP codes, like RSA/TOTP soft tokens in the official clients.
+    /// the OTP codes, like RSA/TOTP soft tokens in the official clients. An
+    /// HOTP one is followed by its next counter, `seed,7` (see
+    /// [`hotp_advanced`]).
     #[serde(skip_serializing_if = "String::is_empty")]
     pub token: String,
     /// Client certificate, base64: PKCS#12 or PEM for openconnect, PEM for
@@ -1019,7 +1021,7 @@ pub fn openconnect_options(req: &mut Value, opts: &OpenconnectOptions, secrets: 
             }
             one_line(VpnField::Token, seed)?;
             o.insert("token_mode".into(), opts.token.clone().into());
-            o.insert("token_secret".into(), seed.into());
+            o.insert("token_secret".into(), openconnect_seed(seed).into());
         }
         t => return Err(VpnError::new(VpnField::Token, msg!("invalid token type: {t}"))),
     }
@@ -1040,6 +1042,93 @@ pub fn openconnect_options(req: &mut Value, opts: &OpenconnectOptions, secrets: 
         put(req, "options", Value::Object(o));
     }
     Ok(())
+}
+
+/// The token's `seed[,counter]` as openconnect understands it: it takes a bare
+/// base32 seed, the one VPN portals and authenticator apps give, for literal
+/// text and generates wrong codes. Any other form (`0x…`, `base32:…`) is left
+/// as it is.
+fn openconnect_seed(token: &str) -> String {
+    let (seed, counter) = match token.split_once(',') {
+        Some((seed, n)) => (seed, format!(",{}", n.trim())),
+        None => (token, String::new()),
+    };
+    match base32(seed) {
+        Some(bytes) => {
+            let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+            format!("0x{hex}{counter}")
+        }
+        None => token.into(),
+    }
+}
+
+/// Decodes base32 (RFC 4648) written as authenticators show it: in either
+/// case, with spaces or hyphens between groups and with or without padding.
+fn base32(text: &str) -> Option<Vec<u8>> {
+    let text: String = text.chars().filter(|c| !c.is_whitespace() && *c != '-').collect();
+    let text = text.trim_end_matches('=');
+    // The other lengths leave a lone character or more than a byte's worth of padding.
+    if text.is_empty() || matches!(text.len() % 8, 1 | 3 | 6) {
+        return None;
+    }
+    let (mut out, mut acc, mut bits) = (Vec::new(), 0u32, 0);
+    for c in text.bytes() {
+        let value = match c.to_ascii_uppercase() {
+            c @ b'A'..=b'Z' => c - b'A',
+            c @ b'2'..=b'7' => c - b'2' + 26,
+            _ => return None,
+        };
+        acc = (acc << 5 | u32::from(value)) & 0xfff;
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
+/// An HOTP token as openconnect writes it, `seed[,counter]`, in its parts.
+fn hotp_parts(token: &str) -> (&str, u64) {
+    let token = token.trim();
+    token
+        .rsplit_once(',')
+        .and_then(|(seed, n)| Some((seed.trim_end(), n.trim().parse().ok()?)))
+        .unwrap_or((token, 0))
+}
+
+/// How far ahead the VM may move a counter at once. Each connection uses one
+/// or two codes; past this the server would not accept the token any more.
+const MAX_HOTP_ADVANCE: u64 = 100;
+
+/// The HOTP `token` with the next counter the VM gave, to use it from there
+/// the next time (each code is valid once). `None` when it already was there:
+/// it never goes back.
+pub fn hotp_advanced(token: &str, counter: u64) -> Option<String> {
+    let (seed, now) = hotp_parts(token);
+    (counter > now && counter - now <= MAX_HOTP_ADVANCE).then(|| format!("{seed},{counter}"))
+}
+
+/// Whether two HOTP tokens are the same one, whatever their counters and
+/// whether their seed is as it was typed or as openconnect gets it.
+pub fn same_hotp_token(a: &str, b: &str) -> bool {
+    openconnect_seed(hotp_parts(a).0) == openconnect_seed(hotp_parts(b).0)
+}
+
+/// The HOTP token of an openconnect request.
+pub fn hotp_token(req: &mut Value) -> Option<&mut Value> {
+    let options = req.get_mut("options").filter(|o| o["token_mode"] == "hotp")?;
+    options.get_mut("token_secret")
+}
+
+/// `req` without the counter of its HOTP token, for its [`fingerprint`]: a
+/// used code does not make it another gateway.
+pub fn without_hotp_counter(req: &Value) -> Value {
+    let mut req = req.clone();
+    if let Some(token) = hotp_token(&mut req) {
+        *token = hotp_parts(token.as_str().unwrap_or_default()).0.into();
+    }
+    req
 }
 
 /// FortiGate settings beyond server and credentials, as FortiClient offers
@@ -1932,7 +2021,7 @@ mod tests {
         assert_eq!(r["options"]["no_dtls"], true);
         assert_eq!(r["options"]["mtu"], 1300);
         assert_eq!(r["options"]["token_mode"], "totp");
-        assert_eq!(r["options"]["token_secret"], "JBSWY3DPEHPK3PXP");
+        assert_eq!(r["options"]["token_secret"], "0x48656c6c6f21deadbeef");
         assert_eq!(r["options"]["cert"], "UDEy");
         assert_eq!(r["options"]["cert_password"], "k");
         let mut r = base.clone();
@@ -2177,6 +2266,70 @@ mod tests {
         };
         let r = ipsec_request("203.0.113.2", "vpn.test", &auth, None).unwrap();
         assert_eq!(copy, r["config"].as_str().unwrap());
+    }
+
+    #[test]
+    fn a_base32_seed_is_not_literal_text_for_openconnect() {
+        for typed in [
+            "JBSWY3DPEHPK3PXP",
+            "jbsw y3dp ehpk 3pxp",
+            "JBSW-Y3DP-EHPK-3PXP",
+            "JBSWY3DPEHPK3PXP====",
+        ] {
+            assert_eq!(openconnect_seed(typed), "0x48656c6c6f21deadbeef");
+        }
+        assert_eq!(openconnect_seed("JBSWY3DPEHPK3PXP, 7"), "0x48656c6c6f21deadbeef,7");
+        // RFC 4648, 10: every length of the last group.
+        for (text, bytes) in [
+            ("MY======", "f"),
+            ("MZXQ====", "fo"),
+            ("MZXW6===", "foo"),
+            ("MZXW6YQ=", "foob"),
+            ("MZXW6YTB", "fooba"),
+        ] {
+            assert_eq!(base32(text).as_deref(), Some(bytes.as_bytes()));
+        }
+        for other in ["0xAABB,3", "base32:JBSWY3DP,3", "sha256:0xaabb", "ABC189", "ABC", ""] {
+            assert_eq!(openconnect_seed(other), other);
+        }
+        assert!(same_hotp_token("JBSWY3DPEHPK3PXP,7", "0x48656c6c6f21deadbeef"));
+    }
+
+    #[test]
+    fn an_hotp_counter_only_goes_forward() {
+        assert_eq!(hotp_advanced("0xaabb", 1).as_deref(), Some("0xaabb,1"));
+        assert_eq!(hotp_advanced(" 0xaabb,7 ", 9).as_deref(), Some("0xaabb,9"));
+        assert_eq!(hotp_advanced("0xaabb,7", 7), None);
+        assert_eq!(hotp_advanced("0xaabb,7", 3), None);
+        assert_eq!(
+            hotp_advanced("0xaabb,7", u64::MAX),
+            None,
+            "not a counter it could be at"
+        );
+        assert!(same_hotp_token("0xaabb,7", "0xaabb"));
+        assert!(!same_hotp_token("0xaabb,7", "0xaacc,7"));
+
+        let request = |mode: &str, token: &str| {
+            let mut req = openconnect_request("anyconnect", "vpn.example", "ana", "x", "").unwrap();
+            let opts = OpenconnectOptions {
+                token: mode.into(),
+                ..Default::default()
+            };
+            let secrets = VpnSecrets {
+                token: token.into(),
+                ..Default::default()
+            };
+            openconnect_options(&mut req, &opts, &secrets).unwrap();
+            req
+        };
+        // The gateway is the same one after using a code, and as it was
+        // before the counter was kept.
+        let first = request("hotp", "0xaabb");
+        assert_eq!(without_hotp_counter(&first), first);
+        assert_eq!(without_hotp_counter(&request("hotp", "0xaabb,12")), first);
+        assert_ne!(without_hotp_counter(&request("hotp", "0xaacc,12")), first);
+        let totp = request("totp", "0xaabb,12");
+        assert_eq!(without_hotp_counter(&totp), totp);
     }
 
     #[test]

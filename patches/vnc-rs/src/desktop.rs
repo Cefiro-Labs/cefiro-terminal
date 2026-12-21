@@ -1,5 +1,5 @@
 //! Negotiated desktop layout and resize results. Geometry is always server-confirmed.
-use crate::{limits::dimensions, Rect, VncError};
+use crate::{limits::desktop, Rect, VncError};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,7 +83,7 @@ impl UpdateBatch {
 
 impl DesktopLayout {
     pub(crate) fn validate(&self) -> Result<(), VncError> {
-        dimensions(self.width, self.height)?;
+        desktop(self.width, self.height)?;
         if self.screens.len() > 255 {
             return Err(VncError::InvalidImageData);
         }
@@ -104,7 +104,7 @@ impl DesktopLayout {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn resized(&self, width: u16, height: u16) -> Result<Self, ResizeError> {
-        dimensions(width, height).map_err(|_| ResizeError::InvalidDimensions)?;
+        desktop(width, height).map_err(|_| ResizeError::InvalidDimensions)?;
         let [screen] = self.screens.as_slice() else {
             return Err(ResizeError::UnsupportedLayout);
         };

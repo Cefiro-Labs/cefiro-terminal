@@ -32,13 +32,19 @@ fn cancel_peer_on_error<T>(res: Result<T, String>, io: &mut Io) -> Result<T, Str
     res
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Detect {
     None,
     /// `sz` on the other side (ZRQINIT): we receive. Offset of the header.
     Receive(usize),
     /// `rz` on the other side (ZRINIT): we send.
     Send(usize),
+}
+
+impl Detect {
+    pub fn is_receive(&self) -> bool {
+        matches!(self, Detect::Receive(_))
+    }
 }
 
 pub fn detect(buf: &[u8]) -> Detect {
@@ -55,11 +61,11 @@ pub fn detect(buf: &[u8]) -> Detect {
     Detect::None
 }
 
-/// Leaves out the requests to send (ZRQINIT) that `sz` repeated while nobody
-/// answered: once refused, asking about them again would make no sense.
+/// Leaves out the requests (ZRQINIT of `sz`, ZRINIT of `rz`) repeated while
+/// nobody answered: once refused, asking about them again would make no sense.
 pub fn without_requests(mut buf: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(buf.len());
-    while let Detect::Receive(at) = detect(buf) {
+    while let Detect::Receive(at) | Detect::Send(at) = detect(buf) {
         // `sz` types "rz\r" before each header, for a shell without autostart.
         let before = &buf[..at];
         out.extend_from_slice(before.strip_suffix(b"rz\r").unwrap_or(before));
@@ -120,6 +126,149 @@ impl Progress {
             human(speed as u64)
         ))
     }
+}
+
+/// How long to wait for the end of the last header, and for the "OO" that
+/// ends a session. What comes next is the shell's, and shown at once.
+const LINE_END_WAIT: Duration = Duration::from_millis(300);
+const OVER_AND_OUT_WAIT: Duration = Duration::from_secs(1);
+
+/// Measures what the other side still sends after the last header (ZFIN):
+/// its line end and, if it is the sender, "OO" (over and out). Returns how
+/// many bytes of `b` that is, and whether nothing is missing.
+fn trailer(b: &[u8], over_and_out: bool) -> (usize, bool) {
+    let mut end = b.iter().take(2).take_while(|b| **b & 0x7f == b'\r').count();
+    match b.get(end).map(|b| b & 0x7f) {
+        None => return (0, false),
+        Some(b'\n') => {
+            end += 1;
+            end += usize::from(b.get(end).is_some_and(|b| b & 0x7f == 0x11));
+        }
+        Some(_) => end = 0,
+    }
+    match &b[end..] {
+        _ if !over_and_out => (end, true),
+        [] | [b'O'] => (end, false),
+        [b'O', b'O', ..] => (end + 2, true),
+        _ => (end, true),
+    }
+}
+
+/// Reads what is left of a session that has ended and returns what follows
+/// it, for the terminal.
+fn after_session(mut pending: Vec<u8>, io: &mut Io, over_and_out: bool) -> Vec<u8> {
+    let wait = if over_and_out { OVER_AND_OUT_WAIT } else { LINE_END_WAIT };
+    let until = Instant::now() + wait;
+    let mut buf = [0u8; 1024];
+    loop {
+        let (end, complete) = trailer(&pending, over_and_out);
+        if !complete && Instant::now() < until && !(io.cancelled)() {
+            match (io.read)(&mut buf) {
+                Ok(n) if n > 0 => {
+                    pending.extend_from_slice(&buf[..n]);
+                    continue;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                _ => {}
+            }
+        }
+        pending.drain(..end);
+        return pending;
+    }
+}
+
+/// A cancelled transfer is over once nothing has come for this long…
+const QUIET: Duration = Duration::from_millis(300);
+/// …or at most after this time and these bytes.
+const MAX_DISCARD_TIME: Duration = Duration::from_secs(10);
+const MAX_DISCARD_BYTES: usize = 64 * 1024 * 1024;
+/// More than the largest block of a file (8 KiB): so much without a Zmodem
+/// mark is the output of something else.
+const MAX_BLOCK: usize = 16 * 1024;
+
+/// Finds the end of a transfer cut short. Every header and block of a file
+/// carries a ZDLE, so what follows the last one (and the checksum after it)
+/// is no longer the transfer but, say, the prompt of the shell.
+struct InFlight {
+    /// What came after the last mark.
+    after: Vec<u8>,
+    /// The last byte was a ZDLE.
+    escaped: bool,
+    /// Bytes of a header or checksum still to come.
+    skip: usize,
+    /// Size of the checksums, by the last header.
+    crc: usize,
+    /// A mark was just passed: line ends of headers, XON and the backspaces
+    /// of an abort come before the text.
+    edge: bool,
+}
+
+impl InFlight {
+    fn new() -> Self {
+        Self {
+            after: Vec::new(),
+            escaped: false,
+            skip: 0,
+            crc: 4,
+            edge: true,
+        }
+    }
+
+    fn feed(&mut self, bytes: &[u8]) {
+        const ZDLE: u8 = 0x18;
+        for &b in bytes {
+            if std::mem::take(&mut self.escaped) {
+                match b {
+                    // Headers: binary with either checksum, and hex.
+                    b'A' => (self.crc, self.skip) = (2, 7),
+                    b'C' => (self.crc, self.skip) = (4, 9),
+                    b'B' => self.skip = 14,
+                    // End of a block: its checksum.
+                    b'h'..=b'k' => self.skip = self.crc,
+                    // An escaped byte, maybe of the above.
+                    _ => self.skip = self.skip.saturating_sub(1),
+                }
+            } else if b == ZDLE {
+                self.escaped = true;
+                self.edge = true;
+                self.after.clear();
+            } else if self.skip > 0 {
+                self.skip -= 1;
+            } else if !(self.edge && matches!(b, b'\r' | b'\n' | 0x8a | 0x8d | 0x11 | 0x91 | 0x08)) {
+                self.edge = false;
+                self.after.push(b);
+            }
+        }
+    }
+}
+
+/// After a transfer was cut short, discards what the other side had already
+/// sent, until it goes quiet, and returns what came after it (the shell's
+/// prompt), for the terminal. `read` must give up now and then
+/// (`Interrupted`) when nothing comes.
+pub fn discard_in_flight(read: &mut dyn FnMut(&mut [u8]) -> std::io::Result<usize>) -> Vec<u8> {
+    let started = Instant::now();
+    let mut last = started;
+    let mut total = 0;
+    let mut flight = InFlight::new();
+    let mut buf = vec![0u8; 16 * 1024];
+    while last.elapsed() < QUIET
+        && started.elapsed() < MAX_DISCARD_TIME
+        && total < MAX_DISCARD_BYTES
+        && flight.after.len() <= MAX_BLOCK
+    {
+        match read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                flight.feed(&buf[..n]);
+                total += n;
+                last = Instant::now();
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+    flight.after
 }
 
 const MAX_RECEIVE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
@@ -214,6 +363,7 @@ fn receive_inner(initial: &[u8], io: &mut Io, dir: &Path) -> Result<(Vec<PathBuf
     let mut rx = zmodem2::Receiver::with_flow_control(0, true).map_err(|e| format!("{e:?}"))?;
     let mut pending = initial.to_vec();
     let mut saved = Vec::new();
+    let mut started = 0;
     let mut file: Option<(File, PathBuf, String, Option<u64>, u64)> = None;
     let mut total_received = 0u64;
     let mut progress = Progress::new();
@@ -265,12 +415,15 @@ fn receive_inner(initial: &[u8], io: &mut Io, dir: &Path) -> Result<(Vec<PathBuf
                 }
             }
             Action::Event(Event::FileStarted(info)) => {
-                if saved.len() >= MAX_RECEIVE_FILES {
+                // The previous one never got its data (its header came again,
+                // or the sender moved on): it is not left behind.
+                cleanup(&mut file);
+                started += 1;
+                if started > MAX_RECEIVE_FILES {
                     rx.abort().ok();
                     if let Action::WriteWire(w) = rx.poll() {
                         (io.write)(w);
                     }
-                    cleanup(&mut file);
                     return Err(tr!("too many files in Zmodem transfer").into());
                 }
                 let name = safe_name(info.name);
@@ -288,15 +441,15 @@ fn receive_inner(initial: &[u8], io: &mut Io, dir: &Path) -> Result<(Vec<PathBuf
                 }
             }
             Action::Event(Event::SessionCompleted) => {
+                // Ended without the rest of the file under way.
+                cleanup(&mut file);
                 // Events come before queued bytes: flush what is left.
                 while let Action::WriteWire(b) = rx.poll() {
                     let n = b.len();
                     (io.write)(b);
                     rx.wire_written(n);
                 }
-                // Drop the sender's trailing "OO" (over and out).
-                let rest = pending.strip_prefix(b"OO").map(<[u8]>::to_vec).unwrap_or(pending);
-                return Ok((saved, rest));
+                return Ok((saved, after_session(pending, io, true)));
             }
             Action::Event(Event::Aborted) => {
                 cleanup(&mut file);
@@ -454,7 +607,7 @@ fn send_inner(initial: &[u8], io: &mut Io, files: &[PathBuf]) -> Result<Vec<u8>,
                     (io.write)(b);
                     tx.wire_written(n);
                 }
-                return Ok(pending);
+                return Ok(after_session(pending, io, false));
             }
             Action::Event(Event::Aborted) => return Err(crate::i18n::tr(PEER_ABORTED).into()),
             Action::Idle if !want_next || backpressured => {
@@ -515,6 +668,181 @@ mod tests {
         assert_eq!(safe_name(b".."), "file");
         assert_eq!(safe_name(b".zshenv"), "zshenv");
         assert_eq!(safe_name(b"..\\..\\evil\x1b[31m.txt"), "evil[31m.txt");
+    }
+
+    fn hex_header(kind: u8, line_end: &[u8]) -> Vec<u8> {
+        let mut crc = 0u16;
+        for b in [kind, 0, 0, 0, 0] {
+            crc ^= u16::from(b) << 8;
+            for _ in 0..8 {
+                crc = if crc & 0x8000 != 0 {
+                    (crc << 1) ^ 0x1021
+                } else {
+                    crc << 1
+                };
+            }
+        }
+        [format!("**\x18B{kind:02x}00000000{crc:04x}").as_bytes(), line_end].concat()
+    }
+
+    /// The header and metadata of a file, as `sz` sends them.
+    fn zfile(name: &str, size: u32) -> Vec<u8> {
+        let mut tx = zmodem2::Sender::new().unwrap();
+        if let Action::WriteWire(b) = tx.poll() {
+            let n = b.len();
+            tx.wire_written(n);
+        }
+        tx.start_file(FileInfo::new(name.as_bytes(), Some(Position::new(size))))
+            .unwrap();
+        tx.submit_wire(b"**\x18B0100000023be50\r\x8a\x11").unwrap();
+        match tx.poll() {
+            Action::WriteWire(b) => b.to_vec(),
+            a => panic!("{a:?}"),
+        }
+    }
+
+    /// Reads one chunk at a time; then nothing comes.
+    fn reads(chunks: Vec<Vec<u8>>) -> impl FnMut(&mut [u8]) -> std::io::Result<usize> {
+        let mut chunks = chunks.into_iter();
+        move |b| match chunks.next() {
+            Some(c) => {
+                b[..c.len()].copy_from_slice(&c);
+                Ok(c.len())
+            }
+            None => {
+                std::thread::sleep(Duration::from_millis(20));
+                Err(std::io::ErrorKind::Interrupted.into())
+            }
+        }
+    }
+
+    type Received = Result<(Vec<PathBuf>, Vec<u8>), String>;
+
+    /// Receives what `chunks` has; returns that and the files left behind.
+    fn received(chunks: Vec<Vec<u8>>) -> (Received, Vec<String>) {
+        let dir = std::env::temp_dir().join(crate::profiles::new_id("zmodem-in"));
+        std::fs::create_dir(&dir).unwrap();
+        let mut io = Io {
+            read: &mut reads(chunks),
+            write: &mut |_| {},
+            status: &mut |_| {},
+            cancelled: &|| false,
+        };
+        let res = receive(&hex_header(0, b"\r\x8a\x11"), &mut io, &dir);
+        let files = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|f| f.unwrap().file_name().into_string().unwrap())
+            .collect();
+        std::fs::remove_dir_all(dir).unwrap();
+        (res, files)
+    }
+
+    /// The line end of the last header and "OO" are not shown, in whatever
+    /// pieces they come; what follows is, and at once.
+    #[test]
+    fn the_end_of_a_download_leaves_nothing_before_the_prompt() {
+        let end = |chunks: &[&[u8]]| {
+            let mut all = vec![zfile("y.txt", 0), hex_header(11, b"\r\x8a\x11")];
+            all.extend(chunks.iter().map(|c| c.to_vec()));
+            let t = Instant::now();
+            let rest = received(all).0.unwrap().1;
+            (rest, t.elapsed())
+        };
+        let zfin = hex_header(8, b"");
+        let whole = [zfin.as_slice(), b"\r\x8aOO$ "].concat();
+        let cases: [&[&[u8]]; 6] = [
+            &[&whole],
+            &[&zfin, b"\r", b"\x8a", b"O", b"O$ "],
+            &[&zfin, b"\r\x8a", b"OO$ "],
+            &[&zfin, b"\r\n\x11", b"OO$ "],
+            // Without "OO".
+            &[&zfin, b"\r\x8a", b"$ "],
+            &[&zfin, b"\r\x8a$ "],
+        ];
+        for chunks in cases {
+            let (rest, took) = end(chunks);
+            assert_eq!(rest, b"$ ", "{chunks:?}");
+            assert!(took < Duration::from_millis(900), "{took:?}");
+        }
+        assert_eq!(end(&[&zfin, b"\r\x8a", b"Oh"]).0, b"Oh");
+        // Nothing else comes: it does not wait for ever.
+        let (rest, took) = end(&[&zfin, b"\r\x8a"]);
+        assert_eq!(rest, b"");
+        assert!(took < Duration::from_secs(2), "{took:?}");
+    }
+
+    #[test]
+    fn the_end_of_an_upload_leaves_nothing_before_the_prompt() {
+        for tail in [&[&b"\r\x8a$ "[..]][..], &[b"\r\x8a", b"$ "], &[b"\r", b"\x8a$ "]] {
+            let mut chunks = vec![hex_header(8, b"")];
+            chunks.extend(tail.iter().map(|c| c.to_vec()));
+            let mut read = reads(chunks);
+            let mut io = Io {
+                read: &mut read,
+                write: &mut |_| {},
+                status: &mut |_| {},
+                cancelled: &|| false,
+            };
+            let mut shown = send(b"**\x18B0100000023be50\r\x8a\x11", &mut io, &[]).unwrap();
+            // The rest reaches the terminal by itself.
+            let mut b = [0u8; 16];
+            while let Ok(n) = read(&mut b) {
+                shown.extend_from_slice(&b[..n]);
+            }
+            assert_eq!(shown, b"$ ", "{tail:?}");
+        }
+    }
+
+    /// A header announced again, or a sender that never sends the data,
+    /// leaves no empty files; every file announced counts for the limit.
+    #[test]
+    fn announced_files_without_data_are_not_left_behind() {
+        let zeof = hex_header(11, b"\r\x8a\x11");
+        let zfin = hex_header(8, b"\r\x8aOO");
+        let (res, files) = received(vec![zfile("z.txt", 0), zfile("z.txt", 0), zeof, zfin.clone()]);
+        assert_eq!(res.unwrap().0.len(), 1);
+        assert_eq!(files, ["z.txt"]);
+        let mut chunks: Vec<_> = (0..30).map(|i| zfile(&format!("x{i}"), 10)).collect();
+        chunks.push(zfin);
+        let (res, files) = received(chunks);
+        assert_eq!(res.unwrap().0.len(), 0);
+        assert!(files.is_empty(), "{files:?}");
+
+        let chunks = vec![zfile("x", 10); MAX_RECEIVE_FILES + 1];
+        let (res, files) = received(chunks);
+        assert!(res.unwrap_err().contains("too many files"));
+        assert!(files.is_empty(), "{files:?}");
+    }
+
+    #[test]
+    fn what_follows_a_cancelled_transfer_is_kept() {
+        let block = |end: &[u8]| [b"text of a file\r\n".repeat(60).as_slice(), end].concat();
+        let after = |chunks: Vec<Vec<u8>>| {
+            let t = Instant::now();
+            let rest = discard_in_flight(&mut reads(chunks));
+            assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+            String::from_utf8(rest).unwrap()
+        };
+        // Blocks with a CRC of 32 bits, one of whose bytes is escaped.
+        assert_eq!(after(vec![block(b"\x18iABCD"), block(b"\x18hA\x18XCD\r\n$ ")]), "$ ");
+        assert_eq!(after(vec![block(b"\x18i"), b"AB".to_vec(), b"CD$ ".to_vec()]), "$ ");
+        // Of 16 bits, by the header of the data.
+        assert_eq!(after(vec![b"*\x18A\x0a\0\0\0\0AB".to_vec(), block(b"\x18kAB$ ")]), "$ ");
+        // The other side aborts too, and says why.
+        let abort = [&CANCEL[..], b"\r\nTransfer incomplete\r\n$ "].concat();
+        assert_eq!(after(vec![block(&abort)]), "Transfer incomplete\r\n$ ");
+        assert_eq!(after(vec![hex_header(0, b"\r\x8a\x11$ ")]), "$ ");
+        assert_eq!(after(vec![]), "");
+        // Output that is no transfer is not held back until it stops.
+        let flood = vec![b"y\r\n".repeat(1000); 100];
+        let mut read = reads(flood);
+        let shown = discard_in_flight(&mut read);
+        assert!(
+            shown.len() > MAX_BLOCK && shown.len() < 2 * MAX_BLOCK,
+            "{}",
+            shown.len()
+        );
+        assert!(read(&mut [0u8; 4096]).is_ok());
     }
 }
 
@@ -585,17 +913,17 @@ mod real {
             remote.display()
         ));
         let start = Instant::now();
-        loop {
-            if let Ok(SessionEvent::ZmodemPick) = s.events.recv_timeout(Duration::from_millis(100)) {
-                break;
+        let id = loop {
+            if let Ok(SessionEvent::ZmodemPick(id)) = s.events.recv_timeout(Duration::from_millis(100)) {
+                break id;
             }
             assert!(
                 start.elapsed() < Duration::from_secs(20),
                 "sin petición de archivos:\n{}",
                 screen(&s)
             );
-        }
-        s.zmodem_answer(Some(vec![up.clone()]));
+        };
+        s.zmodem_answer(id, Some(vec![up.clone()]));
         wait(&s, "FIN-RZ");
         assert!(screen(&s).contains("sent"), "{}", screen(&s));
         assert_eq!(

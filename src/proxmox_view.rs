@@ -25,12 +25,13 @@ use std::time::Duration;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 
-use crate::dashboard::{Outcome, Refresh, UntrustedPrompt};
+use crate::dashboard::{Outcome, Refresh, Row, Rows, UntrustedPrompt};
 use crate::menu::{Entry, context_menu_at};
 use crate::profiles::{Profile, ProfileKind, Store, new_id};
 use crate::proxmox::{
-    Access, AccessError, ClusterSnapshot, ClusterTopology, ConsoleKind, DiscoverEvent, ListError, PowerAction,
-    ProbeResult, ProxmoxAuth, ProxmoxMode, ProxmoxResource, ProxmoxTarget, ResolvedConsole, ResourceKind, VideoTag,
+    Access, AccessError, ClusterSnapshot, ClusterTopology, ConsoleKind, DiscoverEvent, GuestState, ListError,
+    POWER_TIMEOUT, PowerAction, ProbeResult, ProxmoxAuth, ProxmoxMode, ProxmoxResource, ProxmoxTarget, ResolvedConsole,
+    ResourceKind, VideoTag,
 };
 use crate::session::Link;
 use crate::text_input::{InputEvent, TextInput};
@@ -51,6 +52,7 @@ enum StatusFilter {
     All,
     Running,
     Stopped,
+    Unknown,
 }
 
 /// The open ⋯ / right-click menu of a machine.
@@ -71,6 +73,33 @@ enum RefreshMsg {
     Probe(ProbeResult),
     /// The end of the refresh.
     Done(Result<(ClusterSnapshot, String), Option<AccessError>>),
+}
+
+/// Console detections are gathered this long before showing them.
+const PROBE_BATCH: Duration = Duration::from_millis(100);
+
+/// The state a guest was left in, read from its own node when an action
+/// ended. The cluster's inventory takes some seconds to catch up, so until
+/// then this is what counts.
+struct FreshState {
+    state: GuestState,
+    read: std::time::Instant,
+}
+
+const FRESH_FOR: Duration = Duration::from_secs(15);
+
+type GuestKey = (String, u32);
+
+/// Put the states read lately over those of the inventory `resources`,
+/// forgetting the ones it has had time to learn.
+fn apply_fresh(resources: &mut [ProxmoxResource], fresh: &mut HashMap<GuestKey, FreshState>) {
+    fresh.retain(|_, f| f.read.elapsed() < FRESH_FOR);
+    for r in resources {
+        let Some(vmid) = r.vmid else { continue };
+        if let Some(f) = fresh.get(&(r.node.clone(), vmid)) {
+            r.set_state(f.state);
+        }
+    }
 }
 
 /// How long a SPICE tunnel waits for (or after) Remote Viewer's connections.
@@ -115,6 +144,16 @@ fn open_vv(vmid: u32, vv: &str) -> Result<(), AccessError> {
     Ok(())
 }
 
+/// The section (and the filter) of machine `r` by its state; what is paused
+/// goes with the stopped ones.
+fn section_of(r: &ProxmoxResource) -> StatusFilter {
+    match r.state() {
+        GuestState::Running => StatusFilter::Running,
+        GuestState::Paused | GuestState::Stopped => StatusFilter::Stopped,
+        GuestState::Unknown => StatusFilter::Unknown,
+    }
+}
+
 /// Widths of the fixed columns of a machine row, so rows line up.
 const NODE_COL_W: f32 = 110.;
 const STATE_COL_W: f32 = 124.;
@@ -122,6 +161,8 @@ const ACTION_COL_W: f32 = 160.;
 const MORE_BTN: f32 = 28.;
 
 pub struct ProxmoxView {
+    /// The window it is in, only to give the focus to its fields.
+    window: AnyWindowHandle,
     target: ProxmoxTarget,
     link: Link,
     dashboard: Refresh,
@@ -141,10 +182,14 @@ pub struct ProxmoxView {
     node_filter: Option<String>,
     status_filter: StatusFilter,
     show_incompatible: bool,
+    rows: Rows,
     /// `(node, vmid)` with a power action in flight, and which one.
-    busy_vms: HashMap<(String, u32), PowerAction>,
+    busy_vms: HashMap<GuestKey, PowerAction>,
+    fresh: HashMap<GuestKey, FreshState>,
     /// Saved machine profile VMIDs already linked to this server (for visual feedback).
-    saved_vmids: HashSet<(String, u32)>,
+    saved_vmids: HashSet<GuestKey>,
+    /// Those whose profile is being saved.
+    saving: HashSet<GuestKey>,
     menu: Option<VmMenu>,
     _subs: Vec<Subscription>,
 }
@@ -183,7 +228,7 @@ fn machine_meta(res: &ProxmoxResource) -> String {
     if let Some(id) = res.vmid {
         parts.push(id.to_string());
     }
-    if res.status == "running" {
+    if res.state() == GuestState::Running {
         if let Some(cpu) = res.cpu {
             parts.push(format!("CPU {:.0}%", cpu * 100.0));
         }
@@ -205,6 +250,12 @@ fn busy_label(action: PowerAction) -> &'static str {
         PowerAction::Shutdown => tr!("Shutting down…"),
         PowerAction::Reboot => tr!("Rebooting…"),
     }
+}
+
+/// Whether an action that ended in `e` may have been carried out: it went as
+/// far as Proxmox (the rest say no before anything is sent).
+fn may_have_changed(e: &AccessError) -> bool {
+    matches!(e, AccessError::List(ListError::Other(_)))
 }
 
 /// Icon of a console transport in menus.
@@ -250,19 +301,17 @@ impl ProxmoxView {
             }
             cx.notify();
         }));
+        subs.push(cx.subscribe_in(secret_input, window, |v, _, ev: &InputEvent, _, cx| {
+            if matches!(ev, InputEvent::Submit) {
+                v.submit_secret(cx);
+            } else if matches!(ev, InputEvent::Changed) && v.dashboard.error.take().is_some() {
+                cx.notify();
+            }
+        }));
         subs.push(
-            cx.subscribe_in(secret_input, window, |v, _, ev: &InputEvent, window, cx| {
-                if matches!(ev, InputEvent::Submit) {
-                    v.submit_secret(window, cx);
-                } else if matches!(ev, InputEvent::Changed) && v.dashboard.error.take().is_some() {
-                    cx.notify();
-                }
-            }),
-        );
-        subs.push(
-            cx.subscribe_in(code_input, window, |v, _, ev: &InputEvent, window, cx| match ev {
-                InputEvent::Submit => v.submit_code(window, cx),
-                InputEvent::Cancel => v.sign_out(window, cx),
+            cx.subscribe_in(code_input, window, |v, _, ev: &InputEvent, _, cx| match ev {
+                InputEvent::Submit => v.submit_code(cx),
+                InputEvent::Cancel => v.sign_out(cx),
                 InputEvent::Changed if v.dashboard.error.take().is_some() => cx.notify(),
                 _ => {}
             }),
@@ -272,7 +321,16 @@ impl ProxmoxView {
 
     /// The dashboard's tab moved to another window.
     pub fn rebind_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.window = window.window_handle();
         self._subs = Self::bind_inputs(&self.search, &self.secret_input, &self.code_input, window, cx);
+    }
+
+    /// Give the focus to `input`, in whichever window the dashboard is now.
+    fn focus_input(&self, input: &Entity<TextInput>, cx: &mut Context<Self>) {
+        let (window, input) = (self.window, input.clone());
+        cx.defer(move |cx| {
+            let _ = window.update(cx, |_, window, cx| input.read(cx).focus(window));
+        });
     }
 
     pub fn new(target: ProxmoxTarget, link: Link, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -287,6 +345,7 @@ impl ProxmoxView {
         let subs = Self::bind_inputs(&search, &secret_input, &code_input, window, cx);
 
         let mut this = Self {
+            window: window.window_handle(),
             target,
             link,
             dashboard: Refresh::default(),
@@ -301,13 +360,16 @@ impl ProxmoxView {
             node_filter: None,
             status_filter: StatusFilter::All,
             show_incompatible: false,
+            rows: Rows::default(),
             busy_vms: HashMap::new(),
+            fresh: HashMap::new(),
             saved_vmids: HashSet::new(),
+            saving: HashSet::new(),
             menu: None,
             _subs: subs,
         };
         this.refresh_saved_vmids();
-        this.refresh(window, cx);
+        this.refresh(cx);
         this
     }
 
@@ -350,7 +412,7 @@ impl ProxmoxView {
         .detach();
     }
 
-    fn submit_secret(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn submit_secret(&mut self, cx: &mut Context<Self>) {
         let text = self.secret_input.read(cx).text();
         let s = match self.target.auth {
             ProxmoxAuth::ApiToken => text.trim(),
@@ -364,7 +426,7 @@ impl ProxmoxView {
         }
         let remember = self.save_secret && self.keychain_target().is_some();
         self.dashboard.submit(s, remember);
-        self.refresh(window, cx);
+        self.refresh(cx);
     }
 
     /// Where a typed secret is saved: the profile's Keychain entry, or the
@@ -395,7 +457,7 @@ impl ProxmoxView {
     }
 
     /// Sign in with the one-time code typed (accounts with 2FA).
-    fn submit_code(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn submit_code(&mut self, cx: &mut Context<Self>) {
         let code: String = self.code_input.read(cx).text().split_whitespace().collect();
         if code.is_empty() {
             self.dashboard.error = Some(tr!("Enter the one-time code.").into());
@@ -408,12 +470,12 @@ impl ProxmoxView {
         });
         self.otp = Some(code);
         self.dashboard.submit_code();
-        self.refresh(window, cx);
+        self.refresh(cx);
     }
 
     /// Forget this account's sign-in (its ticket, here and on the host that
     /// last answered) and ask for the secret again.
-    fn sign_out(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn sign_out(&mut self, cx: &mut Context<Self>) {
         let active = self.snapshot.as_ref().map(|s| s.active_host.clone());
         crate::proxmox::sign_out(&self.target, active.as_deref());
         self.otp = None;
@@ -425,7 +487,7 @@ impl ProxmoxView {
             i.set_text("");
             cx.notify();
         });
-        self.secret_input.read(cx).focus(window);
+        self.focus_input(&self.secret_input, cx);
         cx.notify();
     }
 
@@ -440,7 +502,7 @@ impl ProxmoxView {
         }
     }
 
-    fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn refresh(&mut self, cx: &mut Context<Self>) {
         let req_id = self.dashboard.start(&self.link);
         cx.notify();
 
@@ -479,33 +541,40 @@ impl ProxmoxView {
             let _ = tx.send(RefreshMsg::Done(res.map(|s| (s, secret)).map_err(Some)));
         });
 
-        cx.spawn_in(window, async move |this, cx| {
+        // Not tied to a window: the tab may move to another one meanwhile.
+        cx.spawn(async move |this, cx| {
             let mut shown = false;
             while let Ok(msg) = rx.recv_async().await {
+                // Many consoles are detected at once: one redraw for all.
+                if matches!(msg, RefreshMsg::Probe(_)) {
+                    cx.background_executor().timer(PROBE_BATCH).await;
+                }
+                let batch: Vec<RefreshMsg> = std::iter::once(msg).chain(rx.try_iter()).collect();
                 let go_on = this
-                    .update_in(cx, |v, window, cx| v.on_refresh(req_id, msg, &mut shown, window, cx))
+                    .update(cx, |v, cx| {
+                        cx.notify();
+                        batch.into_iter().all(|msg| v.on_refresh(req_id, msg, &mut shown, cx))
+                    })
                     .unwrap_or(false);
                 if !go_on {
-                    break;
+                    return;
                 }
             }
+            // It ended without saying how.
+            let _ = this.update(cx, |v, cx| {
+                let why = ListError::Other(tr!("The request to the server ended unexpectedly.").into());
+                v.finish_refresh(req_id, Err(Some(why.into())), cx);
+            });
         })
         .detach();
     }
 
     /// One message of refresh `req_id`; `false` once it no longer matters.
-    fn on_refresh(
-        &mut self,
-        req_id: u64,
-        msg: RefreshMsg,
-        shown: &mut bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
+    fn on_refresh(&mut self, req_id: u64, msg: RefreshMsg, shown: &mut bool, cx: &mut Context<Self>) -> bool {
         match msg {
             RefreshMsg::Inventory(snap, used) => {
                 *shown = true;
-                self.finish_refresh(req_id, Ok((*snap, used)), window, cx)
+                self.finish_refresh(req_id, Ok((*snap, used)), cx)
             }
             RefreshMsg::Probe(p) => {
                 if !self.dashboard.is_current(req_id) {
@@ -513,7 +582,6 @@ impl ProxmoxView {
                 }
                 if let Some(snap) = &mut self.snapshot {
                     snap.apply_probe(&p);
-                    cx.notify();
                 }
                 true
             }
@@ -525,12 +593,11 @@ impl ProxmoxView {
                 {
                     snap.stats = done.stats;
                     snap.pending_probes.clear();
-                    cx.notify();
                 }
                 false
             }
             RefreshMsg::Done(res) => {
-                self.finish_refresh(req_id, res, window, cx);
+                self.finish_refresh(req_id, res, cx);
                 false
             }
         }
@@ -542,22 +609,24 @@ impl ProxmoxView {
         &mut self,
         req_id: u64,
         res: Result<(ClusterSnapshot, String), Option<AccessError>>,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
         let shown = match self.dashboard.finish(req_id, &self.link, self.snapshot.is_some(), res) {
             Outcome::Obsolete => return false,
-            Outcome::Ready(snap, used_secret) => {
+            Outcome::Ready(mut snap, used_secret) => {
+                apply_fresh(&mut snap.resources, &mut self.fresh);
                 self.keep_pending_secret(&used_secret, cx);
                 // Persist discovered cluster failover node IPs if this is a saved Server profile.
                 if !snap.fallback_hosts.is_empty() {
                     self.target.fallback_hosts = snap.fallback_hosts.clone();
                     if let Some(sid) = self.target.server_id.clone() {
                         let fbs = snap.fallback_hosts.clone();
+                        let t = &self.target;
+                        let (host, port, gateway) = (t.host.clone(), t.port, t.gateway.clone());
                         cx.background_executor()
                             .spawn(async move {
                                 let _ = Store::edit(|st| {
-                                    st.update_proxmox_fallbacks(&sid, fbs);
+                                    st.update_proxmox_fallbacks(&sid, (&host, port, gateway.as_ref()), fbs);
                                     Ok(())
                                 });
                             })
@@ -572,11 +641,11 @@ impl ProxmoxView {
                     i.select_all();
                     cx.notify();
                 });
-                self.secret_input.read(cx).focus(window);
+                self.focus_input(&self.secret_input, cx);
                 false
             }
             Outcome::Code => {
-                self.code_input.read(cx).focus(window);
+                self.focus_input(&self.code_input, cx);
                 false
             }
             Outcome::Failed => false,
@@ -585,7 +654,7 @@ impl ProxmoxView {
         shown
     }
 
-    fn trust_cert_and_retry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn trust_cert_and_retry(&mut self, cx: &mut Context<Self>) {
         let Some(u) = self.dashboard.untrusted.take() else {
             return;
         };
@@ -599,7 +668,7 @@ impl ProxmoxView {
             cx.notify();
             return;
         }
-        self.refresh(window, cx);
+        self.refresh(cx);
     }
 
     fn open_console(&mut self, res: &ProxmoxResource, console: ConsoleKind, in_split: bool, cx: &mut Context<Self>) {
@@ -631,20 +700,14 @@ impl ProxmoxView {
         self.open_console(&res, ConsoleKind::Terminal, in_split, cx);
     }
 
-    fn trigger_power(
-        &mut self,
-        res: ProxmoxResource,
-        action: PowerAction,
-        auto_connect: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn trigger_power(&mut self, res: ProxmoxResource, action: PowerAction, auto_connect: bool, cx: &mut Context<Self>) {
         let Some(vmid) = res.vmid else { return };
         let key = (res.node.clone(), vmid);
         if self.busy_vms.contains_key(&key) {
             return;
         }
         self.busy_vms.insert(key.clone(), action);
+        self.fresh.remove(&key);
         self.dashboard.error = None;
         cx.notify();
 
@@ -655,33 +718,27 @@ impl ProxmoxView {
         let (tx, rx) = flume::bounded(1);
         crate::ssh::runtime().spawn(async move {
             let secret = Self::secret_for(&target, cached_secret).await;
-            let res = crate::proxmox::power_action_and_wait(
-                &Access::of(&target, &secret),
-                kind,
-                &node,
-                vmid,
-                action,
-                Duration::from_secs(45),
-            )
-            .await;
-            let _ = tx.send(res);
+            let access = Access::of(&target, &secret);
+            let mut res =
+                crate::proxmox::power_action_and_wait(&access, kind, &node, vmid, action, POWER_TIMEOUT).await;
+            let mut state = res.as_mut().ok().and_then(Option::take);
+            if res.as_ref().is_err_and(may_have_changed) {
+                state = crate::proxmox::guest_state(&access, kind, &node, vmid).await;
+            }
+            let _ = tx.send((res.map(|_| ()), state));
         });
 
-        cx.spawn_in(window, async move |this, cx| {
-            let Ok(result) = rx.recv_async().await else { return };
-            let _ = this.update_in(cx, |v, window, cx| {
+        cx.spawn(async move |this, cx| {
+            let (result, state) = rx.recv_async().await.unwrap_or_else(|_| {
+                let why = tr!("The request to the server ended unexpectedly.");
+                (Err(ListError::Other(why.into()).into()), None)
+            });
+            let _ = this.update(cx, |v, cx| {
                 v.busy_vms.remove(&key);
+                v.learn_state(key, state);
                 match result {
                     Ok(()) => match action {
                         PowerAction::Start | PowerAction::Resume => {
-                            if let Some(snap) = &mut v.snapshot
-                                && let Some(item) = snap
-                                    .resources
-                                    .iter_mut()
-                                    .find(|r| r.node == res.node && r.vmid == res.vmid)
-                            {
-                                item.status = "running".into();
-                            }
                             if auto_connect {
                                 v.open_console(&res, ConsoleKind::Auto, false, cx);
                             } else {
@@ -690,14 +747,14 @@ impl ProxmoxView {
                         }
                         PowerAction::Shutdown => {
                             v.show_notice(tr!("Sent shutdown signal to “{}”.", res.name), cx);
-                            v.refresh(window, cx);
+                            v.refresh(cx);
                         }
                         PowerAction::Reboot => {
                             v.show_notice(tr!("Rebooting “{}”…", res.name), cx);
-                            v.refresh(window, cx);
+                            v.refresh(cx);
                         }
                     },
-                    Err(e) => v.access_failed(e, window, cx),
+                    Err(e) => v.access_failed(e, true, cx),
                 }
                 cx.notify();
             });
@@ -705,10 +762,53 @@ impl ProxmoxView {
         .detach();
     }
 
-    /// An action could not reach the account. Nothing was carried out when
-    /// it asks for a code: the action is never repeated by itself.
-    fn access_failed(&mut self, e: AccessError, window: &mut Window, cx: &mut Context<Self>) {
+    /// A guest is in `state`, read from its own node just now.
+    fn learn_state(&mut self, key: GuestKey, state: Option<GuestState>) {
+        let Some(state) = state else { return };
+        self.fresh.insert(
+            key,
+            FreshState {
+                state,
+                read: std::time::Instant::now(),
+            },
+        );
+        if let Some(snap) = &mut self.snapshot {
+            apply_fresh(&mut snap.resources, &mut self.fresh);
+        }
+    }
+
+    /// Read the state of a guest an operation of its sheet may have changed,
+    /// then the inventory.
+    fn recheck(&mut self, res: &ProxmoxResource, cx: &mut Context<Self>) {
+        let Some(vmid) = res.vmid else { return };
+        let (target, typed) = (self.active_target(), self.dashboard.session_secret.clone());
+        let (kind, node) = (res.resource, res.node.clone());
+        let key = (node.clone(), vmid);
+        let (tx, rx) = flume::bounded(1);
+        crate::ssh::runtime().spawn(async move {
+            let secret = Self::secret_for(&target, typed).await;
+            let _ = tx.send(crate::proxmox::guest_state(&Access::of(&target, &secret), kind, &node, vmid).await);
+        });
+        cx.spawn(async move |this, cx| {
+            let state = rx.recv_async().await.ok().flatten();
+            let _ = this.update(cx, |v, cx| {
+                v.learn_state(key, state);
+                v.refresh(cx);
+            });
+        })
+        .detach();
+    }
+
+    /// An action failed. Nothing was carried out when Proxmox asks for a code:
+    /// the action is never repeated by itself. Otherwise it may have been, if
+    /// it `changes` something: the list is read again, with the error in sight.
+    fn access_failed(&mut self, e: AccessError, changes: bool, cx: &mut Context<Self>) {
+        let reread = changes && may_have_changed(&e);
         match e {
+            AccessError::List(ListError::Other(e)) if reread => {
+                self.dashboard.action_failed(e);
+                self.refresh(cx);
+            }
             AccessError::List(ListError::Other(e) | ListError::Rejected(e)) => self.dashboard.error = Some(e),
             AccessError::List(ListError::UntrustedCert {
                 host,
@@ -728,7 +828,7 @@ impl ProxmoxView {
                 self.dashboard.error = Some(
                     tr!("The Proxmox sign-in expired and the account asks for its one-time code. Nothing was done: enter the code, then try again.").into(),
                 );
-                self.code_input.read(cx).focus(window);
+                self.focus_input(&self.code_input, cx);
             }
         }
         cx.notify();
@@ -766,7 +866,7 @@ impl ProxmoxView {
                 ),
                 tr!("Reboot"),
             ),
-            PowerAction::Start | PowerAction::Resume => return self.trigger_power(res, action, false, window, cx),
+            PowerAction::Start | PowerAction::Resume => return self.trigger_power(res, action, false, cx),
         };
         let answer = window.prompt(
             PromptLevel::Warning,
@@ -775,9 +875,9 @@ impl ProxmoxView {
             &[PromptButton::ok(confirm), PromptButton::cancel(tr!("Cancel"))],
             cx,
         );
-        cx.spawn_in(window, async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             if answer.await == Ok(0) {
-                let _ = this.update_in(cx, |v, window, cx| v.trigger_power(res, action, false, window, cx));
+                let _ = this.update(cx, |v, cx| v.trigger_power(res, action, false, cx));
             }
         })
         .detach();
@@ -817,7 +917,7 @@ impl ProxmoxView {
     /// `.vv` file, with its proxy through a loopback tunnel when the server
     /// is reached through a gateway (`spiceproxy` is not reachable directly
     /// then). The file is deleted shortly after: its ticket lasts seconds.
-    fn open_spice(&mut self, res: ProxmoxResource, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_spice(&mut self, res: ProxmoxResource, cx: &mut Context<Self>) {
         let Some(vmid) = res.vmid else { return };
         let target = self.active_target();
         let cached = self.dashboard.session_secret.clone();
@@ -851,15 +951,15 @@ impl ProxmoxView {
             .await;
             let _ = tx.send(r);
         });
-        cx.spawn_in(window, async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             let Ok(r) = rx.recv_async().await else { return };
-            let _ = this.update_in(cx, |v, window, cx| match r {
+            let _ = this.update(cx, |v, cx| match r {
                 Ok(tunnel) => {
                     v.spice_tunnels.retain(|t| t.is_open());
                     v.spice_tunnels.extend(tunnel);
                     v.show_notice(tr!("Opening “{}” in Remote Viewer…", res.name), cx);
                 }
-                Err(e) => v.access_failed(e, window, cx),
+                Err(e) => v.access_failed(e, false, cx),
             });
         })
         .detach();
@@ -867,14 +967,16 @@ impl ProxmoxView {
 
     fn save_as_machine_profile(&mut self, res: &ProxmoxResource, cx: &mut Context<Self>) {
         let Some(vmid) = res.vmid else { return };
+        let key = (res.node.clone(), vmid);
+        if !self.saving.insert(key.clone()) {
+            return;
+        }
+        cx.notify();
         let linked = self.target.server_id.clone();
-        let parent_group = linked
-            .as_deref()
-            .and_then(|sid| Store::load().ok()?.profiles.into_iter().find(|p| p.id == sid)?.group);
         let profile = Profile {
             id: new_id("p"),
             name: res.name.clone(),
-            group: parent_group,
+            group: None,
             color: None,
             login_script: Vec::new(),
             terminal: Default::default(),
@@ -908,21 +1010,28 @@ impl ProxmoxView {
                 vnc_options: self.target.vnc_options.clone(),
             },
         };
-        let save_res = Store::edit(|s| {
-            s.upsert(profile.clone());
-            Ok(())
-        });
-        match save_res {
-            Ok(()) => {
-                self.saved_vmids.insert((res.node.clone(), vmid));
-                cx.emit(ProxmoxViewEvent::ProfilesChanged);
-                self.show_notice(tr!("Saved profile “{}”.", res.name), cx);
-            }
-            Err(e) => {
-                self.dashboard.error = Some(tr!("Couldn't save: {e}", e = e));
+        // Off the UI thread: writing the profiles may wait for the Keychain.
+        let server = self.target.server_id.clone();
+        let saved = cx
+            .background_executor()
+            .spawn(async move { crate::dashboard::save_machine_profile(profile, server.as_deref()) });
+        let name = res.name.clone();
+        cx.spawn(async move |this, cx| {
+            let saved = saved.await;
+            let _ = this.update(cx, |v, cx| {
+                v.saving.remove(&key);
+                match saved {
+                    Ok(()) => {
+                        v.saved_vmids.insert(key);
+                        cx.emit(ProxmoxViewEvent::ProfilesChanged);
+                        v.show_notice(tr!("Saved profile “{}”.", name), cx);
+                    }
+                    Err(e) => v.dashboard.error = Some(tr!("Couldn't save: {e}", e = e)),
+                }
                 cx.notify();
-            }
-        }
+            });
+        })
+        .detach();
     }
 
     /// One machine: name, type · VMID and hardware; node (clusters); state;
@@ -933,8 +1042,9 @@ impl ProxmoxView {
         let vmid = res.vmid.unwrap_or(0);
         let key = (res.node.clone(), vmid);
         let busy = self.busy_vms.get(&key).copied();
-        let running = res.status == "running";
-        let paused = res.status == "paused";
+        let running = res.state() == GuestState::Running;
+        let paused = res.state() == GuestState::Paused;
+        let unknown = res.state() == GuestState::Unknown;
         let compat = res.probe.compatible;
         let menu_here = self.menu.as_ref().is_some_and(|m| m.key == key);
         let id = |what: &str| SharedString::from(format!("pve-{what}-{}-{vmid}", res.node));
@@ -943,6 +1053,7 @@ impl ProxmoxView {
             Some(action) => (Some(to_hsla(t.ansi[3])), busy_label(action)),
             None if running => (Some(to_hsla(t.ansi[2])), tr!("Running")),
             None if paused => (Some(to_hsla(t.ansi[3])), tr!("Paused")),
+            None if unknown => (Some(to_hsla(t.ansi[3])), tr!("Unknown")),
             None => (None, tr!("Stopped")),
         };
         let badge_col = to_hsla(video_badge_color(res.probe.tag, t));
@@ -971,6 +1082,9 @@ impl ProxmoxView {
                     }))
                     .into_any_element()
             }
+        } else if unknown {
+            // Nothing to open or start until Proxmox can tell.
+            div().into_any_element()
         } else {
             let act = if paused {
                 PowerAction::Resume
@@ -986,8 +1100,8 @@ impl ProxmoxView {
                 b.opacity(0.55).cursor_default().into_any_element()
             } else {
                 let r = res.clone();
-                b.on_click(cx.listener(move |v, _, window, cx| {
-                    v.trigger_power(r.clone(), act, false, window, cx);
+                b.on_click(cx.listener(move |v, _, _, cx| {
+                    v.trigger_power(r.clone(), act, false, cx);
                 }))
                 .into_any_element()
             }
@@ -1108,6 +1222,11 @@ impl ProxmoxView {
                     .child(div().min_w_0().truncate().child(state))
                     .when(busy == Some(PowerAction::Start), |d| {
                         d.tooltip(crate::ui::tooltip(tr!("Starting… waiting for VM to boot")))
+                    })
+                    .when(busy.is_none() && unknown, |d| {
+                        d.tooltip(crate::ui::tooltip(tr!(
+                            "Proxmox can't tell its state: its node may be off or not answering"
+                        )))
                     }),
             )
             .child(div().flex_none().w(px(ACTION_COL_W)).flex().justify_end().child(action))
@@ -1125,8 +1244,9 @@ impl ProxmoxView {
     ) -> AnyElement {
         let vmid = res.vmid.unwrap_or(0);
         let busy = self.busy_vms.contains_key(&menu.key);
-        let running = res.status == "running";
-        let paused = res.status == "paused";
+        let running = res.state() == GuestState::Running;
+        let paused = res.state() == GuestState::Paused;
+        let unknown = res.state() == GuestState::Unknown;
         let view = cx.entity().downgrade();
         let on_close: crate::menu::Callback = {
             let view = view.clone();
@@ -1184,7 +1304,7 @@ impl ProxmoxView {
                     .enabled(!busy),
                 );
             }
-        } else {
+        } else if !unknown {
             let act = if paused {
                 PowerAction::Resume
             } else {
@@ -1193,7 +1313,7 @@ impl ProxmoxView {
             items.push(
                 Entry::item(
                     if paused { tr!("Resume") } else { tr!("Start") },
-                    vm_action(&view, res, move |v, r, w, cx| v.trigger_power(r, act, false, w, cx)),
+                    vm_action(&view, res, move |v, r, _, cx| v.trigger_power(r, act, false, cx)),
                 )
                 .icon("play")
                 .enabled(!busy),
@@ -1205,18 +1325,20 @@ impl ProxmoxView {
                     } else {
                         tr!("Start & connect")
                     },
-                    vm_action(&view, res, move |v, r, w, cx| v.trigger_power(r, act, true, w, cx)),
+                    vm_action(&view, res, move |v, r, _, cx| v.trigger_power(r, act, true, cx)),
                 )
                 .icon(console_icon(res.probe.primary))
                 .enabled(!busy),
             );
         }
-        items.push(Entry::Separator);
+        if items.len() > 1 {
+            items.push(Entry::Separator);
+        }
         if running && res.resource == ResourceKind::Qemu && res.probe.tag == VideoTag::NovncQxl {
             items.push(
                 Entry::item(
                     tr!("Open in Remote Viewer (SPICE)"),
-                    vm_action(&view, res, |v, r, w, cx| v.open_spice(r, w, cx)),
+                    vm_action(&view, res, |v, r, _, cx| v.open_spice(r, cx)),
                 )
                 .icon("remote-desktop")
                 .enabled(!busy),
@@ -1250,7 +1372,9 @@ impl ProxmoxView {
             vm_action(&view, res, |v, r, _, cx| v.save_as_machine_profile(&r, cx)),
         )
         .icon("plus");
-        items.push(if self.saved_vmids.contains(&menu.key) {
+        items.push(if self.saving.contains(&menu.key) {
+            save.shortcut(tr!("Saving…")).enabled(false)
+        } else if self.saved_vmids.contains(&menu.key) {
             save.shortcut(tr!("Saved"))
         } else {
             save
@@ -1463,7 +1587,7 @@ impl Render for ProxmoxView {
                             Some(tip) => tr!("{} · ⌥-click also reads every console again", tip),
                             None => tr!("⌥-click also reads every console again").to_string(),
                         }))
-                        .on_click(cx.listener(|v, ev: &ClickEvent, window, cx| {
+                        .on_click(cx.listener(|v, ev: &ClickEvent, _, cx| {
                             if v.dashboard.loading {
                                 return;
                             }
@@ -1473,7 +1597,7 @@ impl Render for ProxmoxView {
                             {
                                 snap.probes = Default::default();
                             }
-                            v.refresh(window, cx);
+                            v.refresh(cx);
                         })),
                     )
                     .when(signed_in, |d| {
@@ -1482,7 +1606,7 @@ impl Render for ProxmoxView {
                                 .tooltip(crate::ui::tooltip(tr!(
                                     "Sign out: forget this sign-in (the next one asks for the password, and the code with 2FA)"
                                 )))
-                                .on_click(cx.listener(|v, _, window, cx| v.sign_out(window, cx))),
+                                .on_click(cx.listener(|v, _, _, cx| v.sign_out(cx))),
                         )
                     })
                     .when_some(default_shell_node, |d, n| {
@@ -1587,7 +1711,7 @@ impl Render for ProxmoxView {
                                         ButtonKind::Primary
                                     },
                                 )
-                                .on_click(cx.listener(|v, _, window, cx| v.trust_cert_and_retry(window, cx))),
+                                .on_click(cx.listener(|v, _, _, cx| v.trust_cert_and_retry(cx))),
                             ),
                         ),
                 )
@@ -1658,7 +1782,7 @@ impl Render for ProxmoxView {
                         .child(
                             div().flex().justify_end().child(
                                 crate::ui::btn("pve-dash-login", tr!("Connect"), ButtonKind::Primary)
-                                    .on_click(cx.listener(|v, _, window, cx| v.submit_secret(window, cx))),
+                                    .on_click(cx.listener(|v, _, _, cx| v.submit_secret(cx))),
                             ),
                         ),
                 )
@@ -1707,14 +1831,14 @@ impl Render for ProxmoxView {
                                 .gap(px(8.))
                                 .child(
                                     crate::ui::btn("pve-code-cancel", tr!("Sign in again"), ButtonKind::Secondary)
-                                        .on_click(cx.listener(|v, _, window, cx| v.sign_out(window, cx))),
+                                        .on_click(cx.listener(|v, _, _, cx| v.sign_out(cx))),
                                 )
                                 .child(
                                     crate::ui::btn("pve-code-ok", tr!("Verify"), ButtonKind::Primary)
                                         .when(self.dashboard.loading, |b| b.opacity(0.55).cursor_default())
-                                        .on_click(cx.listener(|v, _, window, cx| {
+                                        .on_click(cx.listener(|v, _, _, cx| {
                                             if !v.dashboard.loading {
-                                                v.submit_code(window, cx);
+                                                v.submit_code(cx);
                                             }
                                         })),
                                 ),
@@ -1740,11 +1864,13 @@ impl Render for ProxmoxView {
                 .collect();
             let no_guests = guests.is_empty();
             let compat_guests: Vec<&ProxmoxResource> = guests.iter().copied().filter(|r| r.probe.compatible).collect();
-            let running_count = compat_guests.iter().filter(|r| r.status == "running").count();
-            let stopped_count = compat_guests.len().saturating_sub(running_count);
+            let count = |s: GuestState| compat_guests.iter().filter(|r| r.state() == s).count();
+            let running_count = count(GuestState::Running);
+            let unknown_count = count(GuestState::Unknown);
+            let stopped_count = compat_guests.len() - running_count - unknown_count;
             let incompat_count = guests.len().saturating_sub(compat_guests.len());
 
-            let matches = |r: &&ProxmoxResource| -> bool {
+            let matches = |r: &ProxmoxResource| -> bool {
                 if !self.show_incompatible && !r.probe.compatible {
                     return false;
                 }
@@ -1756,8 +1882,7 @@ impl Render for ProxmoxView {
                 }
                 match self.status_filter {
                     StatusFilter::All => {}
-                    StatusFilter::Running if r.status != "running" => return false,
-                    StatusFilter::Stopped if r.status == "running" => return false,
+                    f if f != section_of(r) => return false,
                     _ => {}
                 }
                 if !query.is_empty() {
@@ -1773,19 +1898,45 @@ impl Render for ProxmoxView {
                 true
             };
 
-            let filtered: Vec<&ProxmoxResource> = guests.into_iter().filter(matches).collect();
-            let running_rows: Vec<&ProxmoxResource> = filtered
-                .iter()
-                .copied()
-                .filter(|r| r.probe.compatible && r.status == "running")
-                .collect();
-            let stopped_rows: Vec<&ProxmoxResource> = filtered
-                .iter()
-                .copied()
-                .filter(|r| r.probe.compatible && r.status != "running")
-                .collect();
-            let incompat_rows: Vec<&ProxmoxResource> =
-                filtered.iter().copied().filter(|r| !r.probe.compatible).collect();
+            let mut running_rows = Vec::new();
+            let mut stopped_rows = Vec::new();
+            let mut unknown_rows = Vec::new();
+            let mut incompat_rows = Vec::new();
+            for (i, r) in snap.resources.iter().enumerate() {
+                if r.resource == ResourceKind::Node || !matches(r) {
+                    continue;
+                }
+                match section_of(r) {
+                    _ if !r.probe.compatible => &mut incompat_rows,
+                    StatusFilter::Running => &mut running_rows,
+                    StatusFilter::Unknown => &mut unknown_rows,
+                    _ => &mut stopped_rows,
+                }
+                .push(Row::Machine(i));
+            }
+            let mut rows = Vec::new();
+            for (title, machines) in [
+                (tr!("READY TO CONNECT ({n})", n = running_rows.len()), running_rows),
+                (tr!("STOPPED ({n})", n = stopped_rows.len()), stopped_rows),
+                (tr!("UNKNOWN STATE ({n})", n = unknown_rows.len()), unknown_rows),
+                (
+                    tr!("INCOMPATIBLE / TEMPLATES ({n})", n = incompat_rows.len()),
+                    incompat_rows,
+                ),
+            ] {
+                if !machines.is_empty() {
+                    rows.push(Row::Heading(title));
+                    rows.extend(machines);
+                }
+            }
+            if rows.is_empty() {
+                rows.push(Row::Empty(if no_guests {
+                    tr!("No VMs or containers on this server.")
+                } else {
+                    tr!("No matching machines.")
+                }));
+            }
+            self.rows.show(&rows);
 
             // Cluster node chips (only shown in cluster mode).
             let node_bar = is_cluster.then(|| {
@@ -1870,6 +2021,19 @@ impl Render for ProxmoxView {
                                 cx.notify();
                             })),
                         )
+                        .when(unknown_count > 0 || self.status_filter == StatusFilter::Unknown, |d| {
+                            d.child(
+                                crate::ui::chip(
+                                    "pve-st-unknown",
+                                    tr!("Unknown ({n})", n = unknown_count),
+                                    self.status_filter == StatusFilter::Unknown,
+                                )
+                                .on_click(cx.listener(|v, _, _, cx| {
+                                    v.status_filter = StatusFilter::Unknown;
+                                    cx.notify();
+                                })),
+                            )
+                        })
                         .when(incompat_count > 0, |d| {
                             d.child(div().flex_1()).child(
                                 crate::ui::chip(
@@ -1887,63 +2051,23 @@ impl Render for ProxmoxView {
                 .children(node_bar)
                 .child(self.search.clone());
 
-            let section_heading = |title: String| {
-                div()
-                    .flex_none()
-                    .pt(px(14.))
-                    .pb(px(6.))
-                    .text_size(px(11.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(muted)
-                    .child(title)
-            };
-
-            let mut list = div()
-                .id("pve-dashboard-scroll")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .px(px(22.))
-                .pb(px(14.))
-                .flex()
-                .flex_col();
-
-            if !running_rows.is_empty() {
-                list = list.child(section_heading(tr!("READY TO CONNECT ({n})", n = running_rows.len())));
-                for r in running_rows {
-                    list = list.child(self.render_machine_row(r, is_cluster, cx));
-                }
-            }
-            if !stopped_rows.is_empty() {
-                list = list.child(section_heading(tr!("STOPPED ({n})", n = stopped_rows.len())));
-                for r in stopped_rows {
-                    list = list.child(self.render_machine_row(r, is_cluster, cx));
-                }
-            }
-            if !incompat_rows.is_empty() {
-                list = list.child(section_heading(tr!(
-                    "INCOMPATIBLE / TEMPLATES ({n})",
-                    n = incompat_rows.len()
-                )));
-                for r in incompat_rows {
-                    list = list.child(self.render_machine_row(r, is_cluster, cx));
-                }
-            }
-            if filtered.is_empty() {
-                list = list.child(
-                    div()
-                        .py(px(36.))
-                        .flex()
-                        .justify_center()
-                        .text_size(px(12.5))
-                        .text_color(muted)
-                        .child(if no_guests {
-                            tr!("No VMs or containers on this server.")
-                        } else {
-                            tr!("No matching machines.")
-                        }),
-                );
-            }
+            // Only the rows in sight are built.
+            let view = cx.entity();
+            let list = list(self.rows.state.clone(), move |i, _, cx| {
+                view.update(cx, |v, cx| match rows.get(i) {
+                    Some(Row::Machine(at)) => {
+                        let machine = v.snapshot.as_ref().and_then(|s| s.resources.get(*at));
+                        let row = machine.map(|r| v.render_machine_row(r, is_cluster, cx));
+                        crate::dashboard::list_row().children(row)
+                    }
+                    Some(row) => crate::dashboard::plain_row(row),
+                    None => div(),
+                })
+                .into_any_element()
+            })
+            .flex_1()
+            .min_h_0()
+            .pb(px(14.));
             div()
                 .flex_1()
                 .min_h_0()
@@ -1969,11 +2093,11 @@ impl Render for ProxmoxView {
                 )
                 .child(
                     crate::ui::btn("pve-retry-empty", tr!("Retry"), ButtonKind::Primary)
-                        .on_click(cx.listener(|v, _, window, cx| v.refresh(window, cx))),
+                        .on_click(cx.listener(|v, _, _, cx| v.refresh(cx))),
                 )
                 .child(
                     crate::ui::btn("pve-sign-in", tr!("Sign in again"), ButtonKind::Secondary)
-                        .on_click(cx.listener(|v, _, window, cx| v.sign_out(window, cx))),
+                        .on_click(cx.listener(|v, _, _, cx| v.sign_out(cx))),
                 )
                 .into_any_element()
         };
@@ -2003,8 +2127,8 @@ impl Render for ProxmoxView {
 
 #[cfg(test)]
 mod tests {
-    use super::{fmt_mem, machine_meta};
-    use crate::proxmox::{ConsoleProbe, ProxmoxResource, ResourceKind};
+    use super::{FRESH_FOR, FreshState, StatusFilter, apply_fresh, fmt_mem, machine_meta, section_of};
+    use crate::proxmox::{ConsoleProbe, GuestState, ProxmoxResource, ResourceKind};
 
     fn vm(status: &str) -> ProxmoxResource {
         ProxmoxResource {
@@ -2021,6 +2145,43 @@ mod tests {
                 detail: "vga: std".into(),
                 ..Default::default()
             },
+        }
+    }
+
+    #[test]
+    fn a_state_just_read_wins_over_a_late_inventory() {
+        let now = std::time::Instant::now();
+        let stopped = |read| FreshState {
+            state: GuestState::Stopped,
+            read,
+        };
+        let key = ("pve1".to_string(), 101);
+        let mut fresh = std::collections::HashMap::from([(key.clone(), stopped(now))]);
+        let mut other = vm("running");
+        other.vmid = Some(102);
+        let mut list = [vm("running"), other];
+        apply_fresh(&mut list, &mut fresh);
+        assert_eq!(
+            (list[0].status.as_str(), list[1].status.as_str()),
+            ("stopped", "running")
+        );
+        // Later the inventory knows better.
+        if let Some(past) = now.checked_sub(FRESH_FOR) {
+            fresh.insert(key, stopped(past));
+            let mut list = [vm("running")];
+            apply_fresh(&mut list, &mut fresh);
+            assert_eq!(list[0].status, "running");
+            assert!(fresh.is_empty());
+        }
+    }
+
+    #[test]
+    fn an_unknown_state_is_not_a_stopped_machine() {
+        assert!(section_of(&vm("running")) == StatusFilter::Running);
+        assert!(section_of(&vm("stopped")) == StatusFilter::Stopped);
+        assert!(section_of(&vm("paused")) == StatusFilter::Stopped);
+        for status in ["unknown", "", "io-error"] {
+            assert!(section_of(&vm(status)) == StatusFilter::Unknown, "{status}");
         }
     }
 

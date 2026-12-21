@@ -1,7 +1,7 @@
 //! Regression probes for Cefiro Terminal 0.4.1. All fixtures are local.
-use crate::sftp_panel::{self, OnExists, XferOpts};
+use crate::sftp_panel::{self, OnExists, SftpSession, XferOpts};
 use crate::term_options::{AnsiStripper, SessionLog};
-use russh_sftp::{client::SftpSession, protocol::*};
+use russh_sftp::protocol::*;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -466,18 +466,19 @@ fn failed_session_save_preserves_previous_history() {
     std::fs::write(&other, b"unrelated").unwrap();
     std::fs::create_dir(&session).unwrap();
     let new = write_snapshot("snap-next", b"next").unwrap();
-    assert!(save_generation(&state, Some(&[new.clone()].into())).is_err());
+    assert!(save_generation(&state, &[new.clone()].into()).is_err());
     assert!(read_snapshot(&new).is_none());
     assert_eq!(read_snapshot(&old).unwrap(), b"history");
     std::fs::remove_dir(&session).unwrap();
-    save_generation(&state, None).unwrap();
+    save_layout(state.clone()).unwrap();
+    flush();
     assert_eq!(read_snapshot(&old).unwrap(), b"history");
     assert!(!restore_requested());
     mark_restore_once().unwrap();
     assert!(restore_requested());
     assert!(take_restore_once());
     assert!(!restore_requested());
-    save_generation(&state, Some(&Default::default())).unwrap();
+    save_generation(&state, &Default::default()).unwrap();
     assert_eq!(load(), Some(state));
     assert!(read_snapshot(&old).is_none());
     write_snapshot(&new, b"new").unwrap();
@@ -560,7 +561,8 @@ fn copied_guest_command_updates_both_pty_dimensions() {
         let mut cmd = CommandBuilder::new("/bin/stty");
         cmd.args(args);
         let mut child = pty.slave.spawn_command(cmd).unwrap();
-        assert!(child.wait().unwrap().success());
+        let status = child.wait().unwrap();
+        assert!(status.success(), "{status:?}");
         let actual = pty.master.get_size().unwrap();
         assert_eq!((actual.cols, actual.rows), (cols, rows));
     }

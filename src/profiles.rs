@@ -377,6 +377,47 @@ impl ProfileKind {
         })
     }
 
+    /// Whether `new` guards the password sent to the same [`AuthTarget`]
+    /// less than this one does: in the clear, to a server it doesn't
+    /// recognize as well, or to more machines.
+    pub(crate) fn weakens_trust(&self, new: &Self) -> bool {
+        use crate::ssh::HostKeyPolicy;
+        use crate::vnc_client::VncEncryption;
+        let host_key = |p: HostKeyPolicy| match p {
+            HostKeyPolicy::AcceptNew => 0,
+            HostKeyPolicy::Ask => 1,
+            HostKeyPolicy::Strict => 2,
+        };
+        let encryption = |e: VncEncryption| match e {
+            VncEncryption::Off => 0,
+            VncEncryption::IfOffered => 1,
+            VncEncryption::Required => 2,
+        };
+        match (self, new) {
+            (Self::Ssh { options: a, .. }, Self::Ssh { options: b, .. }) => {
+                host_key(b.host_key) < host_key(a.host_key) || (b.legacy_algorithms && !a.legacy_algorithms)
+            }
+            (Self::Vnc { options: a, .. }, Self::Vnc { options: b, .. }) => {
+                encryption(b.encryption) < encryption(a.encryption) || (a.ssh_tunnel && !b.ssh_tunnel)
+            }
+            (Self::Rdp { options: a, .. }, Self::Rdp { options: b, .. }) => a.require_nla && !b.require_nla,
+            (
+                Self::Proxmox {
+                    host,
+                    fallback_hosts: a,
+                    ..
+                },
+                Self::Proxmox { fallback_hosts: b, .. },
+            ) => b.iter().map(|h| h.trim()).any(|h| {
+                !h.is_empty()
+                    && !std::iter::once(host)
+                        .chain(a)
+                        .any(|known| known.trim().eq_ignore_ascii_case(h))
+            }),
+            _ => false,
+        }
+    }
+
     pub fn keeps_password(&self) -> bool {
         matches!(
             self,
@@ -1659,12 +1700,31 @@ impl Store {
     }
 
     /// Update learned cluster failover hosts on a saved Proxmox Server profile,
-    /// keeping existing manual entries ahead of newly discovered ones.
-    pub fn update_proxmox_fallbacks(&mut self, profile_id: &str, fallbacks: Vec<String>) -> bool {
+    /// keeping existing manual entries ahead of newly discovered ones. They
+    /// get its password, so nothing changes if the profile no longer points at
+    /// the `host`, `port` and `gateway` they were learned from.
+    pub fn update_proxmox_fallbacks(
+        &mut self,
+        profile_id: &str,
+        (from_host, from_port, from_gateway): (&str, u16, Option<&Gateway>),
+        fallbacks: Vec<String>,
+    ) -> bool {
+        let Some(group) = self.profiles.iter().find(|p| p.id == profile_id).map(|p| &p.group) else {
+            return false;
+        };
+        let route = self.gateway_chain(group.as_deref());
+        if !crate::transfer::same_gateway_chain(route.as_ref(), from_gateway, &Default::default()) {
+            return false;
+        }
         if let Some(p) = self.profiles.iter_mut().find(|p| p.id == profile_id)
             && let ProfileKind::Proxmox {
-                host, fallback_hosts, ..
+                host,
+                port,
+                fallback_hosts,
+                ..
             } = &mut p.kind
+            && *port == from_port
+            && host.trim().eq_ignore_ascii_case(from_host.trim())
         {
             let mut merged: Vec<String> = Vec::new();
             for h in fallback_hosts.iter().chain(fallbacks.iter()) {
@@ -1871,6 +1931,31 @@ impl Store {
         up.filter(|p| self.container_exists(p))
     }
 
+    /// Where an editor may save the profile, gateway or folder `id`, opened
+    /// when it was in `opened_in` and with `chosen` as its location. A folder
+    /// deleted meanwhile in another window left what it held one level up, so
+    /// an item that hadn't been moved follows it there. Any other location
+    /// that is gone is refused, as it could stand for a gateway; an item that
+    /// already hung from something missing may stay that way.
+    pub fn settle_location(
+        &self,
+        id: &str,
+        opened_in: Option<&str>,
+        chosen: Option<String>,
+    ) -> Result<Option<String>, String> {
+        let Some(gone) = chosen.as_deref().filter(|c| !self.container_exists(c)) else {
+            return Ok(chosen);
+        };
+        let now = (self.profiles.iter().find(|p| p.id == id).map(|p| &p.group))
+            .or_else(|| self.gateways.iter().find(|g| g.id == id).map(|g| &g.group))
+            .or_else(|| self.groups.iter().find(|g| g.id == id).map(|g| &g.parent));
+        match now {
+            Some(now) if now.as_deref() == Some(gone) => Ok(chosen),
+            Some(now) if opened_in == Some(gone) && !is_gateway_id(gone) => Ok(now.clone()),
+            _ => Err(tr!("The destination folder or gateway no longer exists.").into()),
+        }
+    }
+
     /// Folders and gateways as one list of containers, for the tree pickers
     /// (a gateway shows as a container whose `parent` is its `group`).
     pub fn containers(&self) -> Vec<Group> {
@@ -1886,8 +1971,9 @@ impl Store {
 
     /// The gateway something in `container` goes out through: the nearest
     /// gateway above it, with `via` set to the next one above that, and so
-    /// on. A container id that names nothing but looks like a gateway's gives
-    /// a `Missing` one, which refuses to connect instead of going direct.
+    /// on. A container id that names nothing gives a `Missing` one, which
+    /// refuses to connect instead of going direct: also a folder's, since
+    /// nobody knows any more which gateway that folder was behind.
     pub fn gateway_chain(&self, container: Option<&str>) -> Option<Gateway> {
         let mut chain: Vec<Gateway> = Vec::new();
         let mut cur = container.map(str::to_string);
@@ -3285,6 +3371,83 @@ resource = "host"
                 Some(crate::gateway::GatewayKind::Missing)
             ));
         }
+    }
+
+    /// Saving something whose folder was deleted in another window leaves it
+    /// where the deletion put it; a gateway that is gone is never dropped.
+    #[test]
+    fn a_location_deleted_meanwhile_never_breaks_nor_reroutes_what_is_saved() {
+        let mut s = Store::default();
+        s.upsert_gateway(gw("gw-vpn", None));
+        let folder = s.create_folder("Servers", Some("gw-vpn".into()));
+        let inner = s.create_folder("Inner", Some(folder.clone()));
+        s.profiles.push(telnet("p", Some(folder.clone()), None));
+        s.upsert_gateway(gw("gw-in", Some(&folder)));
+        s.remove_group(&folder);
+        let settle = |s: &Store, id: &str, from: &str| s.settle_location(id, Some(from), Some(from.to_string()));
+        for id in ["p", "gw-in", inner.as_str()] {
+            assert_eq!(settle(&s, id, &folder), Ok(Some("gw-vpn".into())), "{id}");
+        }
+        // Chosen now, or for something new: nobody knows what it stood for.
+        assert!(s.settle_location("p", Some("gw-vpn"), Some(folder.clone())).is_err());
+        assert!(s.settle_location("p-new", Some(&folder), Some(folder.clone())).is_err());
+        // Locations that exist, and the root, are taken as they are.
+        assert_eq!(s.settle_location("p", None, Some(inner.clone())), Ok(Some(inner)));
+        assert_eq!(s.settle_location("p", Some(&folder), None), Ok(None));
+
+        // A gateway deleted meanwhile: refused, not turned into a direct connection.
+        s.remove_gateway("gw-vpn");
+        assert!(settle(&s, "p", "gw-vpn").is_err());
+        // One that was already missing (as an import can leave it) stays missing.
+        s.profiles[0].group = Some("gw-gone".into());
+        assert_eq!(settle(&s, "p", "gw-gone"), Ok(Some("gw-gone".into())));
+        assert_eq!(
+            s.gateway_chain(Some("gw-gone")).unwrap().kind,
+            crate::gateway::GatewayKind::Missing
+        );
+    }
+
+    /// The nodes a dashboard learned only go to the profile if it still
+    /// points at the server, and through the route, they were learned from.
+    #[test]
+    fn cluster_nodes_are_only_learned_for_the_same_server() {
+        let mut s: Store = toml::from_str(
+            r#"
+            [[gateways]]
+            id = "gw-a"
+            name = "A"
+            type = "ssh"
+            jump = "bastion"
+            [[profiles]]
+            id = "pve"
+            name = "Cluster"
+            type = "proxmox"
+            mode = "server"
+            host = "pve1.lan"
+            fallback_hosts = ["10.0.0.2"]
+            "#,
+        )
+        .unwrap();
+        let nodes = |s: &Store| match &s.profiles[0].kind {
+            ProfileKind::Proxmox { fallback_hosts, .. } => fallback_hosts.clone(),
+            _ => unreachable!(),
+        };
+        let learned = || vec!["pve1.lan".to_string(), "10.0.0.3".into()];
+        let gateway = s.gateway_chain(Some("gw-a"));
+        for from in [
+            ("old.lan", 8006, None),
+            ("pve1.lan", 8007, None),
+            ("pve1.lan", 8006, gateway.as_ref()),
+        ] {
+            assert!(!s.update_proxmox_fallbacks("pve", from, learned()));
+        }
+        assert_eq!(nodes(&s), ["10.0.0.2"]);
+        assert!(s.update_proxmox_fallbacks("pve", ("PVE1.lan", 8006, None), learned()));
+        assert_eq!(nodes(&s), ["10.0.0.2", "10.0.0.3"]);
+        // Moved behind a gateway while its dashboard was open.
+        s.profiles[0].group = Some("gw-a".into());
+        assert!(!s.update_proxmox_fallbacks("pve", ("pve1.lan", 8006, None), vec!["10.0.0.4".into()]));
+        assert!(s.update_proxmox_fallbacks("pve", ("pve1.lan", 8006, gateway.as_ref()), vec!["10.0.0.4".into()]));
     }
 
     fn ssh_with_proxy(id: &str, value: &str) -> Profile {
