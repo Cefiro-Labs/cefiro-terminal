@@ -790,11 +790,17 @@ impl TransferDialog {
 }
 
 /// The save panel can authorize replacement only for the path it returned.
-/// A filename we complete ourselves must still be free at publication time.
+/// A filename we complete ourselves (“office-2026.12” has no extension of
+/// ours) must still be free at publication time.
 fn write_export(mut path: PathBuf, text: &str) -> Result<PathBuf, String> {
-    let explicit = path.extension().is_some();
+    let explicit = path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case(transfer::EXTENSION));
     if !explicit {
-        path.set_extension(transfer::EXTENSION);
+        let mut name = path.file_name().unwrap_or_default().to_os_string();
+        name.push(".");
+        name.push(transfer::EXTENSION);
+        path.set_file_name(name);
     }
     crate::profiles::publish_private(&path, text, explicit).map_err(|e| {
         if e.kind() == std::io::ErrorKind::AlreadyExists {

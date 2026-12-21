@@ -119,6 +119,9 @@ pub struct XferOpts {
     /// SHA-256 (hex) of the content an editor checkout started from: the
     /// remote file must still hold it before it is replaced.
     pub(crate) expected_digest: Option<String>,
+    /// Write straight into the existing file instead of swapping a finished
+    /// copy in, where the server allows no new file. Only once the user agreed.
+    pub(crate) in_place: bool,
 }
 
 impl From<&SftpOptions> for XferOpts {
@@ -130,6 +133,7 @@ impl From<&SftpOptions> for XferOpts {
             parallel: o.parallel as usize,
             expected: None,
             expected_digest: None,
+            in_place: false,
         }
     }
 }
@@ -272,6 +276,18 @@ impl Cancel {
     }
 }
 
+/// Why a save of a local edit didn't get there.
+#[derive(Clone, Copy, PartialEq)]
+enum EditFail {
+    /// The file on the server changed.
+    Conflict,
+    /// The server lets no file be created next to it.
+    NoRoom,
+    /// It was saved again while it was being sent.
+    SavedAgain,
+    Other,
+}
+
 const CANCELLED: &str = "cancelado";
 
 /// Finished transfers kept in the list before the oldest are dropped.
@@ -350,6 +366,10 @@ pub struct SftpPanel {
     pending_resume: Vec<usize>,
     /// Local edits queued for forced overwrite once SFTP opens again.
     pending_overwrites: Vec<PathBuf>,
+    /// What was asked while SFTP opened again after a reconnection.
+    pending_ops: Vec<PendingOp>,
+    /// A refresh asked for while another folder was loading.
+    refresh_due: bool,
     progress_tx: flume::Sender<Progress>,
     connect_task: Option<Task<()>>,
     connect_gen: u64,
@@ -357,7 +377,11 @@ pub struct SftpPanel {
     cd_gen: u64,
     _tasks: Vec<Task<()>>,
     _subs: Vec<Subscription>,
+    /// Bound to a window: made again when the tab moves to another.
+    _filter_sub: Subscription,
 }
+
+type PendingOp = Box<dyn FnOnce(&mut SftpPanel, &mut Context<SftpPanel>)>;
 
 pub fn human_size(n: u64) -> String {
     const U: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
@@ -455,6 +479,9 @@ pub(crate) fn transfer_config() -> russh_sftp::client::Config {
     russh_sftp::client::Config {
         max_concurrent_writes: 32,
         max_concurrent_reads: 16,
+        // A disk that has to spin up or a busy NAS answers late, not never;
+        // the connection's own keepalives tell when it is gone.
+        request_timeout_secs: 60,
         ..Default::default()
     }
 }
@@ -561,12 +588,14 @@ pub(crate) enum Fail {
     Changed(String),
     /// It stopped part-way; the temporary copy can be resumed.
     Partial(String, Box<Partial>),
+    /// The server lets no file be created next to the one to replace.
+    NoRoom(String),
 }
 
 impl Fail {
     pub(crate) fn message(&self) -> &str {
         match self {
-            Fail::Plain(m) | Fail::Changed(m) | Fail::Partial(m, _) => m,
+            Fail::Plain(m) | Fail::Changed(m) | Fail::Partial(m, _) | Fail::NoRoom(m) => m,
         }
     }
 }
@@ -817,7 +846,7 @@ pub(crate) async fn download_core(
         let _ = dst.flush().await;
         drop(dst);
         let on_disk = tokio::fs::metadata(&tmp).await.map(|m| m.len()).unwrap_or(0);
-        if e != CANCELLED && on_disk > 0 {
+        if e != CANCELLED && cancel.check().is_ok() && on_disk > 0 {
             let digest = if on_disk == received {
                 Some(hasher.finalize().into())
             } else {
@@ -1111,9 +1140,16 @@ async fn upload_core_inner(
         }
     });
     let mut src = tokio::fs::File::open(local).await.map_err(|e| e.to_string())?;
+    if x.in_place && existing.is_some() {
+        return write_in_place(sftp, src, local, &local_meta, remote, cancel, x, on_bytes)
+            .await
+            .map(Some);
+    }
     // A write failure must never truncate the destination.
     use russh_sftp::protocol::OpenFlags;
     cancel.check()?;
+    // Set when the server refuses to change a mode: the copy is created with it.
+    let mut mode_set = false;
     let (tmp, mut dst, mut hasher, start) = match resume {
         None => {
             let tmp_name = format!(".cefiro-terminal-part-{:08x}", upload_nonce());
@@ -1122,18 +1158,46 @@ async fn upload_core_inner(
                 .map_or_else(|| tmp_name.clone(), |(dir, _)| format!("{dir}/{tmp_name}"));
             // Private until it gets its final mode. A new file that keeps none gets
             // the server's default, and nothing would widen it later.
-            let sets_mode = keep.is_some() || existing.as_ref().is_some_and(|m| m.permissions.is_some());
-            let dst = sftp
-                .open_with_flags_and_attributes(
+            let mode = match &keep {
+                Some(k) => k.permissions,
+                None => existing.as_ref().and_then(|m| m.permissions).map(|m| m & 0o777),
+            };
+            let with_mode = |permissions| FileAttributes {
+                permissions,
+                ..FileAttributes::empty()
+            };
+            let create = |permissions| {
+                sftp.open_with_flags_and_attributes(
                     tmp.clone(),
                     OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE,
-                    FileAttributes {
-                        permissions: sets_mode.then_some(0o600),
-                        ..FileAttributes::empty()
-                    },
+                    with_mode(permissions),
                 )
-                .await
-                .map_err(|e| e.to_string())?;
+            };
+            let mut dst = match create(mode.map(|_| 0o600)).await {
+                Ok(f) => f,
+                Err(russh_sftp::client::error::Error::Status(s))
+                    if existing.is_some() && s.status_code == russh_sftp::protocol::StatusCode::PermissionDenied =>
+                {
+                    return Err(Fail::NoRoom(tr!(
+                        "The server doesn't let files be created in “{dir}”, so “{name}” can't be replaced in one step.",
+                        dir = parent_remote(&remote),
+                        name = remote.rsplit('/').next().unwrap_or_default()
+                    )));
+                }
+                Err(e) => return Err(Fail::Plain(e.to_string())),
+            };
+            // A server that never changes modes would leave it private: there
+            // it gets its mode on creation (less what the server masks).
+            if let Some(m) = mode
+                && m != 0o600
+                && let Err(russh_sftp::client::error::Error::Status(_)) =
+                    sftp.set_metadata(tmp.clone(), with_mode(Some(0o600))).await
+            {
+                drop(dst);
+                sftp.remove_file(tmp.clone()).await.map_err(|e| e.to_string())?;
+                dst = create(Some(m)).await.map_err(|e| e.to_string())?;
+                mode_set = true;
+            }
             (tmp, dst, sha2::Sha256::new(), 0)
         }
         Some(p) => {
@@ -1169,7 +1233,7 @@ async fn upload_core_inner(
     if let Err(e) = copied {
         // Kept when there is something to resume, or when the connection went
         // before it could be removed (then it resumes from the start).
-        if e != CANCELLED && (acked.0 > 0 || !remove_remote_part(sftp, &tmp).await) {
+        if e != CANCELLED && cancel.check().is_ok() && (acked.0 > 0 || !remove_remote_part(sftp, &tmp).await) {
             return Err(Fail::Partial(
                 e,
                 Box::new(Partial {
@@ -1190,10 +1254,14 @@ async fn upload_core_inner(
         let _ = sftp.remove_file(tmp).await;
         return Err(Fail::Plain(e));
     }
+    let wanted = match &keep {
+        Some(k) => k.permissions,
+        None => existing.as_ref().and_then(|m| m.permissions),
+    };
     let meta_res = if let Some(a) = keep {
-        let restrictive = a.permissions.is_some_and(|m| m & 0o077 == 0);
+        let restrictive = !mode_set && a.permissions.is_some_and(|m| m & 0o077 == 0);
         sftp.set_metadata(tmp.clone(), a).await.err().map(|e| (restrictive, e))
-    } else if let Some(mode) = existing.as_ref().and_then(|m| m.permissions) {
+    } else if let Some(mode) = existing.as_ref().and_then(|m| m.permissions).filter(|_| !mode_set) {
         let restrictive = mode & 0o077 == 0;
         let attrs = FileAttributes {
             permissions: Some(mode & 0o777),
@@ -1206,7 +1274,13 @@ async fn upload_core_inner(
     } else {
         None
     };
-    if let Some((true, e)) = meta_res {
+    // Refused, but the copy was already created with that mode: nothing is missing.
+    if let Some((true, e)) = meta_res
+        && (sftp.symlink_metadata(tmp.clone()).await.ok())
+            .and_then(|m| m.permissions)
+            .zip(wanted)
+            .is_none_or(|(now, wanted)| now & 0o777 != wanted & 0o777)
+    {
         let _ = sftp.remove_file(tmp).await;
         return Err(Fail::Plain(tr!(
             "Could not restore restrictive file permissions: {e}",
@@ -1273,6 +1347,63 @@ async fn upload_core_inner(
         digest: hex(&hasher.finalize()),
         modified: local_meta.modified().ok(),
     }))
+}
+
+/// Write `src` straight into the existing file `remote`, checking first that
+/// it still has what an edit expects. If it stops half-way the file on the
+/// server is left incomplete, which is why it is only done when asked for.
+#[allow(clippy::too_many_arguments)]
+async fn write_in_place(
+    sftp: &SftpSession,
+    mut src: tokio::fs::File,
+    local: &Path,
+    local_meta: &std::fs::Metadata,
+    remote: String,
+    cancel: &Cancel,
+    x: &XferOpts,
+    mut on_bytes: impl FnMut(u64),
+) -> Result<Uploaded, Fail> {
+    use russh_sftp::protocol::OpenFlags;
+    use sha2::Digest;
+    if let Some(want) = &x.expected_digest
+        && remote_digest_hex(sftp, &remote, CONTENT_CHECK_MAX)
+            .await?
+            .is_some_and(|have| &have != want)
+    {
+        return Err(Fail::Changed(
+            tr!("Remote file changed. Reveal your copy and compare before uploading.").into(),
+        ));
+    }
+    // From here on a cancel would leave the file cut short: it goes on.
+    cancel.check()?;
+    let mut dst = sftp
+        .open_with_flags(remote.clone(), OpenFlags::WRITE | OpenFlags::TRUNCATE)
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut hasher = sha2::Sha256::new();
+    let mut buf = vec![0u8; CHUNK];
+    let mut sent = 0;
+    loop {
+        let n = src.read(&mut buf).await.map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        dst.write_all(&buf[..n]).await.map_err(|e| e.to_string())?;
+        hasher.update(&buf[..n]);
+        sent += n as u64;
+        on_bytes(n as u64);
+    }
+    dst.shutdown().await.map_err(|e| e.to_string())?;
+    let current = tokio::fs::symlink_metadata(local).await.map_err(|e| e.to_string())?;
+    if local_meta.modified().ok() != current.modified().ok() || sent != local_meta.len() {
+        return Err(Fail::Plain(
+            tr!("Local file changed during upload. Retry to send the latest version.").into(),
+        ));
+    }
+    Ok(Uploaded {
+        digest: hex(&hasher.finalize()),
+        modified: local_meta.modified().ok(),
+    })
 }
 
 fn upload_nonce() -> u32 {
@@ -1622,8 +1753,34 @@ pub async fn remove_dir_all(sftp: &SftpSession, remote: &str) -> Result<(), Stri
     Ok(())
 }
 
-fn unique_path(p: PathBuf) -> PathBuf {
-    if !p.exists() {
+/// Where the downloads under way will go: a file there doesn't exist yet.
+static RESERVED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// A name no other download takes while this lives.
+struct Reserved(PathBuf);
+
+impl Reserved {
+    /// `p`, or with `unique` the first free name like it.
+    fn new(p: PathBuf, unique: bool) -> Reserved {
+        let mut taken = RESERVED.lock().unwrap_or_else(|e| e.into_inner());
+        let p = if unique { unique_path(p, &taken) } else { p };
+        taken.push(p.clone());
+        Reserved(p)
+    }
+}
+
+impl Drop for Reserved {
+    fn drop(&mut self) {
+        let mut taken = RESERVED.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = taken.iter().position(|p| *p == self.0) {
+            taken.swap_remove(i);
+        }
+    }
+}
+
+fn unique_path(p: PathBuf, taken: &[PathBuf]) -> PathBuf {
+    let free = |c: &PathBuf| !c.exists() && !taken.contains(c);
+    if free(&p) {
         return p;
     }
     let stem = p
@@ -1637,7 +1794,7 @@ fn unique_path(p: PathBuf) -> PathBuf {
     let dir = p.parent().map(|d| d.to_path_buf()).unwrap_or_default();
     (1..)
         .map(|i| dir.join(format!("{stem} ({i}){ext}")))
-        .find(|c| !c.exists())
+        .find(free)
         .unwrap()
 }
 
@@ -1846,26 +2003,7 @@ impl SftpPanel {
         });
 
         let filter = cx.new(|cx| TextInput::new(tr!("Filter this folder"), cx).with_icon("search"));
-        let filter_sub = cx.subscribe_in(&filter, window, |p, input, ev: &InputEvent, window, cx| match ev {
-            InputEvent::Changed => {
-                p.query = input.read(cx).text().trim().to_lowercase();
-                p.update_rows();
-                p.reveal_cursor();
-                cx.notify();
-            }
-            // Return keeps the filter and goes back to the list; Escape clears it.
-            InputEvent::Submit | InputEvent::Down => {
-                if p.cursor_row().is_none()
-                    && let Some(first) = p.rows.first().and_then(|&i| p.entries.get(i)).map(|e| e.name.clone())
-                {
-                    p.select_only(first);
-                }
-                window.focus(&p.focus);
-                cx.notify();
-            }
-            InputEvent::Cancel => p.close_filter(window, cx),
-            InputEvent::Up => {}
-        });
+        let filter_sub = Self::bind_filter(&filter, window, cx);
 
         let mut panel = Self {
             label: String::new(),
@@ -1900,13 +2038,16 @@ impl SftpPanel {
             slots: Arc::new(tokio::sync::Semaphore::new(TRANSFER_SLOTS)),
             pending_resume: Vec::new(),
             pending_overwrites: Vec::new(),
+            pending_ops: Vec::new(),
+            refresh_due: false,
             progress_tx,
             connect_task: None,
             connect_gen: 0,
             cd_task: None,
             cd_gen: 0,
             _tasks: vec![progress_task, watch_task],
-            _subs: vec![sub, filter_sub],
+            _subs: vec![sub],
+            _filter_sub: filter_sub,
         };
         match source {
             None => panel.status = Some(tr!("This tab isn't SSH. Focus an SSH tab to see its files.").into()),
@@ -1924,6 +2065,34 @@ impl SftpPanel {
             }
         }
         panel
+    }
+
+    fn bind_filter(filter: &Entity<TextInput>, window: &mut Window, cx: &mut Context<Self>) -> Subscription {
+        cx.subscribe_in(filter, window, |p, input, ev: &InputEvent, window, cx| match ev {
+            InputEvent::Changed => {
+                p.query = input.read(cx).text().trim().to_lowercase();
+                p.update_rows();
+                p.reveal_cursor();
+                cx.notify();
+            }
+            // Return keeps the filter and goes back to the list; Escape clears it.
+            InputEvent::Submit | InputEvent::Down => {
+                if p.cursor_row().is_none()
+                    && let Some(first) = p.rows.first().and_then(|&i| p.entries.get(i)).map(|e| e.name.clone())
+                {
+                    p.select_only(first);
+                }
+                window.focus(&p.focus);
+                cx.notify();
+            }
+            InputEvent::Cancel => p.close_filter(window, cx),
+            InputEvent::Up => {}
+        })
+    }
+
+    /// The panel's tab moved to another window.
+    pub fn rebind_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self._filter_sub = Self::bind_filter(&self.filter.clone(), window, cx);
     }
 
     /// The profile's SFTP settings (defaults when there is no SSH tab).
@@ -1970,6 +2139,19 @@ impl SftpPanel {
             self.connect(cx);
         }
         false
+    }
+
+    /// Runs `op` with SFTP open on the tab's current connection: now, or as
+    /// soon as it opens there again after a reconnection.
+    fn when_fresh(&mut self, cx: &mut Context<Self>, op: impl FnOnce(&mut Self, &mut Context<Self>) + 'static) {
+        if self.ensure_fresh_sftp(true, cx) {
+            op(self, cx);
+        } else if self.current_handle().is_some() {
+            self.pending_ops.push(Box::new(op));
+        } else if self.source.is_some() {
+            self.error = Some(tr!("The SSH tab isn't connected. Reconnect it, then try again.").into());
+            cx.notify();
+        }
     }
 
     /// Open SFTP on the tab's connection, waiting for it to authenticate.
@@ -2066,6 +2248,9 @@ impl SftpPanel {
                                 p.upload_edit(i, true, cx);
                             }
                         }
+                        for op in std::mem::take(&mut p.pending_ops) {
+                            op(p, cx);
+                        }
                         p.check_edits(cx);
                     }
                     Err(e) => {
@@ -2078,6 +2263,7 @@ impl SftpPanel {
                             }
                         }
                         p.pending_overwrites.clear();
+                        p.pending_ops.clear();
                         p.status = Some(message);
                         p.failed = true;
                         cx.notify();
@@ -2159,6 +2345,7 @@ impl SftpPanel {
                 }
                 p.loading = false;
                 p.navigating = false;
+                let refresh_due = std::mem::take(&mut p.refresh_due);
                 match res {
                     Ok((dir, entries)) => {
                         // A refresh keeps the picked rows while they are still there;
@@ -2191,7 +2378,12 @@ impl SftpPanel {
                             cx.notify();
                         });
                     }
-                    Err(e) => p.handle_error(format!("{path}: {e}"), cx),
+                    Err(e) => {
+                        p.handle_error(format!("{path}: {e}"), cx);
+                        if refresh_due {
+                            p.refresh(cx);
+                        }
+                    }
                 }
                 cx.notify();
             });
@@ -2199,7 +2391,12 @@ impl SftpPanel {
         self.cd_task = Some(task);
     }
 
+    /// List the folder again, unless another one is on its way.
     fn refresh(&mut self, cx: &mut Context<Self>) {
+        if self.loading && self.navigating {
+            self.refresh_due = true;
+            return;
+        }
         let cwd = self.cwd.clone();
         if !cwd.is_empty() {
             self.list_directory(cwd, Listing::Automatic, cx);
@@ -2272,6 +2469,11 @@ impl SftpPanel {
     }
 
     fn download(&mut self, entry: &Entry, cx: &mut Context<Self>) {
+        let (entry, remote) = (entry.clone(), join_remote(&self.cwd, &entry.name));
+        self.when_fresh(cx, move |p, cx| p.start_download(&entry, remote, cx));
+    }
+
+    fn start_download(&mut self, entry: &Entry, remote: String, cx: &mut Context<Self>) {
         let Some(sftp) = self.sftp.clone() else { return };
         let Ok(safe_name) = validate_remote_name(&entry.name) else {
             self.error = Some(tr!("Invalid remote name: {}", entry.name));
@@ -2294,12 +2496,8 @@ impl SftpPanel {
         });
         let x = XferOpts::from(&o);
         // "Ask" keeps both copies; the other choices act on the same name.
-        let local = if x.on_exists == OnExists::Ask {
-            unique_path(downloads.join(safe_name))
-        } else {
-            downloads.join(safe_name)
-        };
-        let remote = join_remote(&self.cwd, &entry.name);
+        let reserved = Reserved::new(downloads.join(safe_name), x.on_exists == OnExists::Ask);
+        let local = reserved.0.clone();
         let is_dir = entry.is_dir;
         let label = if is_dir {
             format!("{}/", entry.name)
@@ -2310,6 +2508,7 @@ impl SftpPanel {
         let tx = self.progress_tx.clone();
         let scope = self.transfer_scope();
         self.run_queued(idx, cancel.clone(), move |go| async move {
+            let _reserved = reserved;
             if !go {
                 return Err(CANCELLED.into());
             }
@@ -2356,11 +2555,16 @@ impl SftpPanel {
     }
 
     fn upload(&mut self, paths: Vec<PathBuf>, approved: &[String], cx: &mut Context<Self>) {
-        let Some(sftp) = self.sftp.clone() else { return };
         // No folder listed yet: there is nowhere to put them.
         if self.cwd.is_empty() {
             return;
         }
+        let (approved, cwd) = (approved.to_vec(), self.cwd.clone());
+        self.when_fresh(cx, move |p, cx| p.start_upload(paths, &approved, cwd, cx));
+    }
+
+    fn start_upload(&mut self, paths: Vec<PathBuf>, approved: &[String], cwd: String, cx: &mut Context<Self>) {
+        let Some(sftp) = self.sftp.clone() else { return };
         self.error = None;
         for local in paths {
             let mut x = XferOpts::from(&self.options());
@@ -2384,7 +2588,7 @@ impl SftpPanel {
             } else {
                 std::fs::metadata(&local).map(|m| m.len()).unwrap_or(0)
             };
-            let cwd = self.cwd.clone();
+            let cwd = cwd.clone();
             let (idx, cancel) = self.new_transfer(
                 if is_dir { format!("{name}/") } else { name.clone() },
                 join_remote(&cwd, &name),
@@ -2446,7 +2650,7 @@ impl SftpPanel {
             if answer.await != Ok(0) {
                 return;
             }
-            let _ = this.update(cx, |p, cx| {
+            let retry = move |p: &mut Self, cx: &mut Context<Self>| {
                 let Some(sftp) = p.sftp.clone() else { return };
                 let mut x = XferOpts::from(&p.options());
                 if x.on_exists == OnExists::Ask {
@@ -2479,7 +2683,8 @@ impl SftpPanel {
                     .and_then(|report| report.finish(id, &tx))
                 });
                 cx.notify();
-            });
+            };
+            let _ = this.update(cx, |p, cx| p.when_fresh(cx, retry));
         })
         .detach();
     }
@@ -2551,21 +2756,23 @@ impl SftpPanel {
         F: FnOnce(Arc<SftpSession>) -> Fut + Send + 'static,
         Fut: std::future::Future<Output = Result<(), String>> + Send + 'static,
     {
-        let Some(sftp) = self.sftp.clone() else { return };
-        self.error = None;
-        cx.notify();
-        let task = cx.spawn(async move |this, cx| {
-            let res = on_tokio(f(sftp)).await;
-            let _ = this.update(cx, |p, cx| match res {
-                Ok(()) => p.refresh(cx),
-                Err(e) => {
-                    p.handle_error(format!("{what}: {e}"), cx);
-                    cx.notify();
-                }
+        self.when_fresh(cx, move |p, cx| {
+            let Some(sftp) = p.sftp.clone() else { return };
+            p.error = None;
+            cx.notify();
+            let task = cx.spawn(async move |this, cx| {
+                let res = on_tokio(f(sftp)).await;
+                let _ = this.update(cx, |p, cx| match res {
+                    Ok(()) => p.refresh(cx),
+                    Err(e) => {
+                        p.handle_error(format!("{what}: {e}"), cx);
+                        cx.notify();
+                    }
+                });
             });
+            // One-shot: runs to completion on its own (it only holds a weak panel).
+            task.detach();
         });
-        // One-shot: runs to completion on its own (it only holds a weak panel).
-        task.detach();
     }
 
     fn mkdir(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2692,11 +2899,47 @@ impl SftpPanel {
     /// Download to a private (0700/0600) cache folder and open with the default editor;
     /// saves are uploaded back by `check_edits` and cleaned up on stop/drop.
     fn edit(&mut self, entry: &Entry, cx: &mut Context<Self>) {
-        if entry.is_link {
-            self.error = Some(tr!("Choose a regular file to edit locally.").into());
-            cx.notify();
-            return;
-        }
+        let (entry, remote) = (entry.clone(), join_remote(&self.cwd, &entry.name));
+        self.when_fresh(cx, move |p, cx| {
+            if entry.is_link {
+                p.edit_target(remote, cx);
+            } else {
+                p.start_edit(&entry, remote, cx);
+            }
+        });
+    }
+
+    /// Edit the file a symbolic link points at, where it is: the link stays.
+    fn edit_target(&mut self, link: String, cx: &mut Context<Self>) {
+        let Some(sftp) = self.sftp.clone() else { return };
+        self.error = None;
+        cx.spawn(async move |this, cx| {
+            let res = on_tokio(async move {
+                let path = sftp.canonicalize(link).await.map_err(|e| e.to_string())?.to_string();
+                let a = sftp.metadata(path.clone()).await.map_err(|e| e.to_string())?;
+                if a.permissions.is_some() && !a.is_regular() {
+                    return Err(tr!("Choose a regular file to edit locally.").to_string());
+                }
+                let name = path.rsplit('/').next().unwrap_or_default().to_string();
+                let entry = Entry {
+                    name,
+                    is_dir: false,
+                    is_link: false,
+                    size: a.len(),
+                    mode: a.permissions,
+                };
+                Ok((entry, path))
+            })
+            .await;
+            let _ = this.update(cx, |p, cx| match res {
+                Ok((entry, path)) => p.start_edit(&entry, path, cx),
+                Err(e) => p.handle_error(e, cx),
+            });
+        })
+        .detach();
+    }
+
+    fn start_edit(&mut self, entry: &Entry, remote: String, cx: &mut Context<Self>) {
         let Some(sftp) = self.sftp.clone() else { return };
         let Ok(safe_name) = validate_remote_name(&entry.name) else {
             self.error = Some(tr!("Invalid remote name: {}", entry.name));
@@ -2704,7 +2947,6 @@ impl SftpPanel {
             return;
         };
         self.error = None;
-        let remote = join_remote(&self.cwd, safe_name);
         if let Some(e) = self
             .editing
             .iter()
@@ -2789,6 +3031,8 @@ impl SftpPanel {
         e.busy = true;
         e.paused = false;
         e.conflict = false;
+        e.no_room = false;
+        let in_place = e.in_place;
         let (local, remote, stamp, base) = (e.local.clone(), e.remote.clone(), e.stamp(), e.digest());
         let mut leftover = e.leftover();
         let name = local.file_name().unwrap_or_default().to_string_lossy();
@@ -2798,7 +3042,7 @@ impl SftpPanel {
         cx.spawn(async move |this, cx| {
             let t = tx.clone();
             let path = local.clone();
-            let (res, conflict, leftover) = on_tokio(async move {
+            let (res, how, leftover) = on_tokio(async move {
                 if let Some(part) = &leftover
                     && remove_remote_part(&sftp, part).await
                 {
@@ -2808,6 +3052,7 @@ impl SftpPanel {
                     on_exists: OnExists::Overwrite,
                     expected: (!force).then_some(stamp),
                     expected_digest: base.filter(|_| !force),
+                    in_place,
                     ..Default::default()
                 };
                 match upload_core_inner(&sftp, &path, remote.clone(), &cancel, &opts, None, |n| {
@@ -2817,7 +3062,7 @@ impl SftpPanel {
                 {
                     Ok(Some(uploaded)) => (
                         remote_stamp(&sftp, &remote).await.map(|s| (s, uploaded)),
-                        false,
+                        EditFail::Other,
                         leftover,
                     ),
                     Ok(None) => unreachable!("OnExists::Overwrite never skips"),
@@ -2838,7 +3083,16 @@ impl SftpPanel {
                                     }
                                     Err(_) => false,
                                 });
-                        (Err(fail.message().to_owned()), conflict, leftover)
+                        let how = if conflict {
+                            EditFail::Conflict
+                        } else if matches!(fail, Fail::NoRoom(_)) {
+                            EditFail::NoRoom
+                        } else if matches!(fail, Fail::Plain(_)) && mtime(&path).is_some_and(|t| t != modified) {
+                            EditFail::SavedAgain
+                        } else {
+                            EditFail::Other
+                        };
+                        (Err(fail.message().to_owned()), how, leftover)
                     }
                 }
             })
@@ -2850,10 +3104,20 @@ impl SftpPanel {
                     let result = res.and_then(|(s, uploaded)| {
                         e.record(s, Some(uploaded.digest), uploaded.modified.or(Some(modified)))
                     });
-                    let err = result.as_ref().err().cloned();
-                    e.paused = result.is_err();
-                    e.conflict = e.paused && conflict;
-                    let _ = tx.send(Progress::Finished(idx, result));
+                    let mut err = result.as_ref().err().cloned();
+                    // The save in between goes next, on its own.
+                    let again = err.is_some() && how == EditFail::SavedAgain;
+                    e.paused = err.is_some() && !again;
+                    e.conflict = e.paused && how == EditFail::Conflict;
+                    e.no_room = e.paused && how == EditFail::NoRoom;
+                    if again {
+                        err = None;
+                        let _ = tx.send(Progress::Note(
+                            idx,
+                            tr!("Saved again meanwhile: the latest version is sent next").into(),
+                        ));
+                    }
+                    let _ = tx.send(Progress::Finished(idx, if again { Ok(()) } else { result }));
                     err
                 } else {
                     let result = res.map(|_| ());
@@ -2912,6 +3176,42 @@ impl SftpPanel {
             let _ = this.update(cx, |p, cx| {
                 if let Some(i) = p.editing.iter().position(|e| e.local == path && !e.busy) {
                     p.upload_edit(i, true, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Offer to write an edit straight into its file, where the server lets
+    /// no other be created next to it.
+    fn write_edit_in_place(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(e) = self.editing.get(i).filter(|e| !e.busy) else {
+            return;
+        };
+        let path = e.local.clone();
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &tr!("Write straight into “{}”?", e.remote),
+            Some(tr!(
+                "The server doesn't let files be created in that folder, so the new version can't be swapped in one step. If the connection drops meanwhile, the file on the server is left incomplete; your copy stays on this Mac."
+            )),
+            &[tr!("Write in place"), tr!("Cancel")],
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            if answer.await != Ok(0) {
+                return;
+            }
+            let _ = this.update(cx, |p, cx| {
+                if let Some(i) = p.editing.iter().position(|e| e.local == path && !e.busy) {
+                    let e = &mut p.editing[i];
+                    // Kept for the next saves of this edit too.
+                    e.in_place = true;
+                    e.paused = false;
+                    if p.ensure_fresh_sftp(true, cx) {
+                        p.upload_edit(i, false, cx);
+                    }
+                    cx.notify();
                 }
             });
         })
@@ -3413,7 +3713,7 @@ impl SftpPanel {
                 }
                 // It didn't get going (the connection dropped again): the part
                 // is still there to try once more.
-                Err(Fail::Plain(m)) => {
+                Err(Fail::Plain(m) | Fail::NoRoom(m)) => {
                     if partial_exists(&sftp, &part).await {
                         let _ = tx.send(Progress::Resumable(id, part));
                     }
@@ -3535,9 +3835,7 @@ impl SftpPanel {
                 act(|p, e, _, cx| p.download(&e, cx)),
             ));
         } else {
-            if !entry.is_link {
-                items.push(MenuEntry::item(tr!("Edit locally"), act(|p, e, _, cx| p.edit(&e, cx))));
-            }
+            items.push(MenuEntry::item(tr!("Edit locally"), act(|p, e, _, cx| p.edit(&e, cx))));
             items.push(MenuEntry::item(tr!("Download"), act(|p, e, _, cx| p.download(&e, cx))));
         }
         items.extend([
@@ -4212,6 +4510,12 @@ impl SftpPanel {
                             .on_click(cx.listener(move |p, _, window, cx| p.overwrite_edit(i, window, cx))),
                     )
                 })
+                .when(here && e.paused && e.no_room && !e.busy, |d| {
+                    d.child(
+                        link(("edit-in-place", i), tr!("Write in place…"), to_hsla(t.ansi[3]))
+                            .on_click(cx.listener(move |p, _, window, cx| p.write_edit_in_place(i, window, cx))),
+                    )
+                })
                 .when(here && e.paused && !e.busy, |d| {
                     d.child(
                         link(("edit-retry", i), tr!("Retry"), accent_text(t)).on_click(cx.listener(
@@ -4493,8 +4797,12 @@ impl SftpPanel {
 }
 
 impl Drop for SftpPanel {
-    /// Parts left to resume go with the panel.
+    /// Parts left to resume go with the panel, and the transfers under way
+    /// stop: nobody would be left to show or resume them.
     fn drop(&mut self) {
+        for t in self.transfers.iter().filter(|t| t.status.is_none()) {
+            t.cancel.cancel();
+        }
         for part in self.transfers.iter_mut().filter_map(|t| t.partial.take()) {
             if part.up {
                 if let Some(sftp) = self.sftp.clone() {
@@ -4701,6 +5009,85 @@ mod tests {
         .await;
         assert!(cut.is_err() && !root.join("cut").exists());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Servers that never change a mode, and folders where nothing new can be
+    /// created: the replaced file keeps its mode, and is only written in
+    /// place when asked to.
+    #[tokio::test]
+    async fn replacing_files_on_strict_servers() {
+        use super::{Fail, OnExists, SftpSession, XferOpts, upload_core, upload_file};
+        use std::{fs, os::fd::OwnedFd, os::unix::fs::PermissionsExt, os::unix::net::UnixStream};
+
+        let root = std::env::temp_dir().join(crate::profiles::new_id("sftp-strict"));
+        fs::create_dir(&root).unwrap();
+        let (client, server) = UnixStream::pair().unwrap();
+        client.set_nonblocking(true).unwrap();
+        let _child = tokio::process::Command::new("/usr/libexec/sftp-server")
+            .args(["-u", "022", "-P", "setstat,fsetstat"])
+            .kill_on_drop(true)
+            .current_dir(&root)
+            .stdin(OwnedFd::from(server.try_clone().unwrap()))
+            .stdout(OwnedFd::from(server))
+            .spawn()
+            .unwrap();
+        let sftp = SftpSession::new(tokio::net::UnixStream::from_std(client).unwrap())
+            .await
+            .unwrap();
+        let cancel = Default::default();
+        let mut x = XferOpts {
+            on_exists: OnExists::Overwrite,
+            ..Default::default()
+        };
+        let local = root.join("page.html");
+        fs::write(&local, b"new").unwrap();
+        let mode = |name: &str, m: u32| fs::set_permissions(root.join(name), fs::Permissions::from_mode(m)).unwrap();
+        for m in [0o644, 0o604, 0o600] {
+            fs::write(root.join("served.html"), b"old").unwrap();
+            mode("served.html", m);
+            upload_file(&sftp, &local, "served.html".into(), &cancel, &x, |_| {})
+                .await
+                .unwrap();
+            let now = fs::metadata(root.join("served.html")).unwrap();
+            assert_eq!(now.permissions().mode() & 0o777, m);
+            assert_eq!(fs::read(root.join("served.html")).unwrap(), b"new");
+        }
+
+        fs::create_dir(root.join("etc")).unwrap();
+        fs::write(root.join("etc/app.conf"), b"a longer old one").unwrap();
+        mode("etc", 0o555);
+        let up = |x: XferOpts| {
+            let (sftp, local, cancel) = (&sftp, &local, &cancel);
+            async move { upload_core(sftp, local, "etc/app.conf".into(), cancel, &x, None, |_| {}).await }
+        };
+        assert!(matches!(up(x.clone()).await, Err(Fail::NoRoom(_))));
+        assert_eq!(fs::read(root.join("etc/app.conf")).unwrap(), b"a longer old one");
+        x.in_place = true;
+        x.expected_digest = Some("not what is there".into());
+        assert!(matches!(up(x.clone()).await, Err(Fail::Changed(_))));
+        assert_eq!(fs::read(root.join("etc/app.conf")).unwrap(), b"a longer old one");
+        x.expected_digest = None;
+        assert!(up(x).await.unwrap());
+        assert_eq!(fs::read(root.join("etc/app.conf")).unwrap(), b"new");
+        mode("etc", 0o755);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn downloads_under_way_keep_their_names() {
+        use super::Reserved;
+        let p = std::env::temp_dir()
+            .join(crate::profiles::new_id("same"))
+            .with_extension("log");
+        let a = Reserved::new(p.clone(), true);
+        assert_eq!(a.0, p);
+        let b = Reserved::new(p.clone(), true);
+        assert!(b.0 != p && b.0.to_string_lossy().ends_with(" (1).log"), "{:?}", b.0);
+        // Overwriting goes to the same file on purpose.
+        assert_eq!(Reserved::new(p.clone(), false).0, p);
+        assert_ne!(Reserved::new(p.clone(), true).0, p);
+        drop(a);
+        assert_eq!(Reserved::new(p.clone(), true).0, p);
     }
 
     /// The macOS OpenSSH subsystem speaks SFTP over stdio. No sshd, login,

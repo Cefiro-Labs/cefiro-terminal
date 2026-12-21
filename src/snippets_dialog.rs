@@ -123,7 +123,7 @@ impl SnippetsDialog {
         )
     }
 
-    fn dirty(&self, cx: &App) -> bool {
+    pub(crate) fn is_dirty(&self, cx: &App) -> bool {
         self.draft(cx) != self.baseline
     }
 
@@ -170,7 +170,7 @@ impl SnippetsDialog {
         cx: &mut Context<Self>,
         then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) {
-        if !self.dirty(cx) {
+        if !self.is_dirty(cx) {
             then(self, window, cx);
             return;
         }
@@ -240,7 +240,7 @@ impl SnippetsDialog {
     }
 
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy || (self.editing.is_some() && !self.dirty(cx)) {
+        if self.busy || (self.editing.is_some() && !self.is_dirty(cx)) {
             return;
         }
         let (draft_name, text) = self.draft(cx);
@@ -357,7 +357,7 @@ impl SnippetsDialog {
                     Err(e) => {
                         if let Ok(lib) = crate::snippets::load() {
                             d.library = lib;
-                            if !d.dirty(cx) {
+                            if !d.is_dirty(cx) {
                                 let target = reload_target(&d.library, d.editing.as_deref());
                                 d.show(target, window, cx);
                             }
@@ -375,7 +375,7 @@ impl SnippetsDialog {
     fn insert_blocker(&self, cx: &App) -> Option<&'static str> {
         if self.editing.is_none() {
             Some(tr!("Save the snippet before inserting it."))
-        } else if self.dirty(cx) {
+        } else if self.is_dirty(cx) {
             Some(tr!("Save or discard the changes before inserting."))
         } else if self.target.is_none() {
             Some(tr!("Focus a terminal pane to insert a snippet."))
@@ -530,7 +530,7 @@ impl Render for SnippetsDialog {
             );
 
         let is_new = self.editing.is_none();
-        let dirty = self.dirty(cx);
+        let dirty = self.is_dirty(cx);
         let blocked = self.insert_blocker(cx);
         let title = if is_new {
             tr!("New snippet").to_string()

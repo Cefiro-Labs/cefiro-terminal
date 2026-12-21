@@ -177,9 +177,16 @@ impl Kind {
 
     /// Why a gateway of this kind can't hang below `outer` (the gateway
     /// above its place in the sidebar): the check Save makes, without the
-    /// fields, since only the kind matters.
-    fn nesting_problem(self, outer: Option<&Gateway>) -> Option<String> {
+    /// fields, since only the kind (and FortiGate's SAML) matters.
+    fn nesting_problem(self, saml: bool, outer: Option<&Gateway>) -> Option<String> {
         let probe = match self {
+            Kind::Fortivpn if saml => GatewayKind::Fortivpn {
+                server: String::new(),
+                user: String::new(),
+                trusted_cert: String::new(),
+                saml,
+                options: Default::default(),
+            },
             Kind::Command => GatewayKind::Proxy {
                 proxy: Proxy {
                     kind: ProxyKind::Command,
@@ -616,7 +623,12 @@ pub struct GatewayDialog {
     copied_pub: bool,
     has_password: bool,
     clear_password: bool,
+    /// Servers of the OpenVPN configuration in the Keychain, which are those
+    /// the saved password is for.
+    saved_servers: Vec<String>,
     loading_secrets: bool,
+    /// Why the Keychain couldn't be read: nothing is saved over what it has.
+    unread_secrets: Option<String>,
     saving: bool,
     /// It was saved, but edited while it was being saved: it stays open.
     saved_older: bool,
@@ -883,27 +895,42 @@ impl GatewayDialog {
             let gid = gw.id.clone();
             let orig_kind = kind;
             cx.spawn_in(window, async move |this, cx| {
-                let (config, has_pw, ipsec_files, secrets) = cx
+                let read = cx
                     .background_executor()
                     .spawn(async move {
-                        let cfg = orig_kind
-                            .has_config()
-                            .then(|| crate::keychain::get(&crate::vmd::config_account(&gid)))
-                            .flatten();
-                        let has_pw = crate::keychain::get(&crate::vmd::password_account(&gid)).is_some();
+                        let cfg = if orig_kind.has_config() {
+                            crate::keychain::try_get(&crate::vmd::config_account(&gid))?
+                        } else {
+                            None
+                        };
+                        let has_pw = crate::keychain::try_get(&crate::vmd::password_account(&gid))?.is_some();
                         let ipsec = if orig_kind == Kind::Ipsec {
-                            crate::vmd::IpsecFiles::load(&gid)
+                            crate::vmd::IpsecFiles::load(&gid)?
                         } else {
                             Default::default()
                         };
-                        (cfg, has_pw, ipsec, crate::vmd::load_secrets(&gid))
+                        Ok::<_, String>((cfg, has_pw, ipsec, crate::vmd::load_secrets(&gid)?))
                     })
                     .await;
                 let _ = this.update_in(cx, |d, window, cx| {
                     d.loading_secrets = false;
+                    let (config, has_pw, ipsec_files, secrets) = match read {
+                        Ok(read) => read,
+                        Err(e) => {
+                            let e = tr!("{e}. Close this gateway and open it again to edit it.", e = e);
+                            d.unread_secrets = Some(e.clone());
+                            d.error = Some(e);
+                            window.focus(&d.focus);
+                            cx.notify();
+                            return;
+                        }
+                    };
                     if let Some(c) = config {
                         if orig_kind == Kind::Wireguard {
                             d.set_wireguard(WgDoc::parse(&c), window, cx);
+                        }
+                        if orig_kind == Kind::Openvpn {
+                            d.saved_servers = cefiro_terminal_vmm::vpn::ovpn_servers(&c);
                         }
                         d.saved_config = Some((orig_kind, summary(&c)));
                     }
@@ -928,12 +955,6 @@ impl GatewayDialog {
                         cert_label: secrets.cert_label,
                         ..Default::default()
                     };
-                    if has_pw && !d.clear_password {
-                        d.password.update(cx, |i, cx| {
-                            i.set_placeholder(tr!("•••••• (saved)"));
-                            cx.notify();
-                        });
-                    }
                     d.initial_fp = d.fingerprint(cx);
                     d.name.read(cx).focus(window);
                     cx.notify();
@@ -1011,7 +1032,9 @@ impl GatewayDialog {
             copied_pub: false,
             has_password: proxy_saved,
             clear_password: false,
+            saved_servers: Vec::new(),
             loading_secrets,
+            unread_secrets: None,
             saving: false,
             saved_older: false,
             initial_fp: Default::default(),
@@ -1260,6 +1283,23 @@ impl GatewayDialog {
 
     fn effective_has_password(&self) -> bool {
         self.has_password && !self.clear_password
+    }
+
+    /// Whether the saved VPN password goes with a gateway of this `kind`: it
+    /// is for the server, protocol and user it was typed for.
+    fn keeps_vpn_password(&self, kind: &GatewayKind) -> bool {
+        let same_config = || match (&self.imported, kind) {
+            (Some((Kind::Openvpn, c)), GatewayKind::Openvpn { options, .. }) if options.server.is_empty() => {
+                cefiro_terminal_vmm::vpn::ovpn_servers(c) == self.saved_servers
+            }
+            _ => true,
+        };
+        self.effective_has_password()
+            && self
+                .original_gateway
+                .as_ref()
+                .is_some_and(|g| kind.same_vpn_server(&g.kind))
+            && same_config()
     }
 
     fn saved_proxy(&self) -> Option<&Proxy> {
@@ -1535,6 +1575,9 @@ impl GatewayDialog {
         if self.saving || self.loading_secrets || self.exporting {
             return;
         }
+        if let Some(e) = self.unread_secrets.clone() {
+            return self.fail(self.page, e, cx);
+        }
         let name = self.name.read(cx).text().trim().to_string();
         let value = self.value.read(cx).text().trim().to_string();
         if name.is_empty() {
@@ -1661,8 +1704,16 @@ impl GatewayDialog {
             ca: self.ipsec_files.ca.clone(),
             p12: self.ipsec_files.p12.clone(),
         };
-        let effective_has_pw = self.effective_has_password();
-        let clear_password = self.clear_password;
+        let effective_has_pw = self.keeps_vpn_password(&gw.kind);
+        let clear_password = self.clear_password || (self.has_password && !effective_has_pw);
+        let had_config = self
+            .original_gateway
+            .as_ref()
+            .is_some_and(|g| Kind::of(&g.kind).0.has_config() || matches!(g.kind, GatewayKind::Ipsec { .. }));
+        let saved_servers = match &imported {
+            Some(c) if kind == Kind::Openvpn => cefiro_terminal_vmm::vpn::ovpn_servers(c),
+            _ => self.saved_servers.clone(),
+        };
         let forget_old_vpn = self.initial_was_vpn && !kind.is_vpn();
         let old_gw = self.original_gateway.clone();
 
@@ -1733,7 +1784,8 @@ impl GatewayDialog {
                                 kind,
                                 imported.as_deref(),
                                 &ipsec_files,
-                                s.credential_slots.contains_key(&config),
+                                // Earlier versions kept it without a slot.
+                                had_config || s.credential_slots.contains_key(&config),
                             )? {
                                 changes.insert(config, change);
                             }
@@ -1789,6 +1841,7 @@ impl GatewayDialog {
                             d.initial_was_vpn = saved.kind.in_vm();
                             d.original_gateway = Some(saved);
                             d.has_password = has_password_after;
+                            d.saved_servers = saved_servers;
                             d.initial_fp = saved_fp;
                             d.saved_older = true;
                             cx.notify();
@@ -1820,7 +1873,7 @@ impl GatewayDialog {
 
     /// What is missing or wrong in a VPN's settings, with the one it is about.
     fn check_vpn(&self, server: &str, password: &str, v: &VpnFields) -> Option<Problem> {
-        let has_password = !password.is_empty() || self.effective_has_password();
+        let has_password = !password.is_empty() || self.keeps_vpn_password(&self.kind.build(server.to_string(), v));
         let has_p12 = !self.ipsec_files.p12.is_empty();
         check_vpn(self.kind, server, password, has_password, has_p12, v)
     }
@@ -2563,7 +2616,7 @@ impl GatewayDialog {
 
     fn password_field(&self, label: &'static str, cx: &mut Context<Self>) -> Div {
         let has_saved = if matches!(self.kind, Kind::Socks5 | Kind::Http) {
-            let saved = self.saved_proxy().is_some_and(|p| {
+            self.saved_proxy().is_some_and(|p| {
                 let kind = if self.kind == Kind::Http {
                     ProxyKind::Http
                 } else {
@@ -2572,18 +2625,22 @@ impl GatewayDialog {
                 p.kind == kind
                     && self.same_original_route()
                     && p.without_password().value == crate::proxy::split_password(self.value.read(cx).text().trim()).0
-            });
-            self.password.update(cx, |i, _| {
-                i.set_placeholder(if saved {
-                    tr!("•••••• (saved)")
-                } else {
-                    tr!("Password")
-                });
-            });
-            saved
+            })
         } else {
-            self.effective_has_password()
+            let value = self.value.read(cx).text().trim().to_string();
+            // A number that doesn't parse is told on saving, not here.
+            match self.vpn_fields(cx) {
+                Ok(fields) => self.keeps_vpn_password(&self.kind.build(value, &fields)),
+                Err(_) => self.effective_has_password(),
+            }
         };
+        self.password.update(cx, |i, _| {
+            i.set_placeholder(if has_saved {
+                tr!("•••••• (saved)")
+            } else {
+                tr!("Password")
+            });
+        });
         field(
             label,
             div()
@@ -3111,7 +3168,7 @@ impl GatewayDialog {
         let typed = self.name.read(cx).text().trim();
         let name = if typed.is_empty() { self.kind.label() } else { typed };
         let outer = self.route_store.gateway_chain(self.group.as_deref());
-        let problem = self.kind.nesting_problem(outer.as_ref());
+        let problem = self.kind.nesting_problem(self.saml, outer.as_ref());
         let explanation = if self.kind.is_vpn() {
             tr!(
                 "The tunnel runs isolated in the micro-VM. Everything that hangs from it in the sidebar goes out through it; the rest keeps its route."
@@ -4753,21 +4810,21 @@ host = "printer"
         let s = store();
         // Inside the office VPN.
         let outer = s.gateway_chain(Some("g1"));
-        assert!(Kind::Command.nesting_problem(outer.as_ref()).is_some());
-        assert!(Kind::Openvpn.nesting_problem(outer.as_ref()).is_none());
-        assert!(Kind::Wireguard.nesting_problem(outer.as_ref()).is_none());
-        assert!(Kind::Ssh.nesting_problem(outer.as_ref()).is_none());
-        assert!(Kind::Socks5.nesting_problem(outer.as_ref()).is_none());
+        assert!(Kind::Command.nesting_problem(false, outer.as_ref()).is_some());
+        assert!(Kind::Openvpn.nesting_problem(false, outer.as_ref()).is_none());
+        assert!(Kind::Wireguard.nesting_problem(false, outer.as_ref()).is_none());
+        assert!(Kind::Ssh.nesting_problem(false, outer.as_ref()).is_none());
+        assert!(Kind::Socks5.nesting_problem(false, outer.as_ref()).is_none());
         // Inside the bastion, which is inside the office VPN.
         let outer = s.gateway_chain(Some("gwjump"));
-        assert!(Kind::Openvpn.nesting_problem(outer.as_ref()).is_some());
-        assert!(Kind::Ipsec.nesting_problem(outer.as_ref()).is_some());
-        assert!(Kind::Ssh.nesting_problem(outer.as_ref()).is_none());
+        assert!(Kind::Openvpn.nesting_problem(false, outer.as_ref()).is_some());
+        assert!(Kind::Ipsec.nesting_problem(false, outer.as_ref()).is_some());
+        assert!(Kind::Ssh.nesting_problem(false, outer.as_ref()).is_none());
         // At the root, or in a folder outside every gateway, anything goes.
-        assert!(Kind::Command.nesting_problem(None).is_none());
+        assert!(Kind::Command.nesting_problem(false, None).is_none());
         assert!(
             Kind::Ipsec
-                .nesting_problem(s.gateway_chain(Some("g2")).as_ref())
+                .nesting_problem(false, s.gateway_chain(Some("g2")).as_ref())
                 .is_none()
         );
     }

@@ -311,6 +311,8 @@ pub struct TerminalView {
     /// Keys, modifiers and buttons held on the remote desktop, let go when
     /// the window or the pane stops being active.
     remote_held: keyboard::Held,
+    /// The connection (`Link::epoch`) that `remote_held` is about.
+    held_epoch: u64,
     /// True while the pointer is hovering the remote desktop pane (not behind a modal).
     remote_hovered: bool,
     /// True while the pointer is hovering the floating remote toolbar.
@@ -769,6 +771,17 @@ pub fn find_url(row: &[char], col: usize) -> Option<(usize, usize, String)> {
     find_url_cols(&pairs, col)
 }
 
+/// One axis of a mouse position for the encoder, which counts in cells of
+/// `cell` whole pixels: the size of the grid and the position on it. `raw` and
+/// `area` are in points, where a cell takes `exact`. The space left past the
+/// last cell belongs to it, and outside the grid stays outside.
+fn cell_axis(raw: f32, area: f32, exact: f32, cell: u32, cells: u16) -> (u32, f32) {
+    let size = cell * u32::from(cells);
+    let at = raw * (cell as f32 / exact);
+    let at = if raw < area { at.min(size as f32 - 0.5) } else { at };
+    (size, at)
+}
+
 impl TerminalView {
     pub fn new(session: Session, title: impl Into<SharedString>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         cx.on_release(|view, cx| view.release_images(cx, None)).detach();
@@ -812,6 +825,12 @@ impl TerminalView {
                         .is_some_and(|p| p.epoch != view.session.link.epoch())
                     {
                         view.pending_clipboard = None;
+                    }
+                    // A new connection has nothing held down: what still is
+                    // here has to be pressed there again.
+                    let epoch = view.session.link.epoch();
+                    if std::mem::replace(&mut view.held_epoch, epoch) != epoch {
+                        view.remote_held = Default::default();
                     }
                     for ev in batch {
                         match ev {
@@ -1052,6 +1071,7 @@ impl TerminalView {
             picture: None,
             cursor_img: None,
             remote_held: Default::default(),
+            held_epoch: 0,
             remote_hovered: false,
             remote_toolbar_hovered: false,
             remote_over_video: false,
@@ -1687,6 +1707,21 @@ impl TerminalView {
     pub fn rebind_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.release_images(cx, Some(window));
         self._window_subs = Self::bind_window_subs(&self.focus, window, cx);
+        if let Some(panel) = &self.sftp_panel {
+            panel.update(cx, |p, cx| p.rebind_window(window, cx));
+        }
+        if let Some(input) = self.search.as_ref().map(|s| s.input.clone()) {
+            let sub = Self::bind_search(&input, window, cx);
+            if let Some(s) = self.search.as_mut() {
+                s._sub = sub;
+            }
+        }
+        if let Some(v) = &self.proxmox_browser {
+            v.update(cx, |v, cx| v.rebind_window(window, cx));
+        }
+        if let Some(v) = &self.truenas_browser {
+            v.update(cx, |v, cx| v.rebind_window(window, cx));
+        }
         let active = window.is_window_active() && self.focus.is_focused(window);
         self.set_pane_focused(active);
         self.sync_secure_input(active);
@@ -1922,10 +1957,12 @@ impl TerminalView {
         .detach();
     }
 
-    /// Hand the Mac's clipboard to the desktop on a click there, if it takes it.
+    /// Hand the Mac's clipboard to the desktop on a click there, if it takes
+    /// it. Not when the desktop copied something later: that would undo it.
     fn offer_clipboard(r: &Remote, cx: &mut Context<Self>) {
-        if (r.clipboard_sync.load(std::sync::atomic::Ordering::Relaxed)
-            || r.offer_clipboard.load(std::sync::atomic::Ordering::Relaxed))
+        if !r.remote_copied_last()
+            && (r.clipboard_sync.load(std::sync::atomic::Ordering::Relaxed)
+                || r.offer_clipboard.load(std::sync::atomic::Ordering::Relaxed))
             && let Some(t) = cx.read_from_clipboard().and_then(|c| c.text())
         {
             Self::send_remote(r, RemoteInput::Clipboard(t.to_string()));
@@ -2061,7 +2098,7 @@ impl TerminalView {
                 Self::send_remote(
                     r,
                     RemoteInput::Key {
-                        key: k.key.clone(),
+                        key: keyboard::key_with_shift(&k.key, m.shift),
                         code,
                         down,
                     },
@@ -2191,6 +2228,21 @@ impl TerminalView {
 
     // ---- search --------------------------------------------------------------
 
+    fn bind_search(input: &Entity<TextInput>, window: &mut Window, cx: &mut Context<Self>) -> Subscription {
+        cx.subscribe_in(input, window, |v, input, ev: &InputEvent, window, cx| {
+            match ev {
+                InputEvent::Changed => {
+                    let text = input.read(cx).text().to_string();
+                    v.set_query(&text);
+                }
+                InputEvent::Submit | InputEvent::Up => v.search_step(true),
+                InputEvent::Down => v.search_step(false),
+                InputEvent::Cancel => v.close_search(window, cx),
+            }
+            cx.notify();
+        })
+    }
+
     pub fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(s) = &self.search {
             s.input.update(cx, |i, cx| {
@@ -2210,18 +2262,7 @@ impl TerminalView {
             .filter(|t| !t.contains('\n'))
             .unwrap_or_default();
         let input = cx.new(|cx| TextInput::new(tr!("Search"), cx).with_text(initial.clone()));
-        let sub = cx.subscribe_in(&input, window, |v, input, ev: &InputEvent, window, cx| {
-            match ev {
-                InputEvent::Changed => {
-                    let text = input.read(cx).text().to_string();
-                    v.set_query(&text);
-                }
-                InputEvent::Submit | InputEvent::Up => v.search_step(true),
-                InputEvent::Down => v.search_step(false),
-                InputEvent::Cancel => v.close_search(window, cx),
-            }
-            cx.notify();
-        });
+        let sub = Self::bind_search(&input, window, cx);
         input.update(cx, |i, _| i.select_all());
         input.read(cx).focus(window);
         self.search = Some(Search {
@@ -3344,15 +3385,18 @@ impl TerminalView {
         let cell_h = (exact_h * m.scale).round().max(1.0) as u32;
         let raw_x = f32::from(pos.x - self.grid_origin.x).max(0.0);
         let raw_y = f32::from(pos.y - self.grid_origin.y).max(0.0);
+        let grid = self.session.size();
         let any_pressed = self.reporting_button.is_some();
         let encoded = {
             let t = self.session.term.lock().unwrap_or_else(|e| e.into_inner());
             let sgr_pixels = t.mode(sys::ghostty_mode_new(1016, false));
-            let (rel_x, rel_y) = if sgr_pixels {
-                (raw_x * m.scale, raw_y * m.scale)
+            let (screen_w, screen_h, rel_x, rel_y) = if sgr_pixels {
+                (screen_w, screen_h, raw_x * m.scale, raw_y * m.scale)
             } else {
                 // Compensate for rounding `cell_w`/`cell_h` to u32 so cell coordinates match hit-testing.
-                (raw_x * (cell_w as f32 / exact_w), raw_y * (cell_h as f32 / exact_h))
+                let (w, x) = cell_axis(raw_x, self.grid_size_px.width.into(), exact_w, cell_w, grid.cols);
+                let (h, y) = cell_axis(raw_y, self.grid_size_px.height.into(), exact_h, cell_h, grid.rows);
+                (w, h, x, y)
             };
             self.mouse_encoder.encode(
                 &t,
@@ -3534,6 +3578,24 @@ impl TerminalView {
             let mut t = self.session.term.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(end_ref) = t.viewport_grid_ref(col as u16, row as u16) {
                 let end_screen = t.grid_ref_to_screen(&end_ref);
+                // Still on the word or line that was clicked: it stays whole.
+                let span = self.sel_init_span.as_ref().and_then(|(s0, e0)| {
+                    let (s, e) = (t.tracked_to_screen(s0)?, t.tracked_to_screen(e0)?);
+                    let cur = end_screen.map(|c| (c.1, c.0))?;
+                    ((s.1, s.0) <= cur && cur <= (e.1, e.0)).then(|| t.resolve(s0).zip(t.resolve(e0)))?
+                });
+                if let Some((start, end)) = span {
+                    if self.sel_dragged {
+                        t.set_selection(Some(&Selection(sys::GhosttySelection {
+                            start,
+                            end,
+                            rectangle: false,
+                        })));
+                    }
+                    drop(t);
+                    cx.notify();
+                    return;
+                }
                 let anchor_ref = match (&self.sel_init_span, end_screen) {
                     (Some((s0, e0)), Some(cur))
                         if matches!(self.sel_kind, SelectionKind::Word | SelectionKind::Line) =>
@@ -6058,11 +6120,27 @@ mod pasteboard {
 #[cfg(test)]
 mod tests {
     use super::{
-        Link, PendingPaste, abbreviate_home, display_uri, find_url, format_paste_preview, is_safe_url, misleading_host,
-        paste_address, reconnect_key, url_host,
+        Link, PendingPaste, abbreviate_home, cell_axis, display_uri, find_url, format_paste_preview, is_safe_url,
+        misleading_host, paste_address, reconnect_key, url_host,
     };
     use crate::session::{GridSize, Session};
     use crate::vt::Search as VtSearch;
+
+    /// Cells of 7.8 points, rounded to 8 pixels: the last columns still get
+    /// their clicks, and what is outside the grid stays outside.
+    #[test]
+    fn mouse_positions_reach_the_last_cells() {
+        let (exact, cell, cells, area) = (7.8_f32, 8, 100_u16, 785.0);
+        for col in 0..cells {
+            let (size, at) = cell_axis((f32::from(col) + 0.5) * exact, area, exact, cell, cells);
+            assert_eq!((size, at as u32 / cell), (800, u32::from(col)));
+        }
+        // The space left past the last column.
+        let (size, at) = cell_axis(784.0, area, exact, cell, cells);
+        assert!(at < size as f32 && at as u32 / cell == 99);
+        let (size, at) = cell_axis(900.0, area, exact, cell, cells);
+        assert!(at > size as f32);
+    }
 
     #[test]
     fn urls() {

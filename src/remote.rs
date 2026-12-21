@@ -236,6 +236,9 @@ pub struct Remote {
     last_input: Mutex<Option<Instant>>,
     /// Bumped each time view-only is switched on or off.
     mode_changes: AtomicU64,
+    /// Where the Mac's clipboard was when something was last copied on the
+    /// remote (`clipboard_mark`).
+    remote_copy: Mutex<Option<isize>>,
     wake: flume::Sender<SessionEvent>,
 }
 
@@ -329,6 +332,7 @@ impl Remote {
             focused: AtomicBool::new(false),
             last_input: Mutex::new(None),
             mode_changes: AtomicU64::new(0),
+            remote_copy: Mutex::new(None),
             wake,
         });
         (r, rx)
@@ -352,8 +356,13 @@ impl Remote {
     }
 
     pub fn set_active(&self, on: bool) {
-        self.active.store(on, Ordering::Relaxed);
+        let was = self.active.swap(on, Ordering::Relaxed);
         if on {
+            if !was {
+                // What was done on the previous connection says nothing about this one.
+                *self.last_input.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                *self.remote_copy.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
             crate::session::set_link(&self.link, crate::session::LINK_UP);
         } else {
             // A disconnected tab can sit at a reconnect prompt indefinitely.
@@ -398,6 +407,20 @@ impl Remote {
 
     pub(crate) fn note_input_at(&self, at: Instant) {
         *self.last_input.lock().unwrap_or_else(|e| e.into_inner()) = Some(at);
+    }
+
+    /// Something was copied on the remote desktop. What a server announces on
+    /// connecting, before the user does anything there, doesn't count.
+    pub fn note_remote_copy(&self) {
+        if self.last_input.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+            *self.remote_copy.lock().unwrap_or_else(|e| e.into_inner()) = Some(crate::vnc_client::clipboard_mark());
+        }
+    }
+
+    /// Whether the last thing copied, here or there, was on the remote desktop.
+    pub fn remote_copied_last(&self) -> bool {
+        let mark = *self.remote_copy.lock().unwrap_or_else(|e| e.into_inner());
+        mark.is_some_and(|m| !crate::vnc_client::copied_on_mac_since(m))
     }
 
     /// Whether the remote may read or replace the Mac's clipboard right now:
@@ -823,6 +846,31 @@ mod tests {
         assert!(!act.iter().any(Input::passes_view_only));
         assert!(act.iter().all(Input::is_deliberate));
         assert!(!release.iter().any(Input::is_deliberate));
+    }
+
+    /// A click hands over the Mac's clipboard unless the desktop copied
+    /// something later; what it announces on connecting doesn't count.
+    #[test]
+    fn who_copied_last() {
+        let mark = |n| crate::vnc_client::TEST_MARK.with(|m| m.set(n));
+        let (r, _) = Remote::new(flume::unbounded().0);
+        mark(1);
+        r.set_active(true);
+        r.note_remote_copy();
+        assert!(!r.remote_copied_last(), "the user did nothing there yet");
+        r.note_input(&Input::Mouse { x: 1, y: 1, buttons: 1 });
+        r.note_remote_copy();
+        assert!(r.remote_copied_last());
+        // Then something is copied on the Mac.
+        mark(2);
+        assert!(!r.remote_copied_last());
+        r.note_remote_copy();
+        assert!(r.remote_copied_last());
+        // A new connection starts over.
+        r.set_active(false);
+        r.set_active(true);
+        assert!(!r.remote_copied_last() && !r.clipboard_open());
+        mark(0);
     }
 
     /// The remote only reaches the Mac's clipboard while the user works on

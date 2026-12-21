@@ -18,6 +18,10 @@ pub struct UsbIdentity {
     pub serial: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub location_id: Option<u32>,
+    /// Which of the adapter's USB interfaces the port is: tells the ports of
+    /// an adapter with several apart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interface: Option<u8>,
 }
 
 impl UsbIdentity {
@@ -31,6 +35,17 @@ impl UsbIdentity {
         match (&self.serial, &other.serial) {
             (Some(a), Some(b)) => a == b,
             _ => self.location_id.is_some() && self.location_id == other.location_id,
+        }
+    }
+
+    /// Whether the port at `there`, on this same adapter, is the one that was
+    /// at `here`, rather than another port of the adapter.
+    fn same_port(&self, here: &str, other: &UsbIdentity, there: &str) -> bool {
+        match (self.interface, other.interface) {
+            (Some(a), Some(b)) => a == b,
+            // A port named after the serial number keeps its name wherever
+            // the adapter is plugged in: with another one, it is another port.
+            _ => !(self.serial.as_ref()).is_some_and(|s| here.contains(s.as_str()) && there.contains(s.as_str())),
         }
     }
 
@@ -49,6 +64,8 @@ pub struct UsbInfo {
     pub product: Option<String>,
     pub serial: Option<String>,
     pub location_id: Option<u32>,
+    /// The USB interface of the device the port is on.
+    pub interface: Option<u8>,
 }
 
 impl UsbInfo {
@@ -58,6 +75,7 @@ impl UsbInfo {
             product_id: self.product_id,
             serial: self.serial.clone(),
             location_id: self.location_id,
+            interface: self.interface,
         }
     }
 }
@@ -156,16 +174,22 @@ pub fn locate(path: &str, want: Option<&UsbIdentity>, devices: &[SerialDevice], 
             Located::Missing
         };
     };
-    if let Some(id) = at_path.and_then(SerialDevice::identity)
-        && want.matches(&id)
+    let adapter_here = at_path.and_then(SerialDevice::identity).filter(|id| want.matches(id));
+    if let Some(id) = &adapter_here
+        && (want.interface.is_none() || id.interface.is_none() || want.interface == id.interface)
     {
         return Located::Here;
     }
-    let mut same = devices
-        .iter()
-        .filter(|d| d.path != path && d.identity().is_some_and(|id| want.matches(&id)));
+    let mut same = devices.iter().filter(|d| {
+        d.path != path
+            && d.identity()
+                .is_some_and(|id| want.matches(&id) && want.same_port(path, &id, &d.path))
+    });
     if let (Some(d), None) = (same.next(), same.next()) {
         return Located::Moved(d.clone());
+    }
+    if adapter_here.is_some() {
+        return Located::Here;
     }
     match at_path {
         Some(d) if d.usb.is_some() => Located::Different(d.clone()),
@@ -312,15 +336,20 @@ mod registry {
             product: string(dev, &["USB Product Name", "kUSBProductString"]),
             serial: string(dev, &["USB Serial Number", "kUSBSerialNumberString"]),
             location_id: number(dev, "locationID").and_then(|l| u32::try_from(l).ok()),
+            interface: None,
         })
     }
 
     /// The USB device `entry` hangs from, if any.
     pub(super) fn usb_ancestor(entry: &Object) -> Option<UsbInfo> {
         let mut cur = parent(entry)?;
+        let mut interface = None;
         for _ in 0..MAX_DEPTH {
             if conforms(&cur, c"IOUSBHostDevice") || conforms(&cur, c"IOUSBDevice") {
-                return usb_info(&cur);
+                return usb_info(&cur).map(|info| UsbInfo { interface, ..info });
+            }
+            if interface.is_none() {
+                interface = number(&cur, "bInterfaceNumber").and_then(|n| u8::try_from(n).ok());
             }
             cur = parent(&cur)?;
         }
@@ -369,6 +398,7 @@ mod tests {
             product: Some("FT232R USB UART".into()),
             serial: serial.map(String::from),
             location_id: loc,
+            interface: None,
         }
     }
 
@@ -446,6 +476,49 @@ mod tests {
             locate("/dev/cu.a", Some(&want), &[twin("/dev/cu.b"), twin("/dev/cu.c")], false),
             Located::Missing
         );
+    }
+
+    /// The ports of one adapter share its identity: while they come back one
+    /// by one, the first isn't taken for the one that is missing.
+    #[test]
+    fn locate_tells_the_ports_of_an_adapter_apart() {
+        let port = |path: &str, interface| {
+            let mut info = usb(0x0403, 0x6010, Some("FT12"), Some(0x1410_0000));
+            info.interface = interface;
+            dev(path, Some(info))
+        };
+        let (a, b) = (port("/dev/cu.usbmodem1", Some(0)), port("/dev/cu.usbmodem3", Some(2)));
+        let want = a.identity().unwrap();
+        assert_eq!(
+            locate(&a.path, Some(&want), std::slice::from_ref(&b), false),
+            Located::Missing
+        );
+        // Both back under other names: ours is the one on the same interface.
+        let (a2, b2) = (port("/dev/cu.usbmodem5", Some(0)), port("/dev/cu.usbmodem7", Some(2)));
+        assert_eq!(
+            locate(&a.path, Some(&want), &[b2.clone(), a2.clone()], false),
+            Located::Moved(a2.clone())
+        );
+        // The names swapped.
+        let (a3, b3) = (port(&b.path, Some(0)), port(&a.path, Some(2)));
+        assert_eq!(
+            locate(&a.path, Some(&want), &[a3.clone(), b3], true),
+            Located::Moved(a3)
+        );
+        // An identity saved without the interface goes by the name.
+        let (x, y) = (
+            port("/dev/cu.usbserial-FT120", Some(0)),
+            port("/dev/cu.usbserial-FT121", Some(1)),
+        );
+        let old = UsbIdentity {
+            interface: None,
+            ..x.identity().unwrap()
+        };
+        assert_eq!(
+            locate(&x.path, Some(&old), std::slice::from_ref(&y), false),
+            Located::Missing
+        );
+        assert_eq!(locate(&x.path, Some(&old), &[x.clone(), y], true), Located::Here);
     }
 
     #[test]

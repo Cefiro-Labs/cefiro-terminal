@@ -425,7 +425,7 @@ The sidebar shows your profiles in folders (which can be nested) and, separately
   inherited gateways, the first ProxyJump hop or the proxy), then the connection, then the
   server's greeting (SSH, VNC and RDP). The report says which step failed, what was checked and
   what wasn't. It never signs in, runs startup scripts or writes to a device: for SSH through a
-  ProxyJump it stops at the first hop, Telnet only connects, a serial port is looked up without
+  ProxyJump it stops at the first hop (counting the ProxyJump that hop has in `~/.ssh/config`), Telnet only connects, a serial port is looked up without
   opening it, and Local checks the shell and the folder. A gateway or proxy on the way does sign
   in, but with an unknown host key it stops instead of asking. In Proxmox VE and TrueNAS it is the
   sign-in check in **General**. **Stop test** cancels it, and editing any field discards the result.
@@ -497,7 +497,8 @@ for SFTP), Telnet, VNC, RDP, Proxmox VE and TrueNAS.
   inside a VPN, or a proxy that can only be reached from a jump machine. A command-type
   gateway cannot go inside another (it runs on the Mac). A VPN can go inside another VPN, up to
   four deep, but not inside a proxy or an SSH jump host: VPNs run in the micro-VM and those on the
-  Mac. See [VPN gateways](#vpn-gateways).
+  Mac. A FortiGate VPN with SAML can't go inside another VPN either, because its sign-in is made
+  from the Mac. See [VPN gateways](#vpn-gateways).
 - Inside a gateway there are only remote connections: the local terminal and the serial port
   do not appear when creating a connection there, and cannot be dragged in.
 - The status bar shows the active pane's gateway route (e.g. `Office VPN →
@@ -603,12 +604,14 @@ pages of each type, with what the official client allows:
   outer VPN drops or is disconnected, the inner one goes down with it and is never sent directly;
   the next connection brings both back. Disconnecting the inner one leaves the outer one up, and
   an outer VPN doesn't disconnect when idle while one inside it is connected. The two servers
-  need different addresses.
+  need different addresses. The inner VPN's server name is resolved with the outer VPN's DNS rules.
 - **OTP and push**: if the VPN asks for a one-time code, a second factor or to confirm
   a *push*, the question appears in the tab that is connecting: type the code (or
   `push`, depending on what the server asks) and Return. Ctrl-C cancels the connection.
 - The configuration, passwords, token seeds, keys and certificates
-  are stored in the **Keychain** (`gateway:<id>`), never in `profiles.toml`.
+  are stored in the **Keychain** (`gateway:<id>`), never in `profiles.toml`. If you change a VPN's
+  server or how it is trusted (its CA or fingerprint), type the password again: the saved one is
+  not sent to another server. If the Keychain can't be read, the editor says so and doesn't save.
 - The VPN connects by itself the first time you open a profile that goes out through it; the tab
   shows the progress. The sidebar shows it with a dot (green *connected*, amber
   *connecting*, red *down*). If the tunnel drops, the status bar route turns red and
@@ -763,7 +766,7 @@ terminal-server consoles) and reconnect by itself if it drops.
 - **Unplugging and plugging back**: when the adapter comes back under another name
   (boards named after the USB port they are in), the tab opens it there and says so.
   With *Reopen the port when the USB is plugged back in*, the tab waits for the same
-  adapter: a different one at the same path is reported and not opened. Esc stops
+  adapter and, if it has several ports, for the same one of them: a different one at the same path is reported and not opened. Esc stops
   waiting, and R then opens whatever is at the path. Whatever was still being sent
   when the device went away is not sent to it afterwards.
 
@@ -799,7 +802,8 @@ view-only mode), the local macOS pointer is hidden so you only see the remote de
 Tabs, splits and session restore work the same as with a terminal.
 
 - **RDP**: TLS + NLA (CredSSP/NTLM). If the server has no NLA (like xrdp), Cefiro Terminal
-  connects again over TLS only, and sends your password after checking the server's key. The
+  connects again over TLS only, and signs in with your password after checking the server's key.
+  Servers with an RSA key shorter than 2048 bits are refused. The
   first time it shows the SHA-256 fingerprint of that key and remembers it in
   `~/.config/cefiro-terminal/rdp_known_hosts`. In the profile's sections (each with
   **Reset this section**):
@@ -853,7 +857,7 @@ Tabs, splits and session restore work the same as with a terminal.
     becomes `?`. Texts over 1 MiB are not transferred in either direction.
   - **Control**: view only (how it starts; ⇧⌘L changes it live), clipboard (in
     both directions, only to the remote, only to the Mac or none; what you copy on the Mac
-    is transferred on click), send ⌘ as Ctrl for PC or Linux, share the session with other
+    is transferred on click, unless something was copied on the remote after it), send ⌘ as Ctrl for PC or Linux, share the session with other
     viewers and reconnect by itself.
 - Keyboard: text (with accents, ñ, dead keys, ⌥ symbols and input methods) is sent as text, whatever the
   layout on each side; special keys and ⌃+key as keys. RDP sends the position of the key you press, as
@@ -880,7 +884,9 @@ Tabs, splits and session restore work the same as with a terminal.
 - The shield in the bar over the image says how much of the route is encrypted: green, all the way to
   the server; yellow, **Partly encrypted** (only up to the gateway) or **Not encrypted**.
   Its tooltip and **Session details** (⌘I) give the protocol.
-- The password can be saved in the Keychain.
+- The password can be saved in the Keychain. One typed when connecting by RDP is saved once the server
+  accepts it. A server without NLA has to confirm the sign-in: Windows does; xrdp doesn't, so save the
+  password in the profile.
 
 ### Proxmox VE (`Server / Cluster`, `Machine`, `noVNC` and `termproxy`)
 
@@ -916,7 +922,8 @@ compatible with gateways (VPN, SSH jump host, proxy), in **two modes**:
     when the ticket can no longer be renewed. The lock button in the header **signs
     out**: it forgets the ticket, and the next sign-in asks for the password again. If the session
     expires just before a power action, a snapshot or a media change, Cefiro Terminal says that
-    nothing was done instead of sending it twice. An account whose only second factor is a
+    nothing was done instead of sending it twice. If the connection is lost after sending it, it says
+    that the result couldn't be checked. An account whose only second factor is a
     security key (WebAuthn) needs an API token here.
   - **⋯ › Snapshots…** (VMs and containers) lists the machine's snapshots and takes, rolls back
     or deletes one; **⋯ › CD/DVD…** (VMs) shows its drives, **ejects** an image or **inserts** an
@@ -1077,6 +1084,12 @@ high-latency links. Large folders render only the rows in view.
   on the server. **Cancel** leaves the edit paused, so you can **Reveal** the local copy and compare
   it with the server file before deciding. The content is read again for
   files of up to 16 MiB; larger ones are compared by size and time only.
+- Saving again while a version is being sent doesn't stop it: the latest one is sent next. A symbolic
+  link to a file can be edited too: the file it points to is replaced and the link stays.
+- If the server doesn't let files be created in the folder, the new version can't be swapped in one
+  step. The edit then offers **Write in place…**, which writes over the file itself once you
+  confirm it: if the connection drops halfway, the file on the server is left incomplete, and your
+  copy stays on the Mac.
 - Unsent edits are kept when the connection's route changes or the connection is deleted.
   They appear marked **Other route** or **Deleted connection** (hover the name to see the host and
   path) and are never sent by themselves: **Save a copy…** recovers the file, **Use here** takes it
@@ -1119,8 +1132,8 @@ PROMPT_COMMAND='printf "\033]7;file://%s%s\007" "$HOSTNAME" "$PWD"'
 Each logged session creates a private file, including tabs with the same title opened in
 the same second. Plain-text logs strip formatting and carriage returns. Backspace removes
 one UTF-8 character from the editable tail of the current line. Completed lines are
-written immediately. Very long lines flush in chunks, and closing the session flushes
-the remaining tail. A write failure stops the log and shows an error.
+written immediately. Very long lines flush in chunks, and closing the session or quitting
+the app flushes the remaining tail. A write failure stops the log and shows an error.
 
 SSH and Telnet reconnect with the latest pane dimensions. A connection change cancels
 a pending paste preview. If bracketed paste mode changes, review the new preview.

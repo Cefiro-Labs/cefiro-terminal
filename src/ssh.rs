@@ -237,13 +237,48 @@ impl SshTarget {
         }
         let path = if spec == "SSH_AUTH_SOCK" {
             PathBuf::from(std::env::var_os(spec)?)
-        } else if let Some(name) = spec.strip_prefix('$') {
-            let name = name.strip_prefix('{').and_then(|n| n.strip_suffix('}')).unwrap_or(name);
+        } else if let Some(name) = spec.strip_prefix('$').filter(|n| !n.starts_with('{')) {
             PathBuf::from(std::env::var_os(name)?)
         } else {
-            expand_tilde(spec)
+            expand_tilde(&self.expand_agent(spec)?)
         };
         path.is_absolute().then_some(path)
+    }
+
+    /// The `${VAR}` and `%` tokens OpenSSH takes in `IdentityAgent`; `None`
+    /// if a variable isn't set or a token isn't one it knows.
+    fn expand_agent(&self, spec: &str) -> Option<String> {
+        let mut out = String::new();
+        let mut rest = spec;
+        while let Some(i) = rest.find(['$', '%']) {
+            out.push_str(&rest[..i]);
+            if let Some(tail) = rest[i..].strip_prefix("${") {
+                let (name, after) = tail.split_once('}')?;
+                out.push_str(&std::env::var(name).ok()?);
+                rest = after;
+                continue;
+            }
+            let mut chars = rest[i..].chars();
+            if chars.next() == Some('$') {
+                out.push('$');
+                rest = chars.as_str();
+                continue;
+            }
+            match chars.next()? {
+                '%' => out.push('%'),
+                'd' => out.push_str(dirs::home_dir()?.to_str()?),
+                'h' => out.push_str(&self.host),
+                'i' => out.push_str(&unsafe { libc::getuid() }.to_string()),
+                'n' => out.push_str(self.alias.as_deref().unwrap_or(&self.host)),
+                'p' => out.push_str(&self.port.to_string()),
+                'r' => out.push_str(&self.user),
+                'u' => out.push_str(&std::env::var("USER").ok()?),
+                _ => return None,
+            }
+            rest = chars.as_str();
+        }
+        out.push_str(rest);
+        Some(out)
     }
 
     pub fn label(&self) -> String {
@@ -593,7 +628,12 @@ impl Client {
         cert.validate(fps.iter())
             .map_err(|e| CertError::Other(tr!("invalid certificate: {e}", e = e)))?;
         let principals = cert.valid_principals();
-        if !principals.is_empty() && !principals.iter().any(|p| p == &self.host) {
+        // Patterns too (`*.example.com`), as OpenSSH takes them.
+        if !principals.is_empty()
+            && !principals
+                .iter()
+                .any(|p| crate::known_hosts::glob_match_ci(p, &self.host))
+        {
             return Err(CertError::Other(tr!("the certificate isn't for “{}”", self.host)));
         }
         Ok(())
@@ -2132,13 +2172,14 @@ async fn shell_on(
     link: &crate::session::Link,
 ) -> Result<End> {
     *handle_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle.clone());
-    crate::session::set_link(link, crate::session::LINK_UP);
 
     // Use the latest known size for the PTY request.
     while let Ok(s) = resize_rx.try_recv() {
         *size = s;
     }
     let mut channel = handle.channel_open_session().await?;
+    // Only now: a shared connection may be up and take no more shells.
+    crate::session::set_link(link, crate::session::LINK_UP);
     channel
         .request_pty(
             false,
@@ -2242,6 +2283,29 @@ mod options_tests {
         let restored: SshTarget = toml::from_str(&text).unwrap();
         assert_eq!(restored, target);
         assert_eq!(restored.agent_socket(), dirs::home_dir());
+        let home = std::env::var("HOME").unwrap();
+        let agent = |spec: &str| {
+            let t = SshTarget {
+                alias: Some("web".into()),
+                host: "10.0.0.1".into(),
+                port: 2222,
+                user: "ana".into(),
+                identity: Some(Box::new(super::IdentityOptions {
+                    agent: Some(spec.into()),
+                    certificates: vec![],
+                })),
+                ..Default::default()
+            };
+            t.agent_socket().map(|p| p.display().to_string())
+        };
+        assert_eq!(
+            agent("${HOME}/a/%n-%r@%h:%p%%"),
+            Some(format!("{home}/a/web-ana@10.0.0.1:2222%"))
+        );
+        assert_eq!(agent("$HOME"), Some(home.clone()));
+        assert_eq!(agent("~/a"), Some(format!("{home}/a")));
+        assert_eq!(agent("/run/${CEFIRO_NOT_SET}/a"), None);
+        assert_eq!(agent("/run/%z/a"), None);
         let plain = SshTarget::resolve("plain", &config);
         assert!(!toml::to_string(&plain).unwrap().contains("[identity]"));
     }

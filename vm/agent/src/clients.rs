@@ -294,7 +294,7 @@ pub fn openconnect_argv(o: &Openconnect) -> Result<(Vec<String>, Option<String>)
 }
 
 /// Splits `host`, `host:port`, `[ipv6]` or `[ipv6]:port` safely.
-fn split_host_port<'a>(server: &'a str, default_port: &'a str) -> (&'a str, &'a str) {
+pub fn split_host_port<'a>(server: &'a str, default_port: &'a str) -> (&'a str, &'a str) {
     if let Some(rest) = server.strip_prefix('[')
         && let Some((h, tail)) = rest.split_once(']')
     {

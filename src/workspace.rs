@@ -287,6 +287,18 @@ fn current_gateway(store: &Store, id: &str) -> Gateway {
         .unwrap_or_else(|| Gateway::missing(id))
 }
 
+/// Send a new connection that repeats `launch` through its gateway as it is
+/// now: one edited since then goes the new way, and a deleted one fails
+/// instead of going direct.
+fn refresh_gateway(launch: &mut Launch) {
+    if let Some(id) = launch.gateway().map(|g| g.id.clone()) {
+        launch.set_gateway(Some(match Store::load() {
+            Ok(store) => current_gateway(&store, &id),
+            Err(_) => Gateway::missing(&id),
+        }));
+    }
+}
+
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys(key_bindings());
     // Last: the pane's own bindings win ties with the global ones.
@@ -551,13 +563,13 @@ pub fn open_initial_windows(cx: &mut App) {
     let once = crate::state::restore_requested();
     let saved = (crate::settings::get().restore_session || once)
         .then(crate::state::load)
-        .flatten()
-        .filter(|s| s.windows.iter().any(|w| !w.tabs.is_empty()));
-    match saved {
+        .flatten();
+    // Read, even with no tabs: the mark was for this launch, not a later one.
+    if once && saved.is_some() {
+        crate::state::take_restore_once();
+    }
+    match saved.filter(|s| s.windows.iter().any(|w| !w.tabs.is_empty())) {
         Some(state) => {
-            if once {
-                crate::state::take_restore_once();
-            }
             for w in state.windows.into_iter().filter(|w| !w.tabs.is_empty()) {
                 open_window(Initial::Saved(w), cx);
             }
@@ -1680,12 +1692,8 @@ impl Workspace {
                 // Refresh persisted gateway snapshots against the current Store so edits or
                 // deletions take effect on session restore (fail-closed if deleted), with the
                 // gateways it is reached through.
-                if !from_layout && let Some(old_gw) = launch.gateway().cloned() {
-                    let current = match Store::load() {
-                        Ok(store) => current_gateway(&store, &old_gw.id),
-                        Err(_) => Gateway::missing(&old_gw.id),
-                    };
-                    launch.set_gateway(Some(current));
+                if !from_layout {
+                    refresh_gateway(&mut launch);
                 }
                 let excluded = crate::settings::get().disable_history
                     || terminal.exclude_history
@@ -2085,7 +2093,7 @@ impl Workspace {
     }
 
     pub fn open_profile(&mut self, p: &Profile, window: &mut Window, cx: &mut Context<Self>) {
-        let (p, mut launch) = match crate::profiles::launch_of(p) {
+        let (p, launch) = match crate::profiles::launch_of(p) {
             Ok(v) => v,
             Err(e) => {
                 let _answer = window.prompt(
@@ -2098,6 +2106,11 @@ impl Workspace {
                 return;
             }
         };
+        self.open_profile_launch(&p, launch, window, cx);
+    }
+
+    /// Open `launch`, what profile `p` starts, in a new tab.
+    fn open_profile_launch(&mut self, p: &Profile, mut launch: Launch, window: &mut Window, cx: &mut Context<Self>) {
         self.inherit_cwd(&mut launch, window, cx);
         let color = p.color.as_deref().map(color_by_name);
         self.open_tab_with(launch, Some(p.name.clone()), color, p.setup(), window, cx);
@@ -2643,6 +2656,7 @@ impl Workspace {
         if let Launch::Local(opts) = &mut launch {
             opts.cwd = current.read(cx).local_cwd().or(opts.cwd.take());
         }
+        refresh_gateway(&mut launch);
         let title = current.read(cx).title.to_string();
         let color = self.colors.get(&current.entity_id()).copied();
         let setup = current.read(cx).session().setup();
@@ -2742,6 +2756,10 @@ impl Workspace {
                 && gd.read(cx).is_dirty(cx)
             {
                 reasons.push(tr!("unsaved gateway editor changes").into());
+            } else if let Ok(sd) = m.clone().downcast::<crate::snippets_dialog::SnippetsDialog>()
+                && sd.read(cx).is_dirty(cx)
+            {
+                reasons.push(tr!("unsaved snippet changes").into());
             }
         }
         reasons
@@ -3003,6 +3021,7 @@ impl Workspace {
         if let Launch::Local(opts) = &mut launch {
             opts.cwd = v.local_cwd().or(opts.cwd.take());
         }
+        refresh_gateway(&mut launch);
         let title = v.title.to_string();
         let setup = v.session().setup();
         let profile_missing = v.profile_missing();
@@ -3625,10 +3644,21 @@ impl Workspace {
         );
         cx.spawn_in(window, async move |ws, cx| {
             if answer.await == Ok(0) {
-                let _ = ws.update_in(cx, move |ws, window, cx| match resolved {
-                    Resolved::Profile(p) => ws.open_profile(&p, window, cx),
-                    Resolved::Launch { launch, title } => {
-                        ws.open_tab_with(*launch, Some(title), None, Default::default(), window, cx)
+                let _ = ws.update_in(cx, move |ws, window, cx| {
+                    // Behind an open sheet, the tab waits for it: the keyboard
+                    // stays where the user was typing.
+                    let typing = ws.modal.is_some().then(|| window.focused(cx));
+                    match resolved {
+                        // What was shown, even if the profile was edited since.
+                        Resolved::Profile(p) => ws.open_profile_launch(&p, launch, window, cx),
+                        Resolved::Launch { launch, title } => {
+                            ws.open_tab_with(*launch, Some(title), None, Default::default(), window, cx)
+                        }
+                    }
+                    match typing {
+                        Some(Some(focus)) => window.focus(&focus),
+                        Some(None) => window.blur(),
+                        None => {}
                     }
                 });
             }
@@ -5375,12 +5405,20 @@ impl Render for Workspace {
             })
             .on_action(cx.listener(|ws, _: &CloseActive, window, cx| {
                 if let Some(m) = ws.modal.clone() {
+                    // Deferred: with nothing unsaved the sheet closes itself
+                    // right away through this workspace, which is in use here.
                     if let Ok(ed) = m.clone().downcast::<ProfileEditor>() {
-                        ed.update(cx, |ed, cx| ed.request_close(window, cx));
+                        window.defer(cx, move |window, cx| {
+                            ed.update(cx, |ed, cx| ed.request_close(window, cx));
+                        });
                     } else if let Ok(gd) = m.clone().downcast::<crate::gateway_dialog::GatewayDialog>() {
-                        gd.update(cx, |gd, cx| gd.request_close(window, cx));
+                        window.defer(cx, move |window, cx| {
+                            gd.update(cx, |gd, cx| gd.request_close(window, cx));
+                        });
                     } else if let Ok(sd) = m.clone().downcast::<crate::snippets_dialog::SnippetsDialog>() {
-                        sd.update(cx, |sd, cx| sd.request_close(window, cx));
+                        window.defer(cx, move |window, cx| {
+                            sd.update(cx, |sd, cx| sd.request_close(window, cx));
+                        });
                     } else if let Ok(p) = m.clone().downcast::<crate::palette::Palette>() {
                         let restore = p.read(cx).restore().clone();
                         ws.close_palette(&restore, window, cx);

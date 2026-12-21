@@ -84,10 +84,12 @@ pub fn secrets_account(id: &str) -> String {
     format!("gateway:{id}:secrets")
 }
 
-pub fn load_secrets(id: &str) -> vpn::VpnSecrets {
-    crate::keychain::get(&secrets_account(id))
+/// `Err` if the Keychain is locked or access was denied: not the same as
+/// having no secrets.
+pub fn load_secrets(id: &str) -> Result<vpn::VpnSecrets, String> {
+    Ok(crate::keychain::try_get(&secrets_account(id))?
         .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+        .unwrap_or_default())
 }
 
 /// Entry point of `cefiro-terminal --vmd`: runs the daemon and exits.
@@ -191,6 +193,18 @@ fn vpn_error(e: vpn::VpnError) -> String {
 
 fn running() -> bool {
     request_timeout(&json!({ "op": "ping" }), Duration::from_secs(2)).is_ok()
+}
+
+/// Why the daemon that runs doesn't serve this app, if it said so: it belongs
+/// to another copy of Cefiro Terminal, and waiting for it won't help.
+fn refused() -> Option<String> {
+    let mut s = UnixStream::connect(control()).ok()?;
+    s.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
+    let _ = writeln!(s, r#"{{"op":"ping"}}"#);
+    let mut line = String::new();
+    BufReader::new(s).take(1 << 16).read_line(&mut line).ok()?;
+    let v: Value = serde_json::from_str(&line).ok()?;
+    (v["refused"] == true).then(|| crate::vm_text::translate(v["error"].as_str().unwrap_or_default()))
 }
 
 fn log_path() -> PathBuf {
@@ -382,6 +396,9 @@ fn ensure_running_cancelable(progress: &dyn Fn(&str), cancelled: &dyn Fn() -> bo
     if running() {
         return Ok(());
     }
+    if let Some(why) = refused() {
+        return Err(why);
+    }
     progress(tr!("Starting the gateway VM…"));
     daemon::ensure_private_dir(&base())?;
     let initial_log_offset = log_size();
@@ -472,10 +489,11 @@ pub struct IpsecFiles {
 }
 
 impl IpsecFiles {
-    pub fn load(id: &str) -> IpsecFiles {
-        crate::keychain::get(&config_account(id))
+    /// `Err` if the Keychain is locked or access was denied.
+    pub fn load(id: &str) -> Result<IpsecFiles, String> {
+        Ok(crate::keychain::try_get(&config_account(id))?
             .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+            .unwrap_or_default())
     }
 }
 
@@ -499,7 +517,7 @@ fn vpn_request(gw: &Gateway, caps: &AgentCaps) -> Result<Value, String> {
     match &gw.kind {
         GatewayKind::Wireguard {} => Ok(vpn::wireguard_request(&config()?)),
         GatewayKind::Openvpn { user, options } => {
-            vpn::openvpn_request_with(&config()?, user, &password()?, options, &secrets()).map_err(vpn_error)
+            vpn::openvpn_request_with(&config()?, user, &password()?, options, &secrets()?).map_err(vpn_error)
         }
         GatewayKind::Openconnect {
             protocol,
@@ -511,7 +529,7 @@ fn vpn_request(gw: &Gateway, caps: &AgentCaps) -> Result<Value, String> {
         } => {
             let mut req =
                 vpn::openconnect_request(protocol, server, user, &password()?, authgroup).map_err(vpn_error)?;
-            vpn::openconnect_options(&mut req, options, &secrets()).map_err(vpn_error)?;
+            vpn::openconnect_options(&mut req, options, &secrets()?).map_err(vpn_error)?;
             if *saml {
                 vpn::openconnect_saml(req).map_err(vpn_error)
             } else {
@@ -531,7 +549,7 @@ fn vpn_request(gw: &Gateway, caps: &AgentCaps) -> Result<Value, String> {
                 vpn::openfortivpn_request(server, user, &password()?, trusted_cert)
             }
             .map_err(vpn_error)?;
-            vpn::openfortivpn_options(&mut req, options, &secrets()).map_err(vpn_error)?;
+            vpn::openfortivpn_options(&mut req, options, &secrets()?).map_err(vpn_error)?;
             Ok(req)
         }
         GatewayKind::Ipsec {
@@ -542,9 +560,9 @@ fn vpn_request(gw: &Gateway, caps: &AgentCaps) -> Result<Value, String> {
             options,
         } => {
             use base64::Engine;
-            let files = IpsecFiles::load(&gw.id);
+            let files = IpsecFiles::load(&gw.id)?;
             let password = password()?;
-            let secrets = secrets();
+            let secrets = secrets()?;
             let p12 = base64::engine::general_purpose::STANDARD
                 .decode(files.p12.as_bytes())
                 .unwrap_or_default();
@@ -963,7 +981,14 @@ fn gateway_up_leader(
         } = &gw.kind
         {
             use base64::Engine;
-            let secrets = load_secrets(&gw.id);
+            if parent.is_some() {
+                let e = tr!("A FortiGate VPN with SAML can't go inside another VPN: the login is made from this Mac.");
+                return (Err(tr!("VPN “{}”: {e}", gw.name, e = e)), false);
+            }
+            let secrets = match load_secrets(&gw.id) {
+                Ok(s) => s,
+                Err(e) => return (Err(tr!("VPN “{}”: {e}", gw.name, e = e)), false),
+            };
             let client_pem = if options.cert {
                 let c = base64::engine::general_purpose::STANDARD
                     .decode(secrets.cert.trim())

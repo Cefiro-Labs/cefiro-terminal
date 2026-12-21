@@ -162,6 +162,7 @@ pub fn resolve(host: &str, servers: &[IpAddr], mark: u32) -> Result<Vec<IpAddr>,
 }
 
 /// Like [`resolve`], also trying `search` domains for short hostnames.
+#[cfg(test)]
 pub fn resolve_with_search(
     host: &str,
     servers: &[IpAddr],

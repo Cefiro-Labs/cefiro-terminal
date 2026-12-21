@@ -165,6 +165,94 @@ impl GatewayKind {
         )
     }
 
+    /// Whether a password saved for the VPN `other` may go to this one: the
+    /// same server, protocol and user. The server inside an OpenVPN or
+    /// WireGuard configuration isn't here: whoever changes it checks that.
+    pub fn same_vpn_server(&self, other: &GatewayKind) -> bool {
+        use GatewayKind::{Fortivpn, Ipsec, Openconnect, Openvpn, Wireguard};
+        match (self, other) {
+            (Wireguard {}, Wireguard {}) => true,
+            (Openvpn { user: u1, options: o1 }, Openvpn { user: u2, options: o2 }) => {
+                u1 == u2 && o1.server == o2.server && o1.proto == o2.proto
+            }
+            (
+                Openconnect {
+                    protocol: p1,
+                    server: s1,
+                    user: u1,
+                    ..
+                },
+                Openconnect {
+                    protocol: p2,
+                    server: s2,
+                    user: u2,
+                    ..
+                },
+            ) => (p1, s1, u1) == (p2, s2, u2),
+            (
+                Fortivpn {
+                    server: s1, user: u1, ..
+                },
+                Fortivpn {
+                    server: s2, user: u2, ..
+                },
+            )
+            | (
+                Ipsec {
+                    server: s1, user: u1, ..
+                },
+                Ipsec {
+                    server: s2, user: u2, ..
+                },
+            ) => (s1, u1) == (s2, u2),
+            _ => false,
+        }
+    }
+
+    /// Whether this VPN also recognizes its server the same way as `other`:
+    /// a pinned certificate, an identity, a shared key or weaker TLS brought
+    /// by someone else's file could send a saved password to an impostor.
+    pub fn same_vpn_trust(&self, other: &GatewayKind) -> bool {
+        use GatewayKind::{Fortivpn, Ipsec, Openconnect, Openvpn};
+        match (self, other) {
+            (Openvpn { options: a, .. }, Openvpn { options: b, .. }) => a.legacy == b.legacy && a.tls_min == b.tls_min,
+            (Openconnect { options: a, .. }, Openconnect { options: b, .. }) => {
+                a.servercert == b.servercert && a.insecure_crypto == b.insecure_crypto
+            }
+            (
+                Fortivpn {
+                    trusted_cert: t1,
+                    options: a,
+                    ..
+                },
+                Fortivpn {
+                    trusted_cert: t2,
+                    options: b,
+                    ..
+                },
+            ) => t1 == t2 && a.min_tls == b.min_tls && a.seclevel1 == b.seclevel1 && a.insecure_ssl == b.insecure_ssl,
+            (
+                Ipsec {
+                    remote_id: r1,
+                    cert: c1,
+                    options: a,
+                    ..
+                },
+                Ipsec {
+                    remote_id: r2,
+                    cert: c2,
+                    options: b,
+                    ..
+                },
+            ) => {
+                (r1, c1) == (r2, c2)
+                    && (a.ikev1, a.psk, a.cert_eap) == (b.ikev1, b.psk, b.cert_eap)
+                    && (&a.ike, &a.esp) == (&b.ike, &b.esp)
+            }
+            _ => true,
+        }
+    }
+
     pub fn label(&self) -> &'static str {
         match self {
             GatewayKind::Proxy { proxy } => match proxy.kind {

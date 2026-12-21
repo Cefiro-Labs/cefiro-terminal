@@ -816,44 +816,10 @@ fn requires_vpn_config(kind: &GatewayKind) -> bool {
     }
 }
 
+/// The file comes from someone else: neither the server nor how it is
+/// recognized may change under a password saved here.
 fn same_vpn_target(a: &GatewayKind, b: &GatewayKind) -> bool {
-    match (a, b) {
-        (GatewayKind::Wireguard {}, GatewayKind::Wireguard {}) => true,
-        (GatewayKind::Openvpn { user: u1, options: o1 }, GatewayKind::Openvpn { user: u2, options: o2 }) => {
-            u1 == u2 && o1.server == o2.server && o1.proto == o2.proto
-        }
-        (
-            GatewayKind::Openconnect {
-                protocol: p1,
-                server: s1,
-                user: u1,
-                ..
-            },
-            GatewayKind::Openconnect {
-                protocol: p2,
-                server: s2,
-                user: u2,
-                ..
-            },
-        ) => p1 == p2 && s1 == s2 && u1 == u2,
-        (
-            GatewayKind::Fortivpn {
-                server: s1, user: u1, ..
-            },
-            GatewayKind::Fortivpn {
-                server: s2, user: u2, ..
-            },
-        ) => s1 == s2 && u1 == u2,
-        (
-            GatewayKind::Ipsec {
-                server: s1, user: u1, ..
-            },
-            GatewayKind::Ipsec {
-                server: s2, user: u2, ..
-            },
-        ) => s1 == s2 && u1 == u2,
-        _ => false,
-    }
+    a.same_vpn_server(b) && a.same_vpn_trust(b)
 }
 
 /// Merge `bundle` into `store`; the secrets to save come back apart.
@@ -1069,9 +1035,16 @@ fn merge(store: &mut Store, bundle: &Bundle, policy: Policy) -> Result<(Outcome,
     let configs: HashSet<String> = store
         .gateways
         .iter()
-        .filter(|g| {
-            matches!(g.kind, GatewayKind::Wireguard {} | GatewayKind::Openvpn { .. })
-                && changes.contains_key(&crate::vmd::config_account(&g.id))
+        .filter(|g| match g.kind {
+            GatewayKind::Wireguard {} | GatewayKind::Openvpn { .. } => {
+                changes.contains_key(&crate::vmd::config_account(&g.id))
+            }
+            // The CA and the pre-shared key are what recognize the server.
+            GatewayKind::Ipsec { .. } => {
+                changes.contains_key(&crate::vmd::config_account(&g.id))
+                    || changes.contains_key(&crate::vmd::secrets_account(&g.id))
+            }
+            _ => false,
         })
         .map(|g| g.id.clone())
         .collect();
@@ -1114,6 +1087,13 @@ fn merge(store: &mut Store, bundle: &Bundle, policy: Policy) -> Result<(Outcome,
             let mut accounts = vec![crate::vmd::password_account(&g.id), crate::vmd::secrets_account(&g.id)];
             if !same_variant {
                 accounts.push(config.clone());
+            }
+            let password = crate::vmd::password_account(&g.id);
+            if same_variant && before.credential_slots.contains_key(&password) && !changes.contains_key(&password) {
+                vpn_notices.push(tr!(
+                    "The saved password of “{}” wasn't kept because its destination changed.",
+                    g.name
+                ));
             }
             for account in accounts {
                 // Legacy Keychain entries may predate credential_slots.
@@ -1192,7 +1172,7 @@ fn merge(store: &mut Store, bundle: &Bundle, policy: Policy) -> Result<(Outcome,
             security_notices.push(tr!(
                 "“{name}” runs this on your Mac when it connects: {command}",
                 name = names[&g.id],
-                command = crate::cli::quote(&command)
+                command = crate::cli::printable(&command)
             ));
         }
     }
@@ -1205,7 +1185,7 @@ fn merge(store: &mut Store, bundle: &Bundle, policy: Policy) -> Result<(Outcome,
             security_notices.push(tr!(
                 "“{name}” runs this on your Mac when it connects: {command}",
                 name = name,
-                command = crate::cli::quote(&command)
+                command = crate::cli::printable(&command)
             ));
         }
         match &p.kind {
@@ -1213,7 +1193,7 @@ fn merge(store: &mut Store, bundle: &Bundle, policy: Policy) -> Result<(Outcome,
                 security_notices.push(tr!(
                     "“{name}” shares a folder on your Mac with the remote computer: {folder}",
                     name = name,
-                    folder = crate::cli::quote(options.shared_folder.trim())
+                    folder = crate::cli::printable(options.shared_folder.trim())
                 ));
             }
             ProfileKind::Ssh {
@@ -1233,7 +1213,7 @@ fn merge(store: &mut Store, bundle: &Bundle, policy: Policy) -> Result<(Outcome,
                     security_notices.push(tr!(
                         "“{name}” exposes local ports to the remote server (-R): {specs}",
                         name = name,
-                        specs = crate::cli::quote(&remote.join(", "))
+                        specs = crate::cli::printable(&remote.join(", "))
                     ));
                 }
             }

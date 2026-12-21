@@ -121,6 +121,18 @@ pub enum SessionEvent {
     ZmodemPick,
 }
 
+/// The sessions with a log open.
+static LOGGING: Mutex<Vec<std::sync::Weak<Shared>>> = Mutex::new(Vec::new());
+
+/// Write what is left of every session log (its last line, without a line
+/// break yet) and close it: quitting the app doesn't drop the sessions.
+pub fn close_logs() {
+    let open = std::mem::take(&mut *LOGGING.lock().unwrap_or_else(|e| e.into_inner()));
+    for shared in open.iter().filter_map(std::sync::Weak::upgrade) {
+        shared.log.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
+}
+
 /// State shared between the UI and the reader thread.
 #[derive(Default)]
 struct Shared {
@@ -501,8 +513,11 @@ impl Session {
             size.rows,
             TerminalCallbacks {
                 write_pty: Box::new(move |bytes| {
+                    // This queue first: a reply the writer moves to the
+                    // backend's between both reads counts twice, not zero times.
+                    let waiting = cb_backend.len();
                     let passed_on = cb_backlog.get().and_then(|tx| tx.upgrade()).map_or(0, |tx| tx.len());
-                    if cb_backend.len() + passed_on < REPLY_QUEUE_LIMIT {
+                    if waiting + passed_on < REPLY_QUEUE_LIMIT {
                         let _ = cb_backend.send(BackendMsg::Data(bytes.to_vec()));
                     }
                 }),
@@ -805,6 +820,9 @@ impl Session {
                             self.write_to_screen(format!("{}\r\n", tr!("Log stopped: {}", e)));
                         } else {
                             *slot = Some(log);
+                            let mut open = LOGGING.lock().unwrap_or_else(|e| e.into_inner());
+                            open.retain(|s| s.strong_count() > 0);
+                            open.push(Arc::downgrade(&self.shared));
                         }
                     }
                     self.write_to_screen(format!("\x1b[2m{}\x1b[0m\r\n", tr!("Log: {}", path.display())));

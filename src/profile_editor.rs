@@ -815,6 +815,9 @@ pub struct ProfileEditor {
     x11: bool,
     proxy_kind: ProxyKind,
     proxy: Entity<TextInput>,
+    /// What was typed for the other group of proxy types, a command or an
+    /// address, while the field has this one's.
+    proxy_other: String,
     /// The proxy's password, typed now; empty keeps the one saved in the
     /// Keychain for the original destination unless `proxy_clear`.
     proxy_password: Entity<TextInput>,
@@ -1223,6 +1226,7 @@ impl ProfileEditor {
             agent_forward,
             x11,
             proxy_kind: proxy.kind,
+            proxy_other: String::new(),
             proxy: mk(proxy_placeholder(proxy.kind), proxy.without_password().value, cx),
             proxy_password: cx.new(|cx| {
                 let placeholder = if proxy.keychain_id.is_some() {
@@ -2729,13 +2733,16 @@ impl ProfileEditor {
                 .on_click(cx.listener(move |ed, _, _, cx| {
                     let switch_command = (ed.proxy_kind == ProxyKind::Command) != (k == ProxyKind::Command);
                     ed.proxy_kind = k;
+                    let mut other = std::mem::take(&mut ed.proxy_other);
                     ed.proxy.update(cx, |i, cx| {
                         if switch_command {
-                            i.set_text("");
+                            let typed = i.text().to_string();
+                            i.set_text(std::mem::replace(&mut other, typed));
                         }
                         i.set_placeholder(proxy_placeholder(k));
                         cx.notify();
                     });
+                    ed.proxy_other = other;
                     cx.notify();
                 })),
             )
@@ -7524,7 +7531,7 @@ fn check_host(host: &str, ssh: bool) -> Result<String, String> {
         let Some((v6, tail)) = inner.split_once(']') else {
             return Err(tr!("Close the IPv6 address with “]”: [2001:db8::1]").into());
         };
-        if v6.parse::<std::net::Ipv6Addr>().is_err() {
+        if !crate::proxy::is_ipv6(v6) {
             return Err(tr!("Invalid IPv6 address: “{v6}”", v6 = v6));
         }
         return match (tail, ssh) {
@@ -7545,9 +7552,10 @@ fn check_host(host: &str, ssh: bool) -> Result<String, String> {
     }
     if rest.matches(':').count() > 1 {
         // A bare IPv6 address never carries a port.
-        return match rest.parse::<std::net::Ipv6Addr>() {
-            Ok(_) => Ok(host.to_string()),
-            Err(_) => Err(tr!("Put an IPv6 address in brackets: [2001:db8::1]").into()),
+        return if crate::proxy::is_ipv6(rest) {
+            Ok(host.to_string())
+        } else {
+            Err(tr!("Put an IPv6 address in brackets: [2001:db8::1]").into())
         };
     }
     match rest.split_once(':') {
@@ -7681,6 +7689,14 @@ mod tests {
         }
         assert_eq!(check_host("user@host:2222", true).as_deref(), Ok("user@host:2222"));
         assert_eq!(check_host("[2001:db8::1]", false).as_deref(), Ok("2001:db8::1"));
+        assert_eq!(check_host("fe80::1%en0", false).as_deref(), Ok("fe80::1%en0"));
+        assert_eq!(check_host("[fe80::1%en0]", false).as_deref(), Ok("fe80::1%en0"));
+        assert_eq!(
+            check_host("u@[fe80::1%en0]:22", true).as_deref(),
+            Ok("u@[fe80::1%en0]:22")
+        );
+        assert!(check_host("fe80::1%", false).is_err());
+        assert!(check_host("fe80::1%en0;x", false).is_err());
         assert!(check_jump("bastion, ssh://user@jump.lan:2222, [2001:db8::1]:22").is_ok());
     }
 

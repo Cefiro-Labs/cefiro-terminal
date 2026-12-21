@@ -1,6 +1,7 @@
 //! Window-wide search and offline layout previews. Layouts persist only the
 //! split tree, profile references and a fingerprint of the original route.
 use super::*;
+use crate::proxy::{Proxy, ProxyKind};
 use crate::ssh_config::SshConfig;
 use crate::text_input::{InputEvent, TextInput};
 use crate::ui::{self, ButtonKind};
@@ -35,13 +36,39 @@ fn load() -> Result<Layouts, String> {
     }
 }
 
+/// A proxy without its credentials: a new password, or the same one moved to
+/// the Keychain, is still the same route.
+fn proxy_route(proxy: &Proxy) -> Proxy {
+    let value = match proxy.kind {
+        ProxyKind::Command => proxy.value.clone(),
+        _ => crate::proxy::split_password(&proxy.value).0,
+    };
+    Proxy {
+        kind: proxy.kind,
+        value,
+        keychain_id: None,
+    }
+}
+
 fn route(launch: &Launch) -> String {
+    use crate::gateway::GatewayKind;
     use sha2::{Digest, Sha256};
-    let hops = launch
-        .gateway()
-        .map(|g| g.hops().into_iter().map(|h| (&h.id, &h.kind)).collect::<Vec<_>>());
+    let hops = launch.gateway().map(|g| {
+        g.hops()
+            .into_iter()
+            .map(|h| {
+                let kind = match &h.kind {
+                    GatewayKind::Proxy { proxy } => GatewayKind::Proxy {
+                        proxy: proxy_route(proxy),
+                    },
+                    kind => kind.clone(),
+                };
+                (&h.id, kind)
+            })
+            .collect::<Vec<_>>()
+    });
     let own = match launch {
-        Launch::Ssh(t) => Some((&t.proxy_jump, &t.proxy)),
+        Launch::Ssh(t) => Some((&t.proxy_jump, proxy_route(&t.proxy))),
         _ => None,
     };
     let bytes = serde_json::to_vec(&(format!("{:?}", launch.tag()), launch.address(), hops, own))

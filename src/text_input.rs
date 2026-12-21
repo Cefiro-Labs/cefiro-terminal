@@ -56,6 +56,8 @@ pub struct TextInput {
     secure_on: bool,
     /// Focus and window activation watchers of a masked field (bound on first render).
     secure_subs: Vec<Subscription>,
+    /// Window those watchers belong to: a tab can move to another one.
+    secure_window: Option<WindowId>,
 }
 
 impl Drop for TextInput {
@@ -108,6 +110,7 @@ impl TextInput {
             secure_id: cx.entity_id().as_u64(),
             secure_on: false,
             secure_subs: Vec::new(),
+            secure_window: None,
         }
     }
 
@@ -122,9 +125,11 @@ impl TextInput {
 
     /// Watch focus and window activation once the field is in a window.
     fn bind_secure(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.masked || !self.secure_subs.is_empty() {
+        let id = window.window_handle().window_id();
+        if !self.masked || self.secure_window == Some(id) {
             return;
         }
+        self.secure_window = Some(id);
         let focus = self.focus.clone();
         self.secure_subs = vec![
             cx.on_focus(&focus, window, |this, window, _| {
@@ -624,6 +629,10 @@ impl Render for TextInput {
         let focused = self.focus.is_focused(window);
         self.bind_secure(window, cx);
         self.sync_secure(focused && window.is_window_active());
+        if !focused {
+            // A dead key left halfway doesn't wait for the focus to come back.
+            self.marked = None;
+        }
         let entity = cx.entity();
         let focus = self.focus.clone();
         let display = self.display_text();

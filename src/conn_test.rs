@@ -314,6 +314,27 @@ async fn answer(
     }
 }
 
+/// The first server a connection through `jump` reaches, and how it is
+/// written: each jump host goes through its own from `~/.ssh/config`, as
+/// `ssh.rs` connects.
+fn first_hop(jump: Option<&str>, cfg: &crate::ssh_config::SshConfig) -> Option<(String, crate::ssh::SshTarget)> {
+    let mut jump = jump.map(str::to_string);
+    let mut hop = None;
+    for _ in 0..=8 {
+        let Some(first) = jump
+            .as_deref()
+            .and_then(|j| j.split(',').map(str::trim).find(|h| !h.is_empty()))
+        else {
+            break;
+        };
+        let target = crate::ssh::SshTarget::resolve(first, cfg);
+        let name = first.to_string();
+        jump = target.proxy_jump.clone();
+        hop = Some((name, target));
+    }
+    hop
+}
+
 /// `user@host` for the SSH tunnel to a VNC server's host (same rules as `vnc_client`).
 fn vnc_ssh_tunnel_login(target: &crate::vnc_client::VncTarget) -> String {
     let host = target.host.trim();
@@ -333,21 +354,18 @@ pub async fn probe(launch: Launch) -> Report {
     let mut r = Report::default();
     match &launch {
         Launch::Ssh(t) => {
-            let jump = t
-                .proxy_jump
-                .as_deref()
-                .and_then(|j| j.split(',').map(str::trim).find(|h| !h.is_empty()));
-            let jump_target = if let Some(first) = jump {
+            let jump_target = if t.proxy_jump.is_some() {
                 let cfg = tokio::task::spawn_blocking(crate::ssh_config::SshConfig::load_default)
                     .await
                     .unwrap_or_default();
-                let j = crate::ssh::SshTarget::resolve(first, &cfg);
-                r.untested.push(tr!(
-                    "The jump host “{first}” needs a sign-in: only it was reached, not {addr} behind it.",
-                    first = first,
-                    addr = addr(&t.host, t.port)
-                ));
-                Some(j)
+                first_hop(t.proxy_jump.as_deref(), &cfg).map(|(first, j)| {
+                    r.untested.push(tr!(
+                        "The jump host “{first}” needs a sign-in: only it was reached, not {addr} behind it.",
+                        first = first,
+                        addr = addr(&t.host, t.port)
+                    ));
+                    j
+                })
             } else {
                 None
             };
@@ -385,7 +403,17 @@ pub async fn probe(launch: Launch) -> Report {
             let cfg = tokio::task::spawn_blocking(crate::ssh_config::SshConfig::load_default)
                 .await
                 .unwrap_or_default();
-            let jt = crate::ssh::SshTarget::resolve(&login, &cfg);
+            let tunnel = crate::ssh::SshTarget::resolve(&login, &cfg);
+            let jump = first_hop(tunnel.proxy_jump.as_deref(), &cfg);
+            if let Some((first, _)) = &jump {
+                r.untested.push(tr!(
+                    "The jump host “{first}” needs a sign-in: only it was reached, not {addr} behind it.",
+                    first = first,
+                    addr = addr(&tunnel.host, tunnel.port)
+                ));
+            }
+            let jumps = jump.is_some();
+            let jt = jump.map_or(tunnel, |(_, j)| j);
             let route = match &t.gateway {
                 Some(g) => Route::Gateway(g),
                 None if jt.proxy.kind != ProxyKind::None => Route::Proxy(&jt.proxy),
@@ -394,11 +422,13 @@ pub async fn probe(launch: Launch) -> Report {
             if let Some(mut s) = open(&mut r, route, &jt.host, jt.port, &jt.user).await {
                 answer(&mut r, tr!("SSH server").into(), ssh_banner(&mut s)).await;
             }
-            r.untested.push(tr!(
-                "The SSH tunnel host “{host}” needs a sign-in: only it was reached, not VNC on port {port} behind it.",
-                host = addr(&jt.host, jt.port),
-                port = t.port
-            ));
+            if !jumps {
+                r.untested.push(tr!(
+                    "The SSH tunnel host “{host}” needs a sign-in: only it was reached, not VNC on port {port} behind it.",
+                    host = addr(&jt.host, jt.port),
+                    port = t.port
+                ));
+            }
             r.untested.push(tr!("The password wasn't checked.").into());
         }
         Launch::Vnc(t) => {
@@ -675,6 +705,21 @@ mod tests {
                 r.untested
             );
         });
+    }
+
+    #[test]
+    fn jump_hosts_go_through_their_own() {
+        let cfg = crate::ssh_config::SshConfig::parse(
+            "Host outer\n HostName 10.0.0.1\n Port 2022\nHost inner\n HostName 10.0.0.2\n ProxyJump outer\n\
+             Host loop\n ProxyJump loop\n",
+        );
+        let hop = |j: &str| super::first_hop(Some(j), &cfg).map(|(name, t)| (name, t.host, t.port));
+        assert_eq!(hop("inner"), Some(("outer".into(), "10.0.0.1".into(), 2022)));
+        assert_eq!(hop("inner, web"), Some(("outer".into(), "10.0.0.1".into(), 2022)));
+        assert_eq!(hop("web,inner"), Some(("web".into(), "web".into(), 22)));
+        assert_eq!(hop(" , "), None);
+        assert!(hop("loop").is_some(), "it ends");
+        assert!(super::first_hop(None, &cfg).is_none());
     }
 
     #[test]

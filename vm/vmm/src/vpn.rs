@@ -93,23 +93,22 @@ pub fn inline_ovpn(text: &str, dir: Option<&Path>) -> Result<(String, Option<(St
     let mut out = String::with_capacity(text.len());
     let mut creds = None;
     let mut in_tag: Option<String> = None;
-    for line in text.lines() {
-        let trimmed = line.trim();
+    for line in ovpn::without_bom(text).lines() {
         if let Some(tag) = &in_tag {
             out.push_str(line);
             out.push('\n');
-            if trimmed.eq_ignore_ascii_case(&format!("</{tag}>")) {
+            if ovpn::closes_tag(line, tag).map_err(refused)? {
                 in_tag = None;
             }
             continue;
         }
-        if let Some(tag) = ovpn::opens_tag(trimmed) {
+        let words = ovpn::tokenize(line).map_err(refused)?;
+        if let Some(tag) = ovpn::opens_tag(&words).map_err(refused)? {
             in_tag = Some(tag);
             out.push_str(line);
             out.push('\n');
             continue;
         }
-        let words = ovpn::tokenize(line).map_err(|v| config_error(v.message()))?;
         let Some(directive) = ovpn::directive(&words) else {
             out.push_str(line);
             out.push('\n');
@@ -173,24 +172,53 @@ pub fn inline_ovpn(text: &str, dir: Option<&Path>) -> Result<(String, Option<(St
 /// Whether the server asks for a user and password.
 pub fn ovpn_needs_password(config: &str) -> bool {
     let mut in_tag: Option<String> = None;
-    for line in config.lines() {
-        let trimmed = line.trim();
+    for line in ovpn::without_bom(config).lines() {
         if let Some(tag) = &in_tag {
-            if trimmed.eq_ignore_ascii_case(&format!("</{tag}>")) {
+            if ovpn::closes_tag(line, tag).unwrap_or(false) {
                 in_tag = None;
             }
             continue;
         }
-        if let Some(tag) = ovpn::opens_tag(trimmed) {
+        let words = ovpn::tokenize(line).unwrap_or_default();
+        if let Ok(Some(tag)) = ovpn::opens_tag(&words) {
             in_tag = Some(tag);
             continue;
         }
-        let words = ovpn::tokenize(line).unwrap_or_default();
         if ovpn::directive(&words).as_deref() == Some("auth-user-pass") {
             return true;
         }
     }
     false
+}
+
+/// The servers a configuration connects to (host, port and protocol of each
+/// `remote`), sorted: a password saved for some isn't for others.
+pub fn ovpn_servers(config: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut in_tag: Option<String> = None;
+    for line in ovpn::without_bom(config).lines() {
+        if let Some(tag) = &in_tag {
+            if ovpn::closes_tag(line, tag).unwrap_or(false) {
+                in_tag = None;
+            }
+            continue;
+        }
+        let words = ovpn::tokenize(line).unwrap_or_default();
+        if let Ok(Some(tag)) = ovpn::opens_tag(&words) {
+            in_tag = Some(tag);
+            continue;
+        }
+        if ovpn::directive(&words).as_deref() == Some("remote") {
+            out.push(words[1..].join(" ").to_lowercase());
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn refused(v: ovpn::Violation) -> VpnError {
+    config_error(v.message())
 }
 
 /// Sanitizes an OpenVPN config with the rules the agent checks
@@ -201,33 +229,39 @@ pub fn ovpn_needs_password(config: &str) -> bool {
 pub fn sanitize_ovpn(config: &str, with_auth_file: bool) -> Result<String, VpnError> {
     let mut out = String::with_capacity(config.len());
     let mut in_tag: Option<String> = None;
-    for line in config.lines() {
-        let trimmed = line.trim();
+    for line in ovpn::without_bom(config).lines() {
         if let Some(tag) = &in_tag {
             out.push_str(line);
             out.push('\n');
-            if trimmed.eq_ignore_ascii_case(&format!("</{tag}>")) {
+            if ovpn::closes_tag(line, tag).map_err(refused)? {
                 in_tag = None;
             }
             continue;
         }
-        if let Some(tag) = ovpn::opens_tag(trimmed) {
+        let words = ovpn::tokenize(line).map_err(refused)?;
+        if let Some(tag) = ovpn::opens_tag(&words).map_err(refused)? {
             in_tag = Some(tag);
             out.push_str(line);
             out.push('\n');
             continue;
         }
-        if ovpn::is_connection_tag(trimmed) {
+        let long = line.len() > ovpn::MAX_LINE;
+        let Some(directive) = ovpn::directive(&words) else {
+            // OpenVPN would stop at a comment that long.
+            if !long {
+                out.push_str(line);
+                out.push('\n');
+            }
+            continue;
+        };
+        if long {
+            return Err(refused(ovpn::Violation::LongLine));
+        }
+        if ovpn::is_connection_tag(&words) {
             out.push_str(line);
             out.push('\n');
             continue;
         }
-        let words = ovpn::tokenize(line).map_err(|v| config_error(v.message()))?;
-        let Some(directive) = ovpn::directive(&words) else {
-            out.push_str(line);
-            out.push('\n');
-            continue;
-        };
         if ovpn::is_forbidden(&directive, &words) {
             return Err(config_error(ovpn::Violation::Forbidden(directive).message()));
         }
@@ -692,34 +726,33 @@ pub fn apply_openvpn_options(config: &str, opts: &OpenvpnOptions) -> Result<Stri
     let mut out = String::with_capacity(config.len() + 256);
     let mut in_tag: Option<String> = None;
     let mut first_port: Option<String> = None;
-    for line in config.lines() {
-        let trimmed = line.trim();
+    for line in ovpn::without_bom(config).lines() {
         if let Some(tag) = &in_tag {
             out.push_str(line);
             out.push('\n');
-            if trimmed.eq_ignore_ascii_case(&format!("</{tag}>")) {
+            if ovpn::closes_tag(line, tag).map_err(refused)? {
                 in_tag = None;
             }
             continue;
         }
-        if trimmed.eq_ignore_ascii_case("<connection>") && !server.is_empty() {
-            return Err(VpnError::new(
-                VpnField::Server,
-                msg!("the profile has <connection> blocks: change the server in the .ovpn itself"),
-            ));
+        let words = ovpn::tokenize(line).map_err(refused)?;
+        if ovpn::is_connection_tag(&words) {
+            if !server.is_empty() {
+                return Err(VpnError::new(
+                    VpnField::Server,
+                    msg!("the profile has <connection> blocks: change the server in the .ovpn itself"),
+                ));
+            }
+            out.push_str(line);
+            out.push('\n');
+            continue;
         }
-        if let Some(tag) = ovpn::opens_tag(trimmed) {
+        if let Some(tag) = ovpn::opens_tag(&words).map_err(refused)? {
             in_tag = Some(tag);
             out.push_str(line);
             out.push('\n');
             continue;
         }
-        if trimmed.starts_with('<') && trimmed.ends_with('>') {
-            out.push_str(line);
-            out.push('\n');
-            continue;
-        }
-        let words = ovpn::tokenize(line).map_err(|v| config_error(v.message()))?;
         let directive = ovpn::directive(&words).unwrap_or_default();
         match directive.as_str() {
             "remote" => {
@@ -797,19 +830,19 @@ pub fn replace_ovpn_client_cert(config: &str, p12_b64: &str) -> Result<String, V
     }
     let mut out = String::with_capacity(config.len() + p12_b64.len() + 32);
     let mut in_tag: Option<(String, bool)> = None;
-    for line in config.lines() {
-        let trimmed = line.trim();
+    for line in ovpn::without_bom(config).lines() {
         if let Some((tag, skip)) = &in_tag {
             if !skip {
                 out.push_str(line);
                 out.push('\n');
             }
-            if trimmed.eq_ignore_ascii_case(&format!("</{tag}>")) {
+            if ovpn::closes_tag(line, tag).map_err(refused)? {
                 in_tag = None;
             }
             continue;
         }
-        if let Some(tag) = ovpn::opens_tag(trimmed) {
+        let words = ovpn::tokenize(line).map_err(refused)?;
+        if let Some(tag) = ovpn::opens_tag(&words).map_err(refused)? {
             let skip = matches!(tag.as_str(), "cert" | "key" | "pkcs12");
             in_tag = Some((tag, skip));
             if !skip {
@@ -818,7 +851,6 @@ pub fn replace_ovpn_client_cert(config: &str, p12_b64: &str) -> Result<String, V
             }
             continue;
         }
-        let words = ovpn::tokenize(line).map_err(|v| config_error(v.message()))?;
         let directive = ovpn::directive(&words).unwrap_or_default();
         if matches!(directive.as_str(), "cert" | "key" | "pkcs12" | "askpass") {
             continue;

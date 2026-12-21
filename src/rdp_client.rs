@@ -332,6 +332,9 @@ struct Continuity {
     /// The user and password of the attempt that was redirected, for the
     /// next hop only: a broker's redirection never asks again.
     handover: Option<(String, String)>,
+    /// The user and password of the desktop now open: if it drops, the
+    /// automatic reconnection doesn't ask for them again. In memory only.
+    session: Option<(String, String)>,
     /// Redirections in a row without reaching a desktop.
     hops: u8,
 }
@@ -526,6 +529,7 @@ pub fn connect_session(target: RdpTarget) -> Session {
             };
             crate::session::set_link(&remote.link, crate::session::LINK_DOWN);
             let auto = was_up && target.options.auto_reconnect && !ended;
+            let session = continuity.lock().unwrap_or_else(|e| e.into_inner()).session.take();
             let wait = if auto { DownWait::AutoRetry } else { DownWait::Choice };
             set_down(&down, Some(DownInfo::new(&why, was_up, wait)));
             tty.error(&format!("\n{why}"));
@@ -534,6 +538,7 @@ pub fn connect_session(target: RdpTarget) -> Session {
             if auto {
                 tty.info(crate::i18n::tr(crate::session::AUTO_RECONNECT_HINT));
                 if crate::session::auto_reconnect_countdown(&tty.keys).await {
+                    continuity.lock().unwrap_or_else(|e| e.into_inner()).handover = session;
                     continue;
                 }
                 set_down_wait(&down, DownWait::Choice);
@@ -778,6 +783,9 @@ fn config(
         enable_tls: !nla_only,
         enable_credssp: true,
         enable_standard_rdp_security: false,
+        // Without NLA the server reads the password only if asked to sign in
+        // with it; otherwise it shows its own sign-in window.
+        autologon: !nla_only && !password.is_empty(),
         credentials: Credentials::UsernamePassword {
             username: user,
             password,
@@ -805,7 +813,6 @@ fn config(
         platform: MajorPlatformType::MACINTOSH,
         hardware_id: None,
         request_data: None,
-        autologon: false,
         enable_audio_playback: o.audio,
         enable_audio_capture: o.microphone,
         performance_flags: o.performance_flags(),
@@ -823,15 +830,77 @@ fn config(
 
 /// Verifies TLS handshake signatures cryptographically while deferring
 /// certificate identity pinning to TOFU (`rdp_known_hosts`).
+///
+/// What is pinned is the server's key, so the signature is checked with that
+/// key and the rest of the certificate is not read: servers sign their own in
+/// forms webpki refuses (X.509 v1, critical extensions it doesn't know).
 #[derive(Debug)]
 struct RdpTofuVerifier {
     algs: rustls::crypto::WebPkiSupportedAlgorithms,
+    /// Why the server was refused, in words for the user.
+    refused: std::sync::Mutex<Option<String>>,
+}
+
+impl RdpTofuVerifier {
+    fn new(algs: rustls::crypto::WebPkiSupportedAlgorithms) -> Self {
+        Self {
+            algs,
+            refused: std::sync::Mutex::default(),
+        }
+    }
+
+    /// Checks the server's handshake signature with the key of its certificate.
+    fn verify(
+        &self,
+        message: &[u8],
+        cert: &[u8],
+        dss: &rustls::DigitallySignedStruct,
+        tls13: bool,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        use rustls::{CertificateError, PeerMisbehaved, SignatureScheme as Scheme};
+        let pkcs1 = matches!(
+            dss.scheme,
+            Scheme::RSA_PKCS1_SHA256 | Scheme::RSA_PKCS1_SHA384 | Scheme::RSA_PKCS1_SHA512
+        );
+        let algs = self.algs.mapping.iter().find(|(s, _)| *s == dss.scheme);
+        let Some((_, algs)) = algs.filter(|_| !(tls13 && pkcs1)) else {
+            return Err(PeerMisbehaved::SignedHandshakeWithUnadvertisedSigScheme.into());
+        };
+        let (alg_id, key) = certificate_key(cert).ok_or(CertificateError::BadEncoding)?;
+        // TLS 1.3 ties each scheme to a curve; TLS 1.2 doesn't.
+        algs.iter()
+            .take(if tls13 { 1 } else { algs.len() })
+            .find(|a| a.public_key_alg_id().as_ref() == alg_id)
+            .ok_or(PeerMisbehaved::SignedHandshakeWithUnadvertisedSigScheme)?
+            .verify_signature(key, message, dss.signature())
+            .map_err(|_| CertificateError::BadSignature)?;
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+}
+
+/// The shortest RSA key a server may have: shorter ones can be broken, and
+/// then anybody can pass for the server.
+const MIN_RSA_BITS: usize = 2048;
+
+/// Bits of an RSA public key (`RSAPublicKey`); `None` for any other kind.
+fn rsa_bits(alg_id: &[u8], key: &[u8]) -> Option<usize> {
+    const RSA: &[u8] = &[0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
+    if !alg_id.starts_with(RSA) {
+        return None;
+    }
+    let (0x30, body, _) = der_tlv(key)? else { return None };
+    let (0x02, modulus, _) = der_tlv(body)? else {
+        return None;
+    };
+    let zeros = modulus.iter().take_while(|&&b| b == 0).count();
+    let modulus = &modulus[zeros..];
+    Some(modulus.len() * 8 - modulus.first()?.leading_zeros() as usize)
 }
 
 impl rustls::client::danger::ServerCertVerifier for RdpTofuVerifier {
     fn verify_server_cert(
         &self,
-        _end_entity: &rustls::pki_types::CertificateDer<'_>,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
         _intermediates: &[rustls::pki_types::CertificateDer<'_>],
         _server_name: &rustls::pki_types::ServerName<'_>,
         _ocsp_response: &[u8],
@@ -839,6 +908,16 @@ impl rustls::client::danger::ServerCertVerifier for RdpTofuVerifier {
     ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
         // Real verification happens immediately after the TLS handshake against
         // `rdp_known_hosts`, before CredSSP or any credentials are sent.
+        if let Some(bits) = certificate_key(end_entity).and_then(|(alg, key)| rsa_bits(alg, key))
+            && bits < MIN_RSA_BITS
+        {
+            *self.refused.lock().unwrap_or_else(|e| e.into_inner()) = Some(tr!(
+                "the server's certificate has a {bits}-bit RSA key, too short to be safe (at least {min} bits are needed). Give the server a new certificate.",
+                bits = bits,
+                min = MIN_RSA_BITS
+            ));
+            return Err(rustls::CertificateError::ApplicationVerificationFailure.into());
+        }
         Ok(rustls::client::danger::ServerCertVerified::assertion())
     }
 
@@ -848,7 +927,7 @@ impl rustls::client::danger::ServerCertVerifier for RdpTofuVerifier {
         cert: &rustls::pki_types::CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.algs)
+        self.verify(message, cert, dss, false)
     }
 
     fn verify_tls13_signature(
@@ -857,7 +936,7 @@ impl rustls::client::danger::ServerCertVerifier for RdpTofuVerifier {
         cert: &rustls::pki_types::CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algs)
+        self.verify(message, cert, dss, true)
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
@@ -893,6 +972,12 @@ fn der_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
 /// Extracts the raw `subjectPublicKey` bit-string bytes from an X.509 DER certificate
 /// (matching `ironrdp_tls::extract_tls_server_public_key` for CredSSP and TOFU pinning).
 fn extract_spki_public_key(cert_der: &[u8]) -> Option<&[u8]> {
+    certificate_key(cert_der).map(|(_, key)| key)
+}
+
+/// The kind of key of a certificate (its `AlgorithmIdentifier`, without the
+/// outer tag) and the key itself.
+fn certificate_key(cert_der: &[u8]) -> Option<(&[u8], &[u8])> {
     let (cert_tag, cert_body, _) = der_tlv(cert_der)?;
     if cert_tag != 0x30 {
         return None;
@@ -916,12 +1001,14 @@ fn extract_spki_public_key(cert_der: &[u8]) -> Option<&[u8]> {
     if spki_tag != 0x30 {
         return None;
     }
-    let (_, _, after_alg) = der_tlv(spki_body)?;
+    let (0x30, alg_id, after_alg) = der_tlv(spki_body)? else {
+        return None;
+    };
     let (pk_tag, pk_body, _) = der_tlv(after_alg)?;
     if pk_tag != 0x03 || pk_body.first() != Some(&0) || pk_body.len() < 2 {
         return None;
     }
-    Some(&pk_body[1..])
+    Some((alg_id, &pk_body[1..]))
 }
 
 /// «TLS 1.3 · NLA» when CredSSP/NLA was negotiated, else «TLS 1.3».
@@ -945,13 +1032,12 @@ where
     use tokio::io::AsyncWriteExt;
 
     let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let verifier = Arc::new(RdpTofuVerifier::new(provider.signature_verification_algorithms));
     let mut cfg = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
         .map_err(|e| anyhow!("TLS: {e}"))?
         .dangerous()
-        .with_custom_certificate_verifier(Arc::new(RdpTofuVerifier {
-            algs: provider.signature_verification_algorithms,
-        }))
+        .with_custom_certificate_verifier(verifier.clone())
         .with_no_client_auth();
     // CredSSP binds to the fresh TLS handshake; never resume or write SSLKEYLOGFILE.
     cfg.resumption = rustls::client::Resumption::disabled();
@@ -962,7 +1048,12 @@ where
     let mut tls = tokio_rustls::TlsConnector::from(Arc::new(cfg))
         .connect(domain, stream)
         .await
-        .map_err(|e| anyhow!("TLS: {e}"))?;
+        .map_err(
+            |e| match verifier.refused.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                Some(why) => anyhow!("TLS: {why}"),
+                None => anyhow!("TLS: {e}"),
+            },
+        )?;
     tls.flush().await.map_err(|e| anyhow!("TLS: {e}"))?;
     let cert = tls
         .get_ref()
@@ -1273,18 +1364,24 @@ async fn run(
                 ),
             },
         };
-        Ok::<_, anyhow::Error>((framed, result, server_id, fp))
+        Ok::<_, anyhow::Error>((framed, result, server_id, fp, nla))
     };
-    let (framed, result, server_id, fp) = tokio::select! {
+    let (framed, result, server_id, fp, nla) = tokio::select! {
         r = handshake => r?,
         _ = crate::remote::until_closed(input) => return Ok(()),
     };
-    if saved.is_none()
-        && let Some(id) = &target.keychain_id
-    {
+    // A password that isn't saved yet. With NLA the server has just checked it.
+    // Without, only its logon tells, and only while nothing was typed on its
+    // own sign-in window.
+    let mut to_save = target.keychain_id.as_ref().filter(|_| saved.is_none());
+    if nla && let Some(id) = to_save.take() {
         crate::keychain::set(id, &password);
     }
-    continuity.lock().unwrap_or_else(|e| e.into_inner()).hops = 0;
+    {
+        let mut c = continuity.lock().unwrap_or_else(|e| e.into_inner());
+        c.hops = 0;
+        c.session = Some((user.clone(), password.clone()));
+    }
 
     let ds = result.desktop_size;
     let activation_factory = result.activation_factory;
@@ -1399,6 +1496,9 @@ async fn run(
                     continue;
                 }
                 remote.note_input(&i);
+                if matches!(i, Input::Key { .. } | Input::Text(_) | Input::TypeText(_)) {
+                    to_save = None;
+                }
                 if let Input::TypeText(text) = i {
                     typing = normalize_newlines(&text).chars().take(10_000).collect();
                     next = tokio::time::Instant::now() + Duration::from_millis(15);
@@ -1464,6 +1564,11 @@ async fn run(
                         fingerprint: fp.clone(),
                         cookie,
                     });
+                }
+                ActiveStageOutput::SaveSessionInfo { logon_complete: true } => {
+                    if let Some(id) = to_save.take() {
+                        crate::keychain::set(id, &password);
+                    }
                 }
                 ActiveStageOutput::AutoReconnectFailed => {
                     continuity.lock().unwrap_or_else(|e| e.into_inner()).cookie = None;
@@ -1945,6 +2050,116 @@ mod tests {
         assert_eq!(extract_spki_public_key(&[0x30, 0x01]), None);
     }
 
+    /// X.509 v1, as some servers sign their own, for a P-256 key.
+    const V1_CERT: &str = "-----BEGIN CERTIFICATE-----
+MIIBFDCBuwIJAO/JuHf0VgjSMAkGByqGSM49BAEwEjEQMA4GA1UEAwwHdjEudGVz
+dDAgFw0yNjEyMjExMTI3MTBaGA8yMTI2MTEyNzExMjcxMFowEjEQMA4GA1UEAwwH
+djEudGVzdDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABDPX/gH7e2WD9wyyS3Lx
+wIiPvDkHaigBDWG+cp9fmrPIAe7hWKzB35WnSjTDPF7YqCNRSaoEIAoImyNRizAI
+pq4wCQYHKoZIzj0EAQNJADBGAiEAsi0N+AzLADPlg83wZVHIDhvDjPdqky5n1K5y
+pCiRNWkCIQD5HpWQTvHzH1SLLkHihHhrtLvuILqeyHsH/bnUPhpj7Q==
+-----END CERTIFICATE-----
+";
+    const V1_KEY: &str = "-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQglEujt6Fe/Mkzjf5e
+DplYL9aR4zin/ngTrvr1r3rvhjuhRANCAAQz1/4B+3tlg/cMskty8cCIj7w5B2oo
+AQ1hvnKfX5qzyAHu4Viswd+Vp0o0wzxe2KgjUUmqBCAKCJsjUYswCKau
+-----END PRIVATE KEY-----
+";
+    /// 1024-bit RSA.
+    const SHORT_CERT: &str = "-----BEGIN CERTIFICATE-----
+MIIBozCCAQwCCQCXOKDcBJwm4zANBgkqhkiG9w0BAQsFADAVMRMwEQYDVQQDDApz
+aG9ydC50ZXN0MCAXDTI2MTIyMTExMjcxMFoYDzIxMjYxMTI3MTEyNzEwWjAVMRMw
+EQYDVQQDDApzaG9ydC50ZXN0MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDv
+Aho4/e46vb178SnFm7bqSnx78COLQNe81ukT7Au0rSp39KzfOG7VmXRDIPD0D7Uh
+1SiAebENo6JXu0/3JABSg69ax2jzmFwb3blT6sPNGk/QY0bs7tGmbdUggDz6ro0/
+CyMLicTCCNoYl7Q4delyMRlAsCwZj2NysRYqBe6ZYQIDAQABMA0GCSqGSIb3DQEB
+CwUAA4GBAJgyurKIeK4AyMaVz/at4gYIhQyRANgYAt4ggWCKS18AtM1LorSUvH0R
+htAAH1KR9bU3WmQCy5zWpsAL0Ieb+H02sOQp2CCM+ToLrUz4wyabSirFXoqv6gw/
+vjTQ2I9gp12nhHRwtQ4tjdkF7xWRRaLyZyz28ZFj8VV/NGAtshKf
+-----END CERTIFICATE-----
+";
+
+    fn der(pem: &str) -> rustls::pki_types::CertificateDer<'static> {
+        use rustls::pki_types::pem::PemObject;
+        rustls::pki_types::CertificateDer::from_pem_slice(pem.as_bytes()).unwrap()
+    }
+
+    /// What is pinned is the key: a certificate webpki can't read still works,
+    /// and only for the server that has its key.
+    #[test]
+    fn servers_with_old_certificates_connect() {
+        use rustls::pki_types::pem::PemObject;
+        #[derive(Debug)]
+        struct Fixed(Arc<rustls::sign::CertifiedKey>);
+        impl rustls::server::ResolvesServerCert for Fixed {
+            fn resolve(&self, _: rustls::server::ClientHello<'_>) -> Option<Arc<rustls::sign::CertifiedKey>> {
+                Some(self.0.clone())
+            }
+        }
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let private = rustls::pki_types::PrivateKeyDer::from_pem_slice(V1_KEY.as_bytes()).unwrap();
+        let mine = provider.key_provider.load_private_key(private).unwrap();
+        let other = rustls::pki_types::PrivateKeyDer::from_pem_slice(
+            "-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgKM2CMWTxTEQj6rSF
+q17an2sQ38Oej5YfewvgtTysDpOhRANCAASGRLnPe77d/AOapd1i5LGYU/OJVtRY
+avNSgBvtGfZ8gAyvrdTXg9mhaqbRLc36jHhx9/d/SwgPdRNct8zWY7h9
+-----END PRIVATE KEY-----
+"
+            .as_bytes(),
+        )
+        .unwrap();
+        let other = provider.key_provider.load_private_key(other).unwrap();
+        for (version, name) in [
+            (&rustls::version::TLS12, "TLS 1.2"),
+            (&rustls::version::TLS13, "TLS 1.3"),
+        ] {
+            for (key, good) in [(&mine, true), (&other, false)] {
+                let cert = Arc::new(rustls::sign::CertifiedKey::new(vec![der(V1_CERT)], key.clone()));
+                let cfg = rustls::ServerConfig::builder_with_provider(provider.clone())
+                    .with_protocol_versions(&[version])
+                    .unwrap()
+                    .with_no_client_auth()
+                    .with_cert_resolver(Arc::new(Fixed(cert)));
+                let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(cfg));
+                runtime().block_on(async {
+                    let (a, b) = tokio::io::duplex(1 << 16);
+                    let server = tokio::spawn(async move { acceptor.accept(b).await.map(|_| ()) });
+                    let r = upgrade_tls(a, "v1.test").await;
+                    if good {
+                        let (tls, pinned) = r.unwrap();
+                        assert_eq!(tls_version(tls.get_ref().1), name);
+                        assert_eq!(pinned, extract_spki_public_key(&der(V1_CERT)).unwrap());
+                    } else {
+                        assert!(r.is_err(), "{name}: another key's signature was taken");
+                    }
+                    let _ = server.await;
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn short_rsa_keys_are_refused_saying_so() {
+        use rustls::client::danger::ServerCertVerifier;
+        let provider = rustls::crypto::ring::default_provider();
+        let verifier = RdpTofuVerifier::new(provider.signature_verification_algorithms);
+        let check = |pem: &str| {
+            verifier.verify_server_cert(
+                &der(pem),
+                &[],
+                &"short.test".try_into().unwrap(),
+                &[],
+                rustls::pki_types::UnixTime::now(),
+            )
+        };
+        assert!(check(V1_CERT).is_ok());
+        assert!(check(SHORT_CERT).is_err());
+        let why = verifier.refused.lock().unwrap().take().unwrap();
+        assert!(why.contains("1024-bit"), "{why}");
+    }
+
     #[test]
     fn rdp_tofu_verifier_rejects_invalid_tls_signatures() {
         use rustls::client::danger::ServerCertVerifier;
@@ -1952,9 +2167,7 @@ mod tests {
         use rustls::{DigitallySignedStruct, SignatureScheme};
 
         let provider = rustls::crypto::ring::default_provider();
-        let verifier = RdpTofuVerifier {
-            algs: provider.signature_verification_algorithms,
-        };
+        let verifier = RdpTofuVerifier::new(provider.signature_verification_algorithms);
         let bogus_cert = CertificateDer::from(vec![0x30, 0x03, 0x02, 0x01, 0x01]);
         use rustls::internal::msgs::codec::{Codec, Reader};
         let mut raw = Vec::with_capacity(68);
@@ -1982,6 +2195,11 @@ mod tests {
                 ..Default::default()
             };
             let cfg = config("u".into(), "p".into(), None, (1280, 720, 100), &opts, true);
+            // With NLA the server has the password already; without, it has
+            // to be told to sign in with it.
+            assert!(!cfg.autologon);
+            assert!(config("u".into(), "p".into(), None, (1280, 720, 100), &opts, false).autologon);
+            assert!(!config("u".into(), String::new(), None, (1280, 720, 100), &opts, false).autologon);
             assert_eq!(cfg.support_dyn_vc_gfx_protocol, color_depth == 32);
             assert!(cfg.enable_server_pointer && !cfg.pointer_software_rendering);
         }

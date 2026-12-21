@@ -68,6 +68,8 @@ pub(super) struct Peer<'a> {
     pub gateway: Option<&'a crate::gateway::Gateway>,
     /// Not empty: sign in with this user and a password (X509Plain).
     pub user: &'a str,
+    /// The previous attempt ended in [`Outcome::Again`].
+    pub in_clear: bool,
 }
 
 /// The server turned the credentials down (X509Plain): a saved password may
@@ -138,7 +140,8 @@ where
     }
     let mut types = vec![0u8; count as usize];
     s.read_exact(&mut types).await?;
-    let in_clear_before = in_clear.is_ok() && CLASSIC_ONLY.lock().unwrap_or_else(|e| e.into_inner()).contains(&id);
+    let in_clear_before =
+        in_clear.is_ok() && (peer.in_clear || CLASSIC_ONLY.lock().unwrap_or_else(|e| e.into_inner()).contains(&id));
     if !types.contains(&VENCRYPT) || in_clear_before {
         in_clear.map_err(anyhow::Error::msg)?;
         // vnc-rs reads the version and the list again, and its answer to
@@ -197,7 +200,10 @@ where
         if peer.mode == VncEncryption::Required || !types.iter().any(|t| CLASSIC.contains(t)) {
             bail!("{why}");
         }
-        CLASSIC_ONLY.lock().unwrap_or_else(|e| e.into_inner()).push(id);
+        // Any other reason depends on the profile: with a user it may fit.
+        if anonymous {
+            CLASSIC_ONLY.lock().unwrap_or_else(|e| e.into_inner()).push(id);
+        }
         tty.info(&tr!("Not encrypted: {}. Connecting again without TLS…", why));
         return Ok(Outcome::Again);
     };
@@ -815,6 +821,28 @@ m9u3dEwFU8QdrP125CFGLtKkieHhnGcwvX1Tn4yjvC0ZlALebA1z5ib2
         s2.write(b"secret\r".to_vec());
         assert_eq!(next(&rx).outer, Some(2));
         drop(s);
+    }
+
+    /// The server encrypts, but not for this profile: in the clear this time,
+    /// and encrypted as soon as the profile has the user it takes.
+    #[test]
+    fn encryption_that_didnt_fit_the_profile_is_tried_again() {
+        let (port, rx) = serve(vec![Plan::vencrypt(&[262]); 3]);
+        let s = connect_session(target(port, "", VncEncryption::IfOffered));
+        wait_for(&s, "VNC password");
+        s.write(b"secret\r".to_vec());
+        assert_eq!(next(&rx).outer, Some(19));
+        assert_eq!(next(&rx).outer, Some(2));
+        drop(s);
+
+        let s = connect_session(target(port, "ana", VncEncryption::IfOffered));
+        wait_for(&s, "(yes/no)?");
+        s.write(b"yes\r".to_vec());
+        wait_for(&s, "Password for ana");
+        s.write(b"good\r".to_vec());
+        let seen = next(&rx);
+        assert_eq!((seen.outer, seen.subtype), (Some(19), Some(262)));
+        assert!(seen.desktop, "{seen:?}");
     }
 
     /// With encryption off, VeNCrypt is never chosen.

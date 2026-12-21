@@ -162,6 +162,66 @@ fn forget(gw: &str) {
     }
 }
 
+/// The gateways of a `gw_list` answer whose tunnel is down.
+fn down_gateways(list: &serde_json::Value) -> BTreeSet<String> {
+    list["gateways"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|g| g["state"].as_str().is_some_and(|s| s.starts_with("down")))
+        .filter_map(|g| g["id"].as_str().map(String::from))
+        .collect()
+}
+
+/// Registers in [`PARENTS`] the gateway a new one goes out through, before
+/// the agent creates it: idle expiry then leaves the parent alone without
+/// anybody holding its transition for as long as the child takes to come up.
+/// Dropped without [`Nested::keep`], it puts back what there was, unless a
+/// `gw_down` changed it meanwhile.
+struct Nested {
+    id: String,
+    now: Option<String>,
+    before: Option<String>,
+    kept: bool,
+}
+
+impl Nested {
+    fn register(id: &str, parent: Option<&str>) -> Nested {
+        let now = parent.map(String::from);
+        let mut p = parents();
+        let before = match &now {
+            Some(parent) => p.insert(id.to_string(), parent.clone()),
+            None => p.remove(id),
+        };
+        Nested {
+            id: id.to_string(),
+            now,
+            before,
+            kept: false,
+        }
+    }
+
+    fn keep(mut self) {
+        self.kept = true;
+    }
+}
+
+impl Drop for Nested {
+    fn drop(&mut self) {
+        if self.kept {
+            return;
+        }
+        let mut p = parents();
+        if p.get(&self.id) != self.now.as_ref() {
+            return;
+        }
+        match self.before.take() {
+            Some(before) => p.insert(self.id.clone(), before),
+            None => p.remove(&self.id),
+        };
+    }
+}
+
 /// Gateways idle for longer than their limit at `now`. One with another
 /// gateway up inside it (`parents`: child → parent) waits for that one, which
 /// has its own limit and would go down with it.
@@ -249,10 +309,25 @@ pub fn serve(
                 continue;
             }
         };
+        // Both answers are for the app, which would otherwise wait for a VM
+        // that seems not to be there.
+        let refuse = |mut client: std::os::unix::net::UnixStream, error: String| {
+            let _ = client.set_write_timeout(Some(Duration::from_secs(1)));
+            let _ = writeln!(
+                client,
+                "{}",
+                serde_json::json!({"ok": false, "refused": true, "error": error})
+            );
+        };
         if !bridge::authorized_peer(&client) {
+            refuse(
+                client,
+                msg!("the running gateway VM belongs to another copy of Cefiro Terminal: restart the VM"),
+            );
             continue;
         }
         let Some(guard) = DaemonConnGuard::acquire() else {
+            refuse(client, msg!("too many connections to the gateway VM"));
             continue;
         };
         let (dial, status) = (dial.clone(), status.clone());
@@ -328,26 +403,31 @@ pub fn serve(
                 }
                 Some("gw_up") => {
                     // Lock `id` and `parent` (if any) in canonical order so `expire_idle_gateways`
-                    // and `gw_down` cannot race with `PARENTS` registration.
-                    let gates = transitions(req["id"].as_str().into_iter().chain(req["parent"].as_str()));
-                    let _guards: Vec<_> = gates
-                        .iter()
-                        .map(|g| g.lock().unwrap_or_else(|e| e.into_inner()))
+                    // and `gw_down` cannot race with `PARENTS` registration. Only `id` stays
+                    // locked while the agent creates it: streams through the parent go on.
+                    let id = req["id"].as_str().unwrap_or_default();
+                    let parent = req["parent"].as_str().filter(|p| *p != id);
+                    let gates: Vec<_> = std::iter::once(id)
+                        .chain(parent)
+                        .collect::<BTreeSet<&str>>()
+                        .into_iter()
+                        .map(|g| (g == id, transition(g)))
                         .collect();
+                    let mut guards: Vec<_> = gates
+                        .iter()
+                        .map(|(own, g)| (*own, g.lock().unwrap_or_else(|e| e.into_inner())))
+                        .collect();
+                    let nested = Nested::register(id, parent);
+                    guards.retain(|(own, _)| *own);
                     match dial() {
                         Ok(mut agent) => {
                             if writeln!(agent, "{line}").is_ok() {
                                 let _ = agent.set_read_timeout(Some(Duration::from_secs(60)));
                                 if let Ok(reply) = bridge::read_line_unbuffered(&mut agent) {
                                     if serde_json::from_str::<serde_json::Value>(&reply).is_ok_and(|v| v["ok"] == true)
-                                        && let Some(id) = req["id"].as_str()
                                     {
                                         uses().remove(id);
-                                        if let Some(parent) = req["parent"].as_str() {
-                                            parents().insert(id.to_string(), parent.to_string());
-                                        } else {
-                                            parents().remove(id);
-                                        }
+                                        nested.keep();
                                     }
                                     let _ = writeln!(client, "{reply}");
                                 }
@@ -388,7 +468,7 @@ fn lock_path(base: &Path) -> PathBuf {
 /// Takes the per-user daemon lock; `None` if another daemon holds it. The
 /// daemon that gets it writes its pid there, so the app can find it (and
 /// its process group) before `control.sock` exists, while the VM boots.
-fn lock(base: &Path) -> Result<Option<std::fs::File>, String> {
+fn lock(base: &Path) -> Result<Option<DaemonLock>, String> {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt;
     let mut f = std::fs::OpenOptions::new()
@@ -405,7 +485,18 @@ fn lock(base: &Path) -> Result<Option<std::fs::File>, String> {
     }
     // Only now: truncating before the lock would erase the holder's pid.
     let _ = f.set_len(0).and_then(|()| writeln!(f, "{}", std::process::id()));
-    Ok(Some(f))
+    Ok(Some(DaemonLock(f)))
+}
+
+/// The daemon lock, until it is dropped. Unlocking is explicit: a process
+/// that another thread is starting right then (gvproxy, `codesign`) holds a
+/// copy of the descriptor for a moment, and with it the lock.
+struct DaemonLock(std::fs::File);
+
+impl Drop for DaemonLock {
+    fn drop(&mut self) {
+        unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&self.0), libc::LOCK_UN) };
+    }
 }
 
 /// Who holds the daemon lock of `base` ([`lock_holder`]).
@@ -531,7 +622,17 @@ impl Watch {
 #[cfg(target_os = "macos")]
 fn expire_idle_gateways(dial: &Dial) {
     let now = now_secs();
-    let children = parents().clone();
+    let mut children = parents().clone();
+    // A gateway inside another one whose own tunnel dropped keeps nothing up.
+    let mut down = BTreeSet::new();
+    if idle_expired(&uses(), &BTreeMap::new(), now)
+        .iter()
+        .any(|id| children.values().any(|parent| parent == id))
+        && let Ok(list) = bridge::request_timeout(dial, &serde_json::json!({ "op": "gw_list" }), Duration::from_secs(5))
+    {
+        down = down_gateways(&list);
+        children.retain(|child, _| !down.contains(child));
+    }
     let expired = idle_expired(&uses(), &children, now);
     for id in expired {
         let gate = transition(&id);
@@ -541,7 +642,9 @@ fn expire_idle_gateways(dial: &Dial) {
         let still_idle = uses()
             .get(&id)
             .is_some_and(|u| u.idle_s > 0 && u.active == 0 && now_secs().saturating_sub(u.last) >= u.idle_s)
-            && !parents().values().any(|parent| *parent == id);
+            && !parents()
+                .iter()
+                .any(|(child, parent)| *parent == id && !down.contains(child));
         if !still_idle {
             continue;
         }
@@ -754,7 +857,7 @@ mod tests {
 
     #[test]
     fn idle_transition_serializes_only_the_affected_gateway() {
-        let _test = DAEMON_TEST.lock().unwrap();
+        let _test = DAEMON_TEST.lock().unwrap_or_else(|e| e.into_inner());
         const GW: &str = "idle-race";
         let gate = transition(GW);
         let closing = gate.lock().unwrap();
@@ -785,7 +888,7 @@ mod tests {
 
     #[test]
     fn a_stream_keeps_the_gateways_it_goes_through() {
-        let _test = DAEMON_TEST.lock().unwrap();
+        let _test = DAEMON_TEST.lock().unwrap_or_else(|e| e.into_inner());
         parents().insert("inner.1".into(), "outer.1".into());
         parents().insert("deep.1".into(), "inner.1".into());
         assert_eq!(lineage("deep.1"), ["deep.1", "inner.1", "outer.1"]);
@@ -824,7 +927,7 @@ mod tests {
 
     #[test]
     fn daemon_requests_and_lock() {
-        let _test = DAEMON_TEST.lock().unwrap();
+        let _test = DAEMON_TEST.lock().unwrap_or_else(|e| e.into_inner());
         LAST_USE.store(0, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("cefiro-terminal-vmd-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -890,7 +993,7 @@ mod tests {
         assert!(Arc::ptr_eq(&pair[0], &transition("a-gw")));
         assert!(Arc::ptr_eq(&pair[1], &transition("z-gw")));
 
-        // `gw_up` with a parent waits on `transition(parent)` before dialing and updating `PARENTS`.
+        // `gw_up` with a parent waits on `transition(parent)` before updating `PARENTS` and dialing.
         let parent_gate = transition("outer-race");
         let parent_guard = parent_gate.lock().unwrap();
         let path_up = path.clone();
@@ -926,5 +1029,65 @@ mod tests {
         assert!(!parents().contains_key("inner-race"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// While the agent creates a gateway inside another one, streams through
+    /// the outer one still open; if it fails, nothing is left registered.
+    #[test]
+    fn a_nested_gateway_does_not_block_its_parent() {
+        let _test = DAEMON_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("cefiro-terminal-vmd-nest-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = control_path(&dir);
+        let _ = std::fs::remove_file(&path);
+        let l = UnixListener::bind(&path).unwrap();
+        let (asked_tx, asked_rx) = std::sync::mpsc::channel::<()>();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let (asked_tx, go_rx) = (Mutex::new(asked_tx), Arc::new(Mutex::new(go_rx)));
+        let dial: Dial = Arc::new(move || {
+            let (ours, theirs) = UnixStream::pair()?;
+            let (asked, go) = (asked_tx.lock().unwrap().clone(), go_rx.clone());
+            std::thread::spawn(move || {
+                let mut s = theirs;
+                bridge::read_line_unbuffered(&mut s).unwrap();
+                asked.send(()).unwrap();
+                go.lock().unwrap().recv().unwrap();
+                writeln!(s, r#"{{"ok":false,"error":"no"}}"#).unwrap();
+            });
+            Ok(ours)
+        });
+        std::thread::spawn(move || serve(l, dial, Arc::new(|| serde_json::json!({}))));
+        let up = std::thread::spawn(move || {
+            let mut s = UnixStream::connect(&path).unwrap();
+            writeln!(s, r#"{{"op":"gw_up","id":"nest-in","parent":"nest-out"}}"#).unwrap();
+            let mut r = String::new();
+            BufReader::new(s).read_line(&mut r).unwrap();
+            r
+        });
+        asked_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(parents().get("nest-in").map(String::as_str), Some("nest-out"));
+        let (open_tx, open_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            drop(Stream::open("nest-out"));
+            open_tx.send(())
+        });
+        let opened = open_rx.recv_timeout(Duration::from_secs(10));
+        go_tx.send(()).unwrap();
+        assert!(up.join().unwrap().contains("\"ok\":false"));
+        opened.expect("a stream through the parent must not wait for its child");
+        assert!(!parents().contains_key("nest-in"), "it never came up");
+        forget("nest-out");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gateways_that_dropped() {
+        let list = serde_json::json!({"ok": true, "gateways": [
+            {"id": "a", "state": "up"},
+            {"id": "b", "state": "down (no wg0)"},
+            {"id": "c", "state": "connecting"},
+        ]});
+        assert_eq!(down_gateways(&list), BTreeSet::from(["b".to_string()]));
+        assert!(down_gateways(&serde_json::json!({"ok": true})).is_empty());
     }
 }

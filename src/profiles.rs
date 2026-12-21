@@ -1065,7 +1065,8 @@ pub fn is_gateway_id(id: &str) -> bool {
 /// Why a gateway of this kind cannot go out through `outer` (with the
 /// gateways above it in `via`), if it cannot: a command runs on the Mac, and
 /// a VPN starts in the micro-VM, so it only goes inside other VPNs of the VM,
-/// up to `MAX_NESTING` deep.
+/// up to `MAX_NESTING` deep. The SAML login of FortiGate is made from the Mac,
+/// before the VPN exists, so its server would not be reached through `outer`.
 pub fn nesting_problem(kind: &crate::gateway::GatewayKind, outer: Option<&Gateway>) -> Option<String> {
     let outer = outer?;
     match kind {
@@ -1082,6 +1083,11 @@ pub fn nesting_problem(kind: &crate::gateway::GatewayKind, outer: Option<&Gatewa
                 ))
             } else if hops.len() >= max {
                 Some(tr!("At most {} VPNs can go inside one another.", max))
+            } else if matches!(k, crate::gateway::GatewayKind::Fortivpn { saml: true, .. }) {
+                Some(
+                    tr!("A FortiGate VPN with SAML can't go inside another VPN: the login is made from this Mac.")
+                        .to_string(),
+                )
             } else {
                 None
             }

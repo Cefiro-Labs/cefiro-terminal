@@ -268,3 +268,7 @@
 "{} can't have spaces" = "no se admiten espacios en {}"
 "{} can't have “[”, “]” or “=”" = "no se admite «[», «]» ni «=» en {}"
 "{}: only letters, numbers and hyphens, separated by commas" = "{}: solo letras, números y guiones, separados por comas"
+"a line of the OpenVPN configuration is too long" = "una línea de la configuración de OpenVPN es demasiado larga"
+"invalid inline tag in OpenVPN: {line}" = "etiqueta en línea no válida en OpenVPN: {line}"
+"the running gateway VM belongs to another copy of Cefiro Terminal: restart the VM" = "la VM de gateways en marcha es de otra copia de Cefiro Terminal: reinicia la VM"
+"too many connections to the gateway VM" = "demasiadas conexiones a la VM de gateways"

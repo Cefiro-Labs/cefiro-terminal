@@ -632,6 +632,10 @@ impl Render for TextArea {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme();
         let focused = self.focus.is_focused(window);
+        if !focused {
+            // A dead key left halfway doesn't wait for the focus to come back.
+            self.marked = None;
+        }
         let entity = cx.entity();
         let focus = self.focus.clone();
         let text = self.text.clone();

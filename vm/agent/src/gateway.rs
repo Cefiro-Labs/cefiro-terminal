@@ -1040,6 +1040,52 @@ fn resolve_through(
     Ok(SocketAddr::new(ip, port))
 }
 
+/// The name of the server `vpn` connects to, which its own client resolves
+/// inside the gateway; `None` if it is an address or the client is not asked.
+fn server_name(vpn: &Vpn) -> Option<String> {
+    let hostport = match vpn {
+        Vpn::Openconnect { server, .. } => {
+            let s = server.trim();
+            let s = s.split_once("://").map_or(s, |(_, rest)| rest);
+            s.split('/').next().unwrap_or_default().to_string()
+        }
+        Vpn::Openfortivpn { server, .. } => server.trim().to_string(),
+        Vpn::Openvpn { config, .. } => ovpn_remote(config)?,
+        Vpn::Ipsec { spec: Some(spec), .. } => spec.server.trim().to_string(),
+        _ => return None,
+    };
+    let (host, _) = clients::split_host_port(&hostport, "");
+    (!host.is_empty() && host.parse::<IpAddr>().is_err()).then(|| host.to_string())
+}
+
+/// The first `remote` of an OpenVPN configuration.
+fn ovpn_remote(config: &str) -> Option<String> {
+    let mut in_tag: Option<String> = None;
+    for line in ovpn::without_bom(config).lines() {
+        if let Some(tag) = &in_tag {
+            if ovpn::closes_tag(line, tag).ok()? {
+                in_tag = None;
+            }
+            continue;
+        }
+        let words = ovpn::tokenize(line).ok()?;
+        in_tag = ovpn::opens_tag(&words).ok()?;
+        if ovpn::directive(&words).as_deref() == Some("remote") {
+            return words.get(1).cloned();
+        }
+    }
+    None
+}
+
+/// The DNS servers a VPN client inside gateway `parent` starts with: those
+/// that `parent`'s resolver rules name for its server, else its tunnel's.
+fn client_dns(vpn: &Vpn, routing: &Routing, tunnel: &[IpAddr]) -> Vec<IpAddr> {
+    match server_name(vpn) {
+        Some(name) => parent_dns_route(&name, routing, tunnel).0,
+        None => tunnel.to_vec(),
+    }
+}
+
 /// What `up_with` knows of the gateway a new one goes out through.
 struct ParentInfo {
     id: String,
@@ -1065,7 +1111,7 @@ pub fn up_with(id: &str, vpn: Vpn, parent: Option<&str>, routing: Routing) -> Re
     let stdin: Arc<Mutex<Option<ChildStdin>>> = Default::default();
     let prompt: Arc<Mutex<PromptState>> = Default::default();
     let output_tx: Arc<Mutex<Option<mpsc::Sender<OutputMsg>>>> = Default::default();
-    let (index, seq, parent, mut guard) = {
+    let (index, seq, parent, client_servers, mut guard) = {
         let mut st = gateways();
         if st.map.contains_key(id) {
             return Err(msg!("the gateway {id} is already up"));
@@ -1101,7 +1147,18 @@ pub fn up_with(id: &str, vpn: Vpn, parent: Option<&str>, routing: Routing) -> Re
         st.next_gen = st.next_gen.wrapping_add(1);
         let seq = st.next_gen;
         let guard = ReserveGuard::new(&mut st, std::iter::once(index).chain(parent.as_ref().map(|p| p.index)));
-        let inherited_dns = parent.as_ref().map(|p| p.dns.servers.clone()).unwrap_or_default();
+        let outside_dns = match &parent {
+            Some(p) => p.dns.servers.clone(),
+            None => uplink_dns().to_vec(),
+        };
+        let client_servers = parent.as_ref().map(|p| client_dns(&vpn, &p.routing, &p.dns.servers));
+        // None of them are the new tunnel's own when read back.
+        let mut inherited_dns = parent.as_ref().map(|p| p.dns.servers.clone()).unwrap_or_default();
+        for ip in client_servers.iter().flatten() {
+            if !inherited_dns.contains(ip) {
+                inherited_dns.push(*ip);
+            }
+        }
         let placeholder = Gateway {
             seq,
             index,
@@ -1110,11 +1167,7 @@ pub fn up_with(id: &str, vpn: Vpn, parent: Option<&str>, routing: Routing) -> Re
             parent_index: parent.as_ref().map(|p| p.index),
             depth: parent.as_ref().map_or(0, |p| p.depth),
             routing: routing.clone(),
-            outside_dns: if parent.is_some() {
-                inherited_dns.clone()
-            } else {
-                uplink_dns().to_vec()
-            },
+            outside_dns,
             inherited_dns,
             latency: Default::default(),
             dns: vec![],
@@ -1129,10 +1182,10 @@ pub fn up_with(id: &str, vpn: Vpn, parent: Option<&str>, routing: Routing) -> Re
             output_tx: output_tx.clone(),
         };
         st.map.insert(id.to_string(), placeholder);
-        (index, seq, parent, guard)
+        (index, seq, parent, client_servers, guard)
     };
     let parent_index = parent.as_ref().map(|p| p.index);
-    let inherited = parent.as_ref().map(|p| p.dns.servers.as_slice());
+    let inherited = client_servers.as_deref();
     let client = (&log, &running, &stdin, &prompt, &output_tx, inherited);
     match &parent {
         Some(p) => push_log(
@@ -1940,6 +1993,44 @@ mod tests {
         let all = Routing::default();
         assert_eq!(connect_mark(ip("93.184.216.34"), &all), Some(MARK));
         assert_eq!(dns_route("example.com", &all, &tunnel, &outside), (tunnel, MARK));
+    }
+
+    /// A client inside another VPN resolves its server with what the outer
+    /// one's rules say for that name.
+    #[test]
+    fn nested_client_dns() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let tunnel = [ip("10.0.0.53")];
+        let r = Routing::parse("", false, "corp.test = 172.16.0.53", "").unwrap();
+        let ovpn = |config: &str| Vpn::Openvpn {
+            config: config.into(),
+            files: Default::default(),
+        };
+        let forti = |server: &str| -> Vpn {
+            serde_json::from_value(serde_json::json!({"type": "openfortivpn", "server": server})).unwrap()
+        };
+        let any = |server: &str| -> Vpn {
+            serde_json::from_value(
+                serde_json::json!({"type": "openconnect", "protocol": "anyconnect", "server": server}),
+            )
+            .unwrap()
+        };
+        for vpn in [
+            ovpn("client\n<ca>\nremote other.test\n</ca>\nremote vpn.corp.test 1194\n"),
+            forti("vpn.corp.test:10443"),
+            any("https://vpn.corp.test:443/group"),
+            any("vpn.corp.test"),
+        ] {
+            assert_eq!(client_dns(&vpn, &r, &tunnel), [ip("172.16.0.53")], "{vpn:?}");
+        }
+        for vpn in [
+            forti("vpn.example.org"),
+            forti("172.16.0.9:443"),
+            any("[fd00::1]:443"),
+            ovpn("client\n"),
+        ] {
+            assert_eq!(client_dns(&vpn, &r, &tunnel), tunnel, "{vpn:?}");
+        }
     }
 
     #[test]

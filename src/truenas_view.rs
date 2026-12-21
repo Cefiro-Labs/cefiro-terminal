@@ -225,16 +225,15 @@ fn row_action(
 }
 
 impl TrueNasView {
-    pub fn new(target: TrueNasTarget, link: Link, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let search = cx.new(|cx| TextInput::new(tr!("Filter by name, type or image…"), cx));
-        let secret_ph = match target.auth {
-            TrueNasAuth::ApiKey => tr!("API key"),
-            TrueNasAuth::Password => tr!("Password"),
-        };
-        let secret_input = cx.new(|cx| TextInput::new(secret_ph, cx).masked().revealable());
-
+    /// What the fields do, in the window the dashboard is in.
+    fn bind_inputs(
+        search: &Entity<TextInput>,
+        secret_input: &Entity<TextInput>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<Subscription> {
         let mut subs = Vec::new();
-        subs.push(cx.subscribe_in(&search, window, |_v, input, ev: &InputEvent, _, cx| {
+        subs.push(cx.subscribe_in(search, window, |_v, input, ev: &InputEvent, _, cx| {
             match ev {
                 InputEvent::Cancel => {
                     input.update(cx, |i, cx| {
@@ -248,7 +247,7 @@ impl TrueNasView {
             cx.notify();
         }));
         subs.push(
-            cx.subscribe_in(&secret_input, window, |v, _, ev: &InputEvent, window, cx| {
+            cx.subscribe_in(secret_input, window, |v, _, ev: &InputEvent, window, cx| {
                 if matches!(ev, InputEvent::Submit) {
                     v.submit_secret(window, cx);
                 } else if matches!(ev, InputEvent::Changed) && v.dashboard.error.take().is_some() {
@@ -256,6 +255,23 @@ impl TrueNasView {
                 }
             }),
         );
+        subs
+    }
+
+    /// The dashboard's tab moved to another window.
+    pub fn rebind_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self._subs = Self::bind_inputs(&self.search, &self.secret_input, window, cx);
+    }
+
+    pub fn new(target: TrueNasTarget, link: Link, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let search = cx.new(|cx| TextInput::new(tr!("Filter by name, type or image…"), cx));
+        let secret_ph = match target.auth {
+            TrueNasAuth::ApiKey => tr!("API key"),
+            TrueNasAuth::Password => tr!("Password"),
+        };
+        let secret_input = cx.new(|cx| TextInput::new(secret_ph, cx).masked().revealable());
+
+        let subs = Self::bind_inputs(&search, &secret_input, window, cx);
 
         let mut this = Self {
             target,
@@ -446,9 +462,13 @@ impl TrueNasView {
                 }
             }
             // The watch ended (without events, or it failed): refreshes by hand.
-            let _ = this.update(cx, |v, cx| {
+            let _ = this.update_in(cx, |v, window, cx| {
                 if v.live_gen == generation {
                     v.live = None;
+                    // Asked for just as it was ending.
+                    if let Some(req) = v.live_req.take() {
+                        v.start_live(req, window, cx);
+                    }
                     cx.notify();
                 }
             });
@@ -539,7 +559,14 @@ impl TrueNasView {
                         }
                         crate::session::set_link(&self.link, crate::session::LINK_CONNECTING)
                     }
-                    LiveState::Unavailable(_) => self.live = None,
+                    LiveState::Unavailable(_) => {
+                        self.live = None;
+                        // A refresh it was asked for reads the lists by itself.
+                        if let Some(req) = self.live_req.take() {
+                            self.start_live(req, window, cx);
+                            return;
+                        }
+                    }
                     _ => {}
                 }
                 self.live_state = Some(state);

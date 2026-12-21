@@ -84,6 +84,9 @@ pub enum VncEvent {
     /// with the Extended Clipboard it is UTF-8. Line endings are LF.
     ///
     Text(String),
+    /// The server announced new clipboard text without sending it (Extended
+    /// Clipboard). [`VncEvent::Text`] follows if it was asked for.
+    ClipboardAnnounced,
     /// If any unexpected error happens in the async process routines
     /// This event will propagate the error to the current context
     Error(String),

@@ -73,15 +73,38 @@ pub(super) enum Origin {
     Deleted,
 }
 
+/// An exclusive lock on a checkout directory. A concurrently starting shell
+/// can inherit the descriptor between fork and exec. Closing our copy alone
+/// would leave the lock held and a subsequent recovery could skip the edit.
+struct Lease(File);
+
+impl Lease {
+    fn try_acquire(dir: &Path) -> Option<Self> {
+        let file = File::open(dir).ok()?;
+        file.try_lock().ok()?;
+        Some(Self(file))
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 pub(super) struct Editing {
     pub local: PathBuf,
     pub remote: String,
     pub busy: bool,
     pub paused: bool,
     pub conflict: bool,
+    /// The last save failed because no file can be created next to it.
+    pub no_room: bool,
+    /// The user agreed to write straight into the file.
+    pub in_place: bool,
     pub origin: Origin,
     dir: PathBuf,
-    _lease: File,
+    _lease: Lease,
     record: Record,
     discard: bool,
 }
@@ -109,6 +132,7 @@ impl Editing {
         DirBuilder::new().mode(0o700).create(&dir)?;
         let lease = File::open(&dir)?;
         lease.lock()?;
+        let lease = Lease(lease);
         DirBuilder::new().mode(0o700).create(dir.join("data"))?;
         let local = dir.join("data").join(name);
         let record = Record {
@@ -131,6 +155,8 @@ impl Editing {
             busy: false,
             paused: false,
             conflict: false,
+            no_room: false,
+            in_place: false,
             origin: Origin::Here,
             discard: true,
         })
@@ -238,8 +264,7 @@ impl Editing {
         found
     }
     fn load(dir: PathBuf) -> Option<Self> {
-        let lease = File::open(&dir).ok()?;
-        lease.try_lock().ok()?;
+        let lease = Lease::try_acquire(&dir)?;
         let record: Record = serde_json::from_slice(&std::fs::read(dir.join("edit.json")).ok()?).ok()?;
         let name = validate_remote_name(record.remote.rsplit('/').next()?).ok()?;
         let local = dir.join("data").join(name);
@@ -255,6 +280,8 @@ impl Editing {
             busy: false,
             paused: true,
             conflict: false,
+            no_room: false,
+            in_place: false,
             origin: Origin::Here,
             discard: false,
         })
@@ -286,11 +313,20 @@ pub(super) fn save_copy(from: &Path, to: &Path) -> std::io::Result<()> {
 /// A profile was deleted: drop its unlocked editor checkouts that have
 /// nothing unsent, and keep the others (marked as such) to be recovered.
 pub(crate) fn delete_profile_checkouts(profile_id: &str) {
+    // Those open in a tab are locked: they are marked when it closes.
+    let mut gone = GONE.lock().unwrap_or_else(|e| e.into_inner());
+    if !gone.iter().any(|p| p == profile_id) {
+        gone.push(profile_id.to_owned());
+    }
+    drop(gone);
     let Ok(dirs) = root().and_then(std::fs::read_dir) else {
         return;
     };
     forget_profile_in(dirs, profile_id);
 }
+
+/// Profiles deleted since Cefiro Terminal started.
+static GONE: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 fn forget_profile_in(dirs: std::fs::ReadDir, profile_id: &str) {
     for entry in dirs.flatten() {
@@ -298,12 +334,9 @@ fn forget_profile_in(dirs: std::fs::ReadDir, profile_id: &str) {
         if !entry.file_type().is_ok_and(|t| t.is_dir()) {
             continue;
         }
-        let Ok(lease) = File::open(&dir) else {
+        let Some(_lease) = Lease::try_acquire(&dir) else {
             continue;
         };
-        if lease.try_lock().is_err() {
-            continue;
-        }
         let Ok(bytes) = std::fs::read(dir.join("edit.json")) else {
             continue;
         };
@@ -331,6 +364,16 @@ impl Drop for Editing {
     fn drop(&mut self) {
         if self.discard || (!self.paused && !self.busy && !self.dirty()) {
             let _ = std::fs::remove_dir_all(&self.dir);
+            return;
+        }
+        let gone = self
+            .record
+            .profile_id
+            .as_ref()
+            .is_some_and(|p| GONE.lock().unwrap_or_else(|e| e.into_inner()).contains(p));
+        if gone && !self.record.orphaned {
+            self.record.orphaned = true;
+            let _ = self.save();
         }
     }
 }
@@ -363,6 +406,26 @@ mod tests {
         std::fs::remove_dir(root).unwrap();
     }
 
+    /// A profile deleted while its tab was open (its checkout locked) leaves
+    /// the unsent changes marked when the tab closes.
+    #[::core::prelude::v1::test]
+    fn edits_open_when_their_profile_goes() {
+        let root = std::env::temp_dir().join(crate::profiles::new_id("test-edit-open"));
+        let id = crate::profiles::new_id("p");
+        let mut e = Editing::create(root.clone(), "s1", Some(&id), "u@h:22", "/x/a", "a").unwrap();
+        std::fs::write(&e.local, b"first").unwrap();
+        e.record((Some(5), Some(1)), None, Some(SystemTime::UNIX_EPOCH))
+            .unwrap();
+        delete_profile_checkouts(&id);
+        assert!(!e.record.orphaned && e.dirty());
+        drop(e);
+        let found = Editing::recover_in(std::fs::read_dir(&root).unwrap(), "s2", None, "other").pop();
+        let found = found.expect("offered from any connection");
+        assert_eq!(found.origin, Origin::Deleted);
+        found.discard();
+        std::fs::remove_dir(root).unwrap();
+    }
+
     /// A route change or a deleted profile never loses unsent changes: the
     /// checkout comes back from elsewhere (never to be sent from there), its
     /// bytes intact, and can be saved to a file or used with this connection.
@@ -390,8 +453,13 @@ mod tests {
         std::fs::write(&e.local, b"base").unwrap();
         e.record((Some(4), Some(1)), Some("cafe".into()), mtime(&e.local))
             .unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(20));
         std::fs::write(&e.local, b"unsent change").unwrap();
+        File::options()
+            .write(true)
+            .open(&e.local)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000))
+            .unwrap();
         e.paused = true;
         let dir = e.dir.clone();
         drop(e);
@@ -403,13 +471,21 @@ mod tests {
         assert_eq!(e.origin, Origin::OtherRoute);
         drop(e);
         // Another profile at the same address sees it too; an unrelated one doesn't.
-        assert_eq!(all("x", None, "u@h:22").len(), 1);
+        let same_host = all("x", None, "u@h:22");
+        assert_eq!(same_host.len(), 1);
+        // A shell starting concurrently can inherit the open directory until
+        // exec. Keep a duplicate descriptor alive across the profile deletion.
+        let inherited = same_host[0]._lease.0.try_clone().unwrap();
+        drop(same_host);
         assert!(all("x", Some("p9"), "z@q:22").is_empty());
 
         // The profile is deleted: the clean checkout goes, the unsent one stays.
         forget_profile_in(std::fs::read_dir(&root).unwrap(), "p1");
         assert!(!sent_dir.exists() && dir.exists());
-        let mut e = all("x", Some("p9"), "z@q:22").pop().unwrap();
+        drop(inherited);
+        let mut e = all("x", Some("p9"), "z@q:22")
+            .pop()
+            .expect("an unsent edit must be recoverable after deleting its profile");
         assert_eq!(e.origin, Origin::Deleted);
         let copy = root.join("recovered.conf");
         save_copy(&e.local, &copy).unwrap();

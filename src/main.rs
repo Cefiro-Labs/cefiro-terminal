@@ -297,7 +297,7 @@ fn main() {
     // `--profile <name|id>` or a destination: confirmed in this app, or
     // handed to the one already running.
     let raw_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
-    let request = match cli::parse_args(raw_args.clone()) {
+    let request = match cli::parse_args(raw_args) {
         Ok(cli::Args::None) => None,
         Ok(cli::Args::Help) => {
             println!("{}", cli::usage());
@@ -322,11 +322,18 @@ fn main() {
                 eprintln!("cefiro-terminal: {e}");
                 std::process::exit(1);
             }
-            cli::Forwarded::NotRunning => {
-                if cli::relaunch_detached(&raw_args) {
-                    return;
+            cli::Forwarded::NotRunning => match cli::relaunch_detached(wire) {
+                Some(cli::Forwarded::Sent) => return,
+                Some(cli::Forwarded::Refused(e)) => {
+                    eprintln!("cefiro-terminal: {e}");
+                    std::process::exit(1);
                 }
-            }
+                Some(cli::Forwarded::NotRunning) => {
+                    eprintln!("cefiro-terminal: {}", tr!("Cefiro Terminal did not start in time."));
+                    std::process::exit(1);
+                }
+                None => {}
+            },
         }
     }
     let (incoming_tx, incoming_rx) = flume::unbounded::<cli::Incoming>();
@@ -410,6 +417,7 @@ fn main() {
         // Settings are written on their own thread: finish before quitting.
         cx.on_app_quit(|_| {
             settings::flush();
+            session::close_logs();
             async {}
         })
         .detach();

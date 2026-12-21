@@ -588,11 +588,28 @@ struct ApiClient {
     user: String,
     gateway: Option<crate::gateway::Gateway>,
     conn: Option<(BoxStream, Vec<u8>)>,
+    /// When the connection last carried something.
+    used: Instant,
     /// Requests sent, for the dashboard's request count.
     sent: usize,
 }
 
+/// Proxmox closes a connection that is idle for 5 seconds.
+#[cfg(not(test))]
+const MAX_IDLE: Duration = Duration::from_secs(3);
+#[cfg(test)]
+const MAX_IDLE: Duration = Duration::from_millis(300);
+
 impl ApiClient {
+    /// Forget a connection that has been idle too long (while the user was
+    /// answering something): a request that changes things is sent only once,
+    /// so it must not go out on one the server may have closed.
+    fn drop_idle(&mut self, method: &str) {
+        if method != "GET" && self.used.elapsed() > MAX_IDLE {
+            self.conn = None;
+        }
+    }
+
     fn new(host: String, port: u16, user: String, gateway: Option<crate::gateway::Gateway>) -> Self {
         let hh = host_header(&host, port);
         Self {
@@ -602,6 +619,7 @@ impl ApiClient {
             user,
             gateway,
             conn: None,
+            used: Instant::now(),
             sent: 0,
         }
     }
@@ -629,6 +647,7 @@ impl ApiClient {
         headers: &[(&str, &str)],
         body: &str,
     ) -> std::result::Result<HttpResponse, ListError> {
+        self.drop_idle(method);
         for attempt in 0..2 {
             let reused = self.conn.is_some();
             if self.conn.is_none() {
@@ -640,6 +659,7 @@ impl ApiClient {
             let (stream, buf) = self.conn.as_mut().unwrap();
             match http_request_keepalive(stream, buf, method, path, &self.hh, headers, body, true).await {
                 Ok(resp) => {
+                    self.used = Instant::now();
                     if !resp.keep_alive {
                         self.conn = None;
                     }
@@ -665,6 +685,7 @@ impl ApiClient {
         body: &str,
         tty: &Tty,
     ) -> Result<HttpResponse> {
+        self.drop_idle(method);
         for attempt in 0..2 {
             let reused = self.conn.is_some();
             if self.conn.is_none() {
@@ -676,6 +697,7 @@ impl ApiClient {
             let (stream, buf) = self.conn.as_mut().unwrap();
             match http_request_keepalive(stream, buf, method, path, &self.hh, headers, body, true).await {
                 Ok(resp) => {
+                    self.used = Instant::now();
                     if !resp.keep_alive {
                         self.conn = None;
                     }
@@ -1130,10 +1152,12 @@ async fn open_interactive_client(target: &ProxmoxTarget, tty: &Tty) -> Result<Ap
         .await
         {
             Ok((stream, obs)) => {
+                let connected = Instant::now();
                 // Never fall back past a certificate mismatch or user refusal.
                 verify_tofu_interactive(&SERVICE, target.gateway.as_ref(), host, target.port, &obs, tty).await?;
                 let mut api = ApiClient::new(host.clone(), target.port, target.user.clone(), target.gateway.clone());
                 api.conn = Some((Box::new(stream), Vec::with_capacity(2048)));
+                api.used = connected;
                 return Ok(api);
             }
             Err(e) => last_err = Some(e),
@@ -1156,9 +1180,9 @@ async fn authenticate_interactive(
     // host and route: renewed, it needs neither the password nor a code.
     if target.auth == ProxmoxAuth::Password {
         let username = pve_username(user);
-        let key = TicketKey::new(&username, &api.host, target.port, target.gateway.as_ref());
+        let slot = TicketSlot::new(&username, &api.host, target.port, target.gateway.as_ref());
         let digest = saved.as_deref().filter(|s| !s.is_empty()).map(secret_digest);
-        if let Some(Cached::Fresh(t) | Cached::Renew(t)) = cached_ticket(&key, digest.as_ref()) {
+        if let Some(Cached::Fresh(t) | Cached::Renew(t)) = cached_ticket(&slot, digest.as_ref()) {
             let body = format!(
                 "username={}&password={}",
                 url_encode(&t.username),
@@ -1172,10 +1196,10 @@ async fn authenticate_interactive(
                 && let Ok(renewed) = ticket_from(&data, &t.username, t.secret)
             {
                 let creds = renewed.creds();
-                keep_ticket(key, renewed);
+                keep_ticket(&slot, renewed);
                 return Ok((creds, None));
             }
-            forget_ticket(&key);
+            forget_ticket(&slot);
         }
     }
     let mut newly_typed: Option<String> = None;
@@ -1201,6 +1225,7 @@ async fn authenticate_interactive(
         }
         ProxmoxAuth::Password => {
             let username = pve_username(user);
+            let slot = TicketSlot::new(&username, &api.host, target.port, target.gateway.as_ref());
             let body = format!("username={}&password={}", url_encode(&username), url_encode(&secret));
             let resp = api
                 .request_interactive("POST", "/api2/json/access/ticket", &[], &body, tty)
@@ -1244,10 +1269,7 @@ async fn authenticate_interactive(
             let ticket = ticket_from(&data, &username, secret_digest(&secret))?;
             let creds = ticket.creds();
             // Kept for the dashboard and other consoles of this account and route.
-            keep_ticket(
-                TicketKey::new(&username, &api.host, target.port, target.gateway.as_ref()),
-                ticket,
-            );
+            keep_ticket(&slot, ticket);
             Ok((creds, newly_typed))
         }
     }
@@ -1317,6 +1339,29 @@ struct TicketKey {
     route: String,
 }
 
+#[derive(Default)]
+struct Tickets {
+    kept: HashMap<TicketKey, Ticket>,
+    /// How many times each account was signed out.
+    signed_out: HashMap<TicketKey, u64>,
+}
+
+/// Where a request keeps the ticket it signs in with: nowhere, if the
+/// account is signed out while it is under way.
+#[derive(Debug, Clone)]
+struct TicketSlot {
+    key: TicketKey,
+    signed_out: u64,
+}
+
+impl TicketSlot {
+    fn new(username: &str, host: &str, port: u16, gateway: Option<&crate::gateway::Gateway>) -> Self {
+        let key = TicketKey::new(username, host, port, gateway);
+        let signed_out = tickets().signed_out.get(&key).copied().unwrap_or_default();
+        TicketSlot { key, signed_out }
+    }
+}
+
 impl TicketKey {
     fn new(username: &str, host: &str, port: u16, gateway: Option<&crate::gateway::Gateway>) -> Self {
         TicketKey {
@@ -1366,9 +1411,9 @@ impl Ticket {
 const TICKET_REUSE: Duration = Duration::from_secs(60 * 60);
 const TICKET_LIFETIME: Duration = Duration::from_secs(115 * 60);
 
-static TICKETS: LazyLock<Mutex<HashMap<TicketKey, Ticket>>> = LazyLock::new(Default::default);
+static TICKETS: LazyLock<Mutex<Tickets>> = LazyLock::new(Default::default);
 
-fn tickets() -> std::sync::MutexGuard<'static, HashMap<TicketKey, Ticket>> {
+fn tickets() -> std::sync::MutexGuard<'static, Tickets> {
     TICKETS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -1384,15 +1429,18 @@ enum Cached {
     Renew(Ticket),
 }
 
-/// The ticket kept for `key`, if it has not expired and came from `secret`
-/// (`None`: whichever); an expired one, or one from another password, is
-/// forgotten.
-fn cached_ticket(key: &TicketKey, secret: Option<&[u8; 32]>) -> Option<Cached> {
+/// The ticket kept for `slot`, if it has not expired and came from `secret`
+/// (`None`: whichever). An expired one is forgotten; one from another
+/// password stays for whoever has that password, which may be the good one.
+fn cached_ticket(slot: &TicketSlot, secret: Option<&[u8; 32]>) -> Option<Cached> {
     let mut map = tickets();
-    let t = map.get(key)?;
+    let t = map.kept.get(&slot.key)?;
     let age = t.issued.elapsed();
-    if age >= TICKET_LIFETIME || secret.is_some_and(|s| *s != t.secret) {
-        map.remove(key);
+    if age >= TICKET_LIFETIME {
+        map.kept.remove(&slot.key);
+        return None;
+    }
+    if secret.is_some_and(|s| *s != t.secret) {
         return None;
     }
     let t = t.clone();
@@ -1403,12 +1451,15 @@ fn cached_ticket(key: &TicketKey, secret: Option<&[u8; 32]>) -> Option<Cached> {
     })
 }
 
-fn keep_ticket(key: TicketKey, ticket: Ticket) {
-    tickets().insert(key, ticket);
+fn keep_ticket(slot: &TicketSlot, ticket: Ticket) {
+    let mut map = tickets();
+    if map.signed_out.get(&slot.key).copied().unwrap_or_default() == slot.signed_out {
+        map.kept.insert(slot.key.clone(), ticket);
+    }
 }
 
-fn forget_ticket(key: &TicketKey) {
-    tickets().remove(key);
+fn forget_ticket(slot: &TicketSlot) {
+    tickets().kept.remove(&slot.key);
 }
 
 /// Sign `target`'s account out: forget its tickets on its hosts (and
@@ -1416,15 +1467,14 @@ fn forget_ticket(key: &TicketKey) {
 /// signs in again, with a new code if the account has 2FA.
 pub fn sign_out(target: &ProxmoxTarget, also: Option<&str>) {
     let username = pve_username(&target.user);
-    let route = route_id(target.gateway.as_ref());
     let mut hosts: Vec<String> = candidate_hosts(&target.host, &target.fallback_hosts);
     hosts.extend(also.map(String::from));
-    let hosts: Vec<String> = hosts
-        .iter()
-        .map(|h| TicketKey::new(&username, h, target.port, None).host)
-        .collect();
-    tickets()
-        .retain(|k, _| !(k.user == username && k.port == target.port && k.route == route && hosts.contains(&k.host)));
+    let mut map = tickets();
+    for h in &hosts {
+        let key = TicketKey::new(&username, h, target.port, target.gateway.as_ref());
+        map.kept.remove(&key);
+        *map.signed_out.entry(key).or_default() += 1;
+    }
 }
 
 /// The ticket in a `/access/ticket` answer.
@@ -1906,7 +1956,7 @@ struct Pve {
     creds: AuthCreds,
     /// With a password: the ticket's key, the user and the password, to sign
     /// in again once if the ticket expires while reading.
-    relogin: Option<(TicketKey, String, String)>,
+    relogin: Option<(TicketSlot, String, String)>,
 }
 
 impl Pve {
@@ -1953,20 +2003,20 @@ impl Pve {
             }),
             ProxmoxAuth::Password => {
                 let username = pve_username(user);
-                let key = TicketKey::new(&username, &api.host, a.port, a.gateway);
+                let slot = TicketSlot::new(&username, &api.host, a.port, a.gateway);
                 let digest = secret_digest(secret);
-                let creds = match cached_ticket(&key, Some(&digest)) {
+                let creds = match cached_ticket(&slot, Some(&digest)) {
                     Some(Cached::Fresh(t)) => t.creds(),
-                    Some(Cached::Renew(t)) => match renew_ticket(&mut api, &key, &t).await? {
+                    Some(Cached::Renew(t)) => match renew_ticket(&mut api, &slot, &t).await? {
                         Some(c) => c,
-                        None => ticket_login(&mut api, &key, &username, secret, a.otp).await?,
+                        None => ticket_login(&mut api, &slot, &username, secret, a.otp).await?,
                     },
-                    None => ticket_login(&mut api, &key, &username, secret, a.otp).await?,
+                    None => ticket_login(&mut api, &slot, &username, secret, a.otp).await?,
                 };
                 Ok(Pve {
                     api,
                     creds,
-                    relogin: Some((key, username, secret.to_string())),
+                    relogin: Some((slot, username, secret.to_string())),
                 })
             }
         }
@@ -1992,9 +2042,9 @@ impl Pve {
         if resp.status != 401 {
             return Ok(resp);
         }
-        if let Some((key, username, secret)) = self.relogin.take() {
-            forget_ticket(&key);
-            self.creds = ticket_login(&mut self.api, &key, &username, &secret, None).await?;
+        if let Some((slot, username, secret)) = self.relogin.take() {
+            forget_ticket(&slot);
+            self.creds = ticket_login(&mut self.api, &slot, &username, &secret, None).await?;
             let resp = self
                 .api
                 .request_non_interactive("GET", path, &self.creds.headers(false), "")
@@ -2026,8 +2076,8 @@ impl Pve {
             .request_non_interactive(method, path, &self.creds.headers(true), body)
             .await?;
         if resp.status == 401 {
-            if let Some((key, ..)) = &self.relogin {
-                forget_ticket(key);
+            if let Some((slot, ..)) = &self.relogin {
+                forget_ticket(slot);
             }
             return Err(ListError::Other(
                 tr!("The Proxmox session expired before the request was carried out; nothing was changed. Try again.")
@@ -2044,10 +2094,10 @@ impl Pve {
 }
 
 /// Sign in with the password (and `otp` when the account has 2FA) for a new
-/// ticket, kept for `key`.
+/// ticket, kept in `slot`.
 async fn ticket_login(
     api: &mut ApiClient,
-    key: &TicketKey,
+    slot: &TicketSlot,
     username: &str,
     secret: &str,
     otp: Option<&str>,
@@ -2093,7 +2143,7 @@ async fn ticket_login(
     }
     let ticket = ticket_from(&data, username, secret_digest(secret))?;
     let creds = ticket.creds();
-    keep_ticket(key.clone(), ticket);
+    keep_ticket(slot, ticket);
     Ok(creds)
 }
 
@@ -2101,7 +2151,7 @@ async fn ticket_login(
 /// forgotten, and the caller signs in again).
 async fn renew_ticket(
     api: &mut ApiClient,
-    key: &TicketKey,
+    slot: &TicketSlot,
     t: &Ticket,
 ) -> std::result::Result<Option<AuthCreds>, AccessError> {
     let body = format!(
@@ -2120,11 +2170,11 @@ async fn renew_ticket(
     match renewed {
         Some(n) => {
             let creds = n.creds();
-            keep_ticket(key.clone(), n);
+            keep_ticket(slot, n);
             Ok(Some(creds))
         }
         None => {
-            forget_ticket(key);
+            forget_ticket(slot);
             Ok(None)
         }
     }
@@ -2678,15 +2728,20 @@ pub enum TaskOutcome {
     StillRunning,
 }
 
-/// Once a state-changing request has already succeeded, an authentication
-/// expiry while polling its task or status must never surface as
-/// `AccessError::NeedsCode` (which tells the UI that nothing was done).
-fn post_change_auth_error(e: AccessError) -> AccessError {
+/// Once a state-changing request has already succeeded, a failure while
+/// polling its task or status must not read as if nothing was done
+/// (`AccessError::NeedsCode`), nor as if the action itself had failed.
+fn unverified(e: AccessError) -> AccessError {
     match e {
         AccessError::NeedsCode { .. } | AccessError::List(ListError::Rejected(_)) => ListError::Other(
             tr!("The action was sent to Proxmox, but the session expired before its completion could be checked.")
                 .into(),
         )
+        .into(),
+        AccessError::List(ListError::Other(why)) => ListError::Other(tr!(
+            "The action was sent to Proxmox, but its result couldn't be checked: {why}",
+            why = why
+        ))
         .into(),
         other => other,
     }
@@ -2712,11 +2767,11 @@ async fn wait_task(
     );
     let mut wait = Duration::from_millis(400);
     loop {
-        let resp = pve.get(&path).await.map_err(post_change_auth_error)?;
+        let resp = pve.get(&path).await.map_err(unverified)?;
         if resp.status == 403 {
             return Ok(TaskOutcome::Untracked);
         }
-        let data = parse_pve_json(&resp).map_err(|e| ListError::Other(format!("{e:#}")))?;
+        let data = parse_pve_json(&resp).map_err(|e| unverified(ListError::Other(format!("{e:#}")).into()))?;
         if data.get("status").and_then(|v| v.as_str()) == Some("stopped") {
             let exit = data.get("exitstatus").and_then(|v| v.as_str()).unwrap_or("OK");
             if !task_succeeded(exit) {
@@ -2761,17 +2816,14 @@ pub async fn power_action_and_wait(
     let upid = data.as_str().unwrap_or("").trim().to_string();
     let deadline = Instant::now() + timeout;
     let poll_status = matches!(action, PowerAction::Start | PowerAction::Resume);
-    match wait_task(&mut pve, node, &upid, deadline, None).await? {
-        TaskOutcome::Done { .. } if !poll_status => return Ok(()),
-        TaskOutcome::StillRunning if !poll_status => {
-            return Err(ListError::Other(tr!("Timed out waiting for the Proxmox task.").into()).into());
-        }
-        _ if !poll_status => return Ok(()),
-        _ => {}
+    wait_task(&mut pve, node, &upid, deadline, None).await?;
+    // A guest takes its time to shut down: Proxmox goes on by itself.
+    if !poll_status {
+        return Ok(());
     }
     let path = format!("/api2/json/nodes/{}/{seg}/{vmid}/status/current", url_encode(node));
     loop {
-        let data = pve.get_json(&path).await.map_err(post_change_auth_error)?;
+        let data = pve.get_json(&path).await.map_err(unverified)?;
         if data.get("status").and_then(|v| v.as_str()) == Some("running") {
             return Ok(());
         }
@@ -3642,9 +3694,10 @@ mod tests {
                                 break i;
                             }
                             let mut tmp = [0u8; 4096];
-                            match s.read(&mut tmp).await {
-                                Ok(0) | Err(_) => return,
-                                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                            // Like pveproxy, it closes idle connections (sooner).
+                            match tokio::time::timeout(MAX_IDLE * 2, s.read(&mut tmp)).await {
+                                Err(_) | Ok(Ok(0) | Err(_)) => return,
+                                Ok(Ok(n)) => buf.extend_from_slice(&tmp[..n]),
                             }
                         };
                         let head = String::from_utf8_lossy(&buf[..end]).into_owned();
@@ -3678,6 +3731,10 @@ mod tests {
                             tokio::time::sleep(delay).await;
                         }
                         let (status, json) = handler(&req);
+                        // The connection drops instead of answering.
+                        if status == 0 {
+                            return;
+                        }
                         let body = json.to_string();
                         let reason = match status {
                             200 => "OK",
@@ -3720,6 +3777,8 @@ mod tests {
         task_polls: usize,
         /// Expire every issued ticket right after answering a mutating request.
         expire_after_change: bool,
+        /// Drop the connection when asked for `tasks/{upid}/status`.
+        drop_tasks: bool,
         /// Expire every issued ticket right after answering `tasks/{upid}/status`.
         expire_after_task: bool,
     }
@@ -3784,6 +3843,9 @@ mod tests {
                 return (401, serde_json::json!({ "data": null }));
             }
             let parts: Vec<&str> = path.trim_start_matches("/api2/json/").split('/').collect();
+            if self.drop_tasks && parts.get(2) == Some(&"tasks") {
+                return (0, serde_json::Value::Null);
+            }
             match (r.method.as_str(), parts.as_slice()) {
                 ("GET", ["cluster", "status"]) => ok(serde_json::Value::Array(
                     self.nodes
@@ -3904,7 +3966,7 @@ mod tests {
     }
 
     fn age_tickets(host: &str, by: Duration) {
-        for (k, t) in tickets().iter_mut() {
+        for (k, t) in tickets().kept.iter_mut() {
             if k.host == host {
                 t.issued = Instant::now() - by;
             }
@@ -4019,6 +4081,93 @@ mod tests {
                 .await
                 .unwrap_err();
             assert!(matches!(bad, AccessError::List(ListError::Rejected(_))));
+        });
+    }
+
+    /// A sign-in under way when the user signs out isn't kept, and one with
+    /// another password leaves the ticket of the good one alone.
+    #[test]
+    fn signing_out_and_other_passwords_leave_the_right_ticket() {
+        let host = "pve-signout.test";
+        let (port, _sim, log) = fake_pve(host, Duration::from_millis(100), Sim::new(1, 1));
+        let target = ProxmoxTarget {
+            host: host.into(),
+            port,
+            auth: ProxmoxAuth::Password,
+            user: "root".into(),
+            ..Default::default()
+        };
+        runtime().block_on(async {
+            let under_way = tokio::spawn(async move {
+                discover(&access(host, port, "pw", None), false, None, None)
+                    .await
+                    .is_ok()
+            });
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            sign_out(&target, None);
+            assert!(under_way.await.unwrap());
+            assert!(!tickets().kept.keys().any(|k| k.host == host));
+
+            lines(&log);
+            discover(&access(host, port, "pw", None), false, None, None)
+                .await
+                .unwrap();
+            let bad = discover(&access(host, port, "old", None), false, None, None).await;
+            assert!(matches!(bad, Err(AccessError::List(ListError::Rejected(_)))));
+            assert_eq!(logins(&lines(&log)), 2);
+            discover(&access(host, port, "pw", None), false, None, None)
+                .await
+                .unwrap();
+            assert_eq!(logins(&lines(&log)), 0);
+        });
+    }
+
+    /// Once sent, an action never reads as failed because it takes long or
+    /// because its task can't be followed.
+    #[test]
+    fn actions_already_sent_are_not_reported_as_failed() {
+        let host = "pve-sent.test";
+        let (port, sim, log) = fake_pve(host, Duration::ZERO, Sim::new(1, 1));
+        sim.lock().unwrap().task = vec![("running", "")];
+        let shutdown = || async move {
+            power_action_and_wait(
+                &access(host, port, "pw", None),
+                ResourceKind::Qemu,
+                "pve1",
+                100,
+                PowerAction::Shutdown,
+                Duration::from_millis(500),
+            )
+            .await
+        };
+        runtime().block_on(async {
+            shutdown().await.unwrap();
+            sim.lock().unwrap().drop_tasks = true;
+            let err = shutdown().await.unwrap_err();
+            assert!(
+                matches!(&err, AccessError::List(ListError::Other(m)) if m.contains("couldn't be checked")),
+                "{err:?}"
+            );
+            let sent = lines(&log).iter().filter(|l| l.ends_with("/status/shutdown")).count();
+            assert_eq!(sent, 2);
+        });
+    }
+
+    /// The server closed the connection while the user was answering
+    /// something: what changes things goes out on a new one.
+    #[test]
+    fn changes_never_go_out_on_an_idle_connection() {
+        let host = "pve-idle.test";
+        let (port, _sim, log) = fake_pve(host, Duration::ZERO, Sim::new(1, 1));
+        runtime().block_on(async {
+            let mut pve = Pve::open(&access(host, port, "pw", None)).await.unwrap();
+            pve.get_json("/api2/json/cluster/status").await.unwrap();
+            tokio::time::sleep(MAX_IDLE * 3).await;
+            pve.change("POST", "/api2/json/nodes/pve1/qemu/100/status/start", "")
+                .await
+                .unwrap();
+            let conns: Vec<usize> = log.lock().unwrap().iter().map(|r| r.conn).collect();
+            assert_eq!(conns, [1, 1, 2]);
         });
     }
 

@@ -76,6 +76,22 @@ fi
 builtin typeset _cefiro_terminal_si_dir="${CEFIRO_TERMINAL_SHELL_INTEGRATION_DIR:-}"
 builtin unset _cefiro_terminal_zdotdir_set _cefiro_terminal_zdotdir_val CEFIRO_TERMINAL_SHELL_INTEGRATION_DIR
 
+# /etc/zshrc keeps the history in ZDOTDIR, which was this folder when it ran:
+# back to the user's file, with what earlier versions left here.
+if [[ -n "$_cefiro_terminal_si_dir" && "${HISTFILE:-}" == "${_cefiro_terminal_si_dir}/zsh/"* ]]; then
+    builtin typeset _cefiro_terminal_stray="$HISTFILE"
+    HISTFILE="${ZDOTDIR:-$HOME}/.zsh_history"
+    if [[ -s "$_cefiro_terminal_stray" ]] &&
+        command mv -- "$_cefiro_terminal_stray" "$_cefiro_terminal_stray.$$" 2>/dev/null; then
+        if (umask 077; command cat -- "$_cefiro_terminal_stray.$$" >> "$HISTFILE") 2>/dev/null; then
+            command rm -f -- "$_cefiro_terminal_stray.$$"
+        else
+            command mv -- "$_cefiro_terminal_stray.$$" "$_cefiro_terminal_stray" 2>/dev/null
+        fi
+    fi
+    builtin unset _cefiro_terminal_stray
+fi
+
 {
     builtin typeset _cefiro_terminal_user_zshrc="${ZDOTDIR:-$HOME}/.zshrc"
     if [[ -f "$_cefiro_terminal_user_zshrc" && -r "$_cefiro_terminal_user_zshrc" ]]; then
@@ -590,6 +606,47 @@ mod tests {
         }
         let _ = reader_thread.join();
         out
+    }
+
+    /// /etc/zshrc puts the history in ZDOTDIR, which is the scripts' folder
+    /// when it runs. It goes to the user's file, along with what had ended up
+    /// here; a file of the user's choice is left alone.
+    #[test]
+    fn zsh_history_stays_in_the_users_folder() {
+        let root = std::env::temp_dir().join(format!("cefiro-terminal-si-hist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (si, home) = (root.join("si"), root.join("home"));
+        ensure_installed(&si).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join(".zsh_history"), "echo mine\n").unwrap();
+        let stray = si.join("zsh/.zsh_history");
+        std::fs::write(&stray, "echo stray\n").unwrap();
+        let run = |rc: &str| {
+            std::fs::write(home.join(".zshrc"), format!("PS1='$ '\n{rc}\n")).unwrap();
+            let mut cmd = CommandBuilder::new("/bin/zsh");
+            cmd.env("HOME", &home);
+            cmd.env("TERM", "xterm-256color");
+            cmd.env("ZDOTDIR", si.join("zsh"));
+            cmd.env("CEFIRO_TERMINAL_SHELL_INTEGRATION_DIR", &si);
+            run_pty_transcript(
+                cmd,
+                &[("$ ", "echo \"<$HISTFILE>\"\n"), (">", "fc -l\n"), ("$ ", "exit\n")],
+            )
+        };
+        let out = run("");
+        assert!(
+            out.contains(&format!("<{}>", home.join(".zsh_history").display())),
+            "{out:?}"
+        );
+        assert!(out.contains("echo mine") && out.contains("echo stray"), "{out:?}");
+        let mine = std::fs::read_to_string(home.join(".zsh_history")).unwrap();
+        assert!(mine.contains("echo stray") && !stray.exists(), "{mine:?}");
+        assert_eq!(std::fs::read_dir(si.join("zsh")).unwrap().count(), 4);
+
+        let own = home.join("own_history");
+        let out = run(&format!("HISTFILE='{}'", own.display()));
+        assert!(out.contains(&format!("<{}>", own.display())), "{out:?}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

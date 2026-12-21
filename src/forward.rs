@@ -322,11 +322,28 @@ impl Forwards {
     }
 
     pub fn remove(self: &Arc<Self>, id: u64, handle: Option<SshHandle>) {
-        self.entries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|e| e.id != id);
-        if let Some(t) = self.tasks.lock().unwrap_or_else(|e| e.into_inner()).remove(&id) {
+        let is_remote = {
+            let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            let at = entries.iter().position(|e| e.id == id);
+            at.is_some_and(|i| entries.remove(i).forward.kind == ForwardKind::Remote)
+        };
+        // A remote forward the server hasn't answered yet: its own task sees
+        // that it is gone and cancels it there; aborted, it would stay open.
+        let pending = is_remote
+            && !self
+                .remote_ids
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&id);
+        if pending {
+            self.remote
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|_, (owner, _, _)| *owner != id);
+        }
+        if let Some(t) = self.tasks.lock().unwrap_or_else(|e| e.into_inner()).remove(&id)
+            && !pending
+        {
             t.abort();
         }
         {

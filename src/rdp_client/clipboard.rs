@@ -377,6 +377,7 @@ impl ClipState {
             ClipEvent::RemoteCopy(formats) => {
                 self.local = None;
                 self.from_remote = None;
+                remote.note_remote_copy();
                 let allowed = mode.to_local() && remote.clipboard_open();
                 let Some(format) = pick_text_format(&formats).filter(|_| allowed) else {
                     return Ok(Vec::new());

@@ -764,6 +764,7 @@ where
                     Message::Notify(formats) => {
                         if formats & clip::FORMAT_TEXT != 0 {
                             clipboard.clear_offered();
+                            output_func(VncEvent::ClipboardAnnounced).await?;
                             let can_ask = clipboard.server_actions.load(Ordering::Acquire) & clip::REQUEST != 0;
                             if can_ask && clipboard.allows_to_local() {
                                 replies.send(ClientMsg::ExtendedCutText(clip::request_text())).await?;

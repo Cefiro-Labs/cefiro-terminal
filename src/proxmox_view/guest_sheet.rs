@@ -201,6 +201,15 @@ impl GuestSheet {
 
     /// Read (again) the guest's privileges, snapshots and media.
     fn load(&mut self, cx: &mut Context<Self>) {
+        self.read_details(false, cx);
+    }
+
+    /// The same after an operation failed: its error stays in sight.
+    fn reload_after_failure(&mut self, cx: &mut Context<Self>) {
+        self.read_details(true, cx);
+    }
+
+    fn read_details(&mut self, keep_error: bool, cx: &mut Context<Self>) {
         self.load_seq += 1;
         let seq = self.load_seq;
         self.loading = true;
@@ -238,6 +247,7 @@ impl GuestSheet {
                         }
                         s.details = Some(d);
                     }
+                    Err(_) if keep_error && s.error.is_some() => {}
                     Err(e) => s.failed(e, cx),
                 }
                 cx.notify();
@@ -538,7 +548,15 @@ impl GuestSheet {
                             s.show_notice(text.clone(), cx);
                             s.load(cx);
                         }
-                        Err(e) => s.failed(e.clone(), cx),
+                        Err(e) => {
+                            // Something may have changed, here or on the server
+                            // (a configuration edited meanwhile): show it as it is.
+                            let reload = matches!(e, AccessError::List(ListError::Other(_)));
+                            s.failed(e.clone(), cx);
+                            if reload {
+                                s.reload_after_failure(cx);
+                            }
+                        }
                     }
                 })
                 .is_ok();

@@ -143,9 +143,19 @@ fn has_control(s: &str) -> bool {
     s.chars().any(char::is_control)
 }
 
+/// `s` whole, with a mark in place of what would not show as it is: control
+/// characters, invisible ones and those that turn the text around.
+pub fn printable(s: &str) -> String {
+    let hidden = |c: char| {
+        c.is_control()
+            || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
+    };
+    s.chars().map(|c| if hidden(c) { '�' } else { c }).collect()
+}
+
 /// `s` shortened and without control characters, to quote it in a message.
 pub fn quote(s: &str) -> String {
-    let clean: String = s.chars().map(|c| if c.is_control() { '�' } else { c }).collect();
+    let clean = printable(s);
     if clean.chars().count() > 120 {
         format!("{}…", clean.chars().take(120).collect::<String>())
     } else {
@@ -799,26 +809,36 @@ fn take_over(path: &Path, check: fn(&Request) -> Result<(), String>, tx: flume::
 }
 
 /// Run from a shell inside the installed app: start it again through
-/// Launch Services (`open`), detached from the shell, with the same
-/// arguments. False if not in an app bundle, already launched that way
-/// (its parent is launchd), or `open` failed.
-pub fn relaunch_detached(args: &[OsString]) -> bool {
-    let Ok(exe) = std::env::current_exe() else {
-        return false;
-    };
-    let Some(bundle) = exe.ancestors().find(|p| p.extension().is_some_and(|e| e == "app")) else {
-        return false;
-    };
+/// Launch Services (`open`), detached from the shell, and hand it `wire`
+/// once it listens. Not as arguments: `open` drops them when the app is
+/// already starting for an earlier request. `None` if not in an app bundle,
+/// already launched that way (its parent is launchd), or `open` failed.
+pub fn relaunch_detached(wire: &Wire) -> Option<Forwarded> {
+    let exe = std::env::current_exe().ok()?;
+    let bundle = exe.ancestors().find(|p| p.extension().is_some_and(|e| e == "app"))?;
     if unsafe { libc::getppid() } == 1 {
-        return false;
+        return None;
     }
     std::process::Command::new("/usr/bin/open")
         .arg("-a")
         .arg(bundle)
-        .arg("--args")
-        .args(args)
         .status()
         .is_ok_and(|s| s.success())
+        .then(|| forward_when_up(&socket_path(), wire, START_WAIT))
+}
+
+/// How long a launch gets to start listening.
+const START_WAIT: Duration = Duration::from_secs(20);
+
+/// [`forward_to`], waiting up to `wait` for an app to listen on `path`.
+fn forward_when_up(path: &Path, wire: &Wire, wait: Duration) -> Forwarded {
+    let start = std::time::Instant::now();
+    loop {
+        match forward_to(path, wire) {
+            Forwarded::NotRunning if start.elapsed() < wait => std::thread::sleep(Duration::from_millis(50)),
+            done => return done,
+        }
+    }
 }
 
 #[cfg(test)]

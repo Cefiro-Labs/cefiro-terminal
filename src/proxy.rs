@@ -123,6 +123,18 @@ impl Proxy {
     }
 }
 
+/// Whether `s` is an IPv6 address, with the network interface a link-local
+/// one needs if it has it (`fe80::1%en0`).
+pub fn is_ipv6(s: &str) -> bool {
+    let (addr, zone) = s.split_once('%').map_or((s, None), |(a, z)| (a, Some(z)));
+    addr.parse::<std::net::Ipv6Addr>().is_ok()
+        && zone.is_none_or(|z| {
+            !z.is_empty()
+                && z.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        })
+}
+
 /// Check a SOCKS5/HTTP address as typed in an editor: `[user@]host:port`,
 /// with IPv6 addresses in brackets (`[2001:db8::1]:1080`).
 pub fn validate_address(value: &str) -> Result<(), String> {
@@ -143,7 +155,7 @@ pub fn validate_address(value: &str) -> Result<(), String> {
         let Some((v6, tail)) = rest.split_once(']') else {
             return Err(tr!("Close the IPv6 address with “]”: [2001:db8::1]:1080").into());
         };
-        if v6.parse::<std::net::Ipv6Addr>().is_err() {
+        if !is_ipv6(v6) {
             return Err(tr!("Invalid IPv6 address: “{v6}”", v6 = v6));
         }
         let Some(port) = tail.strip_prefix(':') else {

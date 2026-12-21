@@ -228,17 +228,16 @@ fn vm_action(
 }
 
 impl ProxmoxView {
-    pub fn new(target: ProxmoxTarget, link: Link, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let search = cx.new(|cx| TextInput::new(tr!("Filter by name, VMID, node or video…"), cx));
-        let secret_ph = match target.auth {
-            ProxmoxAuth::ApiToken => tr!("API token secret"),
-            ProxmoxAuth::Password => tr!("Password"),
-        };
-        let secret_input = cx.new(|cx| TextInput::new(secret_ph, cx).masked().revealable());
-        let code_input = cx.new(|cx| TextInput::new(tr!("One-time code"), cx));
-
+    /// What the fields do, in the window the dashboard is in.
+    fn bind_inputs(
+        search: &Entity<TextInput>,
+        secret_input: &Entity<TextInput>,
+        code_input: &Entity<TextInput>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<Subscription> {
         let mut subs = Vec::new();
-        subs.push(cx.subscribe_in(&search, window, |_v, input, ev: &InputEvent, _, cx| {
+        subs.push(cx.subscribe_in(search, window, |_v, input, ev: &InputEvent, _, cx| {
             match ev {
                 InputEvent::Cancel => {
                     input.update(cx, |i, cx| {
@@ -252,7 +251,7 @@ impl ProxmoxView {
             cx.notify();
         }));
         subs.push(
-            cx.subscribe_in(&secret_input, window, |v, _, ev: &InputEvent, window, cx| {
+            cx.subscribe_in(secret_input, window, |v, _, ev: &InputEvent, window, cx| {
                 if matches!(ev, InputEvent::Submit) {
                     v.submit_secret(window, cx);
                 } else if matches!(ev, InputEvent::Changed) && v.dashboard.error.take().is_some() {
@@ -261,13 +260,31 @@ impl ProxmoxView {
             }),
         );
         subs.push(
-            cx.subscribe_in(&code_input, window, |v, _, ev: &InputEvent, window, cx| match ev {
+            cx.subscribe_in(code_input, window, |v, _, ev: &InputEvent, window, cx| match ev {
                 InputEvent::Submit => v.submit_code(window, cx),
                 InputEvent::Cancel => v.sign_out(window, cx),
                 InputEvent::Changed if v.dashboard.error.take().is_some() => cx.notify(),
                 _ => {}
             }),
         );
+        subs
+    }
+
+    /// The dashboard's tab moved to another window.
+    pub fn rebind_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self._subs = Self::bind_inputs(&self.search, &self.secret_input, &self.code_input, window, cx);
+    }
+
+    pub fn new(target: ProxmoxTarget, link: Link, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let search = cx.new(|cx| TextInput::new(tr!("Filter by name, VMID, node or video…"), cx));
+        let secret_ph = match target.auth {
+            ProxmoxAuth::ApiToken => tr!("API token secret"),
+            ProxmoxAuth::Password => tr!("Password"),
+        };
+        let secret_input = cx.new(|cx| TextInput::new(secret_ph, cx).masked().revealable());
+        let code_input = cx.new(|cx| TextInput::new(tr!("One-time code"), cx));
+
+        let subs = Self::bind_inputs(&search, &secret_input, &code_input, window, cx);
 
         let mut this = Self {
             target,

@@ -466,6 +466,7 @@ async fn run(target: &VncTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
     };
 
     // The handshake has no timeout of its own, and must stop if the tab closes.
+    let mut in_clear = false;
     let negotiated = loop {
         let stream = tokio::select! {
             r = open_stream(target, tty) => r?,
@@ -477,6 +478,7 @@ async fn run(target: &VncTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
             port: target.port,
             gateway: target.gateway.as_ref(),
             user: &target.user,
+            in_clear,
         };
         let password = user_password(target, &saved, &typed, tty, &user_wait);
         let step = vencrypt::negotiate(stream, &peer, password, tty, &user_wait);
@@ -488,7 +490,7 @@ async fn run(target: &VncTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
         };
         match r {
             Ok(vencrypt::Outcome::Ready(n)) => break n,
-            Ok(vencrypt::Outcome::Again) => continue,
+            Ok(vencrypt::Outcome::Again) => in_clear = true,
             Err(e) => {
                 if e.downcast_ref::<vencrypt::Rejected>().is_some() {
                     forget_saved();
@@ -716,9 +718,7 @@ async fn run_vnc_loop(
                 let answers = |ev: &VncEvent| pixels(ev) || matches!(ev, VncEvent::SetCursor(..));
                 let mut dirty = pixels(&ev);
                 let mut answered = answers(&ev);
-                if let VncEvent::Text(t) = &ev {
-                    remote_clip = Some(clipboard_from_remote(t));
-                }
+                note_remote_clipboard(&ev, &mut remote_clip, remote);
                 let mut need_full_refresh = match handle_event(ev, remote, clipboard_ok(), pf) {
                     Ok(resized) => resized,
                     Err(e) => break Err(e),
@@ -727,9 +727,7 @@ async fn run_vnc_loop(
                 while let Ok(Some(ev)) = vnc.poll_event().await {
                     dirty |= pixels(&ev);
                     answered |= answers(&ev);
-                    if let VncEvent::Text(t) = &ev {
-                        remote_clip = Some(clipboard_from_remote(t));
-                    }
+                    note_remote_clipboard(&ev, &mut remote_clip, remote);
                     match handle_event(ev, remote, clipboard_ok(), pf) {
                         Ok(resized) => need_full_refresh |= resized,
                         Err(e) => {
@@ -1032,6 +1030,26 @@ fn update_resolution(remote: &Remote, width: u16, height: u16) -> Result<bool> {
         remote.set_active(true);
     }
     Ok(true)
+}
+
+/// Keeps track of what the remote clipboard has (`known`) and of who copied last.
+fn note_remote_clipboard(ev: &VncEvent, known: &mut Option<String>, remote: &Remote) {
+    match ev {
+        VncEvent::Text(t) => {
+            let text = clipboard_from_remote(t);
+            // Some servers send back the text they were just given.
+            if known.as_deref() != Some(text.as_str()) {
+                remote.note_remote_copy();
+                *known = Some(text);
+            }
+        }
+        // Something else was copied there, whether its text comes or not.
+        VncEvent::ClipboardAnnounced => {
+            remote.note_remote_copy();
+            *known = None;
+        }
+        _ => {}
+    }
 }
 
 fn handle_event(ev: VncEvent, remote: &Remote, allow_clipboard: bool, pf: Pixels) -> Result<bool> {

@@ -111,6 +111,10 @@ pub enum Violation {
     OwnFile(String, String),
     UnclosedTag(String),
     UnclosedQuote,
+    /// A line that OpenVPN and these checks could take for different blocks.
+    BadTag(String),
+    /// OpenVPN reads at most [`MAX_LINE`] bytes of a line.
+    LongLine,
 }
 
 impl Violation {
@@ -121,6 +125,11 @@ impl Violation {
             Violation::OwnFile(d, arg) => msg!("{d} with an outside path isn't allowed: {arg}"),
             Violation::UnclosedTag(t) => msg!("unclosed inline tag in OpenVPN: {t}"),
             Violation::UnclosedQuote => msg!("unclosed quote in OpenVPN config"),
+            Violation::BadTag(line) => {
+                let line: String = line.chars().filter(|c| !c.is_control()).take(40).collect();
+                msg!("invalid inline tag in OpenVPN: {line}")
+            }
+            Violation::LongLine => msg!("a line of the OpenVPN configuration is too long"),
         }
     }
 }
@@ -132,7 +141,8 @@ impl std::fmt::Display for Violation {
 }
 
 /// Tokenizes one configuration line as OpenVPN does: single and double
-/// quotes, backslash escapes, and `#`/`;` comments.
+/// quotes (only at the start of a word, which ends with them: `"up"x` is two
+/// words), backslash escapes, and `#`/`;` comments.
 pub fn tokenize(line: &str) -> Result<Vec<String>, Violation> {
     let mut tokens = Vec::new();
     let mut cur = String::new();
@@ -147,6 +157,8 @@ pub fn tokenize(line: &str) -> Result<Vec<String>, Violation> {
                 }
             } else if c == q {
                 quote = None;
+                in_token = false;
+                tokens.push(std::mem::take(&mut cur));
             } else {
                 cur.push(c);
             }
@@ -154,7 +166,7 @@ pub fn tokenize(line: &str) -> Result<Vec<String>, Violation> {
         }
         match c {
             '#' | ';' if !in_token => break,
-            '"' | '\'' => {
+            '"' | '\'' if !in_token => {
                 quote = Some(c);
                 in_token = true;
             }
@@ -190,17 +202,66 @@ pub fn directive(tokens: &[String]) -> Option<String> {
     tokens.first().map(|w| w.trim_start_matches('-').to_ascii_lowercase())
 }
 
-/// The inline block a line opens (`<ca>` → `ca`), if it opens one.
-pub fn opens_tag(trimmed: &str) -> Option<String> {
-    let inner = trimmed.strip_prefix('<')?.strip_suffix('>')?;
-    let lower = inner.to_ascii_lowercase();
-    OPAQUE_TAGS.contains(&lower.as_str()).then_some(lower)
+/// Longest line, without its line break, that OpenVPN accepts outside an
+/// inline block; inside one it reads longer lines in pieces.
+pub const MAX_LINE: usize = 254;
+
+/// `config` without the byte order mark that OpenVPN skips too.
+pub fn without_bom(config: &str) -> &str {
+    config.strip_prefix('\u{feff}').unwrap_or(config)
 }
 
-/// Whether a line opens or closes a `<connection>` block, whose directives
-/// are checked like any other.
-pub fn is_connection_tag(trimmed: &str) -> bool {
-    trimmed.eq_ignore_ascii_case("<connection>") || trimmed.eq_ignore_ascii_case("</connection>")
+/// The spaces OpenVPN skips around a line.
+fn is_space(c: char) -> bool {
+    c.is_ascii_whitespace() || c == '\u{b}'
+}
+
+/// The inline block a tokenized line opens (`<ca>` → `ca`), if it opens one.
+/// Whatever its name, OpenVPN takes what follows as its contents, not as
+/// directives; `<connection>` is the exception ([`is_connection_tag`]). A
+/// line that only resembles a block, or a block of a directive that isn't
+/// allowed, is refused.
+pub fn opens_tag(tokens: &[String]) -> Result<Option<String>, Violation> {
+    let Some(first) = tokens.first() else { return Ok(None) };
+    let word = first.strip_prefix("--").unwrap_or(first);
+    if !word.starts_with('<') || is_connection_tag(tokens) {
+        return Ok(None);
+    }
+    let name = word.strip_prefix('<').and_then(|w| w.strip_suffix('>'));
+    let valid = |n: &&str| {
+        !n.is_empty()
+            && n.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    };
+    match name.filter(valid) {
+        Some(name) if tokens.len() == 1 && word == first => {
+            if is_forbidden(name, tokens) || STRIPPED.contains(&name) {
+                return Err(Violation::Forbidden(name.to_string()));
+            }
+            Ok(Some(name.to_string()))
+        }
+        _ => Err(Violation::BadTag(first.clone())),
+    }
+}
+
+/// Whether `line`, inside the block `tag`, closes it. OpenVPN closes it at
+/// any line, or piece of a long one, that starts with the closing tag: one
+/// that has more, or other upper and lower case, is refused.
+pub fn closes_tag(line: &str, tag: &str) -> Result<bool, Violation> {
+    let trimmed = line.trim_matches(is_space);
+    if trimmed == format!("</{tag}>") {
+        return Ok(true);
+    }
+    if line.contains("</") {
+        return Err(Violation::BadTag(trimmed.to_string()));
+    }
+    Ok(false)
+}
+
+/// Whether a tokenized line opens or closes a `<connection>` block, whose
+/// directives are checked like any other.
+pub fn is_connection_tag(tokens: &[String]) -> bool {
+    matches!(tokens, [t] if t == "<connection>" || t == "</connection>")
 }
 
 /// Whether `directive` is refused everywhere (with its arguments: for
@@ -233,25 +294,24 @@ pub fn names_outside_file(directive: &str, tokens: &[String]) -> bool {
 /// files the host writes next to the profile).
 pub fn check_guest(config: &str) -> Result<(), Violation> {
     let mut in_tag: Option<String> = None;
-    for raw in config.lines() {
-        let trimmed = raw.trim();
+    for raw in without_bom(config).lines() {
         if let Some(tag) = &in_tag {
-            if trimmed.eq_ignore_ascii_case(&format!("</{tag}>")) {
+            if closes_tag(raw, tag)? {
                 in_tag = None;
             }
             continue;
         }
-        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
-            continue;
+        if raw.len() > MAX_LINE {
+            return Err(Violation::LongLine);
         }
-        if let Some(tag) = opens_tag(trimmed) {
+        let tokens = tokenize(raw)?;
+        if let Some(tag) = opens_tag(&tokens)? {
             in_tag = Some(tag);
             continue;
         }
-        if is_connection_tag(trimmed) {
+        if is_connection_tag(&tokens) {
             continue;
         }
-        let tokens = tokenize(raw)?;
         let Some(directive) = directive(&tokens) else { continue };
         if directive == "askpass" && tokens.len() == 2 && tokens[1] == ASKPASS_FILE {
             continue;
@@ -434,6 +494,46 @@ pub const CASES: &[(&str, Import, Guest)] = &[
     ("remote vpn 1194\nsecret static.key\n", Import::Refused, Guest::Refused),
     ("remote vpn 1194\n<ca>\nunclosed\n", Import::Refused, Guest::Refused),
     ("remote vpn 1194\nremote \"x 1\n", Import::Refused, Guest::Refused),
+    // A block with a name of its own keeps its contents to itself.
+    (
+        "remote vpn 1194\n<peer-fingerprint>\nAA:BB\n</peer-fingerprint>\n",
+        Import::Kept,
+        Guest::Accepted,
+    ),
+    (
+        "remote vpn 1194\n<up>\n/bin/sh\n</up>\n",
+        Import::Refused,
+        Guest::Refused,
+    ),
+    // OpenVPN ends each of these blocks before the directive it hides.
+    (
+        "<ca>\nA\n</ca>x\nplugin /x.so\n</ca>\n",
+        Import::Refused,
+        Guest::Refused,
+    ),
+    (
+        "<ca>\nA\n</CA>\n<key>\n</ca>\nplugin /x.so\n</key>\n",
+        Import::Refused,
+        Guest::Refused,
+    ),
+    (
+        "<ca> # x\n<key>\n</ca>\nplugin /x.so\n</key>\n",
+        Import::Refused,
+        Guest::Refused,
+    ),
+    (
+        "--<ca>\n<key>\n</ca>\nplugin /x.so\n</key>\n",
+        Import::Refused,
+        Guest::Refused,
+    ),
+    (
+        "<connection>\n<ca>\n</connection>\nplugin /x.so\n</ca>\n",
+        Import::Refused,
+        Guest::Refused,
+    ),
+    // And reads two words in each of these.
+    ("\"plugin\"/x.so\n", Import::Refused, Guest::Refused),
+    ("'plugin'\"/x.so\"\n", Import::Refused, Guest::Refused),
 ];
 
 #[cfg(test)]
@@ -500,12 +600,35 @@ mod tests {
         assert!(check_guest("remote vpn 1194\n<secret>\nKEY\n</secret>\n").is_ok());
     }
 
+    /// What depends on how much of a line OpenVPN reads at once.
+    #[test]
+    fn long_lines_and_byte_order_mark() {
+        let long = "A".repeat(255);
+        assert!(check_guest(&format!("<pkcs12>\n{long}\n</pkcs12>\n")).is_ok());
+        assert!(check_guest(&format!("<ca>\n{long}</ca>\nplugin /x.so\n</ca>\n")).is_err());
+        assert_eq!(
+            check_guest(&format!("# {long}\n")),
+            Err(Violation::LongLine),
+            "OpenVPN refuses it as well"
+        );
+        assert!(check_guest("\u{feff}client\n").is_ok());
+        assert_eq!(
+            check_guest("\u{feff}plugin /x.so\n"),
+            Err(Violation::Forbidden("plugin".into()))
+        );
+    }
+
     #[test]
     fn tokens() {
         assert_eq!(
             tokenize("remote \"a b\" 'c d' e\\ f # x").unwrap(),
             ["remote", "a b", "c d", "e f"]
         );
+        assert_eq!(
+            tokenize("\"up\"/bin/x 'a''b'c").unwrap(),
+            ["up", "/bin/x", "a", "b", "c"]
+        );
+        assert_eq!(tokenize("it's \"\"").unwrap(), ["it's", ""]);
         assert_eq!(tokenize("  ; comment").unwrap(), Vec::<String>::new());
         assert_eq!(tokenize("ca 'x").unwrap_err(), Violation::UnclosedQuote);
         assert_eq!(directive(&tokenize("--Remote a").unwrap()).as_deref(), Some("remote"));
