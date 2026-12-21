@@ -1,0 +1,573 @@
+//! The Snippets sheet (Edit › Snippets…, or the command palette): a list
+//! with a filter on the left and the selected snippet's name and text on the
+//! right, to create, edit, search and delete them, and Insert, which types
+//! the saved snippet into the pane that was focused when the sheet opened,
+//! through that pane's Safe Paste preview. A sheet rather than a Settings
+//! page because snippets are content acted on in a pane, like the saved
+//! layouts, not a preference. Saving and deleting run off the UI thread and
+//! reload the file first ([`crate::snippets::edit`]); unsaved changes are
+//! never thrown away without asking.
+
+use gpui::prelude::FluentBuilder;
+use gpui::*;
+
+use crate::snippets::{Invalid, Library, Snippet};
+use crate::text_area::TextArea;
+use crate::text_input::{InputEvent, TextInput};
+use crate::theme::{theme, to_hsla};
+use crate::ui::{self, ButtonKind};
+use crate::workspace::Workspace;
+
+const RAIL_W: f32 = 236.;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Field {
+    Name,
+    Text,
+}
+
+pub struct SnippetsDialog {
+    ws: WeakEntity<Workspace>,
+    /// The pane Insert types into.
+    target: Option<EntityId>,
+    library: Library,
+    filter: Entity<TextInput>,
+    name: Entity<TextInput>,
+    text: Entity<TextArea>,
+    /// The snippet shown: `None` while writing a new one.
+    editing: Option<String>,
+    /// Name and text as last loaded or saved, to tell unsaved changes.
+    baseline: (String, String),
+    error: Option<(Option<Field>, String)>,
+    /// A save or delete is running.
+    busy: bool,
+    /// A short confirmation (“Saved”), with the generation that clears it.
+    notice: Option<(u64, SharedString)>,
+    notice_gen: u64,
+    focus: FocusHandle,
+    _subs: Vec<Subscription>,
+}
+
+impl SnippetsDialog {
+    pub fn new(
+        ws: WeakEntity<Workspace>,
+        target: Option<EntityId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let filter = cx.new(|cx| TextInput::new(tr!("Search snippets"), cx).with_icon("search"));
+        let name = cx.new(|cx| TextInput::new(tr!("For example: Restart the web server"), cx));
+        let text = cx.new(|cx| TextArea::new(tr!("Text to insert, one or more lines"), 13, cx));
+        let mut subs = Vec::new();
+        subs.push(
+            cx.subscribe_in(&filter, window, |d, _, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Changed => cx.notify(),
+                InputEvent::Submit => {
+                    let first = d.library.search(d.filter.read(cx).text()).first().map(|s| s.id.clone());
+                    if let Some(id) = first {
+                        d.select(Some(id), window, cx);
+                    }
+                }
+                InputEvent::Cancel => d.request_close(window, cx),
+                _ => {}
+            }),
+        );
+        subs.push(
+            cx.subscribe_in(&name, window, |d, _, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Changed => d.edited(cx),
+                InputEvent::Submit => d.save(window, cx),
+                InputEvent::Cancel => d.request_close(window, cx),
+                _ => {}
+            }),
+        );
+        subs.push(
+            cx.subscribe_in(&text, window, |d, _, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Changed => d.edited(cx),
+                InputEvent::Submit => d.save(window, cx),
+                InputEvent::Cancel => d.request_close(window, cx),
+                _ => {}
+            }),
+        );
+        let (library, error) = match crate::snippets::load() {
+            Ok(l) => (l, None),
+            Err(e) => (Library::default(), Some((None, e))),
+        };
+        let mut d = Self {
+            ws,
+            target,
+            library,
+            filter,
+            name,
+            text,
+            editing: None,
+            baseline: (String::new(), String::new()),
+            error,
+            busy: false,
+            notice: None,
+            notice_gen: 0,
+            focus: cx.focus_handle(),
+            _subs: subs,
+        };
+        let first = d.library.snippets.first().map(|s| s.id.clone());
+        d.show(first, window, cx);
+        if d.editing.is_some() {
+            d.filter.read(cx).focus(window);
+        }
+        d
+    }
+
+    fn draft(&self, cx: &App) -> (String, String) {
+        (
+            self.name.read(cx).text().to_string(),
+            self.text.read(cx).text().to_string(),
+        )
+    }
+
+    fn dirty(&self, cx: &App) -> bool {
+        self.draft(cx) != self.baseline
+    }
+
+    fn edited(&mut self, cx: &mut Context<Self>) {
+        if self.error.as_ref().is_some_and(|(f, _)| f.is_some()) {
+            self.error = None;
+        }
+        self.notice = None;
+        cx.notify();
+    }
+
+    /// Put snippet `id` (`None`: a blank new one) in the fields.
+    fn show(&mut self, id: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let snippet = id.as_deref().and_then(|id| self.library.find(id)).cloned();
+        let (name, text) = snippet
+            .as_ref()
+            .map(|s| (s.name.clone(), s.text.clone()))
+            .unwrap_or_default();
+        self.editing = snippet.map(|s| s.id);
+        self.name.update(cx, |i, cx| {
+            i.set_text(name.clone());
+            cx.notify();
+        });
+        self.text.update(cx, |a, cx| {
+            a.set_text(text.clone());
+            cx.notify();
+        });
+        // What the fields hold, as they normalize it.
+        self.baseline = self.draft(cx);
+        if self.error.as_ref().is_some_and(|(f, _)| f.is_some()) {
+            self.error = None;
+        }
+        self.notice = None;
+        if self.editing.is_none() {
+            self.name.read(cx).focus(window);
+        }
+        cx.notify();
+    }
+
+    /// Ask before dropping unsaved changes, then run `then`.
+    fn after_discard(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        if !self.dirty(cx) {
+            then(self, window, cx);
+            return;
+        }
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            tr!("Discard the changes to this snippet?"),
+            None,
+            &[tr!("Discard"), tr!("Cancel")],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            if answer.await == Ok(0) {
+                let _ = this.update_in(cx, |d, window, cx| then(d, window, cx));
+            }
+        })
+        .detach();
+    }
+
+    fn select(&mut self, id: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || (id.is_some() && id == self.editing) {
+            return;
+        }
+        self.after_discard(window, cx, move |d, window, cx| d.show(id, window, cx));
+    }
+
+    pub(crate) fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.after_discard(window, cx, |d, window, cx| {
+            if let Some(ws) = d.ws.upgrade() {
+                ws.update(cx, |ws, cx| ws.close_modal(window, cx));
+            }
+        });
+    }
+
+    fn fail(&mut self, invalid: Invalid, window: &mut Window, cx: &mut Context<Self>) {
+        let field = match invalid {
+            Invalid::Name(_) => {
+                self.name.read(cx).focus(window);
+                Field::Name
+            }
+            Invalid::Text(_) => {
+                self.text.read(cx).focus(window);
+                Field::Text
+            }
+        };
+        self.error = Some((Some(field), invalid.message().to_string()));
+        cx.notify();
+    }
+
+    fn flash(&mut self, text: SharedString, cx: &mut Context<Self>) {
+        self.notice_gen += 1;
+        let generation = self.notice_gen;
+        self.notice = Some((generation, text));
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_secs(2)).await;
+            let _ = this.update(cx, |d, cx| {
+                if d.notice.as_ref().is_some_and(|(g, _)| *g == generation) {
+                    d.notice = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || (self.editing.is_some() && !self.dirty(cx)) {
+            return;
+        }
+        let (name, text) = self.draft(cx);
+        let id = self.editing.clone();
+        if let Err(e) = self.library.validate(id.as_deref(), &name, &text) {
+            self.fail(e, window, cx);
+            return;
+        }
+        self.busy = true;
+        self.error = None;
+        cx.notify();
+        let snippet = Snippet {
+            id: id.clone().unwrap_or_else(crate::snippets::new_id),
+            name: name.trim().to_string(),
+            text,
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            let saved_id = snippet.id.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::snippets::edit(|lib| {
+                        // Checked again against the file as it is now.
+                        if let Err(e) = lib.validate(id.as_deref(), &snippet.name, &snippet.text) {
+                            return Ok(Err(e));
+                        }
+                        lib.upsert(snippet);
+                        Ok(Ok(lib.clone()))
+                    })
+                })
+                .await;
+            let _ = this.update_in(cx, |d, window, cx| {
+                d.busy = false;
+                match result {
+                    Ok(Ok(lib)) => {
+                        d.library = lib;
+                        d.editing = Some(saved_id);
+                        d.baseline = d.draft(cx);
+                        d.flash(tr!("Snippet saved").into(), cx);
+                    }
+                    Ok(Err(invalid)) => d.fail(invalid, window, cx),
+                    Err(e) => d.error = Some((None, e)),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(shown) = self.editing.as_deref().and_then(|id| self.library.find(id)).cloned() else {
+            return;
+        };
+        if self.busy {
+            return;
+        }
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &tr!("Delete the snippet “{}”?", shown.name),
+            None,
+            &[tr!("Delete"), tr!("Cancel")],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            if answer.await != Ok(0) {
+                return;
+            }
+            let _ = this.update(cx, |d, cx| {
+                d.busy = true;
+                cx.notify();
+            });
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::snippets::edit(|lib| {
+                        match lib.find(&shown.id) {
+                            // Gone already: nothing to do.
+                            None => {}
+                            Some(now) if *now != shown => {
+                                return Err(
+                                    tr!("The snippet changed in another window. Check it before deleting.").into()
+                                );
+                            }
+                            Some(_) => {
+                                lib.remove(&shown.id);
+                            }
+                        }
+                        Ok(lib.clone())
+                    })
+                })
+                .await;
+            let _ = this.update_in(cx, |d, window, cx| {
+                d.busy = false;
+                match result {
+                    Ok(lib) => {
+                        d.library = lib;
+                        // Nothing to keep: the fields held the deleted snippet.
+                        d.baseline = d.draft(cx);
+                        let next = d.library.snippets.first().map(|s| s.id.clone());
+                        d.show(next, window, cx);
+                        d.flash(tr!("Snippet deleted").into(), cx);
+                    }
+                    Err(e) => {
+                        if let Ok(lib) = crate::snippets::load() {
+                            d.library = lib;
+                        }
+                        d.error = Some((None, e));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Why Insert can't run now, if it can't.
+    fn insert_blocker(&self, cx: &App) -> Option<&'static str> {
+        if self.editing.is_none() {
+            Some(tr!("Save the snippet before inserting it."))
+        } else if self.dirty(cx) {
+            Some(tr!("Save or discard the changes before inserting."))
+        } else if self.target.is_none() {
+            Some(tr!("Focus a terminal pane to insert a snippet."))
+        } else {
+            None
+        }
+    }
+
+    fn insert(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        if let Some(why) = self.insert_blocker(cx) {
+            self.error = Some((None, why.into()));
+            cx.notify();
+            return;
+        }
+        let (Some(id), Some(target)) = (self.editing.clone(), self.target) else {
+            return;
+        };
+        let Some(text) = self.library.find(&id).map(|s| s.text.clone()) else {
+            return;
+        };
+        let Some(ws) = self.ws.upgrade() else { return };
+        let inserted = ws.update(cx, |ws, cx| {
+            if !ws.has_pane(target) {
+                return false;
+            }
+            ws.close_modal(window, cx);
+            ws.insert_snippet_text(target, &text, window, cx);
+            true
+        });
+        if !inserted {
+            self.target = None;
+            self.error = Some((None, tr!("That pane has closed.").into()));
+            cx.notify();
+        }
+    }
+}
+
+impl Focusable for SnippetsDialog {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+fn field(label: &'static str, child: impl IntoElement) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .child(
+            div()
+                .text_size(px(12.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(to_hsla(theme().muted))
+                .child(label),
+        )
+        .child(child)
+}
+
+impl Render for SnippetsDialog {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = theme();
+        let query = self.filter.read(cx).text().to_string();
+        let hits: Vec<(String, String)> = self
+            .library
+            .search(&query)
+            .into_iter()
+            .map(|s| (s.id.clone(), s.name.clone()))
+            .collect();
+        let mut list = div()
+            .id("snippet-list")
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .overflow_y_scroll();
+        for (i, (id, name)) in hits.iter().enumerate() {
+            let on = self.editing.as_deref() == Some(id.as_str());
+            let id = id.clone();
+            list = list.child(
+                ui::nav_item(("snippet-item", i), "clipboard", name.clone(), on, None)
+                    .on_click(cx.listener(move |d, _, window, cx| d.select(Some(id.clone()), window, cx))),
+            );
+        }
+        if hits.is_empty() {
+            list = list.child(
+                div()
+                    .px(px(10.))
+                    .py(px(8.))
+                    .text_size(px(12.))
+                    .text_color(to_hsla(t.muted))
+                    .child(if self.library.snippets.is_empty() {
+                        tr!("No snippets yet")
+                    } else {
+                        tr!("No matches")
+                    }),
+            );
+        }
+        let count = self.library.snippets.len();
+        let rail = div()
+            .w(px(RAIL_W))
+            .flex_none()
+            .h_full()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .p(px(12.))
+            .bg(to_hsla(t.background).opacity(0.35))
+            .border_r_1()
+            .border_color(crate::theme::hairline(t))
+            .child(self.filter.clone())
+            .child(
+                ui::btn_icon("snippet-new", "plus", tr!("New snippet"), ButtonKind::Secondary)
+                    .w_full()
+                    .when(self.busy, |b| b.opacity(0.55).cursor_default())
+                    .on_click(cx.listener(|d, _, window, cx| d.select(None, window, cx))),
+            )
+            .child(list)
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(px(11.))
+                    .text_color(to_hsla(t.muted))
+                    .child(if count == 1 {
+                        tr!("1 snippet").to_string()
+                    } else {
+                        tr!("{} snippets", count)
+                    }),
+            );
+
+        let body = div()
+            .id(("snippet-body", self.editing.is_some() as usize))
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .p(px(18.))
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .child(field(tr!("Name"), self.name.clone()))
+            .child(field(tr!("Text"), self.text.clone()))
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(to_hsla(t.muted))
+                    .child(tr!(
+                        "Insert types it through the paste preview of the pane, which lists every destination. It never presses Return: line breaks at the end are left out."
+                    )),
+            );
+
+        let is_new = self.editing.is_none();
+        let dirty = self.dirty(cx);
+        let blocked = self.insert_blocker(cx);
+        let title = if is_new {
+            tr!("New snippet").to_string()
+        } else {
+            format!("{} · {}", tr!("Snippets"), self.baseline.0.trim())
+        };
+        let save_label = if self.busy { tr!("Saving…") } else { tr!("Save") };
+        ui::sheet_frame(780.)
+            .id("snippets-dialog")
+            .h(px(580.))
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(|d, ev: &KeyDownEvent, window, cx| {
+                if ev.keystroke.key == "escape" {
+                    d.request_close(window, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .child(ui::sheet_title_bar(
+                "clipboard",
+                title,
+                ui::sheet_close_btn("snippets-close")
+                    .on_click(cx.listener(|d, _, window, cx| d.request_close(window, cx))),
+            ))
+            .child(div().flex_1().min_h_0().flex().flex_row().child(rail).child(body))
+            .when_some(self.error.clone(), |d, (_, e)| d.child(ui::error_bar(e)))
+            .child(
+                ui::sheet_footer()
+                    .when(!is_new, |d| {
+                        d.child(
+                            ui::btn("snippet-delete", tr!("Delete…"), ButtonKind::Danger)
+                                .when(self.busy, |b| b.opacity(0.55).cursor_default())
+                                .on_click(cx.listener(|d, _, window, cx| d.delete(window, cx))),
+                        )
+                    })
+                    .when_some(self.notice.clone(), |d, (_, n)| d.child(ui::notice_pill(n)))
+                    .child(div().flex_1())
+                    .child(
+                        ui::btn("snippet-cancel", tr!("Close"), ButtonKind::Ghost)
+                            .when(self.busy, |b| b.opacity(0.55).cursor_default())
+                            .on_click(cx.listener(|d, _, window, cx| d.request_close(window, cx))),
+                    )
+                    .child(
+                        ui::btn("snippet-insert", tr!("Insert"), ButtonKind::Secondary)
+                            .when(blocked.is_some() || self.busy, |b| b.opacity(0.55).cursor_default())
+                            .when_some(blocked, |b, why| b.tooltip(ui::tooltip(why)))
+                            .on_click(cx.listener(|d, _, window, cx| d.insert(window, cx))),
+                    )
+                    .child(
+                        ui::btn("snippet-save", save_label, ButtonKind::Primary)
+                            .when(!dirty || self.busy, |b| b.opacity(0.55).cursor_default())
+                            .on_click(cx.listener(|d, _, window, cx| d.save(window, cx))),
+                    ),
+            )
+    }
+}

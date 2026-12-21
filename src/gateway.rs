@@ -15,7 +15,14 @@
 //!
 //! A profile that names a gateway never falls back to a direct connection: a
 //! gateway that no longer exists refuses to connect.
+//!
+//! Gateways nest as they hang from one another in the sidebar: a proxy or an
+//! SSH jump host goes out through the gateway above it, and a VPN of the VM
+//! through the VPN of the VM above it (only those: the VPNs run in the VM,
+//! the rest on the Mac). VM VPNs may also split the traffic and the names
+//! they resolve ([`Gateway::routing`]).
 
+use cefiro_terminal_vmm::vpn::proto::routing::Routing;
 use cefiro_terminal_vmm::vpn::{FortivpnOptions, IpsecOptions, OpenconnectOptions, OpenvpnOptions};
 use serde::{Deserialize, Serialize};
 
@@ -48,6 +55,11 @@ pub struct Gateway {
     pub idle_minutes: u32,
     #[serde(flatten)]
     pub kind: GatewayKind,
+    /// VM gateways: which networks go through the tunnel, which domains its
+    /// DNS servers resolve, and search domains (see `vm/proto`'s `routing`).
+    /// Empty: everything goes through the tunnel.
+    #[serde(default, skip_serializing_if = "Routing::is_default")]
+    pub routing: Routing,
     /// The gateway this one is reached through, when it hangs from another
     /// in the sidebar. Filled in when a connection resolves its gateways
     /// (see `Store::gateway_chain`); never set in `profiles.toml`.
@@ -190,8 +202,10 @@ impl Gateway {
                 proxy: Proxy {
                     kind: ProxyKind::Socks5,
                     value: String::new(),
+                    ..Default::default()
                 },
             },
+            routing: Routing::default(),
         }
     }
 
@@ -205,6 +219,7 @@ impl Gateway {
             via: None,
             idle_minutes: 0,
             kind: GatewayKind::Missing,
+            routing: Routing::default(),
         }
     }
 
@@ -413,13 +428,18 @@ pub async fn connect_with_policy(
             .await
             .map_err(|e| tr!("gateway “{}”: {e}", gw.name, e = format!("{:#}", e))),
         (GatewayKind::Missing, _) => Err(gw.problem().unwrap_or_default()),
-        // The VPNs of the micro-VM
-        (_, None) => crate::vmd::connect(gw, host, port, tty).await,
-        (_, Some(outer)) => Err(tr!(
-            "the VPN “{}” is inside the gateway “{}”: a VPN can't go through another gateway yet",
-            gw.name,
-            outer.name
-        )),
+        // The VPNs of the micro-VM, alone or inside other VPNs of the VM,
+        // which `vmd` brings up first. Never through what runs on the Mac.
+        (_, outer) => {
+            if let Some(mac) = outer.and_then(|o| o.hops().into_iter().find(|g| !g.kind.in_vm())) {
+                return Err(tr!(
+                    "the VPN “{}” is inside the gateway “{}”: a VPN can only go inside other VPNs of the gateway VM",
+                    gw.name,
+                    mac.name
+                ));
+            }
+            crate::vmd::connect(gw, host, port, tty).await
+        }
     }
 }
 
@@ -586,8 +606,10 @@ pub(crate) mod testing {
                 proxy: crate::proxy::Proxy {
                     kind: crate::proxy::ProxyKind::Socks5,
                     value: format!("127.0.0.1:{port}"),
+                    ..Default::default()
                 },
             },
+            routing: Default::default(),
         }
     }
 }
@@ -630,10 +652,12 @@ mod tests {
                 group: None,
                 via: None,
                 idle_minutes: 0,
+                routing: Default::default(),
                 kind: GatewayKind::Proxy {
                     proxy: Proxy {
                         kind: ProxyKind::Socks5,
                         value: "ana:x@127.0.0.1:1080".into(),
+                        ..Default::default()
                     },
                 },
             },
@@ -644,6 +668,7 @@ mod tests {
                 group: None,
                 via: None,
                 idle_minutes: 0,
+                routing: Default::default(),
                 kind: GatewayKind::Ssh {
                     jump: "ana@bastion:2222".into(),
                 },
@@ -655,6 +680,7 @@ mod tests {
                 group: None,
                 via: None,
                 idle_minutes: 30,
+                routing: Default::default(),
                 kind: GatewayKind::Openconnect {
                     protocol: "gp".into(),
                     server: "vpn.cliente.com".into(),
@@ -675,6 +701,7 @@ mod tests {
                 group: None,
                 via: None,
                 idle_minutes: 0,
+                routing: Default::default(),
                 kind: GatewayKind::Ipsec {
                     server: "1.2.3.4".into(),
                     remote_id: String::new(),
@@ -690,6 +717,7 @@ mod tests {
                 group: None,
                 via: None,
                 idle_minutes: 0,
+                routing: Default::default(),
                 kind: GatewayKind::Fortivpn {
                     server: "fw:10443".into(),
                     user: "ana".into(),
@@ -885,14 +913,32 @@ mod tests {
             [format!("destino.invalid:{eport}")]
         );
 
-        // A VPN cannot go out through another gateway (yet): it refuses
-        // instead of connecting some other way.
+        // A VPN only goes out through VPNs of the VM: through a proxy it
+        // refuses instead of connecting some other way (and before the VM
+        // is ever started).
         let vpn = Gateway {
             kind: GatewayKind::Wireguard {},
             via: Some(Box::new(outer)),
             ..testing::socks5_gateway(0)
         };
         let r = crate::ssh::runtime().block_on(connect(&vpn, "destino.invalid", eport, "u", &tty));
-        assert!(r.is_err());
+        assert!(r.err().is_some_and(|e| e.contains("Prueba")));
+    }
+
+    #[test]
+    fn routing_is_saved_only_when_set() {
+        let mut gw = Gateway {
+            id: "gwvpn".into(),
+            name: "VPN".into(),
+            kind: GatewayKind::Wireguard {},
+            ..testing::socks5_gateway(0)
+        };
+        let plain = toml::to_string(&gw).unwrap();
+        assert!(!plain.contains("routing"), "{plain}");
+        gw.routing = Routing::parse("10.0.0.0/8", true, "corp.example = 10.0.0.53", "corp.example").unwrap();
+        let text = toml::to_string(&gw).unwrap();
+        assert!(text.contains("routing"), "{text}");
+        assert_eq!(toml::from_str::<Gateway>(&text).unwrap(), gw);
+        assert_eq!(toml::from_str::<Gateway>(&plain).unwrap().routing, Routing::default());
     }
 }

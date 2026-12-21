@@ -1,9 +1,16 @@
 //! VNC sessions (RFB via `vnc-rs`): VNC password or Apple Remote Desktop
 //! (macOS user + password), Tight/ZRLE/CopyRect/Raw and optional ExtendedDesktopSize.
+//! TLS with the server's certificate pinned when it offers VeNCrypt
+//! (`vencrypt`), or an SSH tunnel to its host, and the pane says which part
+//! of the way is encrypted (`remote::Encryption`).
+
+mod vencrypt;
 
 use std::collections::VecDeque;
+#[cfg(not(test))]
+use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
@@ -35,6 +42,32 @@ impl VncQuality {
     }
 }
 
+/// Whether a VNC session goes inside TLS (VeNCrypt with a certificate).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VncEncryption {
+    /// TLS when the server offers it with a certificate; otherwise in the clear.
+    #[default]
+    IfOffered,
+    /// Only inside TLS: fails if the server can't encrypt.
+    Required,
+    /// Never ask for TLS (servers that misbehave with VeNCrypt).
+    Off,
+}
+
+impl VncEncryption {
+    pub const ALL: [VncEncryption; 3] = [VncEncryption::IfOffered, VncEncryption::Required, VncEncryption::Off];
+    pub fn label(self) -> &'static str {
+        match self {
+            VncEncryption::IfOffered => tr!("When the server offers it"),
+            VncEncryption::Required => tr!("Required"),
+            VncEncryption::Off => tr!("Never"),
+        }
+    }
+    pub fn is_default(&self) -> bool {
+        *self == VncEncryption::default()
+    }
+}
+
 /// Settings of a VNC profile.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -56,6 +89,16 @@ pub struct VncOptions {
     pub cmd_as_ctrl: bool,
     /// Draw the remote pointer here, so it follows the mouse without lag.
     pub local_cursor: bool,
+    /// TLS with the server (VeNCrypt), pinning its certificate on first use.
+    #[serde(default, skip_serializing_if = "VncEncryption::is_default")]
+    pub encryption: VncEncryption,
+    /// Go through SSH to the VNC server's own host, and from there to
+    /// `localhost:port` (a server that only listens there, as `-localhost`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ssh_tunnel: bool,
+    /// SSH user for the tunnel; empty = `~/.ssh/config` or the Mac's user.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ssh_user: String,
 }
 
 impl Default for VncOptions {
@@ -70,6 +113,9 @@ impl Default for VncOptions {
             quality: VncQuality::Full,
             cmd_as_ctrl: false,
             local_cursor: false,
+            encryption: VncEncryption::IfOffered,
+            ssh_tunnel: false,
+            ssh_user: String::new(),
         }
     }
 }
@@ -176,8 +222,12 @@ pub fn connect_session(target: VncTarget) -> Session {
 
 /// Maximum clipboard text accepted for macOS `pbcopy`.
 const MAX_CLIP: usize = 4 * 1024 * 1024;
-/// Maximum RFB `CopyText` payload supported by `vnc-rs`.
+/// Maximum RFB clipboard text, either way (`vnc-rs` skips larger server text).
 const MAX_COPY_TEXT: usize = 1024 * 1024;
+
+/// What tests would have put on the Mac clipboard: they never touch the real one.
+#[cfg(test)]
+pub(crate) static TEST_CLIPBOARD: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// Copy text to the macOS clipboard off the async executor (capped at 4 MiB),
 /// coalescing rapid updates onto a single background worker thread.
@@ -185,6 +235,50 @@ pub fn set_clipboard(text: &str) {
     if text.len() > MAX_CLIP {
         return;
     }
+    #[cfg(test)]
+    TEST_CLIPBOARD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(text.to_owned());
+    #[cfg(not(test))]
+    pbcopy(text);
+}
+
+/// The change the Mac's clipboard is at since this app last wrote a remote's
+/// text to it; held while writing, so that write is never taken for a copy
+/// the user made.
+#[cfg(not(test))]
+static OWN_CHANGE: Mutex<isize> = Mutex::new(-1);
+
+/// Where the Mac's clipboard is now, for [`copied_on_mac_since`].
+pub(crate) fn clipboard_mark() -> isize {
+    #[cfg(test)]
+    return TEST_MARK.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    crate::remote::pasteboard_change_count()
+}
+
+/// Whether something was copied on the Mac after `mark`, other than what
+/// this app itself put there from a remote.
+pub(crate) fn copied_on_mac_since(mark: isize) -> bool {
+    #[cfg(test)]
+    return clipboard_mark() != mark;
+    #[cfg(not(test))]
+    {
+        let own = OWN_CHANGE.lock().unwrap_or_else(|e| e.into_inner());
+        let now = clipboard_mark();
+        now != mark && now != *own
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests that copy something "on the Mac" bump it, in their own thread.
+    pub(crate) static TEST_MARK: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(not(test))]
+fn pbcopy(text: &str) {
     static TX: OnceLock<flume::Sender<String>> = OnceLock::new();
     let tx = TX.get_or_init(|| {
         let (tx, rx) = flume::unbounded::<String>();
@@ -194,6 +288,7 @@ pub fn set_clipboard(text: &str) {
                 while let Ok(newer) = rx.try_recv() {
                     latest = newer;
                 }
+                let mut own = OWN_CHANGE.lock().unwrap_or_else(|e| e.into_inner());
                 if let Ok(mut p) = std::process::Command::new("/usr/bin/pbcopy")
                     .env("LC_CTYPE", "UTF-8")
                     .stdin(std::process::Stdio::piped())
@@ -203,6 +298,7 @@ pub fn set_clipboard(text: &str) {
                         let _ = i.write_all(latest.as_bytes());
                     }
                     let _ = p.wait();
+                    *own = clipboard_mark();
                 }
             }
         });
@@ -218,43 +314,164 @@ fn is_loopback_host(host: &str) -> bool {
     )
 }
 
+/// `user@host` for the SSH tunnel to the VNC server's host.
+fn ssh_tunnel_login(target: &VncTarget) -> String {
+    let host = target.host.trim();
+    let host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    match target.options.ssh_user.trim() {
+        "" => host,
+        user => format!("{user}@{host}"),
+    }
+}
+
+/// The byte stream to the server: through the SSH tunnel, the gateway or
+/// straight from the Mac.
+async fn open_stream(target: &VncTarget, tty: &Tty) -> Result<Box<dyn crate::proxy::Stream>> {
+    if target.options.ssh_tunnel {
+        let login = ssh_tunnel_login(target);
+        tty.info(&tr!("SSH tunnel to {}, then to its port {}…", login, target.port));
+        return crate::ssh::open_tunnel(
+            &login,
+            "127.0.0.1",
+            target.port,
+            crate::ssh::HostKeyPolicy::Ask,
+            target.gateway.as_ref(),
+            tty,
+        )
+        .await
+        .map_err(|e| anyhow!("{}", tr!("SSH tunnel: {e}", e = format!("{e:#}"))));
+    }
+    if let Some(gw) = &target.gateway {
+        tty.info(&tr!("Going through the gateway “{}”…", gw.name));
+        return crate::gateway::connect(gw, &target.host, target.port, &target.user, tty)
+            .await
+            .map_err(|e| anyhow!("{e}"));
+    }
+    Ok(Box::new(
+        tokio::time::timeout(
+            Duration::from_secs(15),
+            tokio::net::TcpStream::connect((target.host.as_str(), target.port)),
+        )
+        .await
+        .map_err(|_| anyhow!("{}", tr!("timed out")))??,
+    ))
+}
+
+/// How much of the way to the server is encrypted: TLS, the SSH tunnel to
+/// its host, or the gateway (SSH or VPN) up to where it leaves for the server.
+fn route_encryption(target: &VncTarget, tls: Option<&str>) -> crate::remote::Encryption {
+    use crate::remote::Encryption;
+    if let Some(how) = tls {
+        return Encryption::EndToEnd(how.to_string());
+    }
+    if target.options.ssh_tunnel {
+        return Encryption::EndToEnd(tr!("SSH tunnel").to_string());
+    }
+    match &target.gateway {
+        Some(gw)
+            if !matches!(
+                gw.kind,
+                crate::gateway::GatewayKind::Proxy { .. } | crate::gateway::GatewayKind::Missing
+            ) =>
+        {
+            Encryption::ToGateway(gw.name.clone())
+        }
+        _ => Encryption::None,
+    }
+}
+
+/// The macOS account's password: saved, typed earlier in this attempt, or asked.
+async fn user_password(
+    target: &VncTarget,
+    saved: &Option<String>,
+    typed: &Mutex<Option<String>>,
+    tty: &Tty,
+    wait: &Arc<crate::ssh::UserWait>,
+) -> Result<String> {
+    if let Some(p) = saved {
+        return Ok(p.clone());
+    }
+    if let Some(p) = typed.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        return Ok(p);
+    }
+    let _asking = crate::ssh::UserWaitGuard::new(wait);
+    let p = tty
+        .read_line(&tr!("Password for {} on {}: ", target.user, target.host), false)
+        .await?;
+    *typed.lock().unwrap_or_else(|e| e.into_inner()) = Some(p.clone());
+    Ok(p)
+}
+
 async fn run(target: &VncTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume::Receiver<Input>) -> Result<()> {
     tty.info(&tr!("Connecting to {}:{} (VNC)…", target.host, target.port));
-    if let Some(gw) = &target.gateway {
-        tty.info(&tr!(
-            "Warning: VNC doesn't encrypt traffic. From the gateway “{}” to the server it travels in the clear.",
-            gw.name
-        ));
-    } else if !is_loopback_host(&target.host) {
-        tty.info(tr!(
-            "Warning: VNC doesn't encrypt screen or keyboard traffic. Use an SSH tunnel on untrusted networks."
-        ));
-    }
-    let tcp = match &target.gateway {
-        Some(gw) => {
-            tty.info(&tr!("Going through the gateway “{}”…", gw.name));
-            let s = crate::gateway::connect(gw, &target.host, target.port, &target.user, tty)
-                .await
-                .map_err(|e| anyhow!("{e}"))?;
-            crate::gateway::SyncStream::new(s)
-        }
-        None => crate::gateway::SyncStream::new(Box::new(
-            tokio::time::timeout(
-                Duration::from_secs(15),
-                tokio::net::TcpStream::connect((target.host.as_str(), target.port)),
-            )
-            .await
-            .map_err(|_| anyhow!("{}", tr!("timed out")))??,
-        )),
-    };
-
+    let o = &target.options;
     let saved = crate::keychain::get_async(target.keychain_id.clone()).await;
     let typed: Arc<Mutex<Option<String>>> = Arc::default();
     // Set once the server has actually been handed the password.
     let password_sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let user_wait = Arc::new(crate::ssh::UserWait::default());
+    let forget_saved = || {
+        if saved.is_some()
+            && let Some(id) = &target.keychain_id
+        {
+            crate::keychain::forget(id);
+        }
+    };
+
+    // The handshake has no timeout of its own, and must stop if the tab closes.
+    let negotiated = loop {
+        let stream = tokio::select! {
+            r = open_stream(target, tty) => r?,
+            _ = crate::remote::until_closed(input) => return Ok(()),
+        };
+        let peer = vencrypt::Peer {
+            mode: o.encryption,
+            host: &target.host,
+            port: target.port,
+            gateway: target.gateway.as_ref(),
+            user: &target.user,
+        };
+        let password = user_password(target, &saved, &typed, tty, &user_wait);
+        let step = vencrypt::negotiate(stream, &peer, password, tty, &user_wait);
+        let r = tokio::select! {
+            r = crate::ssh::timeout_excluding_prompts(Duration::from_secs(20), &user_wait, step) => {
+                r.ok_or_else(|| anyhow!("{}", tr!("timed out in the VNC handshake")))?
+            }
+            _ = crate::remote::until_closed(input) => return Ok(()),
+        };
+        match r {
+            Ok(vencrypt::Outcome::Ready(n)) => break n,
+            Ok(vencrypt::Outcome::Again) => continue,
+            Err(e) => {
+                if e.downcast_ref::<vencrypt::Rejected>().is_some() {
+                    forget_saved();
+                }
+                return Err(anyhow!("VNC: {e:#}"));
+            }
+        }
+    };
+    let route = route_encryption(target, negotiated.tls.as_deref());
+    match &route {
+        crate::remote::Encryption::EndToEnd(how) => tty.info(&tr!("Encrypted: {}.", how)),
+        _ if target.gateway.is_some() => tty.info(&tr!(
+            "Warning: VNC doesn't encrypt traffic. From the gateway “{}” to the server it travels in the clear.",
+            target.gateway.as_ref().map(|g| g.name.as_str()).unwrap_or_default()
+        )),
+        _ if !is_loopback_host(&target.host) => tty.info(tr!(
+            "Warning: VNC doesn't encrypt screen or keyboard traffic. Use an SSH tunnel on untrusted networks."
+        )),
+        _ => {}
+    }
+    let tcp = crate::gateway::SyncStream::new(negotiated.stream);
+
     let mut connector = VncConnector::new(tcp);
-    if target.user.is_empty() {
+    if negotiated.authenticated {
+        // Signed in inside TLS already (X509None, X509Plain).
+    } else if target.user.is_empty() {
         // Asked only if the server wants a VNC password.
         let (t, saved, typed) = (tty.clone(), saved.clone(), typed.clone());
         let (sent, waiting) = (password_sent.clone(), user_wait.clone());
@@ -272,41 +489,19 @@ async fn run(target: &VncTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
             Ok(p)
         });
     } else {
-        let pass = match saved.clone() {
-            Some(p) => p,
-            None => {
-                let p = tty
-                    .read_line(&tr!("Password for {} on {}: ", target.user, target.host), false)
-                    .await?;
-                *typed.lock().unwrap_or_else(|e| e.into_inner()) = Some(p.clone());
-                p
-            }
+        let pass = tokio::select! {
+            r = user_password(target, &saved, &typed, tty, &user_wait) => r?,
+            _ = crate::remote::until_closed(input) => return Ok(()),
         };
         connector = connector.set_ard_credentials(target.user.clone(), pass);
     }
-    let o = &target.options;
     let reduced = o.quality == VncQuality::Reduced;
-    // Tight and the pointer shape only come in 32 bits.
-    if !reduced {
-        connector = connector.add_encoding(VncEncoding::Tight);
-    }
-    connector = connector
-        .add_encoding(VncEncoding::Zrle)
-        .add_encoding(VncEncoding::CopyRect)
-        .add_encoding(VncEncoding::Raw)
-        .add_encoding(VncEncoding::DesktopSizePseudo);
-    if o.follow_resize {
-        connector = connector.add_encoding(VncEncoding::ExtendedDesktopSizePseudo);
-    }
-    if o.local_cursor && !reduced {
-        connector = connector.add_encoding(VncEncoding::CursorPseudo);
-    }
+    connector = add_encodings(connector, o, reduced);
     let starting = connector
         .allow_shared(o.shared)
         .set_pixel_format(if reduced { rgb565() } else { PixelFormat::bgra() })
         .build()?
         .try_start();
-    // The handshake has no timeout of its own, and must stop if the tab closes.
     let started = tokio::select! {
         r = crate::ssh::timeout_excluding_prompts(Duration::from_secs(20), &user_wait, starting) => {
             r.ok_or_else(|| anyhow!("{}", tr!("timed out in the VNC handshake")))?
@@ -322,11 +517,8 @@ async fn run(target: &VncTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
                 vnc::VncError::General(_) => password_sent.load(std::sync::atomic::Ordering::SeqCst),
                 _ => false,
             };
-            if is_auth_err
-                && saved.is_some()
-                && let Some(id) = &target.keychain_id
-            {
-                crate::keychain::forget(id);
+            if is_auth_err {
+                forget_saved();
             }
             anyhow!("VNC: {e}")
         })?
@@ -337,6 +529,7 @@ async fn run(target: &VncTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
     ) {
         crate::keychain::set(id, &p);
     }
+    *remote.encryption.lock().unwrap_or_else(|e| e.into_inner()) = route;
     tty.info(tr!("Connected."));
     run_vnc_loop(vnc, o, reduced, remote, input).await
 }
@@ -359,20 +552,7 @@ where
     if let Some(pass) = password {
         connector = connector.set_auth_method(async move { Ok(pass) });
     }
-    if !reduced {
-        connector = connector.add_encoding(VncEncoding::Tight);
-    }
-    connector = connector
-        .add_encoding(VncEncoding::Zrle)
-        .add_encoding(VncEncoding::CopyRect)
-        .add_encoding(VncEncoding::Raw)
-        .add_encoding(VncEncoding::DesktopSizePseudo);
-    if o.follow_resize {
-        connector = connector.add_encoding(VncEncoding::ExtendedDesktopSizePseudo);
-    }
-    if o.local_cursor && !reduced {
-        connector = connector.add_encoding(VncEncoding::CursorPseudo);
-    }
+    connector = add_encodings(connector, o, reduced);
     let starting = connector
         .allow_shared(o.shared)
         .set_pixel_format(if reduced { rgb565() } else { PixelFormat::bgra() })
@@ -387,6 +567,34 @@ where
     let vnc = started.map_err(|e| anyhow!("VNC: {e}"))?.finish()?;
     tty.info(tr!("Connected."));
     run_vnc_loop(vnc, o, reduced, remote, input).await
+}
+
+/// The encodings asked of the server, best first.
+fn add_encodings<S, F>(mut connector: VncConnector<S, F>, o: &VncOptions, reduced: bool) -> VncConnector<S, F>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + Sync + 'static,
+    F: std::future::Future<Output = Result<String, vnc::VncError>> + Send + Sync + 'static,
+{
+    // Tight and the pointer shape only come in 32 bits.
+    if !reduced {
+        connector = connector.add_encoding(VncEncoding::Tight);
+    }
+    connector = connector
+        .add_encoding(VncEncoding::Zrle)
+        .add_encoding(VncEncoding::CopyRect)
+        .add_encoding(VncEncoding::Raw)
+        .add_encoding(VncEncoding::DesktopSizePseudo);
+    if o.follow_resize {
+        connector = connector.add_encoding(VncEncoding::ExtendedDesktopSizePseudo);
+    }
+    if o.local_cursor && !reduced {
+        connector = connector.add_encoding(VncEncoding::CursorPseudo);
+    }
+    // UTF-8 clipboard text where the server has it; classic cut text is Latin-1.
+    if o.clipboard != crate::rdp_client::ClipboardMode::Off {
+        connector = connector.add_encoding(VncEncoding::ExtendedClipboardPseudo);
+    }
+    connector
 }
 
 fn char_to_keysym(c: char) -> u32 {
@@ -425,13 +633,8 @@ async fn run_vnc_loop(
     // The server may push clipboard text at any time. It only replaces the
     // local clipboard while the user is working on this desktop (never while
     // only watching it).
-    let mut last_input: Option<std::time::Instant> = None;
     let to_local = o.clipboard.to_local();
-    let clipboard_ok = |last: Option<std::time::Instant>| {
-        to_local
-            && !remote.view_only.load(Ordering::Relaxed)
-            && last.is_some_and(|t| t.elapsed() < Duration::from_secs(60))
-    };
+    let clipboard_ok = || to_local && remote.clipboard_open();
     let pf = if reduced { Pixels::Rgb565 } else { Pixels::Bgra };
     // Paced clipboard-typing queue so QEMU's PS/2 buffer doesn't drop characters.
     let mut type_queue: VecDeque<char> = VecDeque::new();
@@ -455,9 +658,9 @@ async fn run_vnc_loop(
                 let mut dirty = pixels(&ev);
                 let mut answered = answers(&ev);
                 if let VncEvent::Text(t) = &ev {
-                    remote_clip = Some(t.clone());
+                    remote_clip = Some(clipboard_from_remote(t));
                 }
-                let mut need_full_refresh = match handle_event(ev, remote, clipboard_ok(last_input), pf) {
+                let mut need_full_refresh = match handle_event(ev, remote, clipboard_ok(), pf) {
                     Ok(resized) => resized,
                     Err(e) => break Err(e),
                 };
@@ -466,9 +669,9 @@ async fn run_vnc_loop(
                     dirty |= pixels(&ev);
                     answered |= answers(&ev);
                     if let VncEvent::Text(t) = &ev {
-                        remote_clip = Some(t.clone());
+                        remote_clip = Some(clipboard_from_remote(t));
                     }
-                    match handle_event(ev, remote, clipboard_ok(last_input), pf) {
+                    match handle_event(ev, remote, clipboard_ok(), pf) {
                         Ok(resized) => need_full_refresh |= resized,
                         Err(e) => {
                             remote.typing_paste.store(false, Ordering::Relaxed);
@@ -545,13 +748,10 @@ async fn run_vnc_loop(
                 let Ok(i) = i else { break Ok(()) };
                 // Watching only (switchable while connected): nothing that
                 // acts on the desktop goes out, only letting go and closing.
-                if remote.view_only.load(Ordering::Relaxed) {
-                    if !i.passes_view_only() {
-                        continue;
-                    }
-                } else {
-                    last_input = Some(std::time::Instant::now());
+                if remote.view_only.load(Ordering::Relaxed) && !i.passes_view_only() {
+                    continue;
                 }
+                remote.note_input(&i);
                 let events: Vec<X11Event> = match i {
                     Input::Mouse { x, y, buttons: b } => {
                         buttons = b;
@@ -569,7 +769,7 @@ async fn run_vnc_loop(
                         push(if dx > 0 { 64 } else { 32 }, dx);
                         v
                     }
-                    Input::Key { key, down } => {
+                    Input::Key { key, down, .. } => {
                         if down && key == "escape" && !type_queue.is_empty() {
                             type_queue.clear();
                             type_next = None;
@@ -641,7 +841,7 @@ async fn run_vnc_loop(
                         X11Event::KeyEvent((mod_keysym(Mod::Control), false).into()),
                     ],
                     Input::Clipboard(t) if o.clipboard.to_remote() => {
-                        let text = latin1(&t);
+                        let text = clipboard_for_remote(&t, vnc.unicode_clipboard().await);
                         if text.len() > MAX_COPY_TEXT || remote_clip.as_deref() == Some(text.as_str()) {
                             Vec::new()
                         } else {
@@ -717,9 +917,39 @@ fn rgb565_to_bgra(data: &[u8]) -> Vec<u8> {
     out
 }
 
-/// The RFB clipboard is Latin-1: other characters become "?".
-fn latin1(s: &str) -> String {
-    s.chars().map(|c| if (c as u32) < 256 { c } else { '?' }).collect()
+/// Mac clipboard text as the server gets it: LF line endings, and, unless the
+/// Extended Clipboard was negotiated (UTF-8), only Latin-1, the character set
+/// of classic RFB cut text. Outside it, typographic quotes, dashes and spaces
+/// become their ASCII forms, `…` three dots, `€` "EUR" and `™` "(TM)";
+/// zero-width characters are dropped and anything else becomes `?`.
+fn clipboard_for_remote(s: &str, unicode: bool) -> String {
+    let s = s.replace("\r\n", "\n").replace('\r', "\n");
+    if unicode {
+        return s;
+    }
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            c if (c as u32) < 0x100 => out.push(c),
+            '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' | '\u{2032}' | '\u{2039}' | '\u{203A}' => out.push('\''),
+            '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{201F}' | '\u{2033}' => out.push('"'),
+            '\u{2010}'..='\u{2015}' | '\u{2212}' => out.push('-'),
+            '\u{2000}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}' => out.push(' '),
+            '\u{200B}'..='\u{200D}' | '\u{2060}' | '\u{FEFF}' => {}
+            '\u{2026}' => out.push_str("..."),
+            '\u{2022}' | '\u{2023}' | '\u{2043}' => out.push('*'),
+            '\u{20AC}' => out.push_str("EUR"),
+            '\u{2122}' => out.push_str("(TM)"),
+            _ => out.push('?'),
+        }
+    }
+    out
+}
+
+/// Server clipboard text for the Mac: LF line endings, no trailing NUL
+/// (some servers terminate the text with one).
+fn clipboard_from_remote(s: &str) -> String {
+    s.trim_end_matches('\0').replace("\r\n", "\n")
 }
 
 fn update_resolution(remote: &Remote, width: u16, height: u16) -> Result<bool> {
@@ -823,7 +1053,8 @@ fn handle_event(ev: VncEvent, remote: &Remote, allow_clipboard: bool, pf: Pixels
             }
         }
         VncEvent::Text(t) => {
-            if allow_clipboard {
+            let t = clipboard_from_remote(&t);
+            if allow_clipboard && !t.is_empty() {
                 set_clipboard(&t);
             }
         }
@@ -1149,6 +1380,229 @@ mod tests {
         });
     }
 
+    /// A hand-written RFB 3.8 server: no authentication, a `w`×`h` desktop.
+    /// Returns the encodings the client asked for.
+    async fn rfb_handshake(peer: &mut tokio::net::TcpStream, w: u16, h: u16) -> Vec<i32> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        peer.write_all(b"RFB 003.008\n").await.unwrap();
+        let mut version = [0; 12];
+        peer.read_exact(&mut version).await.unwrap();
+        peer.write_all(&[1, 1]).await.unwrap();
+        assert_eq!(peer.read_u8().await.unwrap(), 1);
+        peer.write_u32(0).await.unwrap();
+        peer.read_u8().await.unwrap(); // shared flag
+        peer.write_u16(w).await.unwrap();
+        peer.write_u16(h).await.unwrap();
+        peer.write_all(&Vec::from(vnc::PixelFormat::bgra())).await.unwrap();
+        peer.write_u32(0).await.unwrap();
+        loop {
+            if let ClientMsg::Encodings(e) = next_msg(peer).await {
+                return e;
+            }
+        }
+    }
+
+    #[derive(Debug)]
+    enum ClientMsg {
+        Encodings(Vec<i32>),
+        Pointer,
+        CutText(Vec<u8>),
+        Extended(u32, Vec<u8>),
+        Other,
+    }
+
+    /// The next client message, decoded as far as these tests need.
+    async fn next_msg(peer: &mut tokio::net::TcpStream) -> ClientMsg {
+        use tokio::io::AsyncReadExt;
+        let skip = |n: usize| vec![0u8; n];
+        match peer.read_u8().await.unwrap() {
+            0 => {
+                peer.read_exact(&mut skip(19)).await.unwrap();
+                ClientMsg::Other
+            }
+            2 => {
+                peer.read_u8().await.unwrap();
+                let n = peer.read_u16().await.unwrap();
+                let mut e = Vec::new();
+                for _ in 0..n {
+                    e.push(peer.read_i32().await.unwrap());
+                }
+                ClientMsg::Encodings(e)
+            }
+            3 => {
+                peer.read_exact(&mut skip(9)).await.unwrap();
+                ClientMsg::Other
+            }
+            4 => {
+                peer.read_exact(&mut skip(7)).await.unwrap();
+                ClientMsg::Other
+            }
+            5 => {
+                peer.read_exact(&mut skip(5)).await.unwrap();
+                ClientMsg::Pointer
+            }
+            6 => {
+                peer.read_exact(&mut skip(3)).await.unwrap();
+                let len = peer.read_i32().await.unwrap();
+                let mut data = vec![0; len.unsigned_abs() as usize];
+                peer.read_exact(&mut data).await.unwrap();
+                if len < 0 {
+                    let flags = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+                    ClientMsg::Extended(flags, data[4..].to_vec())
+                } else {
+                    ClientMsg::CutText(data)
+                }
+            }
+            msg => panic!("unexpected client message {msg}"),
+        }
+    }
+
+    async fn next_extended(peer: &mut tokio::net::TcpStream) -> (u32, Vec<u8>) {
+        loop {
+            if let ClientMsg::Extended(f, d) = next_msg(peer).await {
+                return (f, d);
+            }
+        }
+    }
+
+    fn server_cut_text(text: &[u8]) -> Vec<u8> {
+        let mut m = vec![3, 0, 0, 0];
+        m.extend((text.len() as u32).to_be_bytes());
+        m.extend_from_slice(text);
+        m
+    }
+
+    fn server_extended(flags: u32, data: &[u8]) -> Vec<u8> {
+        let mut m = vec![3, 0, 0, 0];
+        m.extend((-((data.len() + 4) as i32)).to_be_bytes());
+        m.extend(flags.to_be_bytes());
+        m.extend_from_slice(data);
+        m
+    }
+
+    async fn wait_for_clipboard(text: &str) {
+        let start = Instant::now();
+        while !super::TEST_CLIPBOARD.lock().unwrap().iter().any(|t| t == text) {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "{text:?} never reached the Mac clipboard"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// D02: classic cut text is Latin-1 on the wire both ways (not UTF-8),
+    /// with the documented fallback for what Latin-1 lacks; oversized server
+    /// text is skipped without ending the session; view-only keeps the
+    /// remote clipboard off the Mac.
+    #[test]
+    fn classic_clipboard_is_latin1_both_ways() {
+        use tokio::io::AsyncWriteExt;
+        runtime().block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let session = connect_session(VncTarget {
+                host: "127.0.0.1".into(),
+                port: listener.local_addr().unwrap().port(),
+                ..Default::default()
+            });
+            let remote = session.remote.clone().unwrap();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                let (mut peer, _) = listener.accept().await.unwrap();
+                let encodings = rfb_handshake(&mut peer, 320, 200).await;
+                assert!(encodings.contains(&(0xC0A1_E5CE_u32 as i32)), "{encodings:?}");
+                remote.input.send(Input::Clipboard("año café “€”".into())).unwrap();
+                let sent = loop {
+                    if let ClientMsg::CutText(b) = next_msg(&mut peer).await {
+                        break b;
+                    }
+                };
+                assert_eq!(sent, b"a\xf1o caf\xe9 \"EUR\"");
+                // Too big to keep: read past, and the next text still arrives.
+                peer.write_all(&server_cut_text(&vec![b'x'; super::MAX_COPY_TEXT + 1]))
+                    .await
+                    .unwrap();
+                peer.write_all(&server_cut_text(b"caf\xe9 a\xf1o")).await.unwrap();
+                wait_for_clipboard("café año").await;
+                // A server that sends UTF-8 there instead is recognised.
+                peer.write_all(&server_cut_text("señal".as_bytes())).await.unwrap();
+                wait_for_clipboard("señal").await;
+                // Watching only: nothing reaches the Mac.
+                remote.view_only.store(true, std::sync::atomic::Ordering::Relaxed);
+                peer.write_all(&server_cut_text(b"s\xf3lo ver")).await.unwrap();
+                peer.write_all(&server_cut_text(b"")).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                assert!(!super::TEST_CLIPBOARD.lock().unwrap().iter().any(|t| t == "sólo ver"));
+                assert!(!session.screen_text().contains("VNC:"), "{}", session.screen_text());
+            })
+            .await
+            .expect("VNC clipboard exchange timed out");
+        });
+    }
+
+    /// D02: with the Extended Clipboard negotiated, text is UTF-8 both ways
+    /// (CRLF and NUL on the wire, zlib-compressed), so nothing is replaced.
+    #[test]
+    fn extended_clipboard_is_utf8_both_ways() {
+        use std::io::{Read, Write};
+        use tokio::io::AsyncWriteExt;
+        const CAPS: u32 = 1 << 24;
+        const REQUEST: u32 = 1 << 25;
+        const NOTIFY: u32 = 1 << 27;
+        const PROVIDE: u32 = 1 << 28;
+        const TEXT: u32 = 1;
+        runtime().block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let session = connect_session(VncTarget {
+                host: "127.0.0.1".into(),
+                port: listener.local_addr().unwrap().port(),
+                ..Default::default()
+            });
+            let remote = session.remote.clone().unwrap();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                let (mut peer, _) = listener.accept().await.unwrap();
+                rfb_handshake(&mut peer, 320, 200).await;
+                let ours = CAPS | REQUEST | NOTIFY | PROVIDE | TEXT;
+                peer.write_all(&server_extended(ours, &(1u32 << 20).to_be_bytes()))
+                    .await
+                    .unwrap();
+                let (flags, data) = next_extended(&mut peer).await;
+                assert_eq!(flags & (CAPS | TEXT), CAPS | TEXT, "client caps {flags:#x}");
+                assert_eq!(data, (1u32 << 20).to_be_bytes());
+
+                // Mac → server: announced, then provided when asked for.
+                remote.input.send(Input::Clipboard("año ✓\n“café”".into())).unwrap();
+                assert_eq!(next_extended(&mut peer).await.0, NOTIFY | TEXT);
+                peer.write_all(&server_extended(REQUEST | TEXT, &[])).await.unwrap();
+                let (flags, z) = next_extended(&mut peer).await;
+                assert_eq!(flags, PROVIDE | TEXT);
+                let mut raw = Vec::new();
+                flate2::read::ZlibDecoder::new(z.as_slice())
+                    .read_to_end(&mut raw)
+                    .unwrap();
+                let text = "año ✓\r\n“café”\0".as_bytes();
+                assert_eq!(&raw[..4], &(text.len() as u32).to_be_bytes());
+                assert_eq!(&raw[4..], text);
+
+                // Server → Mac: announced, asked for, provided.
+                peer.write_all(&server_extended(NOTIFY | TEXT, &[])).await.unwrap();
+                assert_eq!(next_extended(&mut peer).await.0, REQUEST | TEXT);
+                let body = "naïve 😀\r\nline\0".as_bytes();
+                let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+                z.write_all(&(body.len() as u32).to_be_bytes()).unwrap();
+                z.write_all(body).unwrap();
+                peer.write_all(&server_extended(PROVIDE | TEXT, &z.finish().unwrap()))
+                    .await
+                    .unwrap();
+                wait_for_clipboard("naïve 😀\nline").await;
+                // Classic messages still work alongside.
+                peer.write_all(&server_cut_text(b"cl\xe1sico")).await.unwrap();
+                wait_for_clipboard("clásico").await;
+            })
+            .await
+            .expect("VNC extended clipboard exchange timed out");
+        });
+    }
+
     #[test]
     fn resize_is_opt_in_and_respects_view_only() {
         assert!(!super::VncOptions::default().follow_resize);
@@ -1165,8 +1619,197 @@ mod tests {
             super::rgb565_to_bgra(&px),
             vec![255, 255, 255, 255, 0, 0, 255, 255, 255, 0, 0, 255]
         );
-        assert_eq!(super::latin1("año €5"), "año ?5");
+        assert_eq!(super::clipboard_for_remote("año €5 ✓", false), "año EUR5 ?");
+        assert_eq!(
+            super::clipboard_for_remote("“café” — it’s…\u{200B}\r\n", false),
+            "\"café\" - it's...\n"
+        );
+        assert_eq!(super::clipboard_for_remote("año ✓\r\n", true), "año ✓\n");
+        assert_eq!(super::clipboard_from_remote("a\r\nb\0"), "a\nb");
         let o = super::VncOptions::default();
         assert!(o.shared && !o.view_only && !o.actual_size);
+    }
+
+    fn target(host: &str, ssh_tunnel: bool, ssh_user: &str) -> super::VncTarget {
+        super::VncTarget {
+            host: host.into(),
+            port: 5900,
+            user: String::new(),
+            options: super::VncOptions {
+                ssh_tunnel,
+                ssh_user: ssh_user.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn ssh_tunnel_destination() {
+        for (host, user, login) in [
+            ("mac.example", "", "mac.example"),
+            (" mac.example ", " ana ", "ana@mac.example"),
+            ("fe80::1", "ana", "ana@[fe80::1]"),
+            ("[fe80::1]", "", "[fe80::1]"),
+        ] {
+            assert_eq!(super::ssh_tunnel_login(&target(host, true, user)), login);
+        }
+    }
+
+    #[test]
+    fn encrypted_part_of_the_route() {
+        use crate::remote::Encryption;
+        let how = |t: &super::VncTarget, tls| super::route_encryption(t, tls);
+        let direct = target("h", false, "");
+        assert_eq!(how(&direct, None), Encryption::None);
+        assert_eq!(how(&direct, Some("TLS 1.3")), Encryption::EndToEnd("TLS 1.3".into()));
+        assert!(matches!(how(&target("h", true, ""), None), Encryption::EndToEnd(_)));
+        // Behind a gateway, the last stretch is in the clear without TLS; a
+        // proxy encrypts nothing.
+        let through = |kind: &str| {
+            let gateway = toml::from_str(&format!("id = \"g\"\nname = \"Office\"\ntype = \"{kind}\"\n")).unwrap();
+            super::VncTarget {
+                gateway: Some(gateway),
+                ..target("h", false, "")
+            }
+        };
+        assert_eq!(how(&through("ssh"), None), Encryption::ToGateway("Office".into()));
+        assert_eq!(how(&through("wireguard"), None), Encryption::ToGateway("Office".into()));
+        assert_eq!(how(&through("proxy"), None), Encryption::None);
+        assert!(matches!(
+            how(&through("proxy"), Some("TLS 1.3")),
+            Encryption::EndToEnd(_)
+        ));
+    }
+
+    /// Against a real TigerVNC (opt-in; see `docs/reviews/backlog/vnc-test-server`):
+    /// `CEFIRO_TERMINAL_TIGERVNC="<port> <container>"` is a server with
+    /// `-SecurityTypes X509Vnc` and the password `clave1`, running in Docker
+    /// with `xclip`. TLS with the pinned certificate, the UTF-8 extended
+    /// clipboard both ways and the desktop following the pane. With
+    /// `CEFIRO_TERMINAL_TIGERVNC_ANON=<port>` (its default `TLSVnc,VncAuth`),
+    /// anonymous TLS is refused when required and skipped when not.
+    #[test]
+    #[ignore]
+    fn against_tigervnc() {
+        use crate::remote::Encryption;
+        let spec = std::env::var("CEFIRO_TERMINAL_TIGERVNC").expect("CEFIRO_TERMINAL_TIGERVNC=\"<port> <container>\"");
+        let mut it = spec.split_whitespace();
+        let port: u16 = it.next().unwrap().parse().unwrap();
+        let container = it.next().unwrap().to_string();
+        let sh = |cmd: &str| -> String {
+            let out = std::process::Command::new("docker")
+                .args(["exec", &container, "sh", "-c", &format!("export DISPLAY=:1; {cmd}")])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        let wait = |s: &Session, text: &str| {
+            let start = Instant::now();
+            while !screen(s).contains(text) {
+                assert!(start.elapsed() < Duration::from_secs(15), "no «{text}»:\n{}", screen(s));
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+        let s = connect_session(VncTarget {
+            host: "127.0.0.1".into(),
+            port,
+            options: super::VncOptions {
+                encryption: super::VncEncryption::Required,
+                follow_resize: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let r = s.remote.clone().unwrap();
+        *r.viewport.lock().unwrap() = (800., 600., 1.);
+        let start = Instant::now();
+        loop {
+            let text = screen(&s);
+            if text.contains("(yes/no)?") {
+                assert!(!text.contains("VNC password"), "{text}");
+                s.write(b"yes\r".to_vec());
+                break;
+            }
+            // Pinned by an earlier run of this test process: straight on.
+            if text.contains("VNC password") {
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(15), "{text}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        wait(&s, "VNC password");
+        s.write(b"clave1\r".to_vec());
+        let start = Instant::now();
+        while !(r.is_active() && r.screen.lock().unwrap().width == 800) {
+            assert!(start.elapsed() < Duration::from_secs(15), "{}", screen(&s));
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let how = r.encryption.lock().unwrap().clone();
+        assert!(
+            matches!(&how, Encryption::EndToEnd(h) if h.ends_with("X509Vnc") && h.starts_with("TLS 1.")),
+            "{how:?}"
+        );
+
+        // Remote → Mac (only after local input): UTF-8 arrives.
+        for buttons in [1, 0] {
+            r.input.send(Input::Mouse { x: 5, y: 5, buttons }).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        sh("printf 'año café ✓ 😀' | xclip -selection clipboard");
+        runtime().block_on(wait_for_clipboard("año café ✓ 😀"));
+        // Mac → remote.
+        r.input.send(Input::Clipboard("naïve “quoted” ✓\nline".into())).unwrap();
+        let start = Instant::now();
+        loop {
+            let got = sh("timeout 3 xclip -o -selection clipboard");
+            if got == "naïve “quoted” ✓\nline" {
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(10), "remote clipboard: {got:?}");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+
+        // The desktop follows the pane (ExtendedDesktopSize).
+        *r.viewport.lock().unwrap() = (1024., 700., 1.);
+        let start = Instant::now();
+        loop {
+            let (w, h) = {
+                let sc = r.screen.lock().unwrap();
+                (sc.width, sc.height)
+            };
+            if (w, h) == (1024, 700) && sh("xdpyinfo | grep dimensions").contains("1024x700") {
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(10), "still {w}×{h}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+
+        if let Ok(anon) = std::env::var("CEFIRO_TERMINAL_TIGERVNC_ANON") {
+            let port: u16 = anon.trim().parse().unwrap();
+            let target = |encryption| VncTarget {
+                host: "127.0.0.1".into(),
+                port,
+                options: super::VncOptions {
+                    encryption,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let s2 = connect_session(target(super::VncEncryption::Required));
+            wait(&s2, "without a certificate (TLSVnc");
+            assert!(!screen(&s2).contains("VNC password"), "{}", screen(&s2));
+            let s3 = connect_session(target(super::VncEncryption::IfOffered));
+            wait(&s3, "Connecting again without TLS");
+            wait(&s3, "VNC password");
+            s3.write(b"clave1\r".to_vec());
+            let r3 = s3.remote.clone().unwrap();
+            let start = Instant::now();
+            while !r3.is_active() {
+                assert!(start.elapsed() < Duration::from_secs(15), "{}", screen(&s3));
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            assert_eq!(*r3.encryption.lock().unwrap(), Encryption::None);
+        }
     }
 }

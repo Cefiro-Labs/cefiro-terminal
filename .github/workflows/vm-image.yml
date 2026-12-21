@@ -21,7 +21,7 @@ jobs:
       run:
         working-directory: vm
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - name: Dependencies
         run: |
           sudo apt-get update -qq
@@ -35,10 +35,10 @@ jobs:
       - name: Test image with the VPN servers (ocserv)
         run: |
           AGENT=target/aarch64-unknown-linux-musl/release/cefiro-terminal-vm-agent OUT=out NAME=rootfs-test.erofs \
-            EXTRA_PACKAGES=ocserv image/build-rootfs.sh
+            EXTRA_PACKAGES="ocserv dnsmasq-base" image/build-rootfs.sh
       - name: e2e test on QEMU (WireGuard, openconnect with OTP, IPsec, kill switch, multiple gateways)
         run: OUT=out image/test-e2e.py
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
         with:
           name: cefiro-terminal-vm-image
           path: |

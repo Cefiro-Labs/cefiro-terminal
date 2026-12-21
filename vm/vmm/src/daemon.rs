@@ -107,28 +107,86 @@ fn uses() -> std::sync::MutexGuard<'static, BTreeMap<String, Use>> {
     USES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Gateways idle for longer than their limit at `now`.
-fn idle_expired(uses: &BTreeMap<String, Use>, now: u64) -> Vec<String> {
+/// The gateway each one goes out through (`gw_up` with `parent`), so a
+/// stream through a VPN inside another one keeps both alive.
+static PARENTS: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+
+fn parents() -> std::sync::MutexGuard<'static, BTreeMap<String, String>> {
+    PARENTS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `gw` and the gateways it goes out through, innermost first.
+fn lineage(gw: &str) -> Vec<String> {
+    let p = parents();
+    let mut out = vec![gw.to_string()];
+    while let Some(next) = p.get(out.last().map_or("", String::as_str)) {
+        if out.contains(next) || out.len() > 16 {
+            break;
+        }
+        out.push(next.clone());
+    }
+    out
+}
+
+/// Forgets `gw` and every gateway that goes out through it (the agent takes
+/// them down with it).
+fn forget(gw: &str) {
+    let mut gone = vec![gw.to_string()];
+    {
+        let mut p = parents();
+        loop {
+            let more: Vec<String> = p
+                .iter()
+                .filter(|(child, parent)| gone.contains(parent) && !gone.contains(child))
+                .map(|(child, _)| child.clone())
+                .collect();
+            if more.is_empty() {
+                break;
+            }
+            gone.extend(more);
+        }
+        for g in &gone {
+            p.remove(g);
+        }
+    }
+    let mut u = uses();
+    for g in &gone {
+        u.remove(g);
+    }
+}
+
+/// Gateways idle for longer than their limit at `now`. One with another
+/// gateway up inside it (`parents`: child → parent) waits for that one, which
+/// has its own limit and would go down with it.
+fn idle_expired(uses: &BTreeMap<String, Use>, parents: &BTreeMap<String, String>, now: u64) -> Vec<String> {
     uses.iter()
         .filter(|(_, u)| u.idle_s > 0 && u.active == 0 && now.saturating_sub(u.last) >= u.idle_s)
+        .filter(|(id, _)| !parents.values().any(|parent| parent == *id))
         .map(|(id, _)| id.clone())
         .collect()
 }
 
-/// Counts a `connect` stream through `gw` while it lives.
-struct Stream(String);
+/// Counts a `connect` stream through `gw`, and through the gateways it goes
+/// out through, while it lives.
+struct Stream(Vec<String>);
 
 impl Stream {
     fn open(gw: &str) -> Stream {
-        let gate = transition(gw);
-        let _guard = gate.lock().unwrap_or_else(|e| e.into_inner());
+        let ids = lineage(gw);
+        let gates: Vec<_> = ids.iter().map(|id| transition(id)).collect();
+        let _guards: Vec<_> = gates
+            .iter()
+            .map(|g| g.lock().unwrap_or_else(|e| e.into_inner()))
+            .collect();
         let now = now_secs();
         LAST_USE.store(now, Ordering::Relaxed);
         let mut u = uses();
-        let e = u.entry(gw.to_string()).or_default();
-        e.active += 1;
-        e.last = now;
-        Stream(gw.to_string())
+        for id in &ids {
+            let e = u.entry(id.clone()).or_default();
+            e.active += 1;
+            e.last = now;
+        }
+        Stream(ids)
     }
 }
 
@@ -136,9 +194,12 @@ impl Drop for Stream {
     fn drop(&mut self) {
         let now = now_secs();
         LAST_USE.store(now, Ordering::Relaxed);
-        if let Some(e) = uses().get_mut(&self.0) {
-            e.active = e.active.saturating_sub(1);
-            e.last = now;
+        let mut u = uses();
+        for id in &self.0 {
+            if let Some(e) = u.get_mut(id) {
+                e.active = e.active.saturating_sub(1);
+                e.last = now;
+            }
         }
     }
 }
@@ -209,7 +270,7 @@ pub fn serve(
             if op.as_deref() == Some("gw_down")
                 && let Some(id) = req["id"].as_str()
             {
-                uses().remove(id);
+                forget(id);
             }
             let _stream =
                 (op.as_deref() == Some("connect")).then(|| Stream::open(req["gw"].as_str().unwrap_or_default()));
@@ -245,6 +306,9 @@ pub fn serve(
                                     && let Some(id) = req["id"].as_str()
                                 {
                                     uses().remove(id);
+                                    if let Some(parent) = req["parent"].as_str() {
+                                        parents().insert(id.to_string(), parent.to_string());
+                                    }
                                 }
                                 let _ = writeln!(client, "{reply}");
                             }
@@ -427,7 +491,8 @@ impl Watch {
 #[cfg(target_os = "macos")]
 fn expire_idle_gateways(dial: &Dial) {
     let now = now_secs();
-    let expired = idle_expired(&uses(), now);
+    let children = parents().clone();
+    let expired = idle_expired(&uses(), &children, now);
     for id in expired {
         let gate = transition(&id);
         let _guard = gate.lock().unwrap_or_else(|e| e.into_inner());
@@ -435,7 +500,8 @@ fn expire_idle_gateways(dial: &Dial) {
         // that just opened is never torn down.
         let still_idle = uses()
             .get(&id)
-            .is_some_and(|u| u.idle_s > 0 && u.active == 0 && now_secs().saturating_sub(u.last) >= u.idle_s);
+            .is_some_and(|u| u.idle_s > 0 && u.active == 0 && now_secs().saturating_sub(u.last) >= u.idle_s)
+            && !parents().values().any(|parent| *parent == id);
         if !still_idle {
             continue;
         }
@@ -446,9 +512,9 @@ fn expire_idle_gateways(dial: &Dial) {
         )
         .is_ok()
         {
-            let mut u = uses();
-            if u.get(&id).is_some_and(|e| e.active == 0) {
-                let mins = u.remove(&id).map_or(0, |e| e.idle_s / 60);
+            let idle = uses().get(&id).filter(|e| e.active == 0).map(|e| e.idle_s / 60);
+            if let Some(mins) = idle {
+                forget(&id);
                 log(&msg!("{id}: {mins} min without connections, disconnected"));
             }
         }
@@ -635,7 +701,12 @@ mod tests {
         m.insert("busy".to_string(), u(60, 1, 0));
         m.insert("old".to_string(), u(60, 0, 100));
         m.insert("fresh".to_string(), u(60, 0, 150));
-        assert_eq!(idle_expired(&m, 170), vec!["old".to_string()]);
+        let mut inside = BTreeMap::new();
+        assert_eq!(idle_expired(&m, &inside, 170), vec!["old".to_string()]);
+        // While another gateway is up inside it, it isn't idle: taking it
+        // down would cut one that may never disconnect by itself.
+        inside.insert("never".to_string(), "old".to_string());
+        assert!(idle_expired(&m, &inside, 170).is_empty());
     }
 
     // These two tests use the same process-wide daemon counters.
@@ -664,12 +735,51 @@ mod tests {
             entry.idle_s = 1;
             entry.last = 0;
             assert_eq!(entry.active, 1);
-            assert!(!idle_expired(&u, now_secs()).iter().any(|id| id == GW));
+            assert!(!idle_expired(&u, &BTreeMap::new(), now_secs()).iter().any(|id| id == GW));
         }
         drop(stream);
         let state = uses().remove(GW).unwrap();
         assert_eq!(state.active, 0);
         assert!(state.last > 0);
+    }
+
+    #[test]
+    fn a_stream_keeps_the_gateways_it_goes_through() {
+        let _test = DAEMON_TEST.lock().unwrap();
+        parents().insert("inner.1".into(), "outer.1".into());
+        parents().insert("deep.1".into(), "inner.1".into());
+        assert_eq!(lineage("deep.1"), ["deep.1", "inner.1", "outer.1"]);
+        {
+            let mut u = uses();
+            for id in ["outer.1", "inner.1"] {
+                u.insert(
+                    id.into(),
+                    Use {
+                        idle_s: 1,
+                        active: 0,
+                        last: 0,
+                    },
+                );
+            }
+        }
+        let stream = Stream::open("deep.1");
+        let expired = |inside: &BTreeMap<String, String>| idle_expired(&uses(), inside, now_secs() + 10);
+        assert!(expired(&BTreeMap::new()).is_empty(), "every hop is in use");
+        drop(stream);
+        assert_eq!(expired(&BTreeMap::new()), ["inner.1", "outer.1"]);
+        assert!(expired(&parents().clone()).is_empty(), "deep.1 is still up");
+        forget("deep.1");
+        assert_eq!(expired(&parents().clone()), ["inner.1"], "from the inside out");
+        // Taking the outer one down forgets those inside it too.
+        forget("outer.1");
+        assert!(parents().is_empty());
+        assert!(!uses().contains_key("inner.1") && !uses().contains_key("outer.1"));
+        // A loop in what the agent reported never hangs.
+        parents().insert("a".into(), "b".into());
+        parents().insert("b".into(), "a".into());
+        assert_eq!(lineage("a"), ["a", "b"]);
+        forget("a");
+        assert!(parents().is_empty());
     }
 
     #[test]

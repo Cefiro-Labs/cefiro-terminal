@@ -168,16 +168,30 @@ pub fn resolve_with_search(
     search: &[String],
     mark: u32,
 ) -> Result<Vec<IpAddr>, String> {
+    resolve_routed(host, search, &|_| (servers.to_vec(), mark))
+}
+
+/// Resolves `host`, also trying `search` domains for short hostnames, with
+/// the servers and socket mark `route` gives for each name it tries (the
+/// resolver rules of a gateway: a domain's own servers, the tunnel's, or the
+/// Mac's for what goes direct).
+pub fn resolve_routed(
+    host: &str,
+    search: &[String],
+    route: &dyn Fn(&str) -> (Vec<IpAddr>, u32),
+) -> Result<Vec<IpAddr>, String> {
     if let Ok(ip) = host.parse::<IpAddr>() {
         return Ok(vec![ip]);
-    }
-    if servers.is_empty() {
-        return Err(msg!("can't resolve {host}: the VPN gave no DNS servers"));
     }
     let names = candidates(host, search);
     let mut last = String::new();
     for name in &names {
-        for &server in servers {
+        let (servers, mark) = route(name);
+        if servers.is_empty() {
+            last = msg!("the VPN gave no DNS servers");
+            continue;
+        }
+        for &server in &servers {
             let mut server_dead = false;
             let mut found = Vec::new();
             for qtype in [TYPE_A, TYPE_AAAA] {
@@ -207,6 +221,40 @@ pub fn resolve_with_search(
         }
     }
     Err(msg!("can't resolve {host}: {last}"))
+}
+
+/// Round trip of one DNS query (`. NS`, which every resolver has cached) to
+/// `server`, with socket mark `mark`: any answer counts, even an error.
+pub fn round_trip(server: IpAddr, mark: u32, timeout: Duration) -> Result<Duration, String> {
+    use socket2::{Domain, Socket, Type};
+    let addr = SocketAddr::new(server, 53);
+    let sock = Socket::new(Domain::for_address(addr), Type::DGRAM, None).map_err(|e| e.to_string())?;
+    sock.set_mark(mark).map_err(|e| e.to_string())?;
+    sock.connect(&addr.into()).map_err(|e| format!("DNS {server}: {e}"))?;
+    let sock: std::net::UdpSocket = sock.into();
+    let id = random_txid();
+    let mut q = Vec::with_capacity(17);
+    q.extend_from_slice(&id.to_be_bytes());
+    q.extend_from_slice(&[0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0, 0]); // RD, 1 question, root name
+    q.extend_from_slice(&2u16.to_be_bytes()); // NS
+    q.extend_from_slice(&1u16.to_be_bytes()); // IN
+    let start = std::time::Instant::now();
+    sock.send(&q).map_err(|e| format!("DNS {server}: {e}"))?;
+    let mut buf = [0u8; 1500];
+    loop {
+        let Some(left) = timeout.checked_sub(start.elapsed()).filter(|d| !d.is_zero()) else {
+            return Err(msg!("the DNS server {server} doesn't answer"));
+        };
+        sock.set_read_timeout(Some(left)).ok();
+        match sock.recv(&mut buf) {
+            Ok(n) if is_reply_to(id, &buf[..n]) => return Ok(start.elapsed()),
+            Ok(_) => continue,
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                return Err(msg!("the DNS server {server} doesn't answer"));
+            }
+            Err(e) => return Err(format!("DNS {server}: {e}")),
+        }
+    }
 }
 
 fn random_txid() -> u16 {

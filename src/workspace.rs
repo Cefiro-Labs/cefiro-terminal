@@ -6,7 +6,9 @@
 //! `open_updates_page`, which wait for an open editor to close). Also the list of open windows, session save/restore (restored
 //! once after an update even with `restore_session` off), restarting to
 //! install an update (`restart_to_update`), and the map of the sessions open
-//! in each window that the sidebar marks (`OpenSessions`).
+//! in each window that the sidebar marks (`OpenSessions`). It opens the
+//! command palette and the snippet sheet, and asks before opening what a
+//! link or the command line requests (`serve_requests`).
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -71,7 +73,9 @@ actions!(
         CheckForUpdates,
         Hide,
         HideOthers,
-        ShowAll
+        ShowAll,
+        CommandPalette,
+        OpenSnippets
     ]
 );
 
@@ -309,6 +313,7 @@ fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-b", ToggleSidebar, None),
         KeyBinding::new("cmd-shift-f", ToggleSftp, None),
         KeyBinding::new("cmd-p", QuickConnect, None),
+        KeyBinding::new("cmd-shift-p", CommandPalette, None),
         KeyBinding::new("cmd-alt-f", FindInPanes, None),
         KeyBinding::new("cmd-alt-l", SavedLayouts, None),
         KeyBinding::new("cmd-i", ShowSessionDetails, None),
@@ -474,6 +479,69 @@ pub fn with_active_or_new_window(
     }) {
         let _ = w.update(cx, |_, window, _| window.activate_window());
     }
+}
+
+/// Requests from links and the command line, one at a time: each waits for
+/// its confirmation (or error) to be answered before the next is shown.
+pub fn serve_requests(rx: flume::Receiver<crate::cli::Incoming>, cx: &mut App) {
+    cx.spawn(async move |cx| {
+        while let Ok(msg) = rx.recv_async().await {
+            let (done, answered) = flume::bounded::<()>(1);
+            let shown = cx.update(|cx| {
+                with_active_or_new_window(cx, move |ws, window, cx| ws.handle_incoming(msg, done, window, cx))
+            });
+            if shown.is_err() {
+                break;
+            }
+            // Err once `done` is dropped: answered, or the window went away.
+            let _ = answered.recv_async().await;
+        }
+    })
+    .detach();
+}
+
+/// The question and details of the confirmation before opening a request:
+/// what and where, the route, what a remote desktop from a link doesn't
+/// share, and who asked.
+pub(crate) fn request_prompt(
+    resolved: &crate::cli::Resolved,
+    launch: &Launch,
+    source: crate::cli::Source,
+) -> (String, String) {
+    use crate::cli::{Resolved, Source};
+    let kind = launch.tag().label();
+    let (message, mut lines) = match resolved {
+        Resolved::Profile(p) => (
+            tr!("Open the connection “{}”?", p.name),
+            vec![format!("{} · {kind} · {}", tr!("Saved connection"), launch.address())],
+        ),
+        Resolved::Launch { title, .. } => (
+            tr!("Connect to {}?", title),
+            vec![format!("{kind} · {}", launch.address())],
+        ),
+    };
+    if let Launch::Ssh(t) = launch
+        && let Some(alias) = t.alias.as_deref()
+    {
+        lines.push(tr!("Uses Host “{}” from ~/.ssh/config.", alias));
+    }
+    let own = match launch {
+        Launch::Ssh(t) if launch.gateway().is_none() => t.own_hops(),
+        _ => Vec::new(),
+    };
+    lines.push(match launch.gateway() {
+        Some(g) => tr!("Goes through {}", g.route_label()),
+        None if !own.is_empty() => tr!("Goes through {}", own.join(" → ")),
+        None => tr!("Direct from this Mac.").to_string(),
+    });
+    if matches!(resolved, Resolved::Launch { .. }) && matches!(launch, Launch::Vnc(_) | Launch::Rdp(_)) {
+        lines.push(tr!("The Mac's clipboard is not shared with this session.").to_string());
+    }
+    lines.push(match source {
+        Source::Link => tr!("A link asked to open it. Connect only if you expected it.").to_string(),
+        Source::CommandLine => tr!("Requested from the command line.").to_string(),
+    });
+    (message, lines.join("\n"))
 }
 
 /// Restore the last session (or open one empty window). It comes back when
@@ -1197,14 +1265,11 @@ fn pane_title_row(
                     ws.request_close_pane(id, window, cx);
                 })),
         )
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |ws, _, window, cx| {
-                // The pane takes the focus, not the window's root.
-                window.prevent_default();
-                ws.focus_pane(id, window, cx);
-            }),
-        )
+        // The pane takes the focus, not the window's root, with any button.
+        .on_any_mouse_down(cx.listener(move |ws, _, window, cx| {
+            window.prevent_default();
+            ws.focus_pane(id, window, cx);
+        }))
         .on_click(cx.listener(|ws, ev: &ClickEvent, window, cx| {
             if ev.click_count() >= 2 {
                 ws.toggle_split_zoom(window, cx);
@@ -2314,30 +2379,26 @@ impl Workspace {
             if answer.await != Ok(0) {
                 return;
             }
-            let g_bg = g.clone();
-            let saved = cx
-                .background_executor()
-                .spawn(async move {
-                    let res = Store::edit_credentials(|s, changes| {
-                        if g_bg.kind.in_vm() {
-                            crate::profiles::clear_vpn_credentials(&g_bg.id, changes);
-                        }
-                        s.remove_gateway(&g_bg.id);
-                        Ok(())
-                    });
-                    if res.is_ok() {
+            let _ = ws.update(cx, |ws, cx| {
+                ws.edit_catalogue(
+                    move || {
+                        Store::edit_credentials(|s, changes| {
+                            if g.kind.in_vm() {
+                                crate::profiles::clear_vpn_credentials(&g.id, changes);
+                            }
+                            s.remove_gateway(&g.id);
+                            Ok(())
+                        })?;
                         // Only delete Keychain secrets, VPN tunnel and known_hosts once saved.
-                        let _ = std::fs::remove_file(g_bg.known_hosts_path());
-                        if g_bg.kind.in_vm() {
-                            crate::vmd::disconnect(&g_bg);
+                        let _ = std::fs::remove_file(g.known_hosts_path());
+                        if g.kind.in_vm() {
+                            crate::vmd::disconnect(&g);
                         }
-                    }
-                    res.is_ok()
-                })
-                .await;
-            if saved {
-                let _ = ws.update(cx, |ws, cx| ws.profiles_changed(cx));
-            }
+                        Ok(())
+                    },
+                    cx,
+                );
+            });
         })
         .detach();
     }
@@ -2410,26 +2471,34 @@ impl Workspace {
         self.edit_profile(p, false, window, cx);
     }
 
-    pub fn duplicate_profile(&mut self, mut p: Profile, cx: &mut Context<Self>) {
-        p.id = crate::profiles::new_id("p");
-        p.name = tr!("{} (copy)", p.name);
-        let res = Store::edit(|s| {
-            s.upsert(p);
-            Ok(())
-        });
-        match res {
-            Ok(()) => self.profiles_changed(cx),
-            Err(e) => {
-                // Deferred for the same reason as in `profiles_changed`.
-                if let Some(sb) = self.sidebar.clone() {
-                    cx.defer(move |cx| {
-                        sb.update(cx, |sb, cx| {
-                            sb.show_error(tr!("Couldn't duplicate the connection: {e}", e = e), cx)
-                        });
-                    });
+    pub fn duplicate_profile(&mut self, p: Profile, cx: &mut Context<Self>) {
+        let name = tr!("{} (copy)", p.name);
+        self.edit_catalogue(
+            move || {
+                Store::duplicate_profile(&p, name)
+                    .map_err(|e| tr!("Couldn't duplicate the connection: {e}", e = e).to_string())
+            },
+            cx,
+        );
+    }
+
+    /// Run a change to the catalogue off the interface thread (it is written
+    /// durably, and the Keychain may ask), then refresh the sidebar or show
+    /// there why it failed.
+    fn edit_catalogue(&mut self, job: impl FnOnce() -> Result<(), String> + Send + 'static, cx: &mut Context<Self>) {
+        let job = cx.background_executor().spawn(async move { job() });
+        cx.spawn(async move |ws, cx| {
+            let res = job.await;
+            let _ = ws.update(cx, |ws, cx| match res {
+                Ok(()) => ws.profiles_changed(cx),
+                Err(e) => {
+                    if let Some(sb) = &ws.sidebar {
+                        sb.update(cx, |sb, cx| sb.show_error(e, cx));
+                    }
                 }
-            }
-        }
+            });
+        })
+        .detach();
     }
 
     pub fn delete_profile(&mut self, p: Profile, window: &mut Window, cx: &mut Context<Self>) {
@@ -2444,14 +2513,8 @@ impl Workspace {
             if answer.await != Ok(0) {
                 return;
             }
-            let res = Store::delete_profile(&p.id);
-            let _ = ws.update(cx, |ws, cx| match res {
-                Ok(()) => ws.profiles_changed(cx),
-                Err(e) => {
-                    if let Some(sb) = &ws.sidebar {
-                        sb.update(cx, |sb, cx| sb.show_error(e, cx));
-                    }
-                }
+            let _ = ws.update(cx, |ws, cx| {
+                ws.edit_catalogue(move || Store::delete_profile(&p.id), cx);
             });
         })
         .detach();
@@ -2471,11 +2534,17 @@ impl Workspace {
             if answer.await != Ok(0) {
                 return;
             }
-            let _ = Store::edit(|s| {
-                s.remove_group(&g.id);
-                Ok(())
+            let _ = ws.update(cx, |ws, cx| {
+                ws.edit_catalogue(
+                    move || {
+                        Store::edit(|s| {
+                            s.remove_group(&g.id);
+                            Ok(())
+                        })
+                    },
+                    cx,
+                );
             });
-            let _ = ws.update(cx, |ws, cx| ws.profiles_changed(cx));
         })
         .detach();
     }
@@ -2943,6 +3012,39 @@ impl Workspace {
         self.push_tab(new, window, cx);
     }
 
+    /// A new tab with its own shell on the live SSH connection of tab `i`'s
+    /// pane (no new sign-in); explains why when that connection can't be shared.
+    fn duplicate_tab_on_connection(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(i) else { return };
+        let Some(term) = tab.last_focused.clone().or_else(|| tab.leaves().first().cloned()) else {
+            return;
+        };
+        let v = term.read(cx);
+        match crate::ssh::duplicate_session(v.session()) {
+            Ok(session) => {
+                let (title, setup, profile_missing) = (v.title.to_string(), v.session().setup(), v.profile_missing());
+                let tag = v.session().launch.as_ref().map(Launch::tag);
+                let color = self
+                    .colors
+                    .get(&term.entity_id())
+                    .copied()
+                    .or_else(|| tag.map(kind_color))
+                    .unwrap_or_default();
+                let new = self.add_terminal(session, title, color, setup, window, cx);
+                new.update(cx, |v, _| v.set_profile_missing(profile_missing));
+                self.push_tab(new, window, cx);
+            }
+            // Info only: nothing to do with the answer.
+            Err(e) => drop(window.prompt(
+                PromptLevel::Info,
+                tr!("Couldn't open a shell on this connection"),
+                Some(&e),
+                &[tr!("OK")],
+                cx,
+            )),
+        }
+    }
+
     fn rename_tab(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
         let current = self.tab_title(i, window, cx).to_string();
         // By identity (any of its panes): the index can change, and panes
@@ -3178,6 +3280,363 @@ impl Workspace {
         cx.notify();
     }
 
+    // ---- command palette, snippets and requests from outside ----
+
+    /// ⇧⌘P: open the command palette, or close it if it is open. Actions are
+    /// enabled as the menu bar would show them for the focused element, so
+    /// that is checked before the palette takes the focus.
+    fn toggle_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(p) = self
+            .modal
+            .clone()
+            .and_then(|m| m.downcast::<crate::palette::Palette>().ok())
+        {
+            let restore = p.read(cx).restore().clone();
+            self.close_palette(&restore, window, cx);
+            return;
+        }
+        if self.modal.is_some() {
+            return;
+        }
+        let pane = self.focused_terminal(window, cx);
+        let restore = crate::palette::Restore {
+            pane: pane.as_ref().map(|p| p.entity_id()),
+            in_pane: pane.is_some_and(|p| p.read(cx).focus_handle(cx).contains_focused(window, cx)),
+            handle: window.focused(cx),
+        };
+        let store = Store::load().unwrap_or_default();
+        let vm: Vec<Gateway> = store.gateways.iter().filter(|g| g.kind.in_vm()).cloned().collect();
+        let actions = crate::palette::menu_actions(&crate::app_menus(&vm), &CommandPalette);
+        let handle = window.window_handle();
+        let ws = cx.entity();
+        // Outside any update, as the menu bar asks (global handlers included).
+        cx.defer(move |cx| {
+            // This window's own actions, even if macOS reports no active one.
+            let here = handle.update(cx, |_, window, cx| {
+                let each = |a: &crate::palette::MenuAction| window.is_action_available(a.action.as_ref(), cx);
+                actions.iter().map(each).collect::<Vec<bool>>()
+            });
+            let here = here.unwrap_or_else(|_| vec![false; actions.len()]);
+            let enabled: Vec<bool> = actions
+                .iter()
+                .zip(here)
+                .map(|(a, here)| here || cx.is_action_available(a.action.as_ref()))
+                .collect();
+            let _ = handle.update(cx, |_, window, cx| {
+                ws.update(cx, |ws, cx| {
+                    if ws.modal.is_none() {
+                        let items = ws.palette_items(actions, enabled, &store, &restore, window, cx);
+                        let me = cx.weak_entity();
+                        let view = cx.new(|cx| crate::palette::Palette::new(me, items, restore, window, cx));
+                        ws.open_modal(view.into(), cx);
+                    }
+                })
+            });
+        });
+    }
+
+    /// What the palette lists: tabs, the panes of split tabs, menu actions,
+    /// Settings pages, gateways and snippets.
+    fn palette_items(
+        &self,
+        actions: Vec<crate::palette::MenuAction>,
+        enabled: Vec<bool>,
+        store: &Store,
+        restore: &crate::palette::Restore,
+        window: &Window,
+        cx: &App,
+    ) -> Vec<crate::palette::Item> {
+        use crate::palette::{Item, Kind, Target};
+        let mut items = Vec::new();
+        for (i, tab) in self.tabs.iter().enumerate() {
+            let leaves = tab.leaves();
+            let Some(first) = leaves.first() else { continue };
+            let st = first.read(cx).status();
+            let detail = if leaves.len() > 1 {
+                tr!("Tab {} · {} panes", i + 1, leaves.len())
+            } else if st.address.is_empty() {
+                tr!("Tab {}", i + 1)
+            } else {
+                format!("{} · {}", tr!("Tab {}", i + 1), st.address)
+            };
+            items.push(Item {
+                kind: Kind::Tab,
+                icon: st.kind.icon(),
+                title: self.tab_title(i, window, cx).to_string(),
+                detail,
+                shortcut: (i < 8).then(|| format!("⌘{}", i + 1)),
+                enabled: true,
+                target: Target::Tab(first.entity_id()),
+            });
+            if leaves.len() > 1 {
+                for (j, leaf) in leaves.iter().enumerate() {
+                    let st = leaf.read(cx).status();
+                    let mut detail = tr!("Tab {} · Pane {}", i + 1, j + 1);
+                    if !st.address.is_empty() {
+                        detail = format!("{detail} · {}", st.address);
+                    }
+                    items.push(Item {
+                        kind: Kind::Pane,
+                        icon: st.kind.icon(),
+                        title: st.title.to_string(),
+                        detail,
+                        shortcut: None,
+                        enabled: true,
+                        target: Target::Pane(leaf.entity_id()),
+                    });
+                }
+            }
+        }
+        for (a, on) in actions.into_iter().zip(enabled) {
+            let detail = if a.path.is_empty() {
+                a.menu
+            } else {
+                format!("{} › {}", a.menu, a.path)
+            };
+            let shortcut = window
+                .highest_precedence_binding_for_action(a.action.as_ref())
+                .map(|b| crate::palette::shortcut_label(&b));
+            items.push(Item {
+                kind: Kind::Action,
+                icon: "chevron-right",
+                title: a.name,
+                detail,
+                shortcut,
+                enabled: on,
+                target: Target::Action(a.action),
+            });
+        }
+        for tab in crate::settings_dialog::Tab::ALL {
+            let (label, icon) = tab.label_and_icon();
+            items.push(Item {
+                kind: Kind::Settings,
+                icon,
+                title: label.to_string(),
+                detail: tr!("Settings").to_string(),
+                shortcut: None,
+                enabled: true,
+                target: Target::Settings(tab),
+            });
+        }
+        for g in &store.gateways {
+            let name = if g.name.trim().is_empty() {
+                g.id.clone()
+            } else {
+                g.name.clone()
+            };
+            items.push(Item {
+                kind: Kind::Gateway,
+                icon: "gateway",
+                title: tr!("Edit gateway “{}”…", name),
+                detail: g.kind.label().to_string(),
+                shortcut: None,
+                enabled: true,
+                target: Target::Gateway(g.id.clone()),
+            });
+        }
+        for s in crate::snippets::load().unwrap_or_default().snippets {
+            items.push(Item {
+                kind: Kind::Snippet,
+                icon: "clipboard",
+                title: s.name.clone(),
+                detail: crate::snippets::summary(&s.text),
+                shortcut: None,
+                // Inserting needs a pane to type into.
+                enabled: restore.pane.is_some(),
+                target: Target::Snippet(s.id),
+            });
+        }
+        items
+    }
+
+    /// Close the palette and give the focus back where it was, unless the
+    /// pane it was in has closed (then the active tab's pane gets it).
+    pub(crate) fn close_palette(
+        &mut self,
+        restore: &crate::palette::Restore,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_modal(window, cx);
+        let pane_ok = !restore.in_pane
+            || restore.pane.is_some_and(|id| {
+                self.tabs
+                    .get(self.active)
+                    .is_some_and(|t| t.leaves().iter().any(|l| l.entity_id() == id))
+            });
+        if pane_ok && let Some(h) = &restore.handle {
+            window.focus(h);
+        }
+    }
+
+    /// Whether pane `id` is still open in this window.
+    pub(crate) fn has_pane(&self, id: EntityId) -> bool {
+        self.find_pane(id).is_some()
+    }
+
+    /// Bring pane `id`'s tab to the front; with `focus`, also focus that
+    /// pane (leaving a zoom on another). False if it has closed.
+    pub(crate) fn reveal_pane(
+        &mut self,
+        id: EntityId,
+        focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(i) = self
+            .tabs
+            .iter()
+            .position(|t| t.leaves().iter().any(|l| l.entity_id() == id))
+        else {
+            return false;
+        };
+        if i != self.active {
+            self.switch_tab(i, window, cx);
+        }
+        if focus {
+            let tab = &mut self.tabs[i];
+            if tab.zoomed.is_some_and(|z| z != id) {
+                tab.zoomed = None;
+            }
+            self.focus_pane(id, window, cx);
+        }
+        cx.notify();
+        true
+    }
+
+    /// Type snippet `text` into pane `pane` through its paste preview, with
+    /// the pane in front and focused so Return and Esc reach the preview.
+    pub(crate) fn insert_snippet_text(
+        &mut self,
+        pane: EntityId,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::terminal_view::InsertRefused;
+        let Some(term) = self.find_pane(pane) else { return };
+        self.reveal_pane(pane, true, window, cx);
+        let text = crate::snippets::insertion_text(text);
+        let refused = term.update(cx, |v, cx| v.insert_text_with_preview(text, cx)).err();
+        let why = match refused {
+            Some(InsertRefused::NotATerminal) => Some(tr!("Snippets can only be inserted into a terminal pane.")),
+            Some(InsertRefused::Busy) => Some(tr!(
+                "The pane can't take it now: answer its pending paste, or reopen the session."
+            )),
+            Some(InsertRefused::Empty) => Some(tr!("The snippet is empty.")),
+            // The pane says why itself (read-only, disconnected).
+            Some(InsertRefused::Blocked) | None => None,
+        };
+        if let Some(why) = why {
+            drop(window.prompt(
+                PromptLevel::Warning,
+                tr!("Can't insert the snippet"),
+                Some(why),
+                &[tr!("OK")],
+                cx,
+            ));
+        }
+    }
+
+    /// Edit › Snippets…: the snippet library, inserting into the focused pane.
+    pub(crate) fn open_snippets(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal.is_some() {
+            return;
+        }
+        let target = self.focused_terminal(window, cx).map(|t| t.entity_id());
+        let me = cx.weak_entity();
+        let d = cx.new(|cx| crate::snippets_dialog::SnippetsDialog::new(me, target, window, cx));
+        self.open_modal(d.into(), cx);
+    }
+
+    /// A link or command-line request: a link that can't be used says why;
+    /// anything else is confirmed before connecting. `done` is dropped once
+    /// it is answered, so the next request waits for this one.
+    fn handle_incoming(
+        &mut self,
+        msg: crate::cli::Incoming,
+        done: flume::Sender<()>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match msg {
+            crate::cli::Incoming::Invalid { what, error } => {
+                let answer = window.prompt(
+                    PromptLevel::Warning,
+                    tr!("Can't open this link"),
+                    Some(&format!("{what}\n\n{error}")),
+                    &[tr!("OK")],
+                    cx,
+                );
+                cx.spawn(async move |_, _| {
+                    let _ = answer.await;
+                    drop(done);
+                })
+                .detach();
+            }
+            crate::cli::Incoming::Request(req, source) => self.confirm_request(req, source, done, window, cx),
+        }
+    }
+
+    /// Ask before opening `req`; open it in a new tab on Connect.
+    fn confirm_request(
+        &mut self,
+        req: crate::cli::Request,
+        source: crate::cli::Source,
+        done: flume::Sender<()>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::cli::Resolved;
+        let ssh = crate::ssh_config::SshConfig::load_default();
+        let resolved = Store::load().and_then(|store| {
+            let r = crate::cli::resolve(&req, &store, &ssh)?;
+            let launch = match &r {
+                Resolved::Profile(p) => store.launch(p, &ssh),
+                Resolved::Launch { launch, .. } => (**launch).clone(),
+            };
+            Ok((r, launch))
+        });
+        let (resolved, launch) = match resolved {
+            Ok(v) => v,
+            Err(e) => {
+                let answer = window.prompt(
+                    PromptLevel::Warning,
+                    tr!("Cannot open connection"),
+                    Some(&e),
+                    &[tr!("OK")],
+                    cx,
+                );
+                cx.spawn(async move |_, _| {
+                    let _ = answer.await;
+                    drop(done);
+                })
+                .detach();
+                return;
+            }
+        };
+        let (message, detail) = request_prompt(&resolved, &launch, source);
+        let answer = window.prompt(
+            PromptLevel::Info,
+            &message,
+            Some(&detail),
+            &[tr!("Connect"), tr!("Cancel")],
+            cx,
+        );
+        cx.spawn_in(window, async move |ws, cx| {
+            if answer.await == Ok(0) {
+                let _ = ws.update_in(cx, move |ws, window, cx| match resolved {
+                    Resolved::Profile(p) => ws.open_profile(&p, window, cx),
+                    Resolved::Launch { launch, title } => {
+                        ws.open_tab_with(*launch, Some(title), None, Default::default(), window, cx)
+                    }
+                });
+            }
+            drop(done);
+        })
+        .detach();
+    }
+
     /// The Session details sheet of pane `id`.
     pub fn open_session_details(&mut self, id: EntityId, window: &mut Window, cx: &mut Context<Self>) {
         let Some(term) = self.find_pane(id) else { return };
@@ -3267,6 +3726,11 @@ impl Workspace {
                 on_ws(weak.clone(), move |ws, w, cx| ws.duplicate_tab(i, w, cx)),
             ),
             Entry::item(
+                tr!("Duplicate over this connection"),
+                on_ws(weak.clone(), move |ws, w, cx| ws.duplicate_tab_on_connection(i, w, cx)),
+            )
+            .enabled(self.tab_is_ssh(i, cx)),
+            Entry::item(
                 tr!("Move to a new window"),
                 on_ws(weak.clone(), move |ws, w, cx| ws.move_tab_to_new_window(i, w, cx)),
             )
@@ -3303,6 +3767,14 @@ impl Workspace {
             .enabled(i + 1 < self.tabs.len()),
         ]);
         entries
+    }
+
+    /// Tab `i`'s pane is SSH (it may be able to share its connection).
+    fn tab_is_ssh(&self, i: usize, cx: &App) -> bool {
+        self.tabs
+            .get(i)
+            .and_then(|t| t.last_focused.clone().or_else(|| t.leaves().first().cloned()))
+            .is_some_and(|term| matches!(term.read(cx).session().launch, Some(Launch::Ssh(_))))
     }
 
     fn new_tab_menu(&self, cx: &mut Context<Self>) -> Vec<Entry> {
@@ -3440,6 +3912,25 @@ impl Workspace {
                     w.defer(cx, move |w, cx| crate::forwards_dialog::open(label, fw, slot, w, cx));
                 })
                 .icon("link"),
+            );
+        }
+        if let Some(Launch::Ssh(target)) = session.launch.as_ref() {
+            let (target, slot) = (target.clone(), session.ssh_handle.clone());
+            let route: Vec<String> = target
+                .gateway
+                .iter()
+                .map(|g| g.route_label())
+                .chain(target.own_hops())
+                .collect();
+            let route = route.join(" → ");
+            entries.push(
+                Entry::item(tr!("Install public key…"), move |w, cx| {
+                    let (target, route, slot) = (target.clone(), route.clone(), slot.clone());
+                    w.defer(cx, move |w, cx| {
+                        crate::ssh_keys_dialog::open(target, route, slot, w, cx)
+                    });
+                })
+                .icon("key"),
             );
         }
         if !st.is_dashboard && !st.is_remote_desktop {
@@ -4286,6 +4777,11 @@ impl Workspace {
         };
         let badge = st.gateway.as_ref().map(|g| gateway_badge(g, t));
         let route_open = matches!(self.popup, Some((PopupMenu::Route(_), _)));
+        // A serial port's modem lines (DTR and RTS can be clicked).
+        let serial = wide
+            .then(|| term.read(cx).session().serial_lines.clone())
+            .flatten()
+            .and_then(|l| crate::serial::status_segment(&l));
         // (locked, label, tooltip); a dashboard has no input to lock.
         let lock = (!st.is_dashboard).then(|| match st.view_only {
             Some(v) => (
@@ -4422,6 +4918,7 @@ impl Workspace {
                 )
             })
             .child(div().flex_1())
+            .children(serial)
             .when_some(lock, |d, (locked, label, tip)| {
                 let color = if locked {
                     chrome_text(t.ansi[3], t)
@@ -4882,6 +5379,11 @@ impl Render for Workspace {
                         ed.update(cx, |ed, cx| ed.request_close(window, cx));
                     } else if let Ok(gd) = m.clone().downcast::<crate::gateway_dialog::GatewayDialog>() {
                         gd.update(cx, |gd, cx| gd.request_close(window, cx));
+                    } else if let Ok(sd) = m.clone().downcast::<crate::snippets_dialog::SnippetsDialog>() {
+                        sd.update(cx, |sd, cx| sd.request_close(window, cx));
+                    } else if let Ok(p) = m.clone().downcast::<crate::palette::Palette>() {
+                        let restore = p.read(cx).restore().clone();
+                        ws.close_palette(&restore, window, cx);
                     } else {
                         ws.close_modal(window, cx);
                     }
@@ -4986,6 +5488,8 @@ impl Render for Workspace {
                     ws.quick_connect(window, cx);
                 }
             }))
+            .on_action(cx.listener(|ws, _: &CommandPalette, window, cx| ws.toggle_palette(window, cx)))
+            .on_action(cx.listener(|ws, _: &OpenSnippets, window, cx| ws.open_snippets(window, cx)))
             .on_action(cx.listener(|ws, _: &ShowSessionDetails, window, cx| {
                 if ws.modal.is_none()
                     && let Some(t) = ws.focused_terminal(window, cx)
@@ -5306,5 +5810,84 @@ mod tests {
         assert!(terminal[0].action().partial_eq(&super::ShowSessionDetails));
         let (remote, _) = keymap.bindings_for_input(&cmd_i, &stack("RemoteDesktop"));
         assert!(remote.is_empty());
+    }
+
+    /// ⇧⌘P opens the palette wherever the focus is; ⌘P stays quick connect.
+    #[test]
+    fn shift_cmd_p_is_the_palette_and_cmd_p_quick_connect() {
+        use gpui::{KeyContext, Keymap, Keystroke};
+        let mut bindings = super::key_bindings();
+        bindings.extend(crate::terminal_view::key_bindings());
+        let keymap = Keymap::new(bindings);
+        for focus in ["Terminal", "RemoteDesktop", "TextInput", "TextArea"] {
+            let stack = [
+                KeyContext::parse("Workspace").unwrap(),
+                KeyContext::parse(focus).unwrap(),
+            ];
+            let (palette, _) = keymap.bindings_for_input(&[Keystroke::parse("cmd-shift-p").unwrap()], &stack);
+            assert_eq!(palette.len(), 1, "{focus}");
+            assert!(palette[0].action().partial_eq(&super::CommandPalette), "{focus}");
+            let (quick, _) = keymap.bindings_for_input(&[Keystroke::parse("cmd-p").unwrap()], &stack);
+            assert_eq!(quick.len(), 1, "{focus}");
+            assert!(quick[0].action().partial_eq(&super::QuickConnect), "{focus}");
+        }
+    }
+
+    /// The confirmation before opening a link or a command-line request says
+    /// what and where, the route, what a remote desktop doesn't share, and
+    /// who asked.
+    #[test]
+    fn requests_say_what_where_and_who_asked() {
+        use crate::cli::{Resolved, Source, parse_link, parse_ssh_spec, target_launch};
+        let ssh = crate::ssh_config::SshConfig::default();
+        let launch = target_launch(&parse_link("rdp://u@win:3390").unwrap(), &ssh);
+        let r = Resolved::Launch {
+            launch: Box::new(launch.clone()),
+            title: "u@win:3390".into(),
+        };
+        let (msg, detail) = super::request_prompt(&r, &launch, Source::Link);
+        assert_eq!(msg, "Connect to u@win:3390?");
+        let lines: Vec<&str> = detail.lines().collect();
+        assert_eq!(
+            lines,
+            [
+                "RDP · u@win:3390",
+                "Direct from this Mac.",
+                "The Mac's clipboard is not shared with this session.",
+                "A link asked to open it. Connect only if you expected it.",
+            ]
+        );
+        let launch = target_launch(&parse_ssh_spec("bob@[::1]:2222").unwrap(), &ssh);
+        let r = Resolved::Launch {
+            launch: Box::new(launch.clone()),
+            title: "bob@::1".into(),
+        };
+        let (_, detail) = super::request_prompt(&r, &launch, Source::CommandLine);
+        assert_eq!(
+            detail.lines().collect::<Vec<_>>(),
+            [
+                "SSH · bob@[::1]:2222",
+                "Direct from this Mac.",
+                "Requested from the command line."
+            ]
+        );
+        // A saved connection through a gateway names the gateway.
+        let mut p = Profile::new_ssh(None, "db.example");
+        p.name = "DB".into();
+        let mut launch = Launch::Ssh(SshTarget::resolve("ana@db.example", &ssh));
+        launch.set_gateway(Some(Gateway {
+            name: "Office".into(),
+            ..socks5_gateway(1)
+        }));
+        let (msg, detail) = super::request_prompt(&Resolved::Profile(Box::new(p)), &launch, Source::CommandLine);
+        assert_eq!(msg, "Open the connection “DB”?");
+        assert_eq!(
+            detail.lines().collect::<Vec<_>>(),
+            [
+                "Saved connection · SSH · ana@db.example",
+                "Goes through Office",
+                "Requested from the command line."
+            ]
+        );
     }
 }

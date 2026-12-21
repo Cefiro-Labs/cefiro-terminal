@@ -5,7 +5,9 @@ edition = "2024"
 license = "Apache-2.0"
 
 [dependencies]
+aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc"] }
 anyhow = "1.0.105"
+argon2 = { version = "0.6", default-features = false, features = ["alloc"] }
 core-foundation = "0.10"
 dirs = "7.0.0"
 flume = "0.12.0"
@@ -33,6 +35,7 @@ portable-pty = "0.9.0"
 cefiro-terminal-vmm = { path = "vm/vmm" }
 serde_json = "1"
 base64 = "0.22"
+qrcodegen = "1.8"
 regex = "1.13.2"
 russh = "0.65"
 russh-sftp = "4.0.0"
@@ -47,16 +50,20 @@ tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "macros", "
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 toml = "1.2.3"
 vnc-rs = "0.6"
+zeroize = "1"
 zmodem2 = "0.7"
 
 [build-dependencies]
 cc = "1"
 
 [dev-dependencies]
+flate2 = "1"
 rustvncserver = "2"
 
 # Local copies of two unmaintained crates pulled in by gpui 0.2.2, each with a one-line fix
-# for the "will be rejected by a future version of Rust" warning. See patches/README.md.
+# for the "will be rejected by a future version of Rust" warning, and of vnc-rs with the
+# RFB clipboard encoding fixed and the Extended Clipboard added. See patches/README.md.
 [patch.crates-io]
 block = { path = "patches/block" }
 proc-macro-error2 = { path = "patches/proc-macro-error2" }
+vnc-rs = { path = "patches/vnc-rs" }

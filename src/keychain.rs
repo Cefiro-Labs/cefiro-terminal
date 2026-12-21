@@ -1,44 +1,213 @@
-//! Versioned credentials in the macOS Keychain. Legacy entries use the profile ID.
+//! Versioned credentials in the macOS Keychain (service «Cefiro Terminal»).
+//!
+//! A credential has a logical account (a profile id, `gateway:<id>…` for a
+//! VPN, `<owner>:proxy` for a proxy password). `profiles.toml` maps it to an
+//! opaque revision in `credential_slots`, and the item lives under
+//! `<account>:rev:<revision>`; an account without a revision is a legacy
+//! item stored under the account itself. Catalogue edits stage a new
+//! revision, publish it and only then retire the old item (see
+//! `Store::edit_credentials`).
+//!
+//! Resolving the slot and writing or deleting the item happen under the
+//! catalogue writer lock, so a backend saving a password after signing in
+//! never writes into a slot that a concurrent save is retiring. A read that
+//! misses resolves the slot again, in case a save moved it meanwhile.
+//!
+//! Tests never touch the user's Keychain: under `cfg(test)` the item
+//! operations go to an in-memory store ([`mock`]) that can also simulate a
+//! locked Keychain, a denied prompt or a failed write.
 
-use security_framework::passwords::{delete_generic_password, get_generic_password, set_generic_password};
-
+#[cfg_attr(test, allow(dead_code))]
 const SERVICE: &str = "Cefiro Terminal";
 
-fn account_unlocked(id: &str) -> Result<String, String> {
-    #[derive(serde::Deserialize)]
-    struct Index {
-        #[serde(default)]
-        credential_slots: std::collections::BTreeMap<String, String>,
-    }
-    match std::fs::read_to_string(crate::profiles::path()) {
-        Ok(text) => {
-            let index: Index = toml::from_str(&text).map_err(|e| e.to_string())?;
-            Ok(slot(id, index.credential_slots.get(id)))
+/// `errSecItemNotFound`.
+const NOT_FOUND: i32 = -25300;
+
+/// A Keychain status code and its description.
+type Failure = (i32, String);
+
+/// The raw item operations on the real Keychain, for any service.
+mod real {
+    use super::{Failure, NOT_FOUND};
+    use security_framework::passwords::{delete_generic_password, get_generic_password, set_generic_password};
+
+    pub fn get(service: &str, account: &str) -> Result<Option<Vec<u8>>, Failure> {
+        match get_generic_password(service, account) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.code() == NOT_FOUND => Ok(None),
+            Err(e) => Err((e.code(), e.to_string())),
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(id.to_string()),
-        Err(e) => Err(e.to_string()),
     }
+
+    pub fn set(service: &str, account: &str, secret: &[u8]) -> Result<(), Failure> {
+        set_generic_password(service, account, secret).map_err(|e| (e.code(), e.to_string()))
+    }
+
+    pub fn delete(service: &str, account: &str) -> Result<(), Failure> {
+        match delete_generic_password(service, account) {
+            Ok(()) => Ok(()),
+            Err(e) if e.code() == NOT_FOUND => Ok(()),
+            Err(e) => Err((e.code(), e.to_string())),
+        }
+    }
+}
+
+#[cfg(not(test))]
+mod items {
+    use super::{Failure, SERVICE, real};
+
+    pub fn get(account: &str) -> Result<Option<Vec<u8>>, Failure> {
+        real::get(SERVICE, account)
+    }
+    pub fn set(account: &str, secret: &[u8]) -> Result<(), Failure> {
+        real::set(SERVICE, account, secret)
+    }
+    pub fn delete(account: &str) -> Result<(), Failure> {
+        real::delete(SERVICE, account)
+    }
+}
+
+#[cfg(test)]
+use mock as items;
+
+/// In-memory stand-in for the Keychain used by every test. Accounts are
+/// global to the test process, so each test uses its own ids.
+#[cfg(test)]
+pub(crate) mod mock {
+    use super::Failure;
+    use std::collections::BTreeMap;
+    use std::sync::{LazyLock, Mutex};
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub enum Op {
+        Get,
+        Set,
+        Delete,
+    }
+
+    #[derive(Default)]
+    struct State {
+        items: BTreeMap<String, Vec<u8>>,
+        /// Accounts starting with the prefix fail this operation with the code.
+        failures: Vec<(String, Op, i32)>,
+    }
+
+    static STATE: LazyLock<Mutex<State>> = LazyLock::new(Default::default);
+
+    fn state() -> std::sync::MutexGuard<'static, State> {
+        STATE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn check(account: &str, op: Op) -> Result<(), Failure> {
+        match state()
+            .failures
+            .iter()
+            .find(|(prefix, o, _)| *o == op && account.starts_with(prefix.as_str()))
+        {
+            Some((_, _, code)) => Err((*code, format!("simulated Keychain failure {code}"))),
+            None => Ok(()),
+        }
+    }
+
+    pub fn get(account: &str) -> Result<Option<Vec<u8>>, Failure> {
+        check(account, Op::Get)?;
+        Ok(state().items.get(account).cloned())
+    }
+
+    pub fn set(account: &str, secret: &[u8]) -> Result<(), Failure> {
+        check(account, Op::Set)?;
+        state().items.insert(account.to_owned(), secret.to_vec());
+        Ok(())
+    }
+
+    pub fn delete(account: &str) -> Result<(), Failure> {
+        check(account, Op::Delete)?;
+        state().items.remove(account);
+        Ok(())
+    }
+
+    /// Make `op` fail with `code` (e.g. `-128`, the user cancelled) for
+    /// accounts starting with `prefix`, until [`heal`].
+    pub fn fail(prefix: &str, op: Op, code: i32) {
+        state().failures.push((prefix.to_owned(), op, code));
+    }
+
+    pub fn heal(prefix: &str) {
+        state().failures.retain(|(p, _, _)| p != prefix);
+    }
+
+    /// Items whose account starts with `prefix`, by account.
+    pub fn items(prefix: &str) -> BTreeMap<String, String> {
+        state()
+            .items
+            .iter()
+            .filter(|(k, _)| k.starts_with(prefix))
+            .map(|(k, v)| (k.clone(), String::from_utf8_lossy(v).into_owned()))
+            .collect()
+    }
+
+    /// Store an item as it would be found in the Keychain, bypassing the catalogue.
+    pub fn put(account: &str, secret: &str) {
+        state().items.insert(account.to_owned(), secret.as_bytes().to_vec());
+    }
+}
+
+/// The Keychain item that holds `id` now, per the catalogue at `path`.
+fn account_at(path: &std::path::Path, id: &str) -> Result<String, String> {
+    let slots = crate::profiles::credential_slots_at(path)?;
+    Ok(slot(id, slots.get(id)))
+}
+
+fn account_unlocked(id: &str) -> Result<String, String> {
+    account_at(&crate::profiles::path(), id)
 }
 
 fn account(id: &str) -> Result<String, String> {
-    let _guard = crate::profiles::WRITER.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = crate::profiles::writer_lock();
     account_unlocked(id)
 }
 
+/// The item name of `id` at `revision` (`None`: a legacy item).
 pub fn slot(id: &str, revision: Option<&String>) -> String {
     revision.map_or_else(|| id.to_owned(), |rev| format!("{id}:rev:{rev}"))
 }
 
+/// A message for a failed read, telling a locked Keychain or a denied
+/// prompt apart from other errors.
+fn read_error((code, e): Failure) -> String {
+    match code {
+        -128 => tr!("Access to the Keychain was cancelled.").into(),
+        -25308 | -25293 | -25291 => tr!("The Keychain is locked or denied access: {e}", e = e),
+        _ => tr!("couldn't read from the Keychain: {e}", e = e),
+    }
+}
+
+fn write_error((code, e): Failure) -> String {
+    match code {
+        -128 => tr!("Access to the Keychain was cancelled.").into(),
+        -25308 | -25293 | -25291 => tr!("The Keychain is locked or denied access: {e}", e = e),
+        _ => tr!("couldn't save to the Keychain: {e}", e = e),
+    }
+}
+
+fn decode(bytes: Vec<u8>) -> Result<String, String> {
+    String::from_utf8(bytes).map_err(|e| tr!("couldn't read from the Keychain: {e}", e = e))
+}
+
 /// Distinguish a missing Keychain item (`Ok(None)`) from Keychain or index errors (`Err`).
 pub fn try_get(id: &str) -> Result<Option<String>, String> {
-    let account = account(id)?;
-    match get_generic_password(SERVICE, account.as_str()) {
-        Ok(bytes) => String::from_utf8(bytes)
-            .map(Some)
-            .map_err(|e| tr!("couldn't read from the Keychain: {e}", e = e)),
-        Err(e) if e.code() == -25300 => Ok(None), // errSecItemNotFound
-        Err(e) => Err(tr!("couldn't read from the Keychain: {e}", e = e)),
+    let first = account(id)?;
+    if let Some(bytes) = items::get(&first).map_err(read_error)? {
+        return decode(bytes).map(Some);
     }
+    // A save may have published a new revision between resolving and
+    // reading: resolve again, this time without letting another save in.
+    let _guard = crate::profiles::writer_lock();
+    let now = account_unlocked(id)?;
+    if now == first {
+        return Ok(None);
+    }
+    items::get(&now).map_err(read_error)?.map(decode).transpose()
 }
 
 pub fn get(id: &str) -> Option<String> {
@@ -52,12 +221,23 @@ pub async fn get_async(id: Option<String>) -> Option<String> {
     tokio::task::spawn_blocking(move || get(&id)).await.ok().flatten()
 }
 
-pub fn try_set(id: &str, password: &str) -> Result<(), String> {
-    write_slot(&account(id)?, password)
+/// `try_get` off the async threads.
+pub async fn try_get_async(id: String) -> Result<Option<String>, String> {
+    tokio::task::spawn_blocking(move || try_get(&id))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
-pub fn write_slot(id: &str, password: &str) -> Result<(), String> {
-    set_generic_password(SERVICE, id, password.as_bytes()).map_err(|e| tr!("couldn't save to the Keychain: {e}", e = e))
+/// Overwrite the item `id` resolves to now. The slot cannot be retired
+/// between resolving and writing it.
+pub fn try_set(id: &str, password: &str) -> Result<(), String> {
+    let _guard = crate::profiles::writer_lock();
+    write_slot(&account_unlocked(id)?, password)
+}
+
+/// Write the item `slot` (already resolved by the caller, who holds the catalogue lock).
+pub fn write_slot(slot: &str, password: &str) -> Result<(), String> {
+    items::set(slot, password.as_bytes()).map_err(write_error)
 }
 
 pub fn set(id: &str, password: &str) {
@@ -66,16 +246,66 @@ pub fn set(id: &str, password: &str) {
     }
 }
 
+/// Delete the item `id` resolves to now (a wrong saved password).
 pub fn forget(id: &str) {
-    if let Ok(account) = account(id) {
+    let _guard = crate::profiles::writer_lock();
+    if let Ok(account) = account_unlocked(id) {
         remove_slot(&account);
     }
 }
 
-pub fn remove_slot(id: &str) {
-    if let Err(e) = delete_generic_password(SERVICE, id)
-        && e.code() != -25300
-    {
-        eprintln!("cefiro-terminal: couldn't delete Keychain item {id}: {e}");
+/// Delete the item `slot`; a missing item is not an error.
+pub fn try_remove_slot(slot: &str) -> Result<(), String> {
+    items::delete(slot).map_err(write_error)
+}
+
+pub fn remove_slot(slot: &str) {
+    if let Err(e) = try_remove_slot(slot) {
+        eprintln!("cefiro-terminal: couldn't delete Keychain item {slot}: {e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mock_reports_missing_denied_and_cancelled() {
+        let id = crate::profiles::new_id("kc-test");
+        assert_eq!(try_get(&id), Ok(None));
+        try_set(&id, "synthetic-1").unwrap();
+        assert_eq!(try_get(&id).unwrap().as_deref(), Some("synthetic-1"));
+        mock::fail(&id, mock::Op::Get, -25308);
+        assert!(try_get(&id).unwrap_err().contains("locked"));
+        assert_eq!(get(&id), None, "a denied read is no saved password");
+        mock::heal(&id);
+        mock::fail(&id, mock::Op::Set, -128);
+        assert!(try_set(&id, "x").unwrap_err().contains("cancelled"));
+        mock::heal(&id);
+        assert_eq!(
+            get(&id).as_deref(),
+            Some("synthetic-1"),
+            "a failed write keeps the item"
+        );
+        forget(&id);
+        assert_eq!(try_get(&id), Ok(None));
+    }
+
+    /// Only against the real Keychain, with a synthetic service and account
+    /// that are removed afterwards: `cargo test real_keychain -- --ignored`.
+    #[test]
+    #[ignore]
+    fn real_keychain_roundtrip_with_a_synthetic_service() {
+        let service = "Cefiro Terminal Tests";
+        let account = crate::profiles::new_id("synthetic");
+        assert_eq!(real::get(service, &account), Ok(None));
+        real::set(service, &account, b"synthetic-password").unwrap();
+        assert_eq!(
+            real::get(service, &account).unwrap().as_deref(),
+            Some(&b"synthetic-password"[..])
+        );
+        real::delete(service, &account).unwrap();
+        assert_eq!(real::get(service, &account), Ok(None));
+        real::delete(service, &account).unwrap();
     }
 }

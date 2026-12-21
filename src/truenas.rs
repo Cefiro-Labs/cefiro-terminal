@@ -8,8 +8,18 @@
 //! (24.10 and CORE). Text consoles go through the web shell at
 //! `/websocket/shell` with a single-use token, resized through the API; VNC
 //! displays (25.10 and later) are reached directly on the address and port
-//! TrueNAS opens for them, and SPICE displays only through TrueNAS's web
-//! client, in the browser. Signs in
+//! TrueNAS opens for them or, when they listen on the server's loopback only,
+//! through its web display (a WebSocket on the API's address, so it takes
+//! the gateway too), with the serial console as the fallback; and SPICE
+//! displays only through TrueNAS's web client, in the browser. The logs of an app's
+//! container follow `app.container_log_follow` (read-only, [`run_logs`]).
+//!
+//! The dashboard stays live on one connection ([`watch`]): it subscribes to
+//! the events of its lists (`core.subscribe`, or `sub` in the older
+//! protocol), reads again only what changed, and everything after a
+//! reconnection; servers or accounts without events are refreshed by hand.
+//!
+//! Signs in
 //! with an API key or a user and password (with a one-time code when 2FA is
 //! on), goes through Cefiro Terminal gateways (VPN, SSH jump, proxy), and pins
 //! self-signed certificates Trust-On-First-Use per gateway in
@@ -29,10 +39,7 @@ use crate::remote::{Input, Remote};
 use crate::session::{GridSize, Resizer, Session};
 use crate::ssh::{ChanReader, ChanWriter, Tty, runtime};
 pub use crate::web::ListError;
-use crate::web::{
-    Service, TlsStream, UpgradeRefused, WsConn, WsMsg, connect_tls, host_header, verify_tofu_interactive,
-    verify_tofu_non_interactive,
-};
+use crate::web::{BoxStream, Service, UpgradeRefused, WsConn, WsMsg, host_header, open_checked};
 
 /// Certificates of TrueNAS servers are pinned in `~/.config/cefiro-terminal/truenas_known_hosts`.
 pub const SERVICE: Service = Service {
@@ -134,6 +141,9 @@ pub enum ConsoleKind {
     Vnc,
     /// The serial console (text).
     Serial,
+    /// The live log of an app container (`service`: its id), read-only.
+    /// Opened from the dashboard; not offered for profiles.
+    Logs,
 }
 
 impl ConsoleKind {
@@ -144,6 +154,7 @@ impl ConsoleKind {
             ConsoleKind::Auto => tr!("Auto (adaptive)"),
             ConsoleKind::Vnc => "VNC",
             ConsoleKind::Serial => tr!("Serial console"),
+            ConsoleKind::Logs => tr!("Container logs"),
         }
     }
 
@@ -152,6 +163,7 @@ impl ConsoleKind {
             ConsoleKind::Auto => "auto",
             ConsoleKind::Vnc => "vnc",
             ConsoleKind::Serial => "serial",
+            ConsoleKind::Logs => "logs",
         }
     }
 }
@@ -348,6 +360,9 @@ pub enum Display {
         password: Option<String>,
         /// It has a password (perhaps masked).
         password_set: bool,
+        /// TrueNAS's web display is on (`web`): its WebSocket proxy on the
+        /// API's address reaches a display that only listens on loopback.
+        web: bool,
     },
     /// SPICE: only TrueNAS's web client (in a browser) shows it.
     Spice,
@@ -520,7 +535,20 @@ impl TrueNasResource {
                 }
             }
             ResourceKind::Vm => match &self.display {
-                // TrueNAS's default: reachable only from the server itself.
+                // TrueNAS's default: reachable only from the server itself,
+                // and through its web display when that is on.
+                Some(Display::Vnc {
+                    bind: Some(b),
+                    web: true,
+                    ..
+                }) if is_loopback(b) => ConsoleProbe {
+                    compatible: true,
+                    primary: Some(ResolvedConsole::Vnc),
+                    secondary: Some(ResolvedConsole::Text),
+                    browser_display: false,
+                    badge: "VNC · Serial",
+                    detail: tr!("VNC through the web display ({bind})", bind = b),
+                },
                 Some(Display::Vnc { bind: Some(b), .. }) if is_loopback(b) => {
                     text("Serial", tr!("VNC only on {bind}", bind = b))
                 }
@@ -618,8 +646,12 @@ pub fn connect_session_with_snapshot(target: TrueNasTarget, snapshot: Option<&[u
     }
     let (screen_tx, screen_rx) = flume::bounded::<Vec<u8>>(256);
     let (keys_tx, keys_rx) = flume::unbounded::<Vec<u8>>();
+    let backlog = keys_tx.downgrade();
     let (resize_tx, resize_rx) = flume::unbounded::<GridSize>();
-    let snap = (target.console != ConsoleKind::Vnc).then_some(snapshot).flatten();
+    // A display has no text to restore; logs are read again from their tail.
+    let snap = (!matches!(target.console, ConsoleKind::Vnc | ConsoleKind::Logs))
+        .then_some(snapshot)
+        .flatten();
     let mut session = Session::from_streams_with_snapshot(
         GridSize { cols: 80, rows: 24 },
         Box::new(ChanReader {
@@ -630,6 +662,7 @@ pub fn connect_session_with_snapshot(target: TrueNasTarget, snapshot: Option<&[u
         Box::new(TermResizer(resize_tx)),
         snap,
     );
+    session.watch_backlog(backlog);
     session.launch = Some(Launch::TrueNas(target.clone()));
     let (remote, input) = Remote::new(session.waker());
     {
@@ -786,6 +819,97 @@ struct Rpc<S> {
     next_id: u64,
     /// Major version of the server, once known (see [`Rpc::learn_version`]).
     major: Option<u32>,
+    /// Route, host and port it reached (`known_hosts` key); empty in tests
+    /// that build it by hand. With the version, keys [`MISSING`].
+    route: String,
+    version: String,
+    /// Subscription events that arrived while waiting for an answer, kept
+    /// for the live dashboard (`None`: dropped, as anywhere else).
+    events: Option<Vec<Value>>,
+}
+
+/// Methods a server version doesn't have, per route and version, so a
+/// refresh doesn't ask for them again (`vm.query` on 25.04.0,
+/// `container.query` before 27…).
+static MISSING: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, std::collections::HashSet<String>>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Events kept while calls wait (beyond that, a full reload reconciles).
+const MAX_STASHED_EVENTS: usize = 4096;
+
+/// What a subscription event says happened to an item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Change {
+    Added,
+    Changed,
+    Removed,
+}
+
+/// A subscription event: `collection_update` and `notify_unsubscribed` in
+/// JSON-RPC; `added`/`changed`/`removed` and `nosub` in the older protocol.
+#[derive(Debug, Clone, PartialEq)]
+enum Event {
+    Item {
+        collection: String,
+        change: Change,
+        id: Value,
+        fields: Value,
+    },
+    /// A subscription was refused or ended (`sub`: its id, older protocol).
+    Ended {
+        collection: Option<String>,
+        sub: Option<String>,
+        reason: String,
+    },
+}
+
+impl Event {
+    fn of(v: &Value) -> Option<Event> {
+        let (msg, body) = match v.get("method").and_then(Value::as_str) {
+            Some("collection_update") => {
+                let p = v.get("params")?;
+                (p.get("msg").and_then(Value::as_str)?, p)
+            }
+            Some("notify_unsubscribed") => {
+                let p = v.get("params").unwrap_or(&Value::Null);
+                return Some(Event::Ended {
+                    collection: p.get("collection").and_then(Value::as_str).map(String::from),
+                    sub: None,
+                    reason: p.get("error").map(|e| rpc_error(e).reason).unwrap_or_default(),
+                });
+            }
+            Some(_) => return None,
+            None => (v.get("msg").and_then(Value::as_str)?, v),
+        };
+        let change = match msg {
+            "added" => Change::Added,
+            "changed" => Change::Changed,
+            "removed" => Change::Removed,
+            "nosub" => {
+                return Some(Event::Ended {
+                    collection: None,
+                    sub: v.get("id").and_then(Value::as_str).map(String::from),
+                    reason: v.get("error").map(|e| rpc_error(e).reason).unwrap_or_default(),
+                });
+            }
+            _ => return None,
+        };
+        Some(Event::Item {
+            collection: body.get("collection").and_then(Value::as_str)?.to_string(),
+            change,
+            id: body.get("id").cloned().unwrap_or(Value::Null),
+            fields: body.get("fields").cloned().unwrap_or(Value::Null),
+        })
+    }
+}
+
+/// An id as the dashboard keys it (`7`, `plex`).
+fn id_text(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Rpc<S> {
@@ -796,6 +920,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Rpc<S> {
             flavor,
             next_id: 0,
             major: None,
+            route: String::new(),
+            version: String::new(),
+            events: None,
         };
         if flavor == Flavor::Legacy {
             let deadline = tokio::time::Instant::now() + CALL_TIMEOUT;
@@ -827,8 +954,64 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Rpc<S> {
             .ok()
             .and_then(|v| v.as_str().map(String::from))
             .unwrap_or_default();
-        self.major = major_version(&v);
+        self.set_version(&v);
         v
+    }
+
+    fn set_version(&mut self, v: &str) {
+        self.major = major_version(v);
+        self.version = v.trim().to_string();
+    }
+
+    /// The [`MISSING`] key of this server, once its version is known.
+    fn missing_key(&self) -> Option<String> {
+        (!self.route.is_empty() && !self.version.is_empty()).then(|| format!("{}|{}", self.route, self.version))
+    }
+
+    /// This server's version is known to lack `method`.
+    fn known_missing(&self, method: &str) -> bool {
+        self.missing_key().is_some_and(|k| {
+            MISSING
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&k)
+                .is_some_and(|m| m.contains(method))
+        })
+    }
+
+    /// Subscribe to the events `names`, all at once; for each, its
+    /// subscription id. JSON-RPC answers whether it took; the older protocol
+    /// says only when it doesn't (a later `nosub` for the id returned).
+    async fn subscribe(&mut self, names: &[&str]) -> Result<Vec<std::result::Result<String, RpcError>>> {
+        match self.flavor {
+            Flavor::JsonRpc => {
+                let calls = names.iter().map(|n| ("core.subscribe", json!([n]))).collect();
+                let answers = self.call_many(calls).await?;
+                Ok(answers.into_iter().map(|r| r.map(|id| id_text(&id))).collect())
+            }
+            Flavor::Legacy => {
+                let mut ids = Vec::with_capacity(names.len());
+                for name in names {
+                    self.next_id += 1;
+                    let id = format!("sub-{}", self.next_id);
+                    self.ws
+                        .write_text(&json!({"msg": "sub", "id": id, "name": name}).to_string())
+                        .await?;
+                    ids.push(Ok(id));
+                }
+                Ok(ids)
+            }
+        }
+    }
+
+    fn note_missing(&self, method: &str) {
+        if let Some(k) = self.missing_key() {
+            let mut map = MISSING.lock().unwrap_or_else(|e| e.into_inner());
+            if map.len() >= 256 {
+                map.clear();
+            }
+            map.entry(k).or_default().insert(method.to_string());
+        }
     }
 
     /// The next JSON message from the server before `deadline`.
@@ -878,16 +1061,39 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Rpc<S> {
         })
     }
 
-    /// Call `method` and wait for its answer (other messages are skipped).
+    /// Call `method` and wait for its answer (other messages are skipped,
+    /// or kept in `events` for the live dashboard).
     async fn call(&mut self, method: &str, params: Value) -> Result<Value> {
+        let answer = self.call_many(vec![(method, params)]).await?.pop();
+        answer.ok_or_else(|| anyhow!("{method}"))?.map_err(anyhow::Error::from)
+    }
+
+    /// Send several calls at once and wait for all their answers, in the
+    /// order of `calls`: one round trip instead of one each. `Err` only when
+    /// the connection fails.
+    async fn call_many(&mut self, calls: Vec<(&str, Value)>) -> Result<Vec<std::result::Result<Value, RpcError>>> {
         let deadline = tokio::time::Instant::now() + CALL_TIMEOUT;
-        let id = self.send(method, params).await?;
-        loop {
+        let mut ids = Vec::with_capacity(calls.len());
+        for (method, params) in calls {
+            ids.push(self.send(method, params).await?);
+        }
+        let mut answers: Vec<_> = ids.iter().map(|_| None).collect();
+        while answers.iter().any(Option::is_none) {
             let v = self.next_json_before(deadline).await?;
-            if let Some(r) = self.answer(&v, id) {
-                return r.map_err(anyhow::Error::from);
+            if let Some((i, r)) = ids
+                .iter()
+                .enumerate()
+                .find_map(|(i, id)| self.answer(&v, *id).map(|r| (i, r)))
+            {
+                answers[i] = Some(r);
+            } else if let Some(events) = &mut self.events
+                && events.len() < MAX_STASHED_EVENTS
+                && Event::of(&v).is_some()
+            {
+                events.push(v);
             }
         }
+        Ok(answers.into_iter().flatten().collect())
     }
 
     /// Call a method that runs as a job (it answers with the job's id) and
@@ -935,12 +1141,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Rpc<S> {
     }
 }
 
-/// Whether an error says the method does not exist on this version.
-fn is_no_such_method(e: &anyhow::Error) -> bool {
-    e.downcast_ref::<RpcError>().is_some_and(RpcError::no_such_method)
-}
-
-type ApiConn = Rpc<TlsStream>;
+type ApiConn = Rpc<BoxStream>;
 
 /// Open the API of `host:port`, checking its certificate (asking in `tty`
 /// when there is one): JSON-RPC at `/api/current`, else the older
@@ -968,14 +1169,11 @@ async fn open_api(
         paths.reverse();
     }
     for (index, (path, flavor)) in paths.into_iter().enumerate() {
-        let (stream, obs) = connect_tls(&SERVICE, gateway, host, port, user, tty).await?;
-        match tty {
-            Some(t) => verify_tofu_interactive(&SERVICE, gateway, host, port, &obs, t).await?,
-            None => verify_tofu_non_interactive(&SERVICE, gateway, host, port, &obs)?,
-        }
+        let stream = open_checked(&SERVICE, gateway, host, port, user, tty).await?;
         match WsConn::connect(stream, path, &hh, &[], None).await {
             Ok(ws) => {
-                let api = Rpc::handshake(ws, flavor).await?;
+                let mut api = Rpc::handshake(ws, flavor).await?;
+                api.route = id.clone();
                 let mut hints = LEGACY.lock().unwrap_or_else(|e| e.into_inner());
                 if flavor == Flavor::Legacy {
                     if hints.len() >= 128 {
@@ -1306,11 +1504,16 @@ fn vm_display(devices: &[Value]) -> Option<Display> {
             .filter(|b| !b.is_empty() && !matches!(*b, "0.0.0.0" | "::" | "[::]"))
             .map(String::from);
         let (password, password_set) = clear_password(a.get("password").or_else(|| a.get("vnc_password")));
+        let web = a
+            .get("web")
+            .or_else(|| a.get("vnc_web"))
+            .is_some_and(|w| w.as_bool() == Some(true));
         return Some(Display::Vnc {
             port: port as u16,
             bind,
             password,
             password_set,
+            web,
         });
     }
     spice.then_some(Display::Spice)
@@ -1407,6 +1610,7 @@ fn parse_instance(v: &Value) -> Option<TrueNasResource> {
                 bind: None,
                 password,
                 password_set,
+                web: false,
             })
         }
         _ => None,
@@ -1506,24 +1710,50 @@ fn parse_app(v: &Value) -> Option<TrueNasResource> {
     })
 }
 
+type Parse = fn(&Value) -> Option<TrueNasResource>;
+
+/// The lists of what a server runs: the method (and its events), the API
+/// it belongs to, and how to read its items.
+const LISTS: [(&str, Api, Parse); 4] = [
+    ("vm.query", Api::Vm, parse_vm),
+    ("virt.instance.query", Api::Virt, parse_instance),
+    ("container.query", Api::Container, parse_container),
+    ("app.query", Api::App, parse_app),
+];
+
+/// The order the dashboard lists things in: by type, then name.
+pub fn sort_resources(list: &mut [TrueNasResource]) {
+    list.sort_by(|a, b| {
+        a.kind
+            .cmp(&b.kind)
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+    });
+}
+
 /// Unsupported services are expected across releases. Report unavailable
 /// services separately from an empty list and abort on a lost API session.
 async fn list_resources<S: AsyncRead + AsyncWrite + Unpin>(
     api: &mut Rpc<S>,
 ) -> Result<(Vec<TrueNasResource>, Vec<String>)> {
+    list_answered(api).await.map(|(out, unavailable, _)| (out, unavailable))
+}
+
+/// Like [`list_resources`], with the lists that answered.
+async fn list_answered<S: AsyncRead + AsyncWrite + Unpin>(
+    api: &mut Rpc<S>,
+) -> Result<(Vec<TrueNasResource>, Vec<String>, Vec<&'static str>)> {
     let mut out = Vec::new();
     let mut unavailable = vec![];
     let mut first_error = None;
-    let mut answered = false;
-    type Parse = fn(&Value) -> Option<TrueNasResource>;
-    let lists: [(&str, Parse); 4] = [
-        ("vm.query", parse_vm),
-        ("virt.instance.query", parse_instance),
-        ("container.query", parse_container),
-        ("app.query", parse_app),
-    ];
-    for (method, parse) in lists {
-        match api.call(method, json!([])).await {
+    let mut answered = Vec::new();
+    let asked: Vec<_> = LISTS
+        .into_iter()
+        .filter(|(method, ..)| !api.known_missing(method))
+        .collect();
+    let calls = asked.iter().map(|(method, ..)| (*method, json!([]))).collect();
+    let answers = api.call_many(calls).await?;
+    for ((method, _, parse), answer) in asked.into_iter().zip(answers) {
+        match answer {
             Ok(v) => {
                 out.extend(
                     v.as_array()
@@ -1531,27 +1761,23 @@ async fn list_resources<S: AsyncRead + AsyncWrite + Unpin>(
                         .iter()
                         .filter_map(parse),
                 );
-                answered = true;
+                answered.push(method);
             }
-            Err(e) if is_no_such_method(&e) => {}
+            Err(e) if e.no_such_method() => api.note_missing(method),
+            Err(e) if e.not_authenticated() => return Err(e.into()),
             Err(e) => {
-                if e.downcast_ref::<RpcError>().is_none_or(RpcError::not_authenticated) {
-                    return Err(e);
-                }
                 unavailable.push(method.to_string());
                 first_error.get_or_insert(e);
             }
         }
     }
-    if !answered && let Some(e) = first_error {
-        return Err(e);
+    if answered.is_empty()
+        && let Some(e) = first_error
+    {
+        return Err(e.into());
     }
-    out.sort_by(|a, b| {
-        a.kind
-            .cmp(&b.kind)
-            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
-    });
-    Ok((out, unavailable))
+    sort_resources(&mut out);
+    Ok((out, unavailable, answered))
 }
 
 /// The resource a machine target names (by name, as profiles store it),
@@ -1769,7 +1995,7 @@ fn resolve_console(target: &TrueNasTarget, res: Option<&TrueNasResource>) -> Res
         return Ok(ResolvedConsole::Text);
     };
     Ok(match target.console {
-        ConsoleKind::Serial => ResolvedConsole::Text,
+        ConsoleKind::Serial | ConsoleKind::Logs => ResolvedConsole::Text,
         ConsoleKind::Vnc => {
             if !matches!(res.display, Some(Display::Vnc { .. })) {
                 bail!("{}", tr!("“{}” has no VNC display.", res.name));
@@ -1801,8 +2027,117 @@ fn display_hosts(bind: Option<&str>, host: &str) -> Vec<String> {
         .collect()
 }
 
+/// A [`ListError`] as a console session reports it.
+fn list_err(e: ListError) -> anyhow::Error {
+    match e {
+        ListError::Other(m) | ListError::Rejected(m) => anyhow!("{m}"),
+        ListError::UntrustedCert { key_id, .. } => {
+            anyhow!("{}", tr!("TrueNAS TLS certificate mismatch ({id})", id = key_id))
+        }
+    }
+}
+
+/// Connect to the VNC display of `r` on `port`: on the address it listens
+/// on, then the server's (the one that works behind NAT), through the
+/// gateway when there is one.
+async fn open_vnc_direct(
+    target: &TrueNasTarget,
+    r: &TrueNasResource,
+    bind: Option<&str>,
+    port: u16,
+    tty: &Tty,
+) -> Result<BoxStream> {
+    let gw = target.gateway.as_ref();
+    let mut hosts = display_hosts(bind, &target.host).into_iter();
+    let mut host = hosts.next().unwrap_or_default();
+    if gw.is_none()
+        && !matches!(
+            host.trim().to_ascii_lowercase().as_str(),
+            "localhost" | "127.0.0.1" | "::1"
+        )
+    {
+        tty.info(tr!(
+            "Warning: VNC doesn't encrypt screen or keyboard traffic. Use an SSH tunnel on untrusted networks."
+        ));
+    }
+    loop {
+        tty.info(&tr!("Opening the VNC display of “{}” ({}:{})…", r.name, host, port));
+        match (
+            crate::web::connect_tcp(gw, &host, port, &target.user, Some(tty)).await,
+            hosts.next(),
+        ) {
+            (Ok(s), _) => return Ok(Box::new(s)),
+            (Err(e), None) => return Err(e),
+            (Err(e), Some(next)) => {
+                tty.info(&tr!("Couldn't connect to {}: {}", host, format!("{e:#}")));
+                host = next;
+            }
+        }
+    }
+}
+
+/// The WebSocket path of TrueNAS's web display page at `uri` (noVNC): its
+/// `path` parameter, else `websockify` beside the page.
+fn display_ws_path(uri: &str) -> Option<String> {
+    let rest = match uri.strip_prefix("https://") {
+        Some(r) => &r[r.find('/')?..],
+        None => uri,
+    };
+    let (page, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let decoded = |v: &str| -> Option<String> {
+        let mut out = Vec::new();
+        let mut it = v.bytes();
+        while let Some(b) = it.next() {
+            match b {
+                b'%' => {
+                    let hex = [it.next()?, it.next()?];
+                    out.push(u8::from_str_radix(std::str::from_utf8(&hex).ok()?, 16).ok()?);
+                }
+                b'+' => out.push(b' '),
+                b => out.push(b),
+            }
+        }
+        String::from_utf8(out).ok()
+    };
+    let path = match query.split('&').find_map(|kv| kv.strip_prefix("path=")) {
+        Some(p) => {
+            let p = decoded(p)?;
+            if p.starts_with('/') { p } else { format!("/{p}") }
+        }
+        None => format!("{}websockify", &page[..page.rfind('/')? + 1]),
+    };
+    (path.starts_with('/') && !path.starts_with("//") && !path.bytes().any(|b| b <= 0x20 || b == 0x7f)).then_some(path)
+}
+
+/// Open the VNC display of `res` through TrueNAS's web display: the
+/// WebSocket its page uses, on the API's address (through the gateway), so
+/// a display that only listens on the server's loopback is reached too.
+async fn display_ws(api: &mut ApiConn, target: &TrueNasTarget, res: &TrueNasResource, tty: &Tty) -> Result<BoxStream> {
+    let id: u64 = res.id.parse().map_err(|_| anyhow!("VM id {}", res.id))?;
+    let hh = host_header(&target.host, target.port);
+    let v = api
+        .call("vm.get_display_web_uri", json!([id, hh, {"protocol": "HTTPS"}]))
+        .await?;
+    let uri = web_uri_from(&v, &hh).map_err(list_err)?;
+    let path =
+        display_ws_path(&uri).ok_or_else(|| anyhow!("{}", tr!("TrueNAS returned an untrusted display address.")))?;
+    let stream = open_checked(
+        &SERVICE,
+        target.gateway.as_ref(),
+        &target.host,
+        target.port,
+        &target.user,
+        Some(tty),
+    )
+    .await
+    .map_err(list_err)?;
+    let ws = WsConn::connect(stream, &path, &hh, &[], Some("binary")).await?;
+    Ok(Box::new(crate::web::ws_into_byte_stream(ws)))
+}
+
 /// One machine session: signs in, finds the machine, offers to start it,
-/// and opens its VNC display or a text console.
+/// and opens its VNC display or a text console (or follows the log of an
+/// app container).
 #[allow(clippy::too_many_arguments)]
 async fn run_machine(
     target: &TrueNasTarget,
@@ -1822,12 +2157,7 @@ async fn run_machine(
     ));
     let gw = target.gateway.as_ref();
     let mut api = tokio::select! {
-        r = open_api(gw, &target.host, target.port, &target.user, Some(tty)) => r.map_err(|e| match e {
-            ListError::Other(m)|ListError::Rejected(m) => anyhow!("{m}"),
-            ListError::UntrustedCert { key_id, .. } => {
-                anyhow!("{}", tr!("TrueNAS TLS certificate mismatch ({id})", id = key_id))
-            }
-        })?,
+        r = open_api(gw, &target.host, target.port, &target.user, Some(tty)) => r.map_err(list_err)?,
         _ = crate::remote::until_closed(input) => return Ok(()),
     };
     let mut newly_typed = tokio::select! {
@@ -1844,6 +2174,12 @@ async fn run_machine(
         ResourceKind::Host => None,
         kind => Some(find_resource(&mut api, kind, &target.machine, target.api).await?),
     };
+    if target.console == ConsoleKind::Logs {
+        let Some(r) = res else {
+            bail!("{}", tr!("Logs are only for app containers."));
+        };
+        return run_logs(&mut api, target, &r, tty, screen_tx, keys_rx, input, &remote.link).await;
+    }
     // On its way down: wait until it has stopped, and go on from how it ended
     // up (a restart comes back up by itself).
     if let Some(r) = res.as_ref().filter(|r| r.stopping()) {
@@ -1893,114 +2229,112 @@ async fn run_machine(
         }
     }
 
-    // 2. Open the console.
-    match resolve_console(target, res.as_ref())? {
-        ResolvedConsole::Vnc => {
-            let Some(r) = res.as_ref() else {
-                bail!("{}", tr!("The machine has no VNC display."));
-            };
-            let Some(Display::Vnc {
-                port,
-                bind,
-                password,
-                password_set,
-            }) = r.display.clone()
-            else {
-                bail!("{}", tr!("“{}” has no VNC display.", r.name));
-            };
-            // The API is not needed while the display is shown.
-            drop(api);
-            if let Some(b) = bind.as_deref().filter(|b| is_loopback(b)) {
-                bail!(
-                    "{}",
-                    tr!(
-                        "The VNC display of “{}” only listens on {bind}; in TrueNAS, set its bind address to one this Mac can reach (or 0.0.0.0).",
-                        r.name,
-                        bind = b
-                    )
-                );
-            }
-            let mut hosts = display_hosts(bind.as_deref(), &target.host).into_iter();
-            let mut host = hosts.next().unwrap_or_default();
-            if gw.is_none()
-                && !matches!(
-                    host.trim().to_ascii_lowercase().as_str(),
-                    "localhost" | "127.0.0.1" | "::1"
+    // 2. Open the console: the VNC display (in Auto, the serial console
+    //    when the display can't be reached), or a text console.
+    if resolve_console(target, res.as_ref())? == ResolvedConsole::Vnc {
+        let Some(r) = res.clone() else {
+            bail!("{}", tr!("The machine has no VNC display."));
+        };
+        let Some(Display::Vnc {
+            port,
+            bind,
+            password,
+            password_set,
+            web,
+        }) = r.display.clone()
+        else {
+            bail!("{}", tr!("“{}” has no VNC display.", r.name));
+        };
+        let opened = match bind.as_deref().filter(|b| is_loopback(b)) {
+            Some(b) if !web => Err(anyhow!(
+                "{}",
+                tr!(
+                    "The VNC display of “{}” only listens on {bind}; in TrueNAS, turn on its web display, or set its bind address to one this Mac can reach (or 0.0.0.0).",
+                    r.name,
+                    bind = b
                 )
-            {
-                tty.info(tr!(
-                    "Warning: VNC doesn't encrypt screen or keyboard traffic. Use an SSH tunnel on untrusted networks."
+            )),
+            Some(b) => {
+                tty.info(&tr!(
+                    "The VNC display of “{}” only listens on {bind}: opening it through TrueNAS's web display…",
+                    r.name,
+                    bind = b
                 ));
-            }
-            // Users who may not see the password type it.
-            let password = match password {
-                Some(p) => Some(p),
-                None if password_set || r.api == Api::Vm => {
-                    let prompt = tr!("VNC password of “{}”: ", r.name);
-                    let p = tokio::select! {
-                        p = tty.read_line(&prompt, false) => p?,
-                        _ = crate::remote::until_closed(input) => return Ok(()),
-                    };
-                    Some(p)
-                }
-                None => None,
-            };
-            let stream = loop {
-                tty.info(&tr!("Opening the VNC display of “{}” ({}:{})…", r.name, host, port));
-                let opened = tokio::select! {
-                    s = crate::web::connect_tcp(gw, &host, port, &target.user, Some(tty)) => s,
+                tokio::select! {
+                    s = display_ws(&mut api, target, &r, tty) => s,
                     _ = crate::remote::until_closed(input) => return Ok(()),
-                };
-                match (opened, hosts.next()) {
-                    (Ok(s), _) => break s,
-                    (Err(e), None) => return Err(e),
-                    (Err(e), Some(next)) => {
-                        tty.info(&tr!("Couldn't connect to {}: {}", host, format!("{e:#}")));
-                        host = next;
-                    }
                 }
-            };
-            crate::vnc_client::run_rfb_stream(stream, password, &target.vnc_options, tty, remote, input).await
-        }
-        ResolvedConsole::Text => {
-            let options = shell_options(res.as_ref(), &target.service, api.major)?;
-            // Single-use, and only from this Mac's address, from 25.04.
-            let token_args = match api.flavor {
-                Flavor::JsonRpc => json!([300, {}, true, true]),
-                Flavor::Legacy => json!([300, {}]),
-            };
-            let token = api
-                .call("auth.generate_token", token_args)
-                .await?
-                .as_str()
-                .map(String::from)
-                .ok_or_else(|| anyhow!("{}", tr!("TrueNAS didn't give a shell token.")))?;
-            if let Some(r) = res.as_ref().filter(|r| r.kind == ResourceKind::Vm) {
-                let leave = if r.api == Api::Virt { "Ctrl+A Q" } else { "Ctrl+]" };
-                tty.info(&tr!("Serial console of “{}” ({keys} closes it).", r.name, keys = leave));
             }
-            let tls = crate::web::open_verified_tls(&SERVICE, gw, &target.host, target.port, &target.user, tty).await?;
-            let hh = host_header(&target.host, target.port);
-            let ws = WsConn::connect(tls, "/websocket/shell/", &hh, &[], None).await?;
-            let (ws, shell_id) = match shell_handshake(ws, &token, options).await {
-                Ok(ok) => ok,
-                // 24.10 opens no shells for API-key sessions.
-                Err(e) if api.flavor == Flavor::Legacy && !api.is_core() && target.auth == TrueNasAuth::ApiKey => {
-                    bail!(
-                        "{e:#}\n{}",
-                        tr!("TrueNAS 24.10 opens shells only for users signed in with a password.")
-                    )
-                }
-                Err(e) => return Err(e),
-            };
-            let text_input = api.is_core();
-            let link = remote.link.clone();
-            run_shell(
-                ws, &shell_id, text_input, &mut api, screen_tx, keys_rx, resize_rx, last_size, &link,
-            )
-            .await
+            None => tokio::select! {
+                s = open_vnc_direct(target, &r, bind.as_deref(), port, tty) => s,
+                _ = crate::remote::until_closed(input) => return Ok(()),
+            },
+        };
+        match opened {
+            Ok(stream) => {
+                // The API is not needed while the display is shown.
+                drop(api);
+                // Users who may not see the password type it.
+                let password = match password {
+                    Some(p) => Some(p),
+                    None if password_set || r.api == Api::Vm => {
+                        let prompt = tr!("VNC password of “{}”: ", r.name);
+                        let p = tokio::select! {
+                            p = tty.read_line(&prompt, false) => p?,
+                            _ = crate::remote::until_closed(input) => return Ok(()),
+                        };
+                        Some(p)
+                    }
+                    None => None,
+                };
+                return crate::vnc_client::run_rfb_stream(stream, password, &target.vnc_options, tty, remote, input)
+                    .await;
+            }
+            Err(e) if target.console == ConsoleKind::Auto => tty.info(&tr!(
+                "Couldn't open the VNC display ({}); opening the serial console instead.",
+                format!("{e:#}")
+            )),
+            Err(e) => return Err(e),
         }
     }
+    let options = shell_options(res.as_ref(), &target.service, api.major)?;
+    // Single-use, and only from this Mac's address, from 25.04.
+    let token_args = match api.flavor {
+        Flavor::JsonRpc => json!([300, {}, true, true]),
+        Flavor::Legacy => json!([300, {}]),
+    };
+    let token = api
+        .call("auth.generate_token", token_args)
+        .await?
+        .as_str()
+        .map(String::from)
+        .ok_or_else(|| anyhow!("{}", tr!("TrueNAS didn't give a shell token.")))?;
+    if let Some(r) = res.as_ref().filter(|r| r.kind == ResourceKind::Vm) {
+        let leave = if r.api == Api::Virt { "Ctrl+A Q" } else { "Ctrl+]" };
+        tty.info(&tr!("Serial console of “{}” ({keys} closes it).", r.name, keys = leave));
+    }
+    let tls = open_checked(&SERVICE, gw, &target.host, target.port, &target.user, Some(tty))
+        .await
+        .map_err(list_err)?;
+    let hh = host_header(&target.host, target.port);
+    let ws = WsConn::connect(tls, "/websocket/shell/", &hh, &[], None).await?;
+    let (ws, shell_id) = match shell_handshake(ws, &token, options).await {
+        Ok(ok) => ok,
+        // 24.10 opens no shells for API-key sessions.
+        Err(e) if api.flavor == Flavor::Legacy && !api.is_core() && target.auth == TrueNasAuth::ApiKey => {
+            bail!(
+                "{e:#}\n{}",
+                tr!("TrueNAS 24.10 opens shells only for users signed in with a password.")
+            )
+        }
+        Err(e) => return Err(e),
+    };
+    let text_input = api.is_core();
+    let link = remote.link.clone();
+    run_shell(
+        ws, &shell_id, text_input, &mut api, screen_tx, keys_rx, resize_rx, last_size, &link,
+    )
+    .await
 }
 
 /// Authenticate a web shell with its token and options; returns the shell
@@ -2171,6 +2505,189 @@ where
     }
 }
 
+/// Lines of a container log shown when it opens (then it follows).
+const LOG_TAIL: u32 = 500;
+/// Longest piece of log shown at once (a longer one is cut).
+const MAX_LOG_CHUNK: usize = 64 * 1024;
+
+/// The container of app `res` whose log a pane follows: the one with id
+/// `wanted` (as the dashboard opens it), else the service named so. Never
+/// another one: a container recreated by a redeploy has a new id, and the
+/// pane says so instead of following a different container.
+fn log_container<'a>(res: &'a TrueNasResource, wanted: &str) -> Result<&'a AppContainer> {
+    let wanted = wanted.trim();
+    if wanted.is_empty() && res.containers.len() > 1 {
+        bail!(
+            "{}",
+            tr!(
+                "“{}” has several containers; open the logs of one from the dashboard.",
+                res.name
+            )
+        );
+    }
+    let found = if wanted.is_empty() {
+        res.containers.first()
+    } else {
+        res.containers
+            .iter()
+            .find(|c| c.id == wanted)
+            .or_else(|| res.containers.iter().find(|c| c.service == wanted))
+    };
+    found.ok_or_else(|| {
+        let short = if wanted.len() > 12 { &wanted[..12] } else { wanted };
+        anyhow!(
+            "{}",
+            tr!(
+                "Container {id} of “{app}” is gone (the app was redeployed or changed); open its logs again from the dashboard.",
+                id = short,
+                app = res.name
+            )
+        )
+    })
+}
+
+/// A piece of log as the terminal shows it: one line, `\r\n` ended.
+fn log_text(data: &str) -> Vec<u8> {
+    let mut text: String = data.chars().take(MAX_LOG_CHUNK).collect();
+    text = text.replace("\r\n", "\n").replace('\n', "\r\n");
+    if !text.ends_with("\r\n") {
+        text.push_str("\r\n");
+    }
+    text.into_bytes()
+}
+
+/// Follow the log of one container of app `res` (`target.service`: its id)
+/// until the pane closes, with `app.container_log_follow`: its last
+/// [`LOG_TAIL`] lines, then each new one. Read-only: keys do nothing.
+/// Closing the pane closes the API connection, which ends the subscription.
+#[allow(clippy::too_many_arguments)]
+async fn run_logs(
+    api: &mut ApiConn,
+    target: &TrueNasTarget,
+    res: &TrueNasResource,
+    tty: &Tty,
+    screen_tx: &flume::Sender<Vec<u8>>,
+    keys_rx: &flume::Receiver<Vec<u8>>,
+    input: &flume::Receiver<Input>,
+    link: &crate::session::Link,
+) -> Result<()> {
+    if res.kind != ResourceKind::App {
+        bail!("{}", tr!("Logs are only for app containers."));
+    }
+    let c = log_container(res, &target.service)?.clone();
+    let short = if c.id.len() > 12 { &c.id[..12] } else { c.id.as_str() };
+    tty.info(&tr!(
+        "Logs of {service} in “{app}” · container {id} · {image}",
+        service = if c.service.is_empty() {
+            short
+        } else {
+            c.service.as_str()
+        },
+        app = res.name,
+        id = short,
+        image = c.image
+    ));
+    tty.info(tr!("Read-only; they follow until this pane closes."));
+    let name = format!(
+        "app.container_log_follow:{}",
+        json!({"app_name": res.name, "container_id": c.id, "tail_lines": LOG_TAIL})
+    );
+    // Lines may come before the answer to the subscription: they are kept.
+    api.events = Some(Vec::new());
+    let answer = api.subscribe(&[&name]).await?.pop();
+    let early = api.events.take().unwrap_or_default();
+    let sub = match answer.ok_or_else(|| anyhow!("core.subscribe"))? {
+        Ok(id) => id,
+        Err(e) => {
+            if e.no_such_method() {
+                bail!(
+                    "{}",
+                    tr!("This TrueNAS can't follow container logs (app.container_log_follow).")
+                );
+            }
+            if matches!(e.errname.as_deref(), Some("EACCES" | "EPERM")) {
+                bail!(
+                    "{}",
+                    tr!(
+                        "TrueNAS doesn't let this account read the logs of “{app}”: {why}",
+                        app = res.name,
+                        why = e.reason
+                    )
+                );
+            }
+            return Err(e.into());
+        }
+    };
+    crate::session::set_link(link, crate::session::LINK_UP);
+    let mut keepalive = tokio::time::interval(Duration::from_secs(30));
+    keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    keepalive.tick().await;
+    for v in early {
+        if let Some(text) = log_event(&v, &sub, &res.name)?
+            && screen_tx.send_async(text).await.is_err()
+        {
+            return Ok(());
+        }
+    }
+    loop {
+        tokio::select! {
+            msg = api.ws.read_msg() => {
+                let Some(WsMsg::Text(b) | WsMsg::Binary(b)) = msg? else {
+                    bail!("{}", tr!("TrueNAS closed the API connection."));
+                };
+                if let Ok(v) = serde_json::from_slice::<Value>(&b)
+                    && let Some(text) = log_event(&v, &sub, &res.name)?
+                    && screen_tx.send_async(text).await.is_err()
+                {
+                    return Ok(());
+                }
+            }
+            keys = keys_rx.recv_async() => {
+                if keys.is_err() {
+                    return Ok(());
+                }
+            }
+            _ = crate::remote::until_closed(input) => return Ok(()),
+            _ = keepalive.tick() => {
+                tokio::time::timeout(Duration::from_secs(5), api.send("core.ping", json!([]))).await??;
+            }
+        }
+    }
+}
+
+/// What `v` says of log subscription `sub` of `app`: a line to show, that it
+/// ended (an error), or nothing (`None`).
+fn log_event(v: &Value, sub: &str, app: &str) -> Result<Option<Vec<u8>>> {
+    const SOURCE: &str = "app.container_log_follow";
+    match Event::of(v) {
+        Some(Event::Item { collection, fields, .. }) if collection.starts_with(SOURCE) => {
+            Ok(fields.get("data").and_then(Value::as_str).map(log_text))
+        }
+        Some(Event::Ended {
+            collection,
+            sub: id,
+            reason,
+        }) if id.as_deref().is_none_or(|i| i == sub) && collection.as_deref().is_none_or(|c| c.starts_with(SOURCE)) => {
+            let lower = reason.to_ascii_lowercase();
+            if lower.contains("permission") || lower.contains("not authorized") {
+                bail!(
+                    "{}",
+                    tr!(
+                        "TrueNAS doesn't let this account read the logs of “{app}”: {why}",
+                        app = app,
+                        why = reason
+                    )
+                );
+            }
+            if reason.is_empty() {
+                bail!("{}", tr!("The log stream of the container ended."));
+            }
+            bail!("{}", tr!("The log stream of the container ended: {}", reason));
+        }
+        _ => Ok(None),
+    }
+}
+
 // ---- Non-interactive helpers (dashboard, editor) -----------------------------------
 
 /// Sign in and read the server and everything it runs.
@@ -2183,22 +2700,483 @@ pub async fn discover(
     gateway: Option<&crate::gateway::Gateway>,
 ) -> std::result::Result<ServerSnapshot, ListError> {
     let mut api = open_quiet(host, port, auth, user, secret, gateway).await?;
+    Ok(load(&mut api).await?.0)
+}
+
+/// Read the server and everything it runs on `api`; with the lists that answered.
+async fn load(api: &mut ApiConn) -> Result<(ServerSnapshot, Vec<&'static str>)> {
+    let info = load_info(api).await?;
+    load_lists(api, info).await
+}
+
+/// Read the server's own information, and learn its version.
+async fn load_info(api: &mut ApiConn) -> Result<SystemInfo> {
     let legacy_api = api.flavor == Flavor::Legacy;
     // `system.info` needs a read-only admin at least; the version, anyone.
-    let info = match api.call("system.info", json!([])).await {
-        Ok(v) => parse_system_info(&v, legacy_api),
+    Ok(match api.call("system.info", json!([])).await {
+        Ok(v) => {
+            api.set_version(str_of(&v, "version"));
+            parse_system_info(&v, legacy_api)
+        }
+        Err(e) if e.downcast_ref::<RpcError>().is_none() => return Err(e),
         Err(_) => SystemInfo {
             version: short_version(&api.learn_version().await),
             legacy_api,
             ..Default::default()
         },
-    };
-    let (resources, unavailable) = list_resources(&mut api).await?;
-    Ok(ServerSnapshot {
-        info,
-        resources,
-        unavailable,
     })
+}
+
+async fn load_lists(api: &mut ApiConn, info: SystemInfo) -> Result<(ServerSnapshot, Vec<&'static str>)> {
+    let (resources, unavailable, answered) = list_answered(api).await?;
+    Ok((
+        ServerSnapshot {
+            info,
+            resources,
+            unavailable,
+        },
+        answered,
+    ))
+}
+
+// ---- Live dashboard ---------------------------------------------------------------
+
+/// How the live dashboard is doing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LiveState {
+    /// Signing in and reading for the first time.
+    Connecting,
+    /// Following changes; `manual`: lists TrueNAS sends no events for,
+    /// refreshed by hand only.
+    Live { manual: Vec<String> },
+    /// The connection dropped; the next attempt in `in_secs`.
+    Reconnecting { in_secs: u64 },
+    /// No events from this server (older, or the account may not
+    /// subscribe): the dashboard refreshes by hand.
+    Unavailable(String),
+}
+
+impl LiveState {
+    /// Changes to what `api` lists show by themselves.
+    pub fn follows(&self, api: Api) -> bool {
+        matches!(self, LiveState::Live { manual }
+            if LISTS.iter().any(|(list, a, _)| *a == api && !manual.iter().any(|m| m == list)))
+    }
+}
+
+/// What the live dashboard is told.
+#[derive(Debug, Clone)]
+pub enum LiveEvent {
+    /// Everything, read again: the first time, on [`LiveCommand::Reload`],
+    /// and after reconnecting, which reconciles whatever was missed
+    /// meanwhile. `calls`: API calls it took (signing in included, on a new
+    /// connection).
+    Snapshot {
+        snapshot: ServerSnapshot,
+        calls: usize,
+        elapsed: Duration,
+    },
+    /// These changed (or appeared).
+    Changed(Vec<TrueNasResource>),
+    /// Every item of `api`, read again (many changed at once).
+    Replace {
+        api: Api,
+        items: Vec<TrueNasResource>,
+    },
+    /// These went away: `(api, id)`.
+    Removed(Vec<(Api, String)>),
+    State(LiveState),
+    /// Signing in or the first reading failed: the watch has ended.
+    Failed(ListError),
+}
+
+/// What the dashboard asks the watch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveCommand {
+    /// Read everything again now (or, while reconnecting, try now).
+    Reload,
+}
+
+/// How long changes are gathered before reading them (one query for many).
+const LIVE_DEBOUNCE: Duration = Duration::from_millis(300);
+/// More changed items than this in one list read the whole list.
+const LIVE_TARGETED_MAX: usize = 8;
+/// A connection that has said nothing for this long (despite pings) is dead.
+const LIVE_SILENCE: Duration = Duration::from_secs(75);
+const LIVE_BACKOFF: [u64; 6] = [2, 4, 8, 16, 32, 60];
+
+fn api_of(collection: &str) -> Option<(&'static str, Api, Parse)> {
+    LISTS.iter().copied().find(|(m, ..)| *m == collection)
+}
+
+/// The subscriptions of one connection.
+#[derive(Default)]
+struct Subs {
+    /// Lists followed.
+    live: Vec<&'static str>,
+    /// Subscription id → list (the older protocol says `nosub` by id).
+    ids: std::collections::HashMap<String, &'static str>,
+    /// Why one was refused.
+    refused: Option<String>,
+}
+
+/// Subscribe to the events of every list this server may have.
+async fn subscribe_lists(api: &mut ApiConn) -> Result<Subs> {
+    let mut subs = Subs::default();
+    if api.known_missing("core.subscribe") {
+        subs.refused = Some(tr!("This TrueNAS has no event subscriptions.").into());
+        return Ok(subs);
+    }
+    let lists: Vec<&'static str> = LISTS
+        .iter()
+        .map(|(list, ..)| *list)
+        .filter(|list| !api.known_missing(list) && !api.known_missing(&format!("event:{list}")))
+        .collect();
+    let answers = api.subscribe(&lists).await?;
+    for (list, answer) in lists.into_iter().zip(answers) {
+        match answer {
+            Ok(id) => {
+                subs.live.push(list);
+                subs.ids.insert(id, list);
+            }
+            Err(e) => {
+                if e.no_such_method() {
+                    api.note_missing("core.subscribe");
+                } else if e.errname.as_deref() == Some("ENOENT") {
+                    api.note_missing(&format!("event:{list}"));
+                }
+                subs.refused.get_or_insert(e.reason);
+            }
+        }
+    }
+    Ok(subs)
+}
+
+/// Read everything on a new connection, following its changes: the
+/// subscriptions come before the lists, so nothing that changes after a
+/// list was read goes unnoticed.
+async fn load_live(api: &mut ApiConn) -> Result<(ServerSnapshot, Vec<&'static str>, Subs)> {
+    api.events = Some(Vec::new());
+    let info = load_info(api).await?;
+    let mut subs = subscribe_lists(api).await?;
+    let (snapshot, answered) = load_lists(api, info).await?;
+    // Some versions take a subscription to a list they don't have.
+    subs.live.retain(|l| answered.contains(l));
+    Ok((snapshot, answered, subs))
+}
+
+/// How following a connection ended.
+enum Followed {
+    /// The dashboard is gone.
+    Closed,
+    /// The connection dropped.
+    Lost,
+    /// No list is followed any more (`nosub`, `notify_unsubscribed`).
+    Unavailable(String),
+}
+
+/// Follow the events of `subs` on `api`, reading what changed, until the
+/// connection drops or the dashboard goes away.
+async fn follow(
+    api: &mut ApiConn,
+    subs: &mut Subs,
+    answered: &[&'static str],
+    events: &flume::Sender<LiveEvent>,
+    commands: &flume::Receiver<LiveCommand>,
+) -> Followed {
+    let mut dirty: Vec<(&'static str, Vec<Value>)> = Vec::new();
+    let mut flush_at: Option<tokio::time::Instant> = None;
+    let mut keepalive = tokio::time::interval(Duration::from_secs(30));
+    keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    keepalive.tick().await;
+    let mut heard = tokio::time::Instant::now();
+    loop {
+        // What arrived while a call waited, then what arrives now.
+        let stashed = api.events.as_mut().map(std::mem::take).unwrap_or_default();
+        for v in stashed {
+            if let Some(end) = note_event(&v, subs, answered, &mut dirty, &mut flush_at, events) {
+                return end;
+            }
+        }
+        tokio::select! {
+            msg = api.ws.read_msg() => match msg {
+                Ok(Some(WsMsg::Text(b) | WsMsg::Binary(b))) => {
+                    heard = tokio::time::Instant::now();
+                    if let Ok(v) = serde_json::from_slice::<Value>(&b)
+                        && let Some(end) = note_event(&v, subs, answered, &mut dirty, &mut flush_at, events)
+                    {
+                        return end;
+                    }
+                }
+                _ => return Followed::Lost,
+            },
+            cmd = commands.recv_async() => match cmd {
+                Err(_) => return Followed::Closed,
+                Ok(LiveCommand::Reload) => {
+                    let (started, before) = (std::time::Instant::now(), api.next_id);
+                    let Ok((snapshot, _)) = load(api).await else {
+                        return Followed::Lost;
+                    };
+                    // Events that arrived meanwhile are still read: their
+                    // list may have been answered before the change.
+                    dirty.clear();
+                    flush_at = None;
+                    let ev = LiveEvent::Snapshot {
+                        snapshot,
+                        calls: (api.next_id - before) as usize,
+                        elapsed: started.elapsed(),
+                    };
+                    if events.send(ev).is_err() {
+                        return Followed::Closed;
+                    }
+                }
+            },
+            _ = tokio::time::sleep_until(flush_at.unwrap_or_else(tokio::time::Instant::now)), if flush_at.is_some() => {
+                flush_at = None;
+                for (list, ids) in std::mem::take(&mut dirty) {
+                    // Changed and then removed.
+                    if ids.is_empty() {
+                        continue;
+                    }
+                    match read_changed(api, list, ids).await {
+                        Ok(evs) => {
+                            for ev in evs {
+                                if events.send(ev).is_err() {
+                                    return Followed::Closed;
+                                }
+                            }
+                        }
+                        Err(_) => return Followed::Lost,
+                    }
+                }
+            }
+            _ = keepalive.tick() => {
+                if heard.elapsed() > LIVE_SILENCE {
+                    return Followed::Lost;
+                }
+                if !matches!(
+                    tokio::time::timeout(Duration::from_secs(5), api.send("core.ping", json!([]))).await,
+                    Ok(Ok(_))
+                ) {
+                    return Followed::Lost;
+                }
+            }
+        }
+    }
+}
+
+/// Take note of event `v`: a removal is passed on at once, a change waits
+/// in `dirty` to be read. `Some` when following has to end.
+fn note_event(
+    v: &Value,
+    subs: &mut Subs,
+    answered: &[&'static str],
+    dirty: &mut Vec<(&'static str, Vec<Value>)>,
+    flush_at: &mut Option<tokio::time::Instant>,
+    events: &flume::Sender<LiveEvent>,
+) -> Option<Followed> {
+    match Event::of(v)? {
+        Event::Item {
+            collection, change, id, ..
+        } => {
+            let list = *subs.live.iter().find(|l| **l == collection)?;
+            let (_, api, _) = api_of(list)?;
+            if change == Change::Removed {
+                if let Some((_, ids)) = dirty.iter_mut().find(|(l, _)| *l == list) {
+                    ids.retain(|x| *x != id);
+                }
+                if events.send(LiveEvent::Removed(vec![(api, id_text(&id))])).is_err() {
+                    return Some(Followed::Closed);
+                }
+                return None;
+            }
+            match dirty.iter_mut().find(|(l, _)| *l == list) {
+                Some((_, ids)) if !ids.contains(&id) => ids.push(id),
+                Some(_) => {}
+                None => dirty.push((list, vec![id])),
+            }
+            flush_at.get_or_insert_with(|| tokio::time::Instant::now() + LIVE_DEBOUNCE);
+            None
+        }
+        Event::Ended {
+            collection,
+            sub,
+            reason,
+        } => {
+            let list = match (&collection, &sub) {
+                (Some(c), _) => subs.live.iter().copied().find(|l| l == c),
+                (None, Some(id)) => subs.ids.get(id).copied(),
+                (None, None) => None,
+            }?;
+            // One for a list this server doesn't have says nothing new.
+            if !subs.live.contains(&list) {
+                return None;
+            }
+            subs.live.retain(|l| *l != list);
+            if subs.live.is_empty() {
+                return Some(Followed::Unavailable(reason));
+            }
+            let manual = answered
+                .iter()
+                .filter(|l| !subs.live.contains(l))
+                .map(|l| l.to_string())
+                .collect();
+            events
+                .send(LiveEvent::State(LiveState::Live { manual }))
+                .is_err()
+                .then_some(Followed::Closed)
+        }
+    }
+}
+
+/// Read the items of `list` with these `ids` again: by id when they are
+/// few (those not found are gone), else the whole list.
+async fn read_changed(api: &mut ApiConn, list: &'static str, ids: Vec<Value>) -> Result<Vec<LiveEvent>> {
+    let Some((method, kind, parse)) = api_of(list) else {
+        return Ok(Vec::new());
+    };
+    if ids.len() <= LIVE_TARGETED_MAX {
+        match api.call(method, json!([[["id", "in", ids]]])).await {
+            Ok(v) => {
+                let items: Vec<TrueNasResource> = v.as_array().into_iter().flatten().filter_map(parse).collect();
+                let gone: Vec<(Api, String)> = ids
+                    .iter()
+                    .map(id_text)
+                    .filter(|id| !items.iter().any(|r| &r.id == id))
+                    .map(|id| (kind, id))
+                    .collect();
+                let mut out = vec![LiveEvent::Changed(items)];
+                if !gone.is_empty() {
+                    out.push(LiveEvent::Removed(gone));
+                }
+                return Ok(out);
+            }
+            // A filter this version doesn't take: the whole list.
+            Err(e) if e.downcast_ref::<RpcError>().is_some() => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let v = api.call(method, json!([])).await?;
+    let mut items: Vec<TrueNasResource> = v.as_array().into_iter().flatten().filter_map(parse).collect();
+    sort_resources(&mut items);
+    Ok(vec![LiveEvent::Replace { api: kind, items }])
+}
+
+/// Wait before reconnecting (`attempt` counts the tries); a Reload tries
+/// now. `false` when the dashboard is gone.
+async fn reconnect_wait(
+    attempt: &mut usize,
+    events: &flume::Sender<LiveEvent>,
+    commands: &flume::Receiver<LiveCommand>,
+) -> bool {
+    let secs = LIVE_BACKOFF[(*attempt).min(LIVE_BACKOFF.len() - 1)];
+    *attempt += 1;
+    if events
+        .send(LiveEvent::State(LiveState::Reconnecting { in_secs: secs }))
+        .is_err()
+    {
+        return false;
+    }
+    tokio::select! {
+        _ = tokio::time::sleep(Duration::from_secs(secs)) => true,
+        cmd = commands.recv_async() => cmd.is_ok(),
+    }
+}
+
+/// Keep a dashboard up to date: sign in, subscribe to the events of the
+/// lists (`core.subscribe`, or `sub` in the older protocol), read everything
+/// and, from then on, only what changed. A dropped connection is reopened
+/// with a growing wait and read in full again, which reconciles whatever was
+/// missed. Without events (older or restricted servers) it says so and ends,
+/// and the dashboard refreshes by hand. Ends when `commands` is dropped.
+pub async fn watch(
+    target: TrueNasTarget,
+    secret: String,
+    events: flume::Sender<LiveEvent>,
+    commands: flume::Receiver<LiveCommand>,
+) {
+    let mut first = true;
+    let mut attempt = 0;
+    loop {
+        let started = std::time::Instant::now();
+        let opened = tokio::select! {
+            r = open_quiet(&target.host, target.port, target.auth, &target.user, &secret, target.gateway.as_ref()) => r,
+            _ = commands_closed(&commands) => return,
+        };
+        let mut api = match opened {
+            Ok(api) => api,
+            Err(e) if first || matches!(e, ListError::Rejected(_) | ListError::UntrustedCert { .. }) => {
+                let _ = events.send(LiveEvent::Failed(e));
+                return;
+            }
+            Err(_) => {
+                if !reconnect_wait(&mut attempt, &events, &commands).await {
+                    return;
+                }
+                continue;
+            }
+        };
+        let (snapshot, answered, mut subs) = match load_live(&mut api).await {
+            Ok(x) => x,
+            Err(e) if first => {
+                let _ = events.send(LiveEvent::Failed(ListError::from(e)));
+                return;
+            }
+            Err(_) => {
+                if !reconnect_wait(&mut attempt, &events, &commands).await {
+                    return;
+                }
+                continue;
+            }
+        };
+        let ev = LiveEvent::Snapshot {
+            snapshot,
+            calls: api.next_id as usize,
+            elapsed: started.elapsed(),
+        };
+        if events.send(ev).is_err() {
+            return;
+        }
+        first = false;
+        if subs.live.is_empty() {
+            let why = subs
+                .refused
+                .take()
+                .unwrap_or_else(|| tr!("TrueNAS sends no events for these lists.").into());
+            let _ = events.send(LiveEvent::State(LiveState::Unavailable(why)));
+            return;
+        }
+        let manual = answered
+            .iter()
+            .filter(|l| !subs.live.contains(l))
+            .map(|l| l.to_string())
+            .collect();
+        if events.send(LiveEvent::State(LiveState::Live { manual })).is_err() {
+            return;
+        }
+        attempt = 0;
+        match follow(&mut api, &mut subs, &answered, &events, &commands).await {
+            Followed::Closed => return,
+            Followed::Unavailable(why) => {
+                let _ = events.send(LiveEvent::State(LiveState::Unavailable(why)));
+                return;
+            }
+            Followed::Lost => {
+                drop(api);
+                if !reconnect_wait(&mut attempt, &events, &commands).await {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Resolves once the dashboard has dropped its end (commands sent meanwhile
+/// are kept for later).
+async fn commands_closed(commands: &flume::Receiver<LiveCommand>) {
+    while !commands.is_disconnected() {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
 }
 
 /// Run a power action on `res` (and, for a start, wait until it runs).
@@ -2312,6 +3290,15 @@ fn web_uri_from(v: &Value, host_header: &str) -> std::result::Result<String, Lis
     ))
 }
 
+/// `uri` (on the server) as the browser reaches it through a loopback
+/// tunnel on `port`: same path, on `https://127.0.0.1:{port}`.
+pub fn via_local_port(uri: &str, port: u16) -> Option<String> {
+    let rest = uri.strip_prefix("https://")?;
+    let path = &rest[rest.find('/').unwrap_or(rest.len())..];
+    let path = if path.is_empty() { "/" } else { path };
+    Some(format!("https://127.0.0.1:{port}{path}"))
+}
+
 /// Trust and save a TrueNAS server's SHA-256 certificate fingerprint (after
 /// the user confirmed it in the dashboard or the profile editor).
 pub fn trust_host_fingerprint(
@@ -2395,6 +3382,7 @@ mod tests {
                 bind: None,
                 password: Some("pw".into()),
                 password_set: true,
+                web: false,
             })
         );
         let p = vnc.probe();
@@ -2421,8 +3409,19 @@ mod tests {
             (bind.as_deref(), password, password_set),
             (Some("127.0.0.1"), None, true)
         );
-        // Unreachable from the Mac: the serial console instead.
+        // Unreachable from the Mac: the serial console instead…
         assert_eq!(local.probe().primary, Some(ResolvedConsole::Text));
+        // …unless TrueNAS's web display reaches it.
+        let web = parse_vm(&json!({
+            "id": 7, "name": "lab", "status": {"state": "RUNNING"},
+            "devices": [{"attributes": {"dtype": "DISPLAY", "type": "VNC", "port": 5900, "bind": "127.0.0.1", "web": true}}]
+        }))
+        .unwrap();
+        let p = web.probe();
+        assert_eq!(
+            (p.primary, p.secondary),
+            (Some(ResolvedConsole::Vnc), Some(ResolvedConsole::Text))
+        );
         assert!(is_loopback("127.0.0.1") && is_loopback("[::1]") && !is_loopback("192.168.1.5"));
 
         // 24.10: the device type beside the attributes; SPICE only.
@@ -2472,6 +3471,7 @@ mod tests {
                 bind: None,
                 password: None,
                 password_set: false,
+                web: false,
             })
         );
         assert_eq!(
@@ -2934,5 +3934,766 @@ mod tests {
             };
             assert!(format!("{e:#}").contains("Invalid token"));
         });
+    }
+
+    // ---- A fake TrueNAS middleware on localhost ----------------------------------
+
+    /// What the fake runs and what it was asked.
+    struct Nas {
+        legacy: bool,
+        version: &'static str,
+        vms: Vec<Value>,
+        apps: Vec<Value>,
+        /// `core.subscribe` (or `sub`) is allowed.
+        subscribe_ok: bool,
+        /// `call:<method>` / `sub:<name>`, in order, on every connection.
+        log: Vec<String>,
+        /// Shell options received.
+        shells: Vec<Value>,
+        display_uri: String,
+        /// One sender per open connection: a message to push, `None` drops it.
+        conns: Vec<flume::Sender<Option<Value>>>,
+        closed: usize,
+        /// Subscription ids of the older protocol, by name.
+        sub_ids: Vec<(String, String)>,
+        /// VM 2 stops while the next full `vm.query` is being answered.
+        stops_meanwhile: bool,
+        /// Every answer comes this much later (answers don't wait for each other).
+        delay: Duration,
+        /// Connections taken so far.
+        accepted: usize,
+    }
+
+    impl Nas {
+        fn new(legacy: bool) -> Nas {
+            Nas {
+                legacy,
+                version: if legacy {
+                    "TrueNAS-SCALE-24.10.2"
+                } else {
+                    "TrueNAS-25.10.1"
+                },
+                vms: vec![
+                    json!({"id": 1, "name": "web", "status": {"state": "RUNNING"}, "devices": []}),
+                    json!({"id": 2, "name": "db", "status": {"state": "RUNNING"}, "devices": []}),
+                ],
+                apps: vec![json!({
+                    "id": "plex", "name": "plex", "state": "RUNNING",
+                    "active_workloads": {"container_details": [
+                        {"id": "aaaaaaaaaaaaaaaa1", "service_name": "plex", "image": "plex:1", "state": "running"},
+                        {"id": "bbbbbbbbbbbbbbbb2", "service_name": "db", "image": "postgres:16", "state": "running"}
+                    ]}
+                })],
+                subscribe_ok: true,
+                log: Vec::new(),
+                shells: Vec::new(),
+                display_uri: "/vm/display/7/vnc.html?autoconnect=1&path=vm%2Fdisplay%2F7%2Fwebsockify".into(),
+                conns: Vec::new(),
+                closed: 0,
+                sub_ids: Vec::new(),
+                stops_meanwhile: false,
+                delay: Duration::ZERO,
+                accepted: 0,
+            }
+        }
+
+        fn note(&self, msg: &str, collection: &str, id: Value) -> Value {
+            if self.legacy {
+                json!({"msg": msg, "collection": collection, "id": id, "fields": {}})
+            } else {
+                json!({"jsonrpc": "2.0", "method": "collection_update",
+                       "params": {"msg": msg, "collection": collection, "id": id, "fields": {}}})
+            }
+        }
+
+        fn push(&mut self, v: Value) {
+            self.conns.retain(|c| c.send(Some(v.clone())).is_ok());
+        }
+
+        fn drop_all(&mut self) {
+            for c in self.conns.drain(..) {
+                let _ = c.send(None);
+            }
+        }
+
+        fn calls(&self, method: &str) -> usize {
+            self.log.iter().filter(|l| *l == &format!("call:{method}")).count()
+        }
+    }
+
+    fn filtered(list: &[Value], params: &Value) -> Vec<Value> {
+        match params[0][0].as_array() {
+            Some(f) if f[0] == "id" && f[1] == "in" => {
+                let ids = f[2].as_array().cloned().unwrap_or_default();
+                list.iter().filter(|v| ids.contains(&v["id"])).cloned().collect()
+            }
+            _ => list.to_vec(),
+        }
+    }
+
+    /// Answer a call: `Ok(result)` or `Err((errname, reason, json-rpc code))`.
+    fn nas_answer(
+        nas: &mut Nas,
+        method: &str,
+        params: &Value,
+    ) -> std::result::Result<Value, (&'static str, &'static str, i64)> {
+        let filter = params[0].is_array() && !params[0].as_array().unwrap().is_empty();
+        nas.log
+            .push(format!("call:{method}{}", if filter { "[filtered]" } else { "" }));
+        match method {
+            "auth.login_ex" => Ok(json!({"response_type": "SUCCESS"})),
+            "auth.login_with_api_key" => Ok(json!(true)),
+            "system.info" => Ok(json!({"hostname": "nas", "version": nas.version, "cores": 4})),
+            "vm.query" => Ok(Value::Array(filtered(&nas.vms, params))),
+            "app.query" => Ok(Value::Array(filtered(&nas.apps, params))),
+            // Some versions take a subscription to a list they lack, others don't.
+            "core.subscribe" if params[0] == "virt.instance.query" => Err(("ENOENT", "Not found", -32001)),
+            "core.subscribe" if nas.subscribe_ok => {
+                nas.log.push(format!("sub:{}", params[0].as_str().unwrap_or("")));
+                Ok(json!(format!("sub-{}", nas.log.len())))
+            }
+            "core.subscribe" => Err(("EACCES", "Not allowed to subscribe", -32001)),
+            "core.ping" => Ok(json!("pong")),
+            "vm.get_display_web_uri" => Ok(json!({"uri": nas.display_uri, "error": null})),
+            "auth.generate_token" => Ok(json!("tok")),
+            "core.resize_shell" => Ok(json!(true)),
+            _ => Err(("ENOMETHOD", "Method does not exist", -32601)),
+        }
+    }
+
+    /// One connection to the fake: the API, the web shell or a web display.
+    async fn nas_conn(sock: tokio::net::TcpStream, nas: Arc<std::sync::Mutex<Nas>>) {
+        let (legacy, delay) = {
+            let mut n = nas.lock().unwrap();
+            n.accepted += 1;
+            (n.legacy, n.delay)
+        };
+        tokio::time::sleep(delay).await;
+        let api_path = if legacy { "/websocket" } else { "/api/current" };
+        let paths = [api_path, "/websocket/shell/", "/vm/display/7/websockify"];
+        let Some((req_line, _, mut ws)) = crate::web::tests::accept_ws_at(sock, &paths).await else {
+            return;
+        };
+        if req_line.contains("/vm/display/") {
+            server_send_ws_bin(&mut ws.stream, b"RFB 003.008\n").await;
+            let _ = ws.read_msg().await;
+            return;
+        }
+        if req_line.contains("/websocket/shell/") {
+            let Ok(Some(WsMsg::Text(b) | WsMsg::Binary(b))) = ws.read_msg().await else {
+                return;
+            };
+            let v: Value = serde_json::from_slice(&b).unwrap();
+            nas.lock().unwrap().shells.push(v["options"].clone());
+            server_send_ws(&mut ws.stream, 0x01, br#"{"msg":"connected","id":"shell-1"}"#).await;
+            server_send_ws_bin(&mut ws.stream, b"login: ").await;
+            while let Ok(Some(_)) = ws.read_msg().await {}
+            return;
+        }
+        let (ptx, prx) = flume::unbounded::<Option<Value>>();
+        nas.lock().unwrap().conns.push(ptx);
+        let mut late: std::collections::VecDeque<(tokio::time::Instant, String)> = Default::default();
+        loop {
+            let due = late.front().map(|(at, _)| *at);
+            tokio::select! {
+                _ = tokio::time::sleep_until(due.unwrap_or_else(tokio::time::Instant::now)), if due.is_some() => {
+                    let (_, text) = late.pop_front().unwrap();
+                    server_send_ws(&mut ws.stream, 0x01, text.as_bytes()).await;
+                }
+                msg = ws.read_msg() => {
+                    let Ok(Some(WsMsg::Text(b))) = msg else { break };
+                    let v: Value = serde_json::from_slice(&b).unwrap();
+                    if v["msg"] == "connect" {
+                        server_send_ws(&mut ws.stream, 0x01, br#"{"msg":"connected","session":"s"}"#).await;
+                        continue;
+                    }
+                    if v["msg"] == "sub" {
+                        let (name, id) = (v["name"].as_str().unwrap().to_string(), v["id"].as_str().unwrap().to_string());
+                        let ok = {
+                            let mut n = nas.lock().unwrap();
+                            n.log.push(format!("sub:{name}"));
+                            n.sub_ids.push((name.clone(), id.clone()));
+                            n.subscribe_ok
+                        };
+                        if !ok {
+                            let nosub = json!({"msg": "nosub", "id": id, "error": {"error": 13, "errname": "EACCES", "reason": "Not allowed to subscribe"}});
+                            server_send_ws(&mut ws.stream, 0x01, nosub.to_string().as_bytes()).await;
+                        } else if name.starts_with("app.container_log_follow") {
+                            for line in ["first line", "second line\n"] {
+                                let ev = json!({"msg": "added", "collection": name, "fields": {"data": line}});
+                                server_send_ws(&mut ws.stream, 0x01, ev.to_string().as_bytes()).await;
+                            }
+                        }
+                        continue;
+                    }
+                    let method = v["method"].as_str().unwrap_or("").to_string();
+                    let answer = nas_answer(&mut nas.lock().unwrap(), &method, &v["params"]);
+                    let reply = match (legacy, answer) {
+                        (true, Ok(r)) => json!({"msg": "result", "id": v["id"], "result": r}),
+                        (true, Err((errname, reason, _))) => {
+                            json!({"msg": "result", "id": v["id"], "error": {"error": 2, "errname": errname, "reason": reason}})
+                        }
+                        (false, Ok(r)) => json!({"jsonrpc": "2.0", "id": v["id"], "result": r}),
+                        (false, Err((errname, reason, code))) => json!({"jsonrpc": "2.0", "id": v["id"],
+                            "error": {"code": code, "message": reason, "data": {"errname": errname, "reason": reason}}}),
+                    };
+                    let meanwhile = {
+                        let mut n = nas.lock().unwrap();
+                        let stops = method == "vm.query" && std::mem::take(&mut n.stops_meanwhile);
+                        if stops {
+                            n.vms[1]["status"]["state"] = json!("STOPPED");
+                        }
+                        stops.then(|| n.note("changed", "vm.query", json!(2)))
+                    };
+                    if let Some(ev) = meanwhile {
+                        server_send_ws(&mut ws.stream, 0x01, ev.to_string().as_bytes()).await;
+                    }
+                    let name = v["params"][0].as_str().unwrap_or("");
+                    let logs = method == "core.subscribe"
+                        && reply.get("result").is_some()
+                        && name.starts_with("app.container_log_follow");
+                    let line = |text: &str| {
+                        json!({"jsonrpc": "2.0", "method": "collection_update",
+                               "params": {"msg": "added", "collection": name, "fields": {"data": text}}})
+                        .to_string()
+                    };
+                    // The first line comes even before the answer.
+                    if logs {
+                        server_send_ws(&mut ws.stream, 0x01, line("first line").as_bytes()).await;
+                    }
+                    if delay.is_zero() {
+                        server_send_ws(&mut ws.stream, 0x01, reply.to_string().as_bytes()).await;
+                    } else {
+                        late.push_back((tokio::time::Instant::now() + delay, reply.to_string()));
+                    }
+                    if logs {
+                        server_send_ws(&mut ws.stream, 0x01, line("second line\n").as_bytes()).await;
+                    }
+                }
+                push = prx.recv_async() => match push {
+                    Ok(Some(v)) => server_send_ws(&mut ws.stream, 0x01, v.to_string().as_bytes()).await,
+                    _ => break,
+                },
+            }
+        }
+        nas.lock().unwrap().closed += 1;
+    }
+
+    /// Serve `nas` for `host` (dialed in the clear on 127.0.0.1).
+    fn fake_nas(host: &str, nas: Nas) -> (u16, Arc<std::sync::Mutex<Nas>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        crate::web::fake::register(host, port);
+        let nas = Arc::new(std::sync::Mutex::new(nas));
+        let n = nas.clone();
+        runtime().spawn(async move {
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            while let Ok((sock, _)) = listener.accept().await {
+                tokio::spawn(nas_conn(sock, n.clone()));
+            }
+        });
+        (port, nas)
+    }
+
+    fn nas_target(host: &str, port: u16) -> TrueNasTarget {
+        TrueNasTarget {
+            mode: TrueNasMode::Server,
+            host: host.into(),
+            port,
+            user: "admin".into(),
+            ..Default::default()
+        }
+    }
+
+    async fn next_event(rx: &flume::Receiver<LiveEvent>) -> LiveEvent {
+        tokio::time::timeout(Duration::from_secs(5), rx.recv_async())
+            .await
+            .expect("no live event in time")
+            .expect("the watch ended")
+    }
+
+    #[test]
+    fn live_dashboard_follows_events_and_reconciles_after_a_drop() {
+        let host = "nas-live.test";
+        let mut busy = Nas::new(false);
+        busy.stops_meanwhile = true;
+        let (port, nas) = fake_nas(host, busy);
+        let (etx, erx) = flume::unbounded();
+        let (ctx, crx) = flume::unbounded();
+        runtime().spawn(watch(nas_target(host, port), "1-key".into(), etx, crx));
+        runtime().block_on(async {
+            let LiveEvent::Snapshot { snapshot, calls, .. } = next_event(&erx).await else {
+                panic!("a full reading first");
+            };
+            assert_eq!(snapshot.resources.len(), 3);
+            assert!(calls >= 6);
+            let LiveEvent::State(LiveState::Live { manual }) = next_event(&erx).await else {
+                panic!("then live");
+            };
+            assert!(manual.is_empty());
+            {
+                let n = nas.lock().unwrap();
+                let subs: Vec<&String> = n.log.iter().filter(|l| l.starts_with("sub:")).collect();
+                assert_eq!(subs, ["sub:vm.query", "sub:container.query", "sub:app.query"]);
+            }
+            // What changed while the lists were being read is not missed.
+            let LiveEvent::Changed(items) = next_event(&erx).await else {
+                panic!("expected the change made meanwhile");
+            };
+            assert_eq!((items[0].id.as_str(), items[0].status.as_str()), ("2", "stopped"));
+
+            // A VM stops: only it is read again.
+            {
+                let mut n = nas.lock().unwrap();
+                n.vms[0]["status"]["state"] = json!("STOPPED");
+                let ev = n.note("changed", "vm.query", json!(1));
+                n.push(ev);
+            }
+            let LiveEvent::Changed(items) = next_event(&erx).await else {
+                panic!("expected a change");
+            };
+            assert_eq!((items[0].id.as_str(), items[0].status.as_str()), ("1", "stopped"));
+            assert_eq!(nas.lock().unwrap().log.last().unwrap(), "call:vm.query[filtered]");
+
+            // Refreshed by hand: the same connection, only what this version has.
+            ctx.send(LiveCommand::Reload).unwrap();
+            let LiveEvent::Snapshot { calls, .. } = next_event(&erx).await else {
+                panic!("expected a full reading");
+            };
+            assert_eq!(calls, 3, "{:?}", nas.lock().unwrap().log);
+
+            // An app goes away: passed on without asking.
+            {
+                let mut n = nas.lock().unwrap();
+                n.apps.clear();
+                let ev = n.note("removed", "app.query", json!("plex"));
+                n.push(ev);
+            }
+            let LiveEvent::Removed(gone) = next_event(&erx).await else {
+                panic!("expected a removal");
+            };
+            assert_eq!(gone, [(Api::App, "plex".to_string())]);
+
+            // Many at once: the whole list.
+            {
+                let mut n = nas.lock().unwrap();
+                for id in 1..=10 {
+                    let ev = n.note("changed", "vm.query", json!(id));
+                    n.push(ev);
+                }
+            }
+            let LiveEvent::Replace { api, items } = next_event(&erx).await else {
+                panic!("expected the whole list");
+            };
+            assert_eq!((api, items.len()), (Api::Vm, 2));
+
+            // The connection drops; meanwhile a VM appears and another goes.
+            {
+                let mut n = nas.lock().unwrap();
+                n.drop_all();
+                n.vms.remove(1);
+                n.vms
+                    .push(json!({"id": 3, "name": "new", "status": {"state": "RUNNING"}, "devices": []}));
+                n.log.clear();
+            }
+            let LiveEvent::State(LiveState::Reconnecting { in_secs: 2 }) = next_event(&erx).await else {
+                panic!("expected a reconnection");
+            };
+            ctx.send(LiveCommand::Reload).unwrap();
+            let LiveEvent::Snapshot { snapshot, .. } = next_event(&erx).await else {
+                panic!("a full reading after reconnecting");
+            };
+            let names: Vec<&str> = snapshot.resources.iter().map(|r| r.name.as_str()).collect();
+            assert_eq!(names, ["new", "web"]);
+            assert!(matches!(
+                next_event(&erx).await,
+                LiveEvent::State(LiveState::Live { .. })
+            ));
+            {
+                let n = nas.lock().unwrap();
+                // Subscribed before reading; what the version lacks is not asked again.
+                let sub = n.log.iter().position(|l| l == "sub:vm.query").unwrap();
+                let list = n.log.iter().position(|l| l == "call:vm.query").unwrap();
+                assert!(sub < list, "{:?}", n.log);
+                assert_eq!(
+                    n.calls("container.query") + n.calls("virt.instance.query"),
+                    0,
+                    "{:?}",
+                    n.log
+                );
+            }
+
+            // The dashboard goes away: so does its connection.
+            let closed = nas.lock().unwrap().closed;
+            drop(ctx);
+            assert!(
+                tokio::time::timeout(Duration::from_secs(5), erx.recv_async())
+                    .await
+                    .unwrap()
+                    .is_err()
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(nas.lock().unwrap().closed, closed + 1);
+        });
+    }
+
+    #[test]
+    fn older_and_restricted_servers_are_refreshed_by_hand() {
+        // The older protocol: events by `sub`, refused by `nosub`.
+        let host = "nas-legacy.test";
+        let (port, nas) = fake_nas(host, Nas::new(true));
+        let (etx, erx) = flume::unbounded();
+        let (_ctx, crx) = flume::unbounded();
+        runtime().spawn(watch(nas_target(host, port), "1-key".into(), etx, crx));
+        runtime().block_on(async {
+            assert!(matches!(next_event(&erx).await, LiveEvent::Snapshot { .. }));
+            assert!(matches!(
+                next_event(&erx).await,
+                LiveEvent::State(LiveState::Live { .. })
+            ));
+            {
+                let mut n = nas.lock().unwrap();
+                n.vms[1]["status"]["state"] = json!("STOPPED");
+                let ev = n.note("changed", "vm.query", json!(2));
+                n.push(ev);
+            }
+            let LiveEvent::Changed(items) = next_event(&erx).await else {
+                panic!("expected a change");
+            };
+            assert_eq!(items[0].status, "stopped");
+            // TrueNAS ends one subscription, then the other (those of lists it lacks don't count).
+            let mut ids = nas.lock().unwrap().sub_ids.clone();
+            ids.sort_by_key(|(name, _)| ["vm.query", "app.query"].iter().position(|l| l == name));
+            let lacked = ids.iter().filter(|(n, _)| n != "vm.query" && n != "app.query").count();
+            assert_eq!(lacked, 2);
+            for (_, id) in &ids[..lacked] {
+                nas.lock()
+                    .unwrap()
+                    .push(json!({"msg": "nosub", "id": id, "error": {"reason": "no such list"}}));
+            }
+            for (i, (_, id)) in ids[lacked..].iter().enumerate() {
+                let nosub = json!({"msg": "nosub", "id": id, "error": {"errname": "EPERM", "reason": "gone"}});
+                nas.lock().unwrap().push(nosub);
+                match next_event(&erx).await {
+                    LiveEvent::State(state) if i == 0 => {
+                        assert_eq!(
+                            state,
+                            LiveState::Live {
+                                manual: vec!["vm.query".into()]
+                            }
+                        );
+                        assert!(!state.follows(Api::Vm) && state.follows(Api::App));
+                    }
+                    LiveEvent::State(LiveState::Unavailable(why)) if i == 1 => assert_eq!(why, "gone"),
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+            assert!(
+                tokio::time::timeout(Duration::from_secs(5), erx.recv_async())
+                    .await
+                    .unwrap()
+                    .is_err()
+            );
+        });
+
+        // An account that may not subscribe: the reading, then refresh by hand.
+        let host = "nas-restricted.test";
+        let mut restricted = Nas::new(false);
+        restricted.subscribe_ok = false;
+        let (port, _nas) = fake_nas(host, restricted);
+        let (etx, erx) = flume::unbounded();
+        let (_ctx, crx) = flume::unbounded();
+        runtime().spawn(watch(nas_target(host, port), "1-key".into(), etx, crx));
+        runtime().block_on(async {
+            assert!(matches!(next_event(&erx).await, LiveEvent::Snapshot { .. }));
+            let LiveEvent::State(LiveState::Unavailable(why)) = next_event(&erx).await else {
+                panic!("expected no live updates");
+            };
+            assert!(why.contains("Not allowed"), "{why}");
+        });
+
+        // A server that doesn't answer ends the watch with the reason.
+        let host = "nas-down.test";
+        let closed = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        crate::web::fake::register(host, closed);
+        let (etx, erx) = flume::unbounded();
+        let (_ctx, crx) = flume::unbounded();
+        runtime().spawn(watch(nas_target(host, closed), "1-key".into(), etx, crx));
+        runtime().block_on(async {
+            assert!(matches!(next_event(&erx).await, LiveEvent::Failed(_)));
+        });
+    }
+
+    #[test]
+    fn container_logs_follow_the_container_asked_for() {
+        let host = "nas-logs.test";
+        let (port, nas) = fake_nas(host, Nas::new(false));
+        runtime().block_on(async {
+            let app = parse_app(&nas.lock().unwrap().apps[0]).unwrap();
+            let target = |service: &str| TrueNasTarget {
+                mode: TrueNasMode::Machine,
+                resource: ResourceKind::App,
+                machine: "plex".into(),
+                service: service.into(),
+                console: ConsoleKind::Logs,
+                ..nas_target(host, port)
+            };
+            let (screen_tx, screen_rx) = flume::bounded(256);
+            let (keys_tx, keys_rx) = flume::unbounded();
+            let (_itx, input) = flume::unbounded();
+            let tty = Tty::new(screen_tx.clone(), keys_rx.clone());
+            let link = crate::session::Link::default();
+            let mut api = open_quiet(host, port, TrueNasAuth::ApiKey, "admin", "1-key", None).await.unwrap();
+            let t = target("bbbbbbbbbbbbbbbb2");
+            let logs = run_logs(&mut api, &t, &app, &tty, &screen_tx, &keys_rx, &input, &link);
+            let read = async {
+                let mut text = String::new();
+                while !text.contains("second line\r\n") {
+                    let chunk = tokio::time::timeout(Duration::from_secs(5), screen_rx.recv_async()).await.unwrap().unwrap();
+                    text.push_str(&String::from_utf8_lossy(&chunk));
+                }
+                // Closing the pane stops it.
+                drop(keys_tx);
+                text
+            };
+            let (r, text) = tokio::join!(logs, read);
+            r.unwrap();
+            assert!(text.contains("Logs of db in “plex” · container bbbbbbbbbbbb · postgres:16"), "{text}");
+            assert!(text.contains("first line\r\nsecond line\r\n"), "{text}");
+            assert_eq!(link.load(Ordering::Relaxed), crate::session::LINK_UP);
+            let sub = nas.lock().unwrap().log.iter().find(|l| l.starts_with("sub:app.container_log_follow")).cloned().unwrap();
+            assert!(sub.contains(r#""container_id":"bbbbbbbbbbbbbbbb2""#) && sub.contains(r#""tail_lines":500"#), "{sub}");
+            let closed = nas.lock().unwrap().closed;
+            drop(api);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(nas.lock().unwrap().closed, closed + 1);
+
+            // Another container, never: one that is gone, or an ambiguous choice.
+            let (_k, keys_rx) = flume::unbounded();
+            let mut api = open_quiet(host, port, TrueNasAuth::ApiKey, "admin", "1-key", None).await.unwrap();
+            for (service, says) in [("cccccccccccccccc3", "is gone"), ("", "several containers")] {
+                let e = run_logs(&mut api, &target(service), &app, &tty, &screen_tx, &keys_rx, &input, &link)
+                    .await
+                    .unwrap_err();
+                assert!(format!("{e:#}").contains(says), "{e:#}");
+            }
+            // Not allowed: said so.
+            nas.lock().unwrap().subscribe_ok = false;
+            let e = run_logs(&mut api, &target("plex"), &app, &tty, &screen_tx, &keys_rx, &input, &link)
+                .await
+                .unwrap_err();
+            assert!(format!("{e:#}").contains("doesn't let this account read the logs"), "{e:#}");
+            // The stream ends: said so too.
+            nas.lock().unwrap().subscribe_ok = true;
+            let plex = target("plex");
+            let (ended, push) = tokio::join!(
+                run_logs(&mut api, &plex, &app, &tty, &screen_tx, &keys_rx, &input, &link),
+                async {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    nas.lock().unwrap().push(json!({"jsonrpc": "2.0", "method": "notify_unsubscribed",
+                        "params": {"collection": "app.container_log_follow:x", "error": {"reason": "container exited"}}}));
+                }
+            );
+            let () = push;
+            assert!(format!("{:#}", ended.unwrap_err()).contains("container exited"));
+        });
+        assert_eq!(log_text("a\r\nb"), b"a\r\nb\r\n");
+    }
+
+    #[test]
+    fn loopback_displays_go_through_the_web_display_or_fall_back_to_serial() {
+        assert_eq!(
+            display_ws_path("https://nas:443/vm/display/7/vnc.html?autoconnect=1&path=vm%2Fdisplay%2F7%2Fwebsockify")
+                .as_deref(),
+            Some("/vm/display/7/websockify")
+        );
+        assert_eq!(
+            display_ws_path("/vm/display/7/vnc.html").as_deref(),
+            Some("/vm/display/7/websockify")
+        );
+        assert_eq!(display_ws_path("/a/vnc.html?path=%2F%2Fevil"), None);
+        assert_eq!(
+            via_local_port("https://nas.lan:443/vm/display/4/spice_auto.html?x=1", 50123).as_deref(),
+            Some("https://127.0.0.1:50123/vm/display/4/spice_auto.html?x=1")
+        );
+        assert_eq!(via_local_port("http://nas/x", 1), None);
+
+        // The web display: TrueNAS's WebSocket, on the API's address.
+        let host = "127.0.0.1";
+        let (port, nas) = fake_nas(host, Nas::new(false));
+        runtime().block_on(async {
+            use tokio::io::AsyncReadExt;
+            let mut api = open_quiet(host, port, TrueNasAuth::ApiKey, "admin", "1-key", None)
+                .await
+                .unwrap();
+            let target = nas_target(host, port);
+            let res = parse_vm(&json!({"id": 7, "name": "lab", "status": {"state": "RUNNING"}})).unwrap();
+            let (stx, _srx) = flume::unbounded();
+            let (_ktx, krx) = flume::unbounded();
+            let tty = Tty::new(stx, krx);
+            let mut stream = display_ws(&mut api, &target, &res, &tty).await.unwrap();
+            let mut banner = [0u8; 12];
+            stream.read_exact(&mut banner).await.unwrap();
+            assert_eq!(&banner, b"RFB 003.008\n");
+        });
+
+        // VNC that can't be reached, in Auto: the serial console instead.
+        let closed_port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        nas.lock().unwrap().vms = vec![json!({"id": 7, "name": "lab", "status": {"state": "RUNNING"},
+            "devices": [{"attributes": {"dtype": "DISPLAY", "type": "VNC", "port": closed_port}}]})];
+        runtime().block_on(async {
+            let target = TrueNasTarget {
+                mode: TrueNasMode::Machine,
+                resource: ResourceKind::Vm,
+                machine: "lab".into(),
+                ..nas_target(host, port)
+            };
+            let (screen_tx, screen_rx) = flume::bounded(256);
+            let (keys_tx, keys_rx) = flume::unbounded();
+            let (resize_tx, resize_rx) = flume::unbounded();
+            keys_tx.send(b"1-key\r".to_vec()).unwrap();
+            let session = Session::from_streams(
+                GridSize { cols: 80, rows: 24 },
+                Box::new(ChanReader {
+                    rx: flume::unbounded().1,
+                    pending: Vec::new(),
+                }),
+                Box::new(ChanWriter(flume::unbounded().0)),
+                Box::new(TermResizer(resize_tx)),
+            );
+            let (remote, input) = Remote::new(session.waker());
+            let tty = Tty::new(screen_tx.clone(), keys_rx.clone());
+            let mut size = GridSize { cols: 80, rows: 24 };
+            let run = run_machine(
+                &target, &tty, &remote, &input, &screen_tx, &keys_rx, &resize_rx, &mut size,
+            );
+            let read = async {
+                let mut text = String::new();
+                while !text.contains("login: ") {
+                    let chunk = tokio::time::timeout(Duration::from_secs(10), screen_rx.recv_async())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    text.push_str(&String::from_utf8_lossy(&chunk));
+                }
+                drop(keys_tx);
+                text
+            };
+            let (r, text) = tokio::join!(run, read);
+            r.unwrap();
+            assert!(text.contains("opening the serial console instead"), "{text}");
+            assert_eq!(nas.lock().unwrap().shells, [json!({"vm_id": 7})]);
+        });
+    }
+
+    /// Backlog E21: requests and times of the dashboard with large
+    /// inventories (`docs/reviews/backlog/E21.md`).
+    #[test]
+    #[ignore = "a measurement: cargo test --release dashboard_timings -- --ignored --nocapture"]
+    fn truenas_dashboard_timings() {
+        for (items, delay, reps) in crate::web::fake::cases(&[(50, 5, 10), (200, 5, 10), (1000, 5, 10), (200, 40, 10)])
+        {
+            let mut rows: [Vec<crate::web::fake::Measured>; 3] = Default::default();
+            for rep in 0..reps {
+                let host = format!("nas-{items}-{delay}-{rep}.test");
+                let (port, nas) = fake_nas(&host, big_nas(items, delay));
+                let taken = || {
+                    let mut n = nas.lock().unwrap();
+                    let calls = n.log.iter().filter(|l| l.starts_with("call:")).count();
+                    n.log.clear();
+                    (calls, std::mem::take(&mut n.accepted))
+                };
+                runtime().block_on(measure_dashboard(&host, port, items, &nas, &taken, &mut rows));
+            }
+            for (name, rows) in ["cold", "refresh", "one VM changes"].iter().zip(&rows) {
+                crate::web::fake::report("truenas", items, delay, name, rows);
+            }
+        }
+    }
+
+    /// `items` things (four VMs for each app), answered after `delay` ms.
+    fn big_nas(items: usize, delay: u64) -> Nas {
+        let mut nas = Nas::new(false);
+        let apps = items / 5;
+        nas.vms = (0..items - apps)
+            .map(|i| {
+                json!({"id": i + 1, "name": format!("vm{i}"), "description": "", "vcpus": 2, "cores": 2, "threads": 1,
+                       "memory": 4096, "autostart": true, "bootloader": "UEFI", "uuid": format!("{i:032x}"),
+                       "status": {"state": "RUNNING", "pid": 1000 + i, "domain_state": "RUNNING"},
+                       "devices": [
+                           {"id": i, "attributes": {"dtype": "DISK", "path": format!("/dev/zvol/tank/vm{i}"), "type": "VIRTIO"}},
+                           {"id": i, "attributes": {"dtype": "NIC", "nic_attach": "br0", "type": "VIRTIO"}},
+                           {"id": i, "attributes": {"dtype": "DISPLAY", "type": "VNC", "port": 5900 + i, "web": true}}]})
+            })
+            .collect();
+        let app = nas.apps[0].clone();
+        nas.apps = (0..apps)
+            .map(|i| {
+                let mut a = app.clone();
+                a["id"] = json!(format!("app{i}"));
+                a["name"] = json!(format!("app{i}"));
+                a
+            })
+            .collect();
+        nas.delay = Duration::from_millis(delay);
+        nas
+    }
+
+    /// The dashboard's own cycle: opened, refreshed by hand, and a VM that
+    /// changes (from its event to its row).
+    async fn measure_dashboard(
+        host: &str,
+        port: u16,
+        items: usize,
+        nas: &Arc<std::sync::Mutex<Nas>>,
+        taken: &(dyn Fn() -> (usize, usize) + Sync),
+        rows: &mut [Vec<crate::web::fake::Measured>; 3],
+    ) {
+        let (etx, erx) = flume::unbounded();
+        let (ctx, crx) = flume::unbounded();
+        let mut push = |scenario: usize, started: std::time::Instant| {
+            let took = started.elapsed();
+            let (calls, conns) = taken();
+            rows[scenario].push((calls, conns, took, took));
+        };
+
+        let started = std::time::Instant::now();
+        runtime().spawn(watch(nas_target(host, port), "1-key".into(), etx, crx));
+        let LiveEvent::Snapshot { snapshot, .. } = next_event(&erx).await else {
+            panic!("expected a reading");
+        };
+        push(0, started);
+        assert_eq!(snapshot.resources.len(), items);
+        assert!(matches!(
+            next_event(&erx).await,
+            LiveEvent::State(LiveState::Live { .. })
+        ));
+
+        let started = std::time::Instant::now();
+        ctx.send(LiveCommand::Reload).unwrap();
+        let LiveEvent::Snapshot { snapshot, .. } = next_event(&erx).await else {
+            panic!("expected a reading");
+        };
+        push(1, started);
+        assert_eq!(snapshot.resources.len(), items);
+
+        let started = std::time::Instant::now();
+        {
+            let mut n = nas.lock().unwrap();
+            n.vms[0]["status"]["state"] = json!("STOPPED");
+            let ev = n.note("changed", "vm.query", json!(1));
+            n.push(ev);
+        }
+        assert!(matches!(next_event(&erx).await, LiveEvent::Changed(v) if v.len() == 1));
+        push(2, started);
     }
 }

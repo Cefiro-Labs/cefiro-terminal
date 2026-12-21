@@ -1,0 +1,599 @@
+//! Keys for remote desktops whatever the keyboard layout on either side.
+//!
+//! What is typed (accents, dead keys, ⌥ symbols such as `@`, input methods)
+//! goes as text, which no layout changes ([`goes_as_key`] tells it apart).
+//! Shortcuts and special keys go as keys: VNC names them (keysyms), but RDP
+//! only has key positions (scancodes), which the server reads with its own
+//! layout. [`rdp_stroke`] finds the position: with the Windows layout the
+//! profile announces, where that layout has the character; without one, the
+//! position of the key pressed on the Mac, like Microsoft's clients.
+
+use super::{Input, Mod, scancode};
+
+/// What the user holds down on a remote desktop, so it can be let go when
+/// the pane loses the keyboard (macOS doesn't report what is released
+/// elsewhere) or it switches to view only.
+#[derive(Debug, Default)]
+pub struct Held {
+    keys: Vec<(String, Option<u16>)>,
+    shift: bool,
+    control: bool,
+    /// As in [`Input::Mouse`].
+    pub buttons: u8,
+    /// Where the pointer was last sent.
+    pub pointer: Option<(u16, u16)>,
+}
+
+impl Held {
+    /// By the key itself when both are known: the character of the same key
+    /// changes when ⇧ is released first.
+    fn find(&self, key: &str, code: Option<u16>) -> Option<usize> {
+        self.keys.iter().position(|(k, c)| match (*c, code) {
+            (Some(a), Some(b)) => a == b,
+            _ => k == key,
+        })
+    }
+
+    pub fn press(&mut self, key: String, code: Option<u16>) -> Input {
+        if self.find(&key, code).is_none() {
+            self.keys.push((key.clone(), code));
+        }
+        Input::Key { key, code, down: true }
+    }
+
+    /// `None` when that key didn't go to the desktop as one.
+    pub fn release(&mut self, key: &str, code: Option<u16>) -> Option<Input> {
+        let (key, code) = self.keys.swap_remove(self.find(key, code)?);
+        Some(Input::Key { key, code, down: false })
+    }
+
+    /// Shift and Ctrl follow the local keys.
+    pub fn set_modifiers(&mut self, shift: bool, control: bool) -> Vec<Input> {
+        let mut out = Vec::new();
+        for (held, now, which) in [
+            (&mut self.shift, shift, Mod::Shift),
+            (&mut self.control, control, Mod::Control),
+        ] {
+            if *held != now {
+                *held = now;
+                out.push(Input::Modifier { which, down: now });
+            }
+        }
+        out
+    }
+
+    /// Let go of everything.
+    pub fn release_all(&mut self) -> Vec<Input> {
+        let mut out: Vec<Input> = std::mem::take(&mut self.keys)
+            .into_iter()
+            .map(|(key, code)| Input::Key { key, code, down: false })
+            .collect();
+        out.extend(self.set_modifiers(false, false));
+        if std::mem::take(&mut self.buttons) != 0
+            && let Some((x, y)) = self.pointer
+        {
+            out.push(Input::Mouse { x, y, buttons: 0 });
+        }
+        out
+    }
+}
+
+/// Whether a key pressed over a desktop goes as a key, or as text through
+/// the input handler (`false`): nothing typed is lost to a wrong layout, and
+/// while an input method is composing every key is its own.
+pub fn goes_as_key(key: &str, control: bool, alt: bool, composing: bool) -> bool {
+    if composing {
+        return false;
+    }
+    match key {
+        "space" => control || alt,
+        k if k.chars().count() > 1 => true,
+        // ⌥ on its own writes symbols (@, #, €…); ⌃⌥ is Ctrl+Alt.
+        _ => control,
+    }
+}
+
+/// The key's name for VNC: an uppercase letter with ⇧ held, as RFC 6143
+/// asks (7.5.4); otherwise servers let go of Shift to write a lowercase one,
+/// and Ctrl+Shift+C turns into Ctrl+C.
+pub fn key_with_shift(key: &str, shift: bool) -> String {
+    let mut chars = key.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), None) if shift && c.is_lowercase() => {
+            let upper: String = c.to_uppercase().collect();
+            // "ß" has no single uppercase.
+            if upper.chars().count() == 1 { upper } else { key.into() }
+        }
+        _ => key.into(),
+    }
+}
+
+// ---- the Mac's keyboard --------------------------------------------------------------
+
+/// The key behind the keystroke being handled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NativeKey {
+    /// Virtual keycode (Carbon `kVK_…`), always as on an ANSI keyboard: 0x32
+    /// is the key left of 1, and 0x0A the one ISO keyboards have next to ⇧.
+    pub code: u16,
+    pub shift: bool,
+    pub control: bool,
+}
+
+/// Read from the current AppKit event; gpui only gives the character.
+/// `None` when it isn't a key event.
+pub fn native_key() -> Option<NativeKey> {
+    #[cfg(target_os = "macos")]
+    return mac::native_key();
+    #[cfg(not(target_os = "macos"))]
+    None
+}
+
+/// macOS swaps two codes on ISO keyboards.
+fn ansi_code(code: u16, iso: bool) -> u16 {
+    match code {
+        0x0a if iso => 0x32,
+        0x32 if iso => 0x0a,
+        c => c,
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod mac {
+    use std::ffi::{c_char, c_void};
+
+    use super::NativeKey;
+
+    type Id = *mut c_void;
+    type Sel = *mut c_void;
+
+    #[link(name = "AppKit", kind = "framework")]
+    #[link(name = "objc")]
+    unsafe extern "C" {
+        fn sel_registerName(name: *const c_char) -> Sel;
+        fn objc_msgSend();
+        /// Null until there is an application (tests have none).
+        static NSApp: Id;
+    }
+
+    #[link(name = "Carbon", kind = "framework")]
+    unsafe extern "C" {
+        fn LMGetKbdType() -> u8;
+        fn KBGetLayoutType(keyboard_type: i16) -> u32;
+    }
+
+    const KEYBOARD_ISO: u32 = u32::from_be_bytes(*b"ISO ");
+
+    pub fn native_key() -> Option<NativeKey> {
+        // SAFETY: plain property reads, on the main thread (key handlers);
+        // `keyCode` raises for other events, so the type is checked first.
+        unsafe {
+            let id_fn: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc_msgSend as *const c_void);
+            let word_fn: unsafe extern "C" fn(Id, Sel) -> usize = std::mem::transmute(objc_msgSend as *const c_void);
+            let short_fn: unsafe extern "C" fn(Id, Sel) -> u16 = std::mem::transmute(objc_msgSend as *const c_void);
+            if NSApp.is_null() {
+                return None;
+            }
+            let event = id_fn(NSApp, sel_registerName(c"currentEvent".as_ptr()));
+            // NSEventTypeKeyDown, NSEventTypeKeyUp.
+            if event.is_null() || !matches!(word_fn(event, sel_registerName(c"type".as_ptr())), 10 | 11) {
+                return None;
+            }
+            let flags = word_fn(event, sel_registerName(c"modifierFlags".as_ptr()));
+            let iso = KBGetLayoutType(i16::from(LMGetKbdType())) == KEYBOARD_ISO;
+            Some(NativeKey {
+                code: super::ansi_code(short_fn(event, sel_registerName(c"keyCode".as_ptr())), iso),
+                shift: flags & (1 << 17) != 0,
+                control: flags & (1 << 18) != 0,
+            })
+        }
+    }
+}
+
+/// PC scancode of a Mac key by its position. Letters, digits and symbols
+/// only: the others go by name, the same on every keyboard.
+fn position(code: u16) -> Option<u16> {
+    // Keycodes in the order of the PC keyboard's rows, from these scancodes.
+    const ROWS: [(u16, &[u16]); 4] = [
+        (
+            0x02,
+            &[0x12, 0x13, 0x14, 0x15, 0x17, 0x16, 0x1a, 0x1c, 0x19, 0x1d, 0x1b, 0x18],
+        ),
+        (
+            0x10,
+            &[0x0c, 0x0d, 0x0e, 0x0f, 0x11, 0x10, 0x20, 0x22, 0x1f, 0x23, 0x21, 0x1e],
+        ),
+        (
+            0x1e,
+            &[0x00, 0x01, 0x02, 0x03, 0x05, 0x04, 0x26, 0x28, 0x25, 0x29, 0x27, 0x32],
+        ),
+        (
+            0x2b,
+            &[0x2a, 0x06, 0x07, 0x08, 0x09, 0x0b, 0x2d, 0x2e, 0x2b, 0x2f, 0x2c],
+        ),
+    ];
+    Some(match code {
+        0x0a => 0x56,
+        // JIS: ¥ and _.
+        0x5d => 0x7d,
+        0x5e => 0x73,
+        c => ROWS
+            .iter()
+            .find_map(|(first, keys)| keys.iter().position(|k| *k == c).map(|i| first + i as u16))?,
+    })
+}
+
+/// The number pad's operators, in the same place on every keyboard.
+fn keypad(code: u16) -> Option<u16> {
+    Some(match code {
+        0x43 => 0x37,
+        0x45 => 0x4e,
+        0x4b => 0xe035,
+        0x4e => 0x4a,
+        _ => return None,
+    })
+}
+
+// ---- Windows layouts -------------------------------------------------------------------
+
+/// What each key writes, alone and with Shift: the 13 keys from the left of
+/// 1 to Backspace, the 12 after Tab, the 12 after Caps Lock (with the one
+/// next to Enter) and the 11 after Shift (with the extra ISO one).
+struct WindowsLayout {
+    plain: [&'static str; 4],
+    shift: [&'static str; 4],
+}
+
+const US: WindowsLayout = WindowsLayout {
+    plain: ["`1234567890-=", "qwertyuiop[]", "asdfghjkl;'\\", "\\zxcvbnm,./"],
+    shift: ["~!@#$%^&*()_+", "QWERTYUIOP{}", "ASDFGHJKL:\"|", "|ZXCVBNM<>?"],
+};
+const UK: WindowsLayout = WindowsLayout {
+    plain: ["`1234567890-=", "qwertyuiop[]", "asdfghjkl;'#", "\\zxcvbnm,./"],
+    shift: ["¬!\"£$%^&*()_+", "QWERTYUIOP{}", "ASDFGHJKL:@~", "|ZXCVBNM<>?"],
+};
+const SPANISH: WindowsLayout = WindowsLayout {
+    plain: ["º1234567890'¡", "qwertyuiop`+", "asdfghjklñ´ç", "<zxcvbnm,.-"],
+    shift: ["ª!\"·$%&/()=?¿", "QWERTYUIOP^*", "ASDFGHJKLÑ¨Ç", ">ZXCVBNM;:_"],
+};
+const LATIN_AMERICAN: WindowsLayout = WindowsLayout {
+    plain: ["|1234567890'¿", "qwertyuiop´+", "asdfghjklñ{}", "<zxcvbnm,.-"],
+    shift: ["°!\"#$%&/()=?¡", "QWERTYUIOP¨*", "ASDFGHJKLÑ[]", ">ZXCVBNM;:_"],
+};
+const FRENCH: WindowsLayout = WindowsLayout {
+    plain: ["²&é\"'(-è_çà)=", "azertyuiop^$", "qsdfghjklmù*", "<wxcvbn,;:!"],
+    shift: ["²1234567890°+", "AZERTYUIOP¨£", "QSDFGHJKLM%µ", ">WXCVBN?./§"],
+};
+const GERMAN: WindowsLayout = WindowsLayout {
+    plain: ["^1234567890ß´", "qwertzuiopü+", "asdfghjklöä#", "<yxcvbnm,.-"],
+    shift: ["°!\"§$%&/()=?`", "QWERTZUIOPÜ*", "ASDFGHJKLÖÄ'", ">YXCVBNM;:_"],
+};
+const ITALIAN: WindowsLayout = WindowsLayout {
+    plain: ["\\1234567890'ì", "qwertyuiopè+", "asdfghjklòàù", "<zxcvbnm,.-"],
+    shift: ["|!\"£$%&/()=?^", "QWERTYUIOPé*", "ASDFGHJKLç°§", ">ZXCVBNM;:_"],
+};
+const PORTUGUESE: WindowsLayout = WindowsLayout {
+    plain: ["\\1234567890'«", "qwertyuiop+´", "asdfghjklçº~", "<zxcvbnm,.-"],
+    shift: ["|!\"#$%&/()=?»", "QWERTYUIOP*`", "ASDFGHJKLÇª^", ">ZXCVBNM;:_"],
+};
+
+/// The layouts a profile can announce (`rdp_client::KEYBOARD_LAYOUTS`).
+fn windows_layout(id: u32) -> Option<&'static WindowsLayout> {
+    Some(match id {
+        0x0409 => &US,
+        0x0809 => &UK,
+        // Catalan is the Spanish keyboard.
+        0x040A | 0x0403 => &SPANISH,
+        0x080A => &LATIN_AMERICAN,
+        0x040C => &FRENCH,
+        0x0407 => &GERMAN,
+        0x0410 => &ITALIAN,
+        0x0816 => &PORTUGUESE,
+        _ => return None,
+    })
+}
+
+impl WindowsLayout {
+    /// The key that writes `c`, preferably without Shift, and whether it
+    /// takes Shift.
+    fn find(&self, c: char) -> Option<Stroke> {
+        [(&self.plain, false), (&self.shift, true)]
+            .into_iter()
+            .find_map(|(rows, shift)| {
+                rows.iter().enumerate().find_map(|(row, keys)| {
+                    let i = keys.chars().position(|k| k == c)? as u16;
+                    let code = match (row, i) {
+                        (0, 0) => 0x29,
+                        (0, i) => 0x02 + i - 1,
+                        (1, i) => 0x10 + i,
+                        (2, 11) => 0x2b,
+                        (2, i) => 0x1e + i,
+                        (_, 0) => 0x56,
+                        (_, i) => 0x2c + i - 1,
+                    };
+                    Some(Stroke {
+                        code,
+                        shift: Some(shift),
+                    })
+                })
+            })
+    }
+}
+
+/// How to press a key over RDP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stroke {
+    /// PC set-1 scancode, with the 0xE0 prefix as 0xE0xx.
+    pub code: u16,
+    /// Whether that key writes the character with Shift (`Some(true)`) or
+    /// without; `None`: Shift stays as the user has it.
+    pub shift: Option<bool>,
+}
+
+/// The key to press for a gpui key name, or the Mac key (`code`) behind it,
+/// on a server with the Windows layout `layout` (0: unknown).
+pub fn rdp_stroke(key: &str, code: Option<u16>, layout: u32) -> Option<Stroke> {
+    let as_is = |code| Stroke { code, shift: None };
+    if key.chars().count() > 1 {
+        return scancode(key).map(as_is);
+    }
+    if let Some(pad) = code.and_then(keypad) {
+        return Some(as_is(pad));
+    }
+    let c = key.chars().next()?;
+    if let Some(stroke) = windows_layout(layout).and_then(|l| l.find(lowercase(c))) {
+        // ⌃⇧letter keeps its Shift.
+        return Some(if c.is_alphabetic() { as_is(stroke.code) } else { stroke });
+    }
+    code.and_then(position)
+        .or_else(|| scancode(key))
+        .map(as_is)
+        .or_else(|| US.find(c))
+}
+
+fn lowercase(c: char) -> char {
+    let mut lower = c.to_lowercase();
+    match (lower.next(), lower.next()) {
+        (Some(l), None) => l,
+        _ => c,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const US_ID: u32 = 0x0409;
+    const ES_ID: u32 = 0x040A;
+    const FR_ID: u32 = 0x040C;
+    const DE_ID: u32 = 0x0407;
+
+    /// The character `code` writes on a Windows layout.
+    fn on_windows(layout: u32, stroke: Stroke) -> char {
+        let l = windows_layout(layout).unwrap();
+        let rows = if stroke.shift == Some(true) { &l.shift } else { &l.plain };
+        let (row, i) = match stroke.code {
+            0x29 => (0, 0),
+            0x02..=0x0d => (0, stroke.code - 1),
+            0x10..=0x1b => (1, stroke.code - 0x10),
+            0x2b => (2, 11),
+            0x1e..=0x28 => (2, stroke.code - 0x1e),
+            0x56 => (3, 0),
+            0x2c..=0x35 => (3, stroke.code - 0x2b),
+            c => panic!("{c:#x}"),
+        };
+        rows[row].chars().nth(usize::from(i)).unwrap()
+    }
+
+    #[test]
+    fn layouts_are_complete() {
+        for (id, name) in crate::rdp_client::KEYBOARD_LAYOUTS {
+            let Some(l) = windows_layout(id) else {
+                assert_eq!(id, 0, "no layout for {name}");
+                continue;
+            };
+            for rows in [&l.plain, &l.shift] {
+                let sizes = rows.map(|r| r.chars().count());
+                assert_eq!(sizes, [13, 12, 12, 11], "{name}");
+            }
+            // Every letter and digit is there, at the key that writes it.
+            for c in ('a'..='z').chain('0'..='9') {
+                let s = l.find(c).unwrap_or_else(|| panic!("{name}: no {c}"));
+                assert_eq!(on_windows(id, s), c, "{name}");
+            }
+        }
+    }
+
+    /// Shortcuts by the physical key: Mac layout, what gpui calls the key,
+    /// its keycode, and the scancode with the server's own layout (0).
+    #[test]
+    fn physical_shortcuts() {
+        for (mac, key, code, scan) in [
+            ("Spanish", "c", 0x08, 0x2e),
+            ("Spanish", "z", 0x06, 0x2c),
+            ("Spanish", "ñ", 0x29, 0x27),
+            ("Spanish", "º", 0x32, 0x29),
+            ("Spanish", "<", 0x0a, 0x56),
+            ("Spanish", "+", 0x1e, 0x1b),
+            // ⌃⇧7: gpui gives the character.
+            ("Spanish", "/", 0x1a, 0x08),
+            // A and Q, Z and W, M: elsewhere on AZERTY.
+            ("AZERTY", "a", 0x0c, 0x10),
+            ("AZERTY", "q", 0x00, 0x1e),
+            ("AZERTY", "z", 0x0d, 0x11),
+            ("AZERTY", "w", 0x06, 0x2c),
+            ("AZERTY", "m", 0x29, 0x27),
+            ("AZERTY", "&", 0x12, 0x02),
+            ("AZERTY", "é", 0x13, 0x03),
+            ("QWERTZ", "z", 0x10, 0x15),
+            ("QWERTZ", "y", 0x06, 0x2c),
+            ("QWERTZ", "ü", 0x21, 0x1a),
+            ("QWERTZ", "ß", 0x1b, 0x0c),
+        ] {
+            let got = rdp_stroke(key, Some(code), 0);
+            assert_eq!(
+                got,
+                Some(Stroke {
+                    code: scan,
+                    shift: None
+                }),
+                "{mac} {key}"
+            );
+        }
+    }
+
+    /// With the server's layout known, its key for the character, whatever
+    /// the Mac's: ⌃Z undoes from any keyboard on any server.
+    #[test]
+    fn shortcuts_with_the_server_layout() {
+        // (key, its code on that Mac's keyboard), server, scancode, Shift.
+        for (mac, key, code, server, scan, shift) in [
+            ("Spanish", "z", 0x06, DE_ID, 0x15, None),
+            ("Spanish", "a", 0x00, FR_ID, 0x10, None),
+            ("Spanish", "ñ", 0x29, ES_ID, 0x27, None),
+            ("Spanish", "/", 0x1a, US_ID, 0x35, Some(false)),
+            ("Spanish", "+", 0x1e, US_ID, 0x0d, Some(true)),
+            ("AZERTY", "a", 0x0c, US_ID, 0x1e, None),
+            ("AZERTY", "a", 0x0c, FR_ID, 0x10, None),
+            ("AZERTY", "&", 0x12, FR_ID, 0x02, Some(false)),
+            ("AZERTY", "1", 0x12, ES_ID, 0x02, Some(false)),
+            ("QWERTZ", "z", 0x10, DE_ID, 0x15, None),
+            ("QWERTZ", "z", 0x10, ES_ID, 0x2c, None),
+            ("QWERTZ", "y", 0x06, US_ID, 0x15, None),
+            ("US", "Z", 0x06, FR_ID, 0x11, None),
+            ("US", "/", 0x2c, ES_ID, 0x08, Some(true)),
+            // Written with AltGr there: the same key as on the Mac.
+            ("US", "[", 0x21, ES_ID, 0x1a, None),
+        ] {
+            let got = rdp_stroke(key, Some(code), server).unwrap();
+            assert_eq!(got, Stroke { code: scan, shift }, "{mac} {key} on {server:#x}");
+        }
+    }
+
+    #[test]
+    fn keys_the_same_everywhere() {
+        for layout in [0, ES_ID, FR_ID] {
+            for (key, code, scan) in [
+                ("enter", 0x24, 0x1c),
+                ("left", 0x7b, 0xe04b),
+                ("f5", 0x60, 0x3f),
+                ("space", 0x31, 0x39),
+                // The number pad's.
+                ("+", 0x45, 0x4e),
+                ("/", 0x4b, 0xe035),
+            ] {
+                assert_eq!(rdp_stroke(key, Some(code), layout).unwrap().code, scan, "{key}");
+            }
+        }
+        // Without a keycode (⌘V sent as Ctrl+V), the US keyboard's.
+        assert_eq!(rdp_stroke("v", None, 0).unwrap().code, 0x2f);
+        assert_eq!(rdp_stroke("+", None, 0).unwrap().code, 0x0d);
+        assert_eq!(rdp_stroke("\u{1f600}", None, 0), None);
+        assert_eq!(rdp_stroke("f35", Some(0), 0), None);
+    }
+
+    /// Typed text never depends on a layout: symbols with ⌥ (the Mac's
+    /// AltGr), accents and what an input method composes go as text.
+    #[test]
+    fn text_and_keys() {
+        // key, ⌃, ⌥, composing → as a key.
+        for (what, key, control, alt, composing, as_key) in [
+            ("a letter", "a", false, false, false, false),
+            ("ñ", "ñ", false, false, false, false),
+            ("⌥2: @ on a Spanish Mac", "2", false, true, false, false),
+            ("⌥L: @ on a German one", "l", false, true, false, false),
+            ("a dead key (´)", "´", false, false, false, false),
+            ("the letter after it", "a", false, false, true, false),
+            ("a space", "space", false, false, false, false),
+            ("⌃C", "c", true, false, false, true),
+            ("⌃⌥E, Ctrl+Alt+E", "e", true, true, false, true),
+            ("⌃space", "space", true, false, false, true),
+            ("⌥⇥, Alt+Tab", "tab", false, true, false, true),
+            ("Enter", "enter", false, false, false, true),
+            ("Enter to accept a composition", "enter", false, false, true, false),
+            ("arrows among its candidates", "down", false, false, true, false),
+        ] {
+            assert_eq!(goes_as_key(key, control, alt, composing), as_key, "{what}");
+        }
+    }
+
+    #[test]
+    fn letters_with_shift() {
+        assert_eq!(key_with_shift("c", true), "C");
+        assert_eq!(key_with_shift("ñ", true), "Ñ");
+        assert_eq!(key_with_shift("c", false), "c");
+        assert_eq!(key_with_shift("ß", true), "ß");
+        assert_eq!(key_with_shift("tab", true), "tab");
+        assert_eq!(super::super::keysym("C"), Some(0x43));
+    }
+
+    /// Keys are let go by the key itself: ⌃⇧7 is "/" when pressed on a
+    /// Spanish keyboard and "7" when ⇧ goes up first.
+    #[test]
+    fn held_keys() {
+        let key = |key: &str, code, down| Input::Key {
+            key: key.into(),
+            code,
+            down,
+        };
+        let mut h = Held::default();
+        assert_eq!(h.set_modifiers(true, true).len(), 2);
+        assert_eq!(h.press("/".into(), Some(0x1a)), key("/", Some(0x1a), true));
+        // Repeated while held: pressed again, let go once.
+        h.press("/".into(), Some(0x1a));
+        assert_eq!(
+            h.set_modifiers(false, true),
+            [Input::Modifier {
+                which: Mod::Shift,
+                down: false
+            }]
+        );
+        assert_eq!(h.release("/", Some(0x2c)), None);
+        assert_eq!(h.release("7", Some(0x1a)), Some(key("/", Some(0x1a), false)));
+        assert_eq!(h.release("7", Some(0x1a)), None);
+        // Without keycodes, by name.
+        h.press("left".into(), None);
+        assert_eq!(h.release("left", Some(0x7b)), Some(key("left", None, false)));
+    }
+
+    /// The pane loses the keyboard with things held: all of it goes up, once,
+    /// and holding ⌃ on the way back is noticed at the next key.
+    #[test]
+    fn focus_loss_lets_go_of_everything() {
+        let mut h = Held {
+            pointer: Some((7, 9)),
+            ..Default::default()
+        };
+        h.set_modifiers(false, true);
+        h.press("c".into(), Some(0x08));
+        h.press("left".into(), Some(0x7b));
+        h.buttons = 1;
+        let up = h.release_all();
+        assert_eq!(up.len(), 4);
+        assert!(up.iter().all(Input::passes_view_only), "{up:?}");
+        assert!(up.contains(&Input::Modifier {
+            which: Mod::Control,
+            down: false
+        }));
+        assert!(up.contains(&Input::Mouse { x: 7, y: 9, buttons: 0 }));
+        assert!(h.release_all().is_empty());
+        assert_eq!(
+            h.set_modifiers(false, true),
+            [Input::Modifier {
+                which: Mod::Control,
+                down: true
+            }]
+        );
+    }
+
+    /// The two codes macOS swaps on ISO keyboards.
+    #[test]
+    fn iso_keyboards() {
+        assert_eq!(position(ansi_code(0x0a, true)), Some(0x29));
+        assert_eq!(position(ansi_code(0x32, true)), Some(0x56));
+        assert_eq!(position(ansi_code(0x32, false)), Some(0x29));
+        assert_eq!(position(ansi_code(0x00, true)), Some(0x1e));
+        // No key event is being handled in a test.
+        assert_eq!(native_key(), None);
+    }
+}

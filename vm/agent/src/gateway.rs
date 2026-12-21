@@ -8,9 +8,25 @@
 //! with the socket mark [`MARK`]. A kill-switch rule rejects marked packets
 //! leaving through `eth0`: user traffic can only go out through the tunnel,
 //! and when the VPN drops it fails instead of leaking through the uplink.
+//!
+//! A gateway may go out through another one (`gw_up` with `parent`): the
+//! outer end of its veth then lives in the parent's namespace instead of the
+//! root one, the parent forwards and NATs it into its own tunnel and never
+//! out of its `eth0` (no fallback to the uplink), and its VPN client
+//! resolves names with the parent's DNS. Taking a parent down takes its
+//! children down first.
+//!
+//! Split tunnelling and resolver rules (`routing`) are applied here too, when
+//! the agent resolves and connects on the user's behalf: destinations in the
+//! gateway's networks get [`MARK`] (tunnel only), others are refused or, with
+//! `direct`, get [`DIRECT_MARK`], which policy routing sends out of `eth0`
+//! and a rule keeps out of the tunnel. A prober measures the round trip
+//! through each tunnel (a DNS query to a server on the other side).
 
 use crate::nsrun::{DNS_FILE, UP_MARKER};
-use crate::proto::{GatewayInfo, Vpn};
+use crate::proto::shared::routing::Routing;
+use crate::proto::shared::{MAX_NESTING, ovpn};
+use crate::proto::{GatewayInfo, Latency, Vpn};
 use crate::util::{self, run};
 use crate::{clients, dns, wg};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -21,10 +37,17 @@ use std::os::unix::process::CommandExt;
 use std::process::{ChildStdin, Command, Stdio};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Socket mark of the traffic made on behalf of the user.
 pub const MARK: u32 = 0x1;
+/// Socket mark of the user's traffic that leaves outside the tunnel
+/// (`routing.direct`), with its own routing table.
+pub const DIRECT_MARK: u32 = 0x2;
+const DIRECT_TABLE: &str = "52";
+/// How often each tunnel's round trip is measured, and how long one may take.
+const LATENCY_EVERY: Duration = Duration::from_secs(10);
+const LATENCY_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_GATEWAYS: u32 = 32768; // 198.18.0.0/15 in /30 blocks
 const LOG_LINES: usize = 300;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -113,10 +136,29 @@ impl ClientHandle {
     }
 }
 
+/// The last round trip measured through a tunnel.
+#[derive(Default)]
+struct Probe {
+    target: Option<IpAddr>,
+    last: Option<(Duration, Instant)>,
+    error: Option<String>,
+}
+
 struct Gateway {
     seq: u64,
     index: u32,
     vpn: &'static str,
+    /// The gateway it goes out through, its index, and how deep it is (0
+    /// for one that goes out through the VM's uplink).
+    parent: Option<String>,
+    parent_index: Option<u32>,
+    depth: usize,
+    routing: Arc<Routing>,
+    /// DNS servers its client was given by the parent (not the tunnel's).
+    inherited_dns: Vec<IpAddr>,
+    /// Who resolves what goes direct: the parent's DNS, or the uplink's.
+    outside_dns: Vec<IpAddr>,
+    latency: Arc<Mutex<Probe>>,
     /// DNS servers & search domains known when the gateway came up (WireGuard, `none`).
     dns: Vec<IpAddr>,
     search: Vec<String>,
@@ -135,7 +177,10 @@ struct Gateway {
     output_tx: Arc<Mutex<Option<mpsc::Sender<OutputMsg>>>>,
 }
 
-fn read_client_dns(pid: u32) -> dns::DnsConfig {
+/// The DNS a VPN client got from its tunnel: what it wrote to its
+/// [`DNS_FILE`], or its resolv.conf without the servers it started with
+/// (the uplink's, or those `inherited` from the gateway it goes through).
+fn read_client_dns(pid: u32, inherited: &[IpAddr]) -> dns::DnsConfig {
     if let Ok(s) = std::fs::read_to_string(format!("/proc/{pid}/root{DNS_FILE}")) {
         let cfg = dns::parse_resolv_conf(&s);
         if !cfg.servers.is_empty() || !cfg.search.is_empty() {
@@ -145,9 +190,7 @@ fn read_client_dns(pid: u32) -> dns::DnsConfig {
     if let Ok(s) = std::fs::read_to_string(format!("/proc/{pid}/root/etc/resolv.conf")) {
         let mut cfg = dns::parse_resolv_conf(&s);
         let up = uplink_dns();
-        if !up.is_empty() {
-            cfg.servers.retain(|ip| !up.contains(ip));
-        }
+        cfg.servers.retain(|ip| !up.contains(ip) && !inherited.contains(ip));
         return cfg;
     }
     dns::DnsConfig::default()
@@ -166,14 +209,61 @@ fn client_marker_exists(pid: u32) -> bool {
 }
 
 impl Gateway {
+    /// The tunnel's DNS, with the search domains of its resolver rules.
     fn dns_config(&self) -> dns::DnsConfig {
-        match &self.client {
-            Some(c) => read_client_dns(c.pid),
+        let mut cfg = match &self.client {
+            Some(c) => read_client_dns(c.pid, &self.inherited_dns),
             None => dns::DnsConfig {
                 servers: self.dns.clone(),
                 search: self.search.clone(),
             },
+        };
+        for d in &self.routing.search {
+            if !cfg.search.iter().any(|s| s.eq_ignore_ascii_case(d)) {
+                cfg.search.push(d.clone());
+            }
         }
+        cfg
+    }
+
+    /// The server the prober measures: the tunnel's first DNS server, else
+    /// the first one a resolver rule names.
+    fn latency_target(&self) -> Option<IpAddr> {
+        self.dns_config().servers.first().copied().or_else(|| {
+            self.routing
+                .dns
+                .iter()
+                .flat_map(|r| r.servers.iter())
+                .find_map(|s| s.parse().ok())
+        })
+    }
+}
+
+/// Which servers resolve `name` in a gateway, and with which socket mark:
+/// the servers of the most specific resolver rule that covers it (the
+/// tunnel's when it names none), through the tunnel; with `direct` and
+/// rules of its own, the outside DNS for every other name; else the
+/// tunnel's DNS.
+fn dns_route(name: &str, routing: &Routing, tunnel: &[IpAddr], outside: &[IpAddr]) -> (Vec<IpAddr>, u32) {
+    if let Some(rule) = routing.rule_for(name) {
+        let own: Vec<IpAddr> = rule.servers.iter().filter_map(|s| s.parse().ok()).collect();
+        return (if own.is_empty() { tunnel.to_vec() } else { own }, MARK);
+    }
+    if routing.direct && !routing.dns.is_empty() {
+        return (outside.to_vec(), DIRECT_MARK);
+    }
+    (tunnel.to_vec(), MARK)
+}
+
+/// The socket mark for a connection to `ip`: [`MARK`] if it belongs to the
+/// tunnel, [`DIRECT_MARK`] if it may go direct, `None` if it may not leave.
+fn connect_mark(ip: IpAddr, routing: &Routing) -> Option<u32> {
+    if routing.in_tunnel(ip) {
+        Some(MARK)
+    } else if routing.direct {
+        Some(DIRECT_MARK)
+    } else {
+        None
     }
 }
 
@@ -314,8 +404,9 @@ fn run_in(index: u32, argv: &[&str], stdin: Option<&str>) -> Result<String, Stri
 }
 
 /// Creates the namespace and its veth link, with a default route through the
-/// root namespace (used by the VPN client to reach its server).
-fn create_ns(index: u32) -> Result<(), String> {
+/// root namespace, or through the `parent` gateway's (used by the VPN client
+/// to reach its server).
+fn create_ns(index: u32, parent: Option<u32>) -> Result<(), String> {
     let (ns, outer) = (ns_name(index), ns_name(index));
     let (a1, a2) = (link_addr(index, 1), link_addr(index, 2));
     run(&["ip", "netns", "add", &ns])?;
@@ -324,10 +415,25 @@ fn create_ns(index: u32) -> Result<(), String> {
     ])?;
     // Disable IPv6 and enforce strict reverse-path filtering on the uplink veth
     // to prevent link-local fe80:: traffic and source-IP spoofing across gateways.
-    let _ = std::fs::write(format!("/proc/sys/net/ipv6/conf/{outer}/disable_ipv6"), "1");
-    let _ = std::fs::write(format!("/proc/sys/net/ipv4/conf/{outer}/rp_filter"), "1");
-    run(&["ip", "addr", "add", &format!("{a1}/30"), "dev", &outer])?;
-    run(&["ip", "link", "set", &outer, "up"])?;
+    let sysctls = format!(
+        "echo 1 > /proc/sys/net/ipv6/conf/{outer}/disable_ipv6; echo 1 > /proc/sys/net/ipv4/conf/{outer}/rp_filter"
+    );
+    match parent {
+        None => {
+            let _ = std::fs::write(format!("/proc/sys/net/ipv6/conf/{outer}/disable_ipv6"), "1");
+            let _ = std::fs::write(format!("/proc/sys/net/ipv4/conf/{outer}/rp_filter"), "1");
+            run(&["ip", "addr", "add", &format!("{a1}/30"), "dev", &outer])?;
+            run(&["ip", "link", "set", &outer, "up"])?;
+        }
+        Some(p) => {
+            // The outer end lives in the parent gateway: its tunnel is this one's uplink.
+            let pns = ns_name(p);
+            run(&["ip", "link", "set", &outer, "netns", &pns])?;
+            let _ = run_in(p, &["sh", "-c", &sysctls], None);
+            run(&["ip", "-n", &pns, "addr", "add", &format!("{a1}/30"), "dev", &outer])?;
+            run(&["ip", "-n", &pns, "link", "set", &outer, "up"])?;
+        }
+    }
     let _ = run_in(
         index,
         &["sh", "-c", "echo 1 > /proc/sys/net/ipv6/conf/eth0/disable_ipv6"],
@@ -340,11 +446,14 @@ fn create_ns(index: u32) -> Result<(), String> {
     Ok(())
 }
 
+/// The kill switch: the user's traffic of the tunnel never leaves through
+/// `eth0`, and what goes direct never enters the tunnel.
 fn kill_switch(index: u32) -> Result<(), String> {
     let rules = format!(
         "table inet cefiro_terminal {{
   chain output {{ type filter hook output priority filter; policy accept;
     meta mark & {MARK:#x} == {MARK:#x} oifname \"eth0\" counter reject with icmpx type admin-prohibited
+    meta mark & {DIRECT_MARK:#x} == {DIRECT_MARK:#x} oifname != \"eth0\" oifname != \"lo\" counter reject with icmpx type admin-prohibited
   }}
 }}
 "
@@ -352,10 +461,98 @@ fn kill_switch(index: u32) -> Result<(), String> {
     run_in(index, &["nft", "-f", "-"], Some(&rules)).map(drop)
 }
 
-fn delete_ns(index: u32) {
+/// Sends what goes direct (`DIRECT_MARK`) out of `eth0`, whatever routes
+/// the VPN installs in the main table.
+fn direct_route(index: u32) -> Result<(), String> {
+    let ns = ns_name(index);
+    let a1 = link_addr(index, 1).to_string();
+    let mark = format!("{DIRECT_MARK:#x}/{DIRECT_MARK:#x}");
+    run(&[
+        "ip",
+        "-n",
+        &ns,
+        "rule",
+        "add",
+        "fwmark",
+        &mark,
+        "lookup",
+        DIRECT_TABLE,
+        "priority",
+        "100",
+    ])?;
+    run(&[
+        "ip",
+        "-n",
+        &ns,
+        "route",
+        "replace",
+        "default",
+        "via",
+        &a1,
+        "dev",
+        "eth0",
+        "table",
+        DIRECT_TABLE,
+    ])
+    .map(drop)
+}
+
+/// Rules of a gateway that others go out through: it forwards and NATs
+/// them into its tunnel, never out of its own `eth0`, and, if it has
+/// networks of its own (`routes`), only to those (and to `dns`, the servers
+/// its children resolve with). The gateway itself is not reachable from them.
+fn nest_rules(index: u32, routes: &Routing, dns: &[IpAddr]) -> Result<(), String> {
+    let only = if routes.routes.is_empty() {
+        String::new()
+    } else {
+        let mut allowed: Vec<String> = routes
+            .nets()
+            .iter()
+            .filter(|n| n.addr.is_ipv4())
+            .map(|n| format!("{}/{}", n.addr, n.len))
+            .collect();
+        allowed.extend(dns.iter().filter(|d| d.is_ipv4()).map(|d| format!("{d}/32")));
+        if allowed.is_empty() {
+            "    iifname \"rgw*\" drop\n".to_string()
+        } else {
+            format!("    iifname \"rgw*\" ip daddr != {{ {} }} drop\n", allowed.join(", "))
+        }
+    };
+    let rules = format!(
+        "table ip cefiro_terminal_nest
+delete table ip cefiro_terminal_nest
+table ip cefiro_terminal_nest {{
+  chain forward {{ type filter hook forward priority filter; policy drop;
+    iifname \"rgw*\" oifname \"eth0\" drop
+    oifname \"rgw*\" iifname \"eth0\" drop
+{only}    ct state established,related accept
+    iifname \"rgw*\" ip saddr 198.18.0.0/15 accept
+  }}
+  chain postrouting {{ type nat hook postrouting priority srcnat; policy accept;
+    ip saddr 198.18.0.0/15 oifname != \"eth0\" oifname != \"rgw*\" masquerade
+  }}
+  chain input {{ type filter hook input priority filter; policy accept;
+    iifname \"rgw*\" ct state established,related accept
+    iifname \"rgw*\" drop
+  }}
+}}
+"
+    );
+    run_in(index, &["sh", "-c", "echo 1 > /proc/sys/net/ipv4/ip_forward"], None)?;
+    run_in(index, &["nft", "-f", "-"], Some(&rules)).map(drop)
+}
+
+fn delete_ns(index: u32, parent: Option<u32>) {
     let ns = ns_name(index);
     let _ = run(&["ip", "netns", "del", &ns]);
-    let _ = run(&["ip", "link", "del", &ns]);
+    match parent {
+        Some(p) => {
+            let _ = run(&["ip", "-n", &ns_name(p), "link", "del", &ns]);
+        }
+        None => {
+            let _ = run(&["ip", "link", "del", &ns]);
+        }
+    }
 }
 
 fn remove_client_dir(index: u32, seq: u64) {
@@ -375,8 +572,13 @@ struct UpOutcome {
     client: Option<Arc<ClientHandle>>,
 }
 
-fn wireguard_up(index: u32, config: &str, log: &Log) -> Result<WgSetup, String> {
-    let cfg = wg::parse(config, wg::resolve_endpoint)?;
+fn wireguard_up(
+    index: u32,
+    config: &str,
+    log: &Log,
+    resolve: &dyn Fn(&str) -> Result<SocketAddr, String>,
+) -> Result<WgSetup, String> {
+    let cfg = wg::parse(config, resolve)?;
     let ns = ns_name(index);
     let a1 = link_addr(index, 1).to_string();
     let ip = |args: &[&str]| -> Result<String, String> {
@@ -426,13 +628,15 @@ fn wireguard_up(index: u32, config: &str, log: &Log) -> Result<WgSetup, String> 
     })
 }
 
-/// What a client shares with its gateway: log, running flag, stdin, prompt, output channel.
+/// What a client shares with its gateway: log, running flag, stdin, prompt,
+/// output channel, and the DNS servers of the gateway it goes through.
 type ClientIo<'a> = (
     &'a Log,
     &'a Arc<Mutex<bool>>,
     &'a Arc<Mutex<Option<ChildStdin>>>,
     &'a Arc<Mutex<PromptState>>,
     &'a Arc<Mutex<Option<mpsc::Sender<OutputMsg>>>>,
+    Option<&'a [IpAddr]>,
 );
 
 /// How long a line may stay unfinished before it counts as a prompt.
@@ -492,12 +696,15 @@ fn spawn_client(
     first_input: Option<&str>,
     gw: ClientIo,
 ) -> Result<Arc<ClientHandle>, String> {
-    let (log, running, stdin_slot, prompt, output_tx_slot) = gw;
+    let (log, running, stdin_slot, prompt, output_tx_slot, inherited_dns) = gw;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let mut child = Command::new(exe)
-        .arg("nsrun")
-        .arg("--dir")
-        .arg(state_dir_path(index, seq))
+    let mut cmd = Command::new(exe);
+    cmd.arg("nsrun").arg("--dir").arg(state_dir_path(index, seq));
+    if let Some(servers) = inherited_dns {
+        let list: Vec<String> = servers.iter().map(IpAddr::to_string).collect();
+        cmd.arg("--dns").arg(list.join(" "));
+    }
+    let mut child = cmd
         .arg(ns_path(index))
         .arg("--")
         .args(argv)
@@ -603,182 +810,10 @@ fn client_dir(index: u32, seq: u64) -> Result<String, String> {
     Ok(dir)
 }
 
-/// OpenVPN directives that execute commands, load plugins, read arbitrary
-/// files, drop privileges before `--up`, or override Cefiro Terminal's hooks.
-const FORBIDDEN_OVPN_DIRECTIVES: &[&str] = &[
-    "script-security",
-    "up",
-    "down",
-    "down-pre",
-    "up-delay",
-    "up-restart",
-    "route-up",
-    "route-pre-down",
-    "ipchange",
-    "client-connect",
-    "client-disconnect",
-    "learn-address",
-    "auth-user-pass-verify",
-    "tls-verify",
-    "tls-crypt-v2-verify",
-    "client-crresponse",
-    "dns-updown",
-    "iproute",
-    "plugin",
-    "pkcs11-providers",
-    "engine",
-    "config",
-    "management",
-    "askpass",
-    "cd",
-    "chroot",
-    "writepid",
-    "log",
-    "log-append",
-    "status",
-    "ifconfig-pool-persist",
-    "replay-persist",
-    "tmp-dir",
-    "daemon",
-    "inetd",
-    "setenv",
-    "setenv-safe",
-    "user",
-    "group",
-    "tls-export-cert",
-    "capath",
-    "client-config-dir",
-    "genkey",
-    "dev-node",
-    "http-proxy-user-pass",
-];
-
-/// Inline PEM/key blocks whose body is not parsed as directives.
-const OVPN_OPAQUE_TAGS: &[&str] = &[
-    "ca",
-    "cert",
-    "key",
-    "tls-auth",
-    "tls-crypt",
-    "tls-crypt-v2",
-    "extra-certs",
-    "dh",
-    "secret",
-    "crl-verify",
-    "pkcs12",
-];
-
-/// Tokenizes one OpenVPN configuration line matching OpenVPN's quoting/escaping rules.
-fn tokenize_ovpn_line(line: &str) -> Result<Vec<String>, String> {
-    let mut tokens = Vec::new();
-    let mut cur = String::new();
-    let mut in_token = false;
-    let mut quote: Option<char> = None;
-    let mut chars = line.chars().peekable();
-    while let Some(c) = chars.next() {
-        if let Some(q) = quote {
-            if c == '\\' && q == '"' {
-                if let Some(next) = chars.next() {
-                    cur.push(next);
-                }
-            } else if c == q {
-                quote = None;
-            } else {
-                cur.push(c);
-            }
-            continue;
-        }
-        match c {
-            '#' | ';' if !in_token => break,
-            '"' | '\'' => {
-                quote = Some(c);
-                in_token = true;
-            }
-            '\\' => {
-                in_token = true;
-                if let Some(next) = chars.next() {
-                    cur.push(next);
-                }
-            }
-            c if c.is_whitespace() => {
-                if in_token {
-                    tokens.push(std::mem::take(&mut cur));
-                    in_token = false;
-                }
-            }
-            _ => {
-                in_token = true;
-                cur.push(c);
-            }
-        }
-    }
-    if quote.is_some() {
-        return Err(msg!("unclosed quote in OpenVPN config"));
-    }
-    if in_token {
-        tokens.push(cur);
-    }
-    Ok(tokens)
-}
-
+/// The agent's check of an OpenVPN profile: the rules the import on the
+/// Mac follows too ([`ovpn::check_guest`]).
 fn validate_openvpn_conf(config: &str) -> Result<(), String> {
-    let mut in_tag: Option<String> = None;
-    for raw in config.lines() {
-        let trimmed = raw.trim();
-        if let Some(tag) = &in_tag {
-            if trimmed.eq_ignore_ascii_case(&format!("</{tag}>")) {
-                in_tag = None;
-            }
-            continue;
-        }
-        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
-            continue;
-        }
-        if let Some(inner) = trimmed.strip_prefix('<').and_then(|s| s.strip_suffix('>')) {
-            let lower = inner.to_ascii_lowercase();
-            if OVPN_OPAQUE_TAGS.contains(&lower.as_str()) {
-                in_tag = Some(lower);
-                continue;
-            }
-            // `<connection>` and `</connection>` contain directives that MUST be checked.
-            if lower == "connection" || lower == "/connection" {
-                continue;
-            }
-        }
-        let tokens = tokenize_ovpn_line(raw)?;
-        let Some(first) = tokens.first() else { continue };
-        let directive = first.trim_start_matches('-').to_ascii_lowercase();
-        // The private key's password, in the file the host sends next to the config.
-        if directive == "askpass" && tokens.len() == 2 && tokens[1] == "key-pass.txt" {
-            continue;
-        }
-        if directive == "providers" {
-            if tokens.len() == 3
-                && tokens[1].eq_ignore_ascii_case("legacy")
-                && tokens[2].eq_ignore_ascii_case("default")
-            {
-                continue;
-            }
-            return Err(msg!("OpenVPN directive not allowed for security: {directive}"));
-        }
-        if directive.starts_with("management") || FORBIDDEN_OVPN_DIRECTIVES.contains(&directive.as_str()) {
-            return Err(msg!("OpenVPN directive not allowed for security: {directive}"));
-        }
-        if directive == "auth-user-pass" {
-            if tokens.len() > 2 || tokens.get(1).is_some_and(|arg| arg != "auth.txt") {
-                let arg = tokens.get(1).map_or("", String::as_str);
-                return Err(msg!("auth-user-pass with an outside path isn't allowed: {arg}"));
-            }
-            continue;
-        }
-        if OVPN_OPAQUE_TAGS.contains(&directive.as_str()) && tokens.get(1).is_some_and(|arg| arg != "[inline]") {
-            return Err(msg!("{directive} with an outside path isn't allowed"));
-        }
-    }
-    if let Some(tag) = in_tag {
-        return Err(msg!("unclosed inline tag in OpenVPN: {tag}"));
-    }
-    Ok(())
+    ovpn::check_guest(config).map_err(|v| v.message())
 }
 
 fn openvpn_argv(
@@ -818,34 +853,106 @@ fn openvpn_argv(
     .collect())
 }
 
-pub fn up(id: &str, vpn: Vpn) -> Result<(), String> {
+/// Resolves a VPN server's `host:port` inside the gateway `parent` goes out
+/// through, with that gateway's DNS and through its tunnel only.
+fn resolve_through(parent: u32, dns: &dns::DnsConfig, hostport: &str) -> Result<SocketAddr, String> {
+    let bad = || msg!("invalid endpoint: {hostport}");
+    let (host, port) = hostport.rsplit_once(':').ok_or_else(bad)?;
+    let port: u16 = port.parse().map_err(|_| bad())?;
+    let host = host.trim_start_matches('[').trim_end_matches(']').to_string();
+    let (path, servers, search) = (ns_path(parent), dns.servers.clone(), dns.search.clone());
+    let ips = std::thread::spawn(move || -> Result<Vec<IpAddr>, String> {
+        util::enter_netns(&path)?;
+        dns::resolve_with_search(&host, &servers, &search, MARK)
+    })
+    .join()
+    .map_err(|_| msg!("internal error while connecting"))??;
+    let ip = ips
+        .iter()
+        .find(|i| i.is_ipv4())
+        .or(ips.first())
+        .copied()
+        .ok_or_else(|| msg!("the endpoint {hostport} has no addresses"))?;
+    Ok(SocketAddr::new(ip, port))
+}
+
+/// What `up_with` knows of the gateway a new one goes out through.
+struct ParentInfo {
+    id: String,
+    index: u32,
+    depth: usize,
+    dns: dns::DnsConfig,
+    routing: Arc<Routing>,
+}
+
+/// Creates gateway `id` with its VPN, going out through gateway `parent`
+/// (or the VM's uplink), with split tunnelling and resolver rules `routing`.
+pub fn up_with(id: &str, vpn: Vpn, parent: Option<&str>, routing: Routing) -> Result<(), String> {
     if id.is_empty() || id.len() > 64 {
         return Err(msg!("invalid gateway id"));
     }
     if matches!(vpn, Vpn::Command { .. } | Vpn::None) && !crate::server::allow_exec() {
         return Err(msg!("unsupported VPN mode"));
     }
+    routing.check().map_err(String::from)?;
+    let routing = Arc::new(routing);
     let log: Log = Default::default();
     let running = Arc::new(Mutex::new(false));
     let stdin: Arc<Mutex<Option<ChildStdin>>> = Default::default();
     let prompt: Arc<Mutex<PromptState>> = Default::default();
     let output_tx: Arc<Mutex<Option<mpsc::Sender<OutputMsg>>>> = Default::default();
-    let client = (&log, &running, &stdin, &prompt, &output_tx);
-    let (index, seq) = {
+    let (index, seq, parent) = {
         let mut st = gateways();
         if st.map.contains_key(id) {
             return Err(msg!("the gateway {id} is already up"));
         }
+        let parent = match parent {
+            None => None,
+            Some(p) if p == id => return Err(msg!("a gateway can't go through itself")),
+            Some(p) => {
+                let pg = st
+                    .map
+                    .get(p)
+                    .ok_or_else(|| msg!("the gateway {p} that this one goes through isn't in the VM"))?;
+                if !pg.up {
+                    return Err(msg!(
+                        "the gateway {p} that this one goes through is still being created"
+                    ));
+                }
+                if pg.depth + 1 >= MAX_NESTING {
+                    return Err(msg!("too many VPNs inside one another"));
+                }
+                Some(ParentInfo {
+                    id: p.to_string(),
+                    index: pg.index,
+                    depth: pg.depth + 1,
+                    dns: pg.dns_config(),
+                    routing: pg.routing.clone(),
+                })
+            }
+        };
         let index = (0..MAX_GATEWAYS)
             .find(|i| !st.reserved.contains(i) && st.map.values().all(|g| g.index != *i))
             .ok_or_else(|| msg!("no addresses left for more gateways"))?;
         st.next_gen = st.next_gen.wrapping_add(1);
         let seq = st.next_gen;
         st.reserved.insert(index);
+        let inherited_dns = parent.as_ref().map(|p| p.dns.servers.clone()).unwrap_or_default();
         let placeholder = Gateway {
             seq,
             index,
             vpn: vpn.kind(),
+            parent: parent.as_ref().map(|p| p.id.clone()),
+            parent_index: parent.as_ref().map(|p| p.index),
+            depth: parent.as_ref().map_or(0, |p| p.depth),
+            routing: routing.clone(),
+            outside_dns: if parent.is_some() {
+                inherited_dns.clone()
+            } else {
+                uplink_dns().to_vec()
+            },
+            inherited_dns,
+            latency: Default::default(),
             dns: vec![],
             search: vec![],
             wg_endpoints: vec![],
@@ -858,17 +965,37 @@ pub fn up(id: &str, vpn: Vpn) -> Result<(), String> {
             output_tx: output_tx.clone(),
         };
         st.map.insert(id.to_string(), placeholder);
-        (index, seq)
+        (index, seq, parent)
     };
-    push_log(
-        &log,
-        msg!("creating the gateway {id} ({}) in {}", vpn.kind(), ns_name(index)),
-    );
+    let parent_index = parent.as_ref().map(|p| p.index);
+    let inherited = parent.as_ref().map(|p| p.dns.servers.as_slice());
+    let client = (&log, &running, &stdin, &prompt, &output_tx, inherited);
+    match &parent {
+        Some(p) => push_log(
+            &log,
+            msg!(
+                "creating the gateway {id} ({}) in {} through {}",
+                vpn.kind(),
+                ns_name(index),
+                p.id
+            ),
+        ),
+        None => push_log(
+            &log,
+            msg!("creating the gateway {id} ({}) in {}", vpn.kind(), ns_name(index)),
+        ),
+    }
     let result = (|| -> Result<UpOutcome, String> {
-        delete_ns(index); // leftovers of a crashed agent
-        create_ns(index)?;
+        delete_ns(index, parent_index); // leftovers of a crashed agent
+        if let Some(p) = &parent {
+            nest_rules(p.index, &p.routing, &p.dns.servers)?;
+        }
+        create_ns(index, parent_index)?;
         if !matches!(vpn, Vpn::None) {
             kill_switch(index)?;
+        }
+        if routing.direct {
+            direct_route(index)?;
         }
         let client_only = |c: Arc<ClientHandle>| UpOutcome {
             dns: vec![],
@@ -878,7 +1005,10 @@ pub fn up(id: &str, vpn: Vpn) -> Result<(), String> {
         };
         match &vpn {
             Vpn::Wireguard { config } => {
-                let wg = wireguard_up(index, config, &log)?;
+                let wg = match &parent {
+                    Some(p) => wireguard_up(index, config, &log, &|hp| resolve_through(p.index, &p.dns, hp))?,
+                    None => wireguard_up(index, config, &log, &wg::resolve_endpoint)?,
+                };
                 Ok(UpOutcome {
                     dns: wg.dns,
                     search: wg.search,
@@ -952,8 +1082,15 @@ pub fn up(id: &str, vpn: Vpn) -> Result<(), String> {
                     client,
                 )?))
             }
-            Vpn::Ipsec { config, files } => {
-                let argv = clients::ipsec_argv(&client_dir(index, seq)?, config, files)?;
+            Vpn::Ipsec { config, files, spec } => {
+                let dir = client_dir(index, seq)?;
+                let argv = match spec {
+                    Some(_) if !config.is_empty() || !files.is_empty() => {
+                        return Err(msg!("IPsec settings come typed or as a swanctl.conf, not both"));
+                    }
+                    Some(spec) => clients::ipsec_argv_spec(&dir, spec)?,
+                    None => clients::ipsec_argv(&dir, config, files)?,
+                };
                 Ok(client_only(spawn_client(index, seq, id, &argv, None, client)?))
             }
             Vpn::Command { argv } if argv.is_empty() => Err(msg!("the VPN command is empty")),
@@ -982,6 +1119,8 @@ pub fn up(id: &str, vpn: Vpn) -> Result<(), String> {
                 g.client = out.client;
                 g.up = true;
                 st.reserved.remove(&index);
+                drop(st);
+                start_prober();
                 Ok(())
             } else {
                 // `down()` removed this gateway while `up()` was still running.
@@ -989,7 +1128,7 @@ pub fn up(id: &str, vpn: Vpn) -> Result<(), String> {
                 if let Some(c) = out.client {
                     stop_client(&c, &running);
                 }
-                delete_ns(index);
+                delete_ns(index, parent_index);
                 remove_client_dir(index, seq);
                 gateways().reserved.remove(&index);
                 Err(msg!("the gateway {id} was cancelled while starting"))
@@ -1000,7 +1139,7 @@ pub fn up(id: &str, vpn: Vpn) -> Result<(), String> {
                 st.map.remove(id);
             }
             drop(st);
-            delete_ns(index);
+            delete_ns(index, parent_index);
             remove_client_dir(index, seq);
             gateways().reserved.remove(&index);
             println!("[{id}] {e}");
@@ -1009,7 +1148,17 @@ pub fn up(id: &str, vpn: Vpn) -> Result<(), String> {
     }
 }
 
+/// Takes gateway `id` down, and first every gateway that goes out through it.
 pub fn down(id: &str) -> Result<(), String> {
+    let children: Vec<String> = gateways()
+        .map
+        .iter()
+        .filter(|(_, g)| g.parent.as_deref() == Some(id))
+        .map(|(child, _)| child.clone())
+        .collect();
+    for child in children {
+        let _ = down(&child);
+    }
     let gw = gateways()
         .map
         .remove(id)
@@ -1022,7 +1171,7 @@ pub fn down(id: &str) -> Result<(), String> {
     if let Some(c) = &gw.client {
         stop_client(c, &gw.running);
     }
-    delete_ns(gw.index);
+    delete_ns(gw.index, gw.parent_index);
     remove_client_dir(gw.index, gw.seq);
     println!("[{id}] {}", msg!("gateway removed"));
     Ok(())
@@ -1030,8 +1179,10 @@ pub fn down(id: &str) -> Result<(), String> {
 
 /// Stops every active gateway cleanly (called before `poweroff`).
 pub fn down_all() {
-    let ids: Vec<String> = gateways().map.keys().cloned().collect();
-    for id in ids {
+    // The innermost first: a gateway others go through stays until they are gone.
+    let mut ids: Vec<(usize, String)> = gateways().map.iter().map(|(id, g)| (g.depth, id.clone())).collect();
+    ids.sort_by_key(|(depth, _)| std::cmp::Reverse(*depth));
+    for (_, id) in ids {
         let _ = down(&id);
     }
 }
@@ -1062,6 +1213,47 @@ fn gateway_traffic(net_dev: &str, index: u32) -> Option<(u64, u64)> {
     Some((rx, tx))
 }
 
+/// Counters of `eth0` inside a gateway's namespace (for one that goes out
+/// through another gateway, whose outer end is not in the root namespace).
+fn inner_traffic(index: u32) -> Option<(u64, u64)> {
+    let path = ns_path(index);
+    let dev = std::thread::spawn(move || -> Option<String> {
+        util::enter_netns(&path).ok()?;
+        std::fs::read_to_string("/proc/thread-self/net/dev").ok()
+    })
+    .join()
+    .ok()??;
+    let fields = dev
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .find(|(device, _)| device.trim() == "eth0")?
+        .1;
+    let mut values = fields.split_ascii_whitespace();
+    let rx = values.next()?.parse().ok()?;
+    let tx = values.nth(7)?.parse().ok()?;
+    Some((rx, tx))
+}
+
+/// The state of a gateway whose parent is in `parent_state`: down too when
+/// the parent is down, whatever its own client thinks.
+fn under_parent(own: String, parent_state: Option<&str>) -> String {
+    match parent_state {
+        None => format!("down ({})", msg!("the gateway it goes through is gone")),
+        Some(p) if p.starts_with("down") => format!("down ({})", msg!("the gateway it goes through is down")),
+        Some(_) => own,
+    }
+}
+
+/// What the host shows of a tunnel's round trip.
+fn latency_info(p: &Probe) -> Latency {
+    Latency {
+        target: p.target.map(|ip| format!("dns {ip}")),
+        rtt_us: p.last.map(|(rtt, _)| rtt.as_micros() as u64),
+        age_secs: p.last.map(|(_, at)| at.elapsed().as_secs()),
+        error: p.error.clone(),
+    }
+}
+
 pub fn list() -> Vec<GatewayInfo> {
     // Snapshot metadata under lock, then run state/DNS checks outside the lock
     // so spawning `wg` never stalls concurrent `gw_up`/`connect`/`gw_input`.
@@ -1073,9 +1265,13 @@ pub fn list() -> Vec<GatewayInfo> {
         client_pid: Option<u32>,
         running: bool,
         static_dns: Vec<IpAddr>,
+        inherited_dns: Vec<IpAddr>,
         prompt: PromptState,
+        parent: Option<String>,
+        depth: usize,
+        latency: Latency,
     }
-    let snaps: Vec<Snap> = gateways()
+    let mut snaps: Vec<Snap> = gateways()
         .map
         .iter()
         .map(|(id, g)| Snap {
@@ -1086,10 +1282,17 @@ pub fn list() -> Vec<GatewayInfo> {
             client_pid: g.client.as_ref().map(|c| c.pid),
             running: *g.running.lock().unwrap(),
             static_dns: g.dns.clone(),
+            inherited_dns: g.inherited_dns.clone(),
             prompt: g.prompt.lock().unwrap().clone(),
+            parent: g.parent.clone(),
+            depth: g.depth,
+            latency: latency_info(&g.latency.lock().unwrap()),
         })
         .collect();
+    // Parents first, so a child sees its parent's final state.
+    snaps.sort_by_key(|s| s.depth);
     let counters = std::fs::read_to_string("/proc/net/dev").unwrap_or_default();
+    let mut states: HashMap<String, String> = HashMap::new();
     let mut v: Vec<GatewayInfo> = snaps
         .into_iter()
         .map(|s| {
@@ -1100,8 +1303,13 @@ pub fn list() -> Vec<GatewayInfo> {
                 None if s.vpn == "wireguard" => wireguard_state(s.index),
                 _ => ("up".into(), None),
             };
+            let state = match &s.parent {
+                Some(p) => under_parent(state, states.get(p).map(String::as_str)),
+                None => state,
+            };
+            states.insert(s.id.clone(), state.clone());
             let dns = match s.client_pid {
-                Some(pid) => read_client_dns(pid).servers,
+                Some(pid) => read_client_dns(pid, &s.inherited_dns).servers,
                 None => s.static_dns,
             };
             let prompt_id = s.prompt.text.as_ref().map(|_| s.prompt.id);
@@ -1111,7 +1319,11 @@ pub fn list() -> Vec<GatewayInfo> {
                 Some(pid) if state == "starting" => client_saml_url(pid),
                 _ => None,
             };
-            let traffic = gateway_traffic(&counters, s.index);
+            let traffic = if s.parent.is_some() {
+                inner_traffic(s.index)
+            } else {
+                gateway_traffic(&counters, s.index)
+            };
             GatewayInfo {
                 handshake_age_secs,
                 rx_bytes: traffic.map(|t| t.0),
@@ -1124,11 +1336,66 @@ pub fn list() -> Vec<GatewayInfo> {
                 prompt: s.prompt.text,
                 prompt_id,
                 saml_url,
+                parent: s.parent,
+                latency: Some(s.latency),
             }
         })
         .collect();
     v.sort_by_key(|g| g.index);
     v
+}
+
+/// Starts, once, the thread that measures the round trip through every
+/// tunnel that is up, each one on its own thread so a dead one does not
+/// delay the others.
+fn start_prober() {
+    static STARTED: OnceLock<()> = OnceLock::new();
+    STARTED.get_or_init(|| {
+        let _ = std::thread::Builder::new().name("latency".into()).spawn(|| {
+            loop {
+                let targets: Vec<(u32, Option<IpAddr>, Arc<Mutex<Probe>>)> = gateways()
+                    .map
+                    .values()
+                    .filter(|g| g.up && g.vpn != "none")
+                    .map(|g| (g.index, g.latency_target(), g.latency.clone()))
+                    .collect();
+                for (index, target, probe) in targets {
+                    std::thread::spawn(move || measure(index, target, &probe));
+                }
+                std::thread::sleep(LATENCY_EVERY);
+            }
+        });
+    });
+}
+
+/// One measurement of gateway `index`'s tunnel.
+fn measure(index: u32, target: Option<IpAddr>, probe: &Mutex<Probe>) {
+    let Some(server) = target else {
+        let mut p = probe.lock().unwrap();
+        p.target = None;
+        p.error = Some(msg!("no DNS server in the tunnel to measure"));
+        return;
+    };
+    let path = ns_path(index);
+    let rtt = std::thread::spawn(move || -> Result<Duration, String> {
+        util::enter_netns(&path)?;
+        dns::round_trip(server, MARK, LATENCY_TIMEOUT)
+    })
+    .join()
+    .unwrap_or_else(|_| Err(msg!("internal error while connecting")));
+    let mut p = probe.lock().unwrap();
+    if p.target != Some(server) {
+        // Another server: an older sample would name the wrong one.
+        p.last = None;
+    }
+    p.target = Some(server);
+    match rtt {
+        Ok(d) => {
+            p.last = Some((d, Instant::now()));
+            p.error = None;
+        }
+        Err(e) => p.error = Some(e),
+    }
 }
 
 pub fn log(id: &str) -> Result<Vec<String>, String> {
@@ -1152,19 +1419,28 @@ pub fn kick() -> Vec<String> {
         vpn: &'static str,
         client: Option<Arc<ClientHandle>>,
         wg_eps: Vec<(String, String)>,
+        /// The gateway it goes through and its DNS, to resolve endpoints there.
+        through: Option<(u32, dns::DnsConfig)>,
     }
-    let gws: Vec<KickTarget> = gateways()
-        .map
-        .iter()
-        .filter(|(_, g)| g.up)
-        .map(|(id, g)| KickTarget {
-            id: id.clone(),
-            index: g.index,
-            vpn: g.vpn,
-            client: g.client.clone(),
-            wg_eps: g.wg_endpoints.clone(),
-        })
-        .collect();
+    let gws: Vec<KickTarget> = {
+        let st = gateways();
+        st.map
+            .iter()
+            .filter(|(_, g)| g.up)
+            .map(|(id, g)| KickTarget {
+                id: id.clone(),
+                index: g.index,
+                vpn: g.vpn,
+                client: g.client.clone(),
+                wg_eps: g.wg_endpoints.clone(),
+                through: g
+                    .parent
+                    .as_ref()
+                    .and_then(|p| st.map.get(p))
+                    .map(|p| (p.index, p.dns_config())),
+            })
+            .collect()
+    };
     let mut done = vec![];
     for t in gws {
         let KickTarget {
@@ -1173,13 +1449,18 @@ pub fn kick() -> Vec<String> {
             vpn,
             client,
             wg_eps,
+            through,
         } = t;
         let ok = match (vpn, client) {
             ("wireguard", _) => {
                 let ns = ns_name(index);
                 let a1 = link_addr(index, 1).to_string();
                 for (pk, hostport) in &wg_eps {
-                    if let Ok(addr) = wg::resolve_endpoint(hostport)
+                    let resolved = match &through {
+                        Some((p, dns)) => resolve_through(*p, dns, hostport),
+                        None => wg::resolve_endpoint(hostport),
+                    };
+                    if let Ok(addr) = resolved
                         && let IpAddr::V4(v4) = addr.ip()
                     {
                         let _ = run(&[
@@ -1250,33 +1531,50 @@ pub fn input(id: &str, text: &str) -> Result<(), String> {
 
 /// Opens a TCP connection to `host:port` from inside gateway `id`.
 pub fn connect(id: &str, host: &str, port: u16) -> Result<TcpStream, String> {
-    let (index, dns_cfg, log) = {
+    let (index, dns_cfg, log, routing, outside) = {
         let st = gateways();
         let gw = st.map.get(id).ok_or_else(|| msg!("the gateway {id} doesn't exist"))?;
         if !gw.up {
             return Err(msg!("the gateway {id} is still being created"));
         }
-        (gw.index, gw.dns_config(), gw.log.clone())
+        (
+            gw.index,
+            gw.dns_config(),
+            gw.log.clone(),
+            gw.routing.clone(),
+            gw.outside_dns.clone(),
+        )
     };
     let host = host.to_string();
     let path = ns_path(index);
     // setns only affects the calling thread: do the work on a fresh one.
     let result = std::thread::spawn(move || -> Result<TcpStream, String> {
         util::enter_netns(&path)?;
-        let addrs = dns::resolve_with_search(&host, &dns_cfg.servers, &dns_cfg.search, MARK)?;
+        let route = |name: &str| dns_route(name, &routing, &dns_cfg.servers, &outside);
+        let addrs = dns::resolve_routed(&host, &dns_cfg.search, &route)?;
         let mut last = String::new();
         let until = std::time::Instant::now() + CONNECT_TIMEOUT;
-        let mut addrs = addrs;
-        if let Some(i) = addrs.iter().position(|ip| ip.is_ipv6() != addrs[0].is_ipv6()) {
+        // Only what may leave: the tunnel's networks, or anything with `direct`.
+        let mut addrs: Vec<(IpAddr, u32)> = addrs
+            .into_iter()
+            .filter_map(|ip| match connect_mark(ip, &routing) {
+                Some(mark) => Some((ip, mark)),
+                None => {
+                    last = msg!("{ip} is outside the networks of this gateway");
+                    None
+                }
+            })
+            .collect();
+        if let Some(i) = addrs.iter().position(|(ip, _)| ip.is_ipv6() != addrs[0].0.is_ipv6()) {
             addrs.swap(1, i);
         }
         let count = addrs.len();
-        for (i, ip) in addrs.into_iter().enumerate() {
+        for (i, (ip, mark)) in addrs.into_iter().enumerate() {
             let addr = SocketAddr::new(ip, port);
             let Some(left) = until.checked_duration_since(std::time::Instant::now()) else {
                 break;
             };
-            match connect_marked(addr, left / (count - i) as u32) {
+            match connect_marked(addr, left / (count - i) as u32, mark) {
                 Ok(s) => return Ok(s),
                 Err(e) => last = format!("{addr}: {e}"),
             }
@@ -1291,10 +1589,10 @@ pub fn connect(id: &str, host: &str, port: u16) -> Result<TcpStream, String> {
     result
 }
 
-fn connect_marked(addr: SocketAddr, timeout: Duration) -> std::io::Result<TcpStream> {
+fn connect_marked(addr: SocketAddr, timeout: Duration, mark: u32) -> std::io::Result<TcpStream> {
     use socket2::{Domain, Protocol, Socket, TcpKeepalive, Type};
     let sock = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
-    sock.set_mark(MARK)?;
+    sock.set_mark(mark)?;
     sock.connect_timeout(&addr.into(), timeout)?;
     sock.set_tcp_nodelay(true)?;
     let ka = TcpKeepalive::new()
@@ -1361,6 +1659,91 @@ mod tests {
         assert!(validate_openvpn_conf("remote vpn 1194\n<ca>\nunclosed\n").is_err());
         assert!(validate_openvpn_conf("remote vpn 1194\nproviders legacy default\n").is_ok());
         assert!(validate_openvpn_conf("remote vpn 1194\nproviders /tmp/evil.so\n").is_err());
+    }
+
+    /// The agent refuses what the shared rules refuse, like the import.
+    #[test]
+    fn follows_the_shared_openvpn_cases() {
+        for (profile, _, guest) in ovpn::CASES {
+            let ok = validate_openvpn_conf(profile).is_ok();
+            assert_eq!(ok, *guest == ovpn::Guest::Accepted, "{profile:?}");
+        }
+    }
+
+    #[test]
+    fn split_tunnel_and_resolver_rules() {
+        let r = Routing::parse(
+            "10.20.0.0/16",
+            true,
+            "corp.test = 10.20.0.53\nlab.corp.test",
+            "corp.test",
+        )
+        .unwrap();
+        let tunnel: Vec<IpAddr> = vec!["10.20.0.1".parse().unwrap()];
+        let outside: Vec<IpAddr> = vec!["192.168.127.1".parse().unwrap()];
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        // A domain's own servers, through the tunnel.
+        assert_eq!(
+            dns_route("db.corp.test", &r, &tunnel, &outside),
+            (vec![ip("10.20.0.53")], MARK)
+        );
+        // A rule without servers: the tunnel's.
+        assert_eq!(
+            dns_route("x.lab.corp.test", &r, &tunnel, &outside),
+            (tunnel.clone(), MARK)
+        );
+        // Other names go direct, to the Mac's DNS.
+        assert_eq!(
+            dns_route("example.com", &r, &tunnel, &outside),
+            (outside.clone(), DIRECT_MARK)
+        );
+        assert_eq!(connect_mark(ip("10.20.3.4"), &r), Some(MARK));
+        assert_eq!(connect_mark(ip("93.184.216.34"), &r), Some(DIRECT_MARK));
+        // Without `direct`, what is outside the networks never leaves.
+        let closed = Routing {
+            direct: false,
+            ..r.clone()
+        };
+        assert_eq!(connect_mark(ip("93.184.216.34"), &closed), None);
+        assert_eq!(
+            dns_route("example.com", &closed, &tunnel, &outside),
+            (tunnel.clone(), MARK)
+        );
+        // No rules: everything through the tunnel, as before.
+        let all = Routing::default();
+        assert_eq!(connect_mark(ip("93.184.216.34"), &all), Some(MARK));
+        assert_eq!(dns_route("example.com", &all, &tunnel, &outside), (tunnel, MARK));
+    }
+
+    #[test]
+    fn a_child_follows_its_parent_down() {
+        assert_eq!(under_parent("up".into(), Some("up")), "up");
+        assert_eq!(
+            under_parent("connecting (x)".into(), Some("starting")),
+            "connecting (x)"
+        );
+        assert_eq!(
+            under_parent("up".into(), Some("down (pid 3 exited)")),
+            "down (the gateway it goes through is down)"
+        );
+        assert_eq!(
+            under_parent("up".into(), None),
+            "down (the gateway it goes through is gone)"
+        );
+    }
+
+    #[test]
+    fn latency_samples() {
+        let empty = latency_info(&Probe::default());
+        assert_eq!(empty, Latency::default());
+        let p = Probe {
+            target: Some("10.0.0.53".parse().unwrap()),
+            last: Some((Duration::from_micros(23_400), Instant::now())),
+            error: None,
+        };
+        let l = latency_info(&p);
+        assert_eq!(l.target.as_deref(), Some("dns 10.0.0.53"));
+        assert_eq!((l.rtt_us, l.age_secs), (Some(23_400), Some(0)));
     }
 
     #[test]

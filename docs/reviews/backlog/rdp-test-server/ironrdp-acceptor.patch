@@ -1,0 +1,29 @@
+--- a/src/connection.rs
++++ b/src/connection.rs
+@@ -402,6 +402,7 @@
+                     .map(|p| p.0)?;
+ 
+                 debug!(message = ?connection_request, "Received");
++                println!("NEGO {:?}", connection_request.nego_data);
+ 
+                 (
+                     Written::Nothing,
+@@ -513,6 +514,7 @@
+                 let early_capability = gcc_blocks.core.optional_data.early_capability_flags;
+                 let client_wants_message_channel = gcc_blocks.message_channel.is_some();
+                 self.keyboard_layout = gcc_blocks.core.keyboard_layout;
++                println!("CLUSTER {:?}", gcc_blocks.cluster);
+ 
+                 // Adopt the client's requested desktop size (from its Client
+                 // Core Data) before Demand Active is sent, so the session is
+@@ -689,6 +691,10 @@
+                     decode(data.user_data.as_ref()).map_err(ConnectorError::decode)?;
+ 
+                 debug!(message = ?client_info, "Received");
++                println!(
++                    "ARC {:?}",
++                    client_info.client_info.extra_info.optional_data.reconnect_cookie()
++                );
+ 
+                 if !protocol.intersects(SecurityProtocol::HYBRID | SecurityProtocol::HYBRID_EX) {
+                     let creds = client_info.client_info.credentials;

@@ -1,12 +1,22 @@
 //! Shared pieces for remote desktops (VNC, RDP): the framebuffer the view
 //! paints, the input events it sends back (and which of them a view-only
-//! desktop still lets through), key tables, and how a backend learns that
-//! its pane was closed (`until_closed`, `until_pane_gone`).
+//! desktop still lets through), when the remote may use the Mac's clipboard
+//! (`Remote::clipboard_open`), key tables (layouts in `remote/keyboard.rs`),
+//! where the picture is in the pane (`remote/picture.rs`), copying the text
+//! in it (`remote/ocr.rs`), and how a backend learns that its pane was closed (`until_closed`,
+//! `until_pane_gone`).
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::session::SessionEvent;
+
+pub mod keyboard;
+mod ocr;
+pub mod picture;
+
+pub use ocr::recognize_text_rgba;
 
 /// The remote screen, BGRA, top-down.
 #[derive(Default)]
@@ -126,9 +136,11 @@ pub enum Input {
         dy: i32,
         dx: i32,
     },
-    /// A non-text key (gpui key name: "enter", "left", "f5", "a" with ctrl…).
+    /// A non-text key (gpui key name: "enter", "left", "f5", "a" with ctrl…)
+    /// and the Mac key pressed (`keyboard::NativeKey`), when there is one.
     Key {
         key: String,
+        code: Option<u16>,
         down: bool,
     },
     /// Modifier keys.
@@ -163,6 +175,12 @@ impl Input {
                 | Input::Mouse { buttons: 0, .. }
         )
     }
+
+    /// Whether the user is doing something there: not the pointer passing
+    /// over the desktop, nor what is let go when the pane loses the focus.
+    pub fn is_deliberate(&self) -> bool {
+        !self.passes_view_only()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -170,6 +188,13 @@ pub enum Mod {
     Shift,
     Control,
     Alt,
+}
+
+/// A click with Alt held at that pixel, while `held` buttons stay down.
+pub fn alt_click(x: u16, y: u16, held: u8) -> [Input; 4] {
+    let alt = |down| Input::Modifier { which: Mod::Alt, down };
+    let mouse = |buttons| Input::Mouse { x, y, buttons };
+    [alt(true), mouse(held | 1), mouse(held & !1), alt(false)]
 }
 
 /// One remote desktop session, shared by the network task and the view.
@@ -203,8 +228,48 @@ pub struct Remote {
     /// Monotonic counter for cursor generations (never reused across clears).
     pub cursor_gen: AtomicU64,
     pub default_pointer: AtomicBool,
+    /// How much of the way to the server is encrypted, once connected.
+    pub encryption: Mutex<Encryption>,
+    /// The pane has the keyboard, in the active window.
+    focused: AtomicBool,
+    /// The last thing the user did on the desktop ([`Input::is_deliberate`]).
+    last_input: Mutex<Option<Instant>>,
+    /// Bumped each time view-only is switched on or off.
+    mode_changes: AtomicU64,
     wake: flume::Sender<SessionEvent>,
 }
+
+/// How much of the way to the server is encrypted, for the pane's lock and
+/// the session details.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Encryption {
+    /// Not reported (consoles that Proxmox VE or TrueNAS open).
+    #[default]
+    Unknown,
+    /// All the way to the server; how (TLS version and method, SSH tunnel).
+    EndToEnd(String),
+    /// Only as far as the gateway named; from there on in the clear.
+    ToGateway(String),
+    /// In the clear all the way.
+    None,
+}
+
+impl Encryption {
+    /// One line for people; `None` when nothing is known.
+    pub fn summary(&self) -> Option<String> {
+        match self {
+            Encryption::Unknown => None,
+            Encryption::EndToEnd(how) => Some(tr!("Encrypted to the server ({})", how)),
+            Encryption::ToGateway(gw) => Some(tr!("Encrypted only as far as the gateway “{}”", gw)),
+            Encryption::None => Some(tr!("Not encrypted").to_string()),
+        }
+    }
+}
+
+/// How long after the user's last input the remote may still use the Mac's
+/// clipboard: with the keyboard in the pane, and without it.
+const CLIPBOARD_ACTIVE: Duration = Duration::from_secs(60);
+const CLIPBOARD_INACTIVE: Duration = Duration::from_secs(10);
 
 /// A pointer image sent by the server (BGRA) and its hot spot.
 #[derive(Clone, Default)]
@@ -260,6 +325,10 @@ impl Remote {
             cursor: Mutex::new(None),
             cursor_gen: AtomicU64::new(0),
             default_pointer: AtomicBool::new(false),
+            encryption: Mutex::default(),
+            focused: AtomicBool::new(false),
+            last_input: Mutex::new(None),
+            mode_changes: AtomicU64::new(0),
             wake,
         });
         (r, rx)
@@ -300,243 +369,54 @@ impl Remote {
         self.active.load(Ordering::Relaxed)
     }
 
+    /// Watch only, or control the desktop again. What was asked of the
+    /// remote clipboard before no longer counts.
+    pub fn set_view_only(&self, on: bool) {
+        if self.view_only.swap(on, Ordering::AcqRel) != on {
+            self.mode_changes.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    pub fn mode_changes(&self) -> u64 {
+        self.mode_changes.load(Ordering::Acquire)
+    }
+
+    pub fn set_focused(&self, on: bool) {
+        self.focused.store(on, Ordering::Relaxed);
+    }
+
+    pub fn is_focused(&self) -> bool {
+        self.focused.load(Ordering::Relaxed)
+    }
+
+    /// The network task calls this with every input it takes.
+    pub fn note_input(&self, input: &Input) {
+        if input.is_deliberate() {
+            self.note_input_at(Instant::now());
+        }
+    }
+
+    pub(crate) fn note_input_at(&self, at: Instant) {
+        *self.last_input.lock().unwrap_or_else(|e| e.into_inner()) = Some(at);
+    }
+
+    /// Whether the remote may read or replace the Mac's clipboard right now:
+    /// only while the user controls the desktop and is working on it. A pane
+    /// without the keyboard gets a short margin, enough to copy there and go
+    /// straight to another window.
+    pub fn clipboard_open(&self) -> bool {
+        let margin = if self.is_focused() {
+            CLIPBOARD_ACTIVE
+        } else {
+            CLIPBOARD_INACTIVE
+        };
+        let last = *self.last_input.lock().unwrap_or_else(|e| e.into_inner());
+        !self.view_only.load(Ordering::Acquire) && last.is_some_and(|t| t.elapsed() < margin)
+    }
+
     /// Pane size in points and its backing scale.
     pub fn pane(&self) -> (f32, f32, f32) {
         *self.viewport.lock().unwrap_or_else(|e| e.into_inner())
-    }
-}
-
-/// Extract text from an RGBA8 image crop using macOS Vision (`VNRecognizeTextRequest`).
-///
-/// Runs offline with `usesLanguageCorrection = false` so IP addresses, paths,
-/// UUIDs and CLI output aren't autocorrected into prose. Small crops are
-/// upscaled 2× so crisp 10–14 px console fonts recognize reliably.
-pub fn recognize_text_rgba(width: u32, height: u32, rgba: &[u8]) -> Result<String, String> {
-    #[cfg(target_os = "macos")]
-    {
-        mac_ocr::recognize_text_rgba(width, height, rgba)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (width, height, rgba);
-        Err("OCR is only available on macOS".into())
-    }
-}
-
-#[cfg(target_os = "macos")]
-mod mac_ocr {
-    use std::ffi::{CStr, c_char, c_void};
-    use std::io::Cursor;
-
-    type Id = *mut c_void;
-    type Sel = *mut c_void;
-
-    #[link(name = "Vision", kind = "framework")]
-    unsafe extern "C" {}
-    #[link(name = "Foundation", kind = "framework")]
-    unsafe extern "C" {}
-    #[link(name = "objc")]
-    unsafe extern "C" {
-        fn objc_getClass(name: *const c_char) -> Id;
-        fn sel_registerName(name: *const c_char) -> Sel;
-        fn objc_autoreleasePoolPush() -> *mut c_void;
-        fn objc_autoreleasePoolPop(pool: *mut c_void);
-        fn objc_msgSend();
-    }
-
-    unsafe fn msg_id(obj: Id, sel: Sel) -> Id {
-        let f: unsafe extern "C" fn(Id, Sel) -> Id = unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
-        unsafe { f(obj, sel) }
-    }
-
-    unsafe fn msg_void(obj: Id, sel: Sel) {
-        let f: unsafe extern "C" fn(Id, Sel) = unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
-        unsafe { f(obj, sel) }
-    }
-
-    pub fn recognize_text_rgba(width: u32, height: u32, rgba: &[u8]) -> Result<String, String> {
-        let img = image::RgbaImage::from_raw(width, height, rgba.to_vec())
-            .ok_or_else(|| "invalid image buffer".to_string())?;
-        // Upscale small terminal crops (e.g. a single 16px-tall console line) so
-        // Vision has enough pixel height per glyph.
-        let prepared = if width < 400 || height < 120 {
-            image::imageops::resize(
-                &img,
-                width.saturating_mul(2).min(4096),
-                height.saturating_mul(2).min(4096),
-                image::imageops::FilterType::CatmullRom,
-            )
-        } else {
-            img
-        };
-        let mut png = Vec::new();
-        prepared
-            .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
-            .map_err(|e| format!("PNG encode failed: {e}"))?;
-
-        unsafe {
-            let pool = objc_autoreleasePoolPush();
-            let result = recognize_png(&png);
-            objc_autoreleasePoolPop(pool);
-            result
-        }
-    }
-
-    unsafe fn recognize_png(png: &[u8]) -> Result<String, String> {
-        let ns_data = unsafe { objc_getClass(c"NSData".as_ptr()) };
-        let ns_dict = unsafe { objc_getClass(c"NSDictionary".as_ptr()) };
-        let ns_array = unsafe { objc_getClass(c"NSArray".as_ptr()) };
-        let vn_req_cls = unsafe { objc_getClass(c"VNRecognizeTextRequest".as_ptr()) };
-        let vn_handler_cls = unsafe { objc_getClass(c"VNImageRequestHandler".as_ptr()) };
-        if ns_data.is_null()
-            || ns_dict.is_null()
-            || ns_array.is_null()
-            || vn_req_cls.is_null()
-            || vn_handler_cls.is_null()
-        {
-            return Err("Vision framework unavailable".into());
-        }
-
-        let alloc_sel = unsafe { sel_registerName(c"alloc".as_ptr()) };
-        let init_sel = unsafe { sel_registerName(c"init".as_ptr()) };
-        let release_sel = unsafe { sel_registerName(c"release".as_ptr()) };
-
-        let data_fn: unsafe extern "C" fn(Id, Sel, *const c_void, usize) -> Id =
-            unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
-        let data = unsafe {
-            data_fn(
-                ns_data,
-                sel_registerName(c"dataWithBytes:length:".as_ptr()),
-                png.as_ptr().cast(),
-                png.len(),
-            )
-        };
-        if data.is_null() {
-            return Err("NSData allocation failed".into());
-        }
-
-        let req = unsafe { msg_id(msg_id(vn_req_cls, alloc_sel), init_sel) };
-        if req.is_null() {
-            return Err("VNRecognizeTextRequest init failed".into());
-        }
-        // VNRequestTextRecognitionLevelAccurate = 0
-        let set_level_fn: unsafe extern "C" fn(Id, Sel, isize) =
-            unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
-        unsafe { set_level_fn(req, sel_registerName(c"setRecognitionLevel:".as_ptr()), 0) };
-        // Disable prose autocorrection so IPs, commands, and hex strings stay exact.
-        let set_corr_fn: unsafe extern "C" fn(Id, Sel, u8) =
-            unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
-        unsafe { set_corr_fn(req, sel_registerName(c"setUsesLanguageCorrection:".as_ptr()), 0) };
-
-        let empty_dict = unsafe { msg_id(ns_dict, sel_registerName(c"dictionary".as_ptr())) };
-        let init_handler_fn: unsafe extern "C" fn(Id, Sel, Id, Id) -> Id =
-            unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
-        let handler = unsafe {
-            init_handler_fn(
-                msg_id(vn_handler_cls, alloc_sel),
-                sel_registerName(c"initWithData:options:".as_ptr()),
-                data,
-                empty_dict,
-            )
-        };
-        if handler.is_null() {
-            unsafe { msg_void(req, release_sel) };
-            return Err("VNImageRequestHandler init failed".into());
-        }
-
-        let array_with_obj_fn: unsafe extern "C" fn(Id, Sel, Id) -> Id =
-            unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
-        let requests = unsafe { array_with_obj_fn(ns_array, sel_registerName(c"arrayWithObject:".as_ptr()), req) };
-
-        let perform_fn: unsafe extern "C" fn(Id, Sel, Id, *mut Id) -> u8 =
-            unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
-        let mut err: Id = std::ptr::null_mut();
-        let ok = unsafe {
-            perform_fn(
-                handler,
-                sel_registerName(c"performRequests:error:".as_ptr()),
-                requests,
-                &mut err,
-            )
-        };
-
-        let mut lines = Vec::new();
-        if ok != 0 {
-            let results = unsafe { msg_id(req, sel_registerName(c"results".as_ptr())) };
-            if !results.is_null() {
-                let count_fn: unsafe extern "C" fn(Id, Sel) -> usize =
-                    unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
-                let obj_at_fn: unsafe extern "C" fn(Id, Sel, usize) -> Id =
-                    unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
-                let top_fn: unsafe extern "C" fn(Id, Sel, usize) -> Id =
-                    unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
-                let utf8_fn: unsafe extern "C" fn(Id, Sel) -> *const c_char =
-                    unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
-
-                let count_sel = unsafe { sel_registerName(c"count".as_ptr()) };
-                let obj_at_sel = unsafe { sel_registerName(c"objectAtIndex:".as_ptr()) };
-                let top_sel = unsafe { sel_registerName(c"topCandidates:".as_ptr()) };
-                let first_sel = unsafe { sel_registerName(c"firstObject".as_ptr()) };
-                let string_sel = unsafe { sel_registerName(c"string".as_ptr()) };
-                let utf8_sel = unsafe { sel_registerName(c"UTF8String".as_ptr()) };
-
-                let n = unsafe { count_fn(results, count_sel) };
-                for i in 0..n {
-                    let obs = unsafe { obj_at_fn(results, obj_at_sel, i) };
-                    if obs.is_null() {
-                        continue;
-                    }
-                    let cands = unsafe { top_fn(obs, top_sel, 1) };
-                    if cands.is_null() {
-                        continue;
-                    }
-                    let top = unsafe { msg_id(cands, first_sel) };
-                    if top.is_null() {
-                        continue;
-                    }
-                    let ns_str = unsafe { msg_id(top, string_sel) };
-                    if ns_str.is_null() {
-                        continue;
-                    }
-                    let ptr = unsafe { utf8_fn(ns_str, utf8_sel) };
-                    if !ptr.is_null() {
-                        let s = unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned();
-                        if !s.is_empty() {
-                            lines.push(s);
-                        }
-                    }
-                }
-            }
-        }
-
-        let err_msg = if ok == 0 {
-            if !err.is_null() {
-                let desc = unsafe { msg_id(err, sel_registerName(c"localizedDescription".as_ptr())) };
-                let utf8_fn: unsafe extern "C" fn(Id, Sel) -> *const c_char =
-                    unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
-                let p = if !desc.is_null() {
-                    unsafe { utf8_fn(desc, sel_registerName(c"UTF8String".as_ptr())) }
-                } else {
-                    std::ptr::null()
-                };
-                if !p.is_null() {
-                    unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
-                } else {
-                    "Vision OCR failed".into()
-                }
-            } else {
-                "Vision OCR failed".into()
-            }
-        } else {
-            String::new()
-        };
-
-        unsafe {
-            msg_void(handler, release_sel);
-            msg_void(req, release_sel);
-        }
-
-        if ok == 0 { Err(err_msg) } else { Ok(lines.join("\n")) }
     }
 }
 
@@ -557,6 +437,17 @@ pub fn hide_local_cursor() {
 pub fn restore_local_cursor() {
     #[cfg(target_os = "macos")]
     mac_cursor::restore_if_transparent();
+}
+
+/// How many times the Mac's clipboard has changed hands
+/// (`-[NSPasteboard changeCount]`): tells whether something was copied on
+/// the Mac in between.
+#[cfg(not(test))]
+pub fn pasteboard_change_count() -> isize {
+    #[cfg(target_os = "macos")]
+    return mac_cursor::pasteboard_change_count();
+    #[cfg(not(target_os = "macos"))]
+    0
 }
 
 #[cfg(target_os = "macos")]
@@ -661,6 +552,26 @@ mod mac_cursor {
                 CursorPtr(cursor)
             })
             .0
+    }
+
+    #[cfg_attr(test, allow(dead_code))]
+    pub fn pasteboard_change_count() -> isize {
+        unsafe {
+            let class = objc_getClass(c"NSPasteboard".as_ptr());
+            if class.is_null() {
+                return 0;
+            }
+            let pool = objc_autoreleasePoolPush();
+            let general = msg_id(class, sel_registerName(c"generalPasteboard".as_ptr()));
+            let count_fn: unsafe extern "C" fn(Id, Sel) -> isize = std::mem::transmute(objc_msgSend as *const c_void);
+            let count = if general.is_null() {
+                0
+            } else {
+                count_fn(general, sel_registerName(c"changeCount".as_ptr()))
+            };
+            objc_autoreleasePoolPop(pool);
+            count
+        }
     }
 
     pub fn set_transparent() {
@@ -784,13 +695,12 @@ pub fn scancode(key: &str) -> Option<u16> {
         "delete" => 0xe053,
         "f11" => 0x57,
         "f12" => 0x58,
-        k if k.len() > 1 && k.starts_with('f') => {
-            let n: u16 = k[1..].parse().ok()?;
-            if !(1..=10).contains(&n) {
-                return None;
-            }
-            0x3b + n - 1
-        }
+        "f24" => 0x76,
+        k if k.len() > 1 && k.starts_with('f') => match k[1..].parse().ok()? {
+            n @ 1..=10 => 0x3b + n - 1,
+            n @ 13..=23 => 0x64 + n - 13,
+            _ => return None,
+        },
         k if k.chars().count() == 1 => {
             let c = k.chars().next()?.to_ascii_lowercase();
             ROWS.iter()
@@ -864,6 +774,9 @@ mod tests {
         assert_eq!(scancode("m"), Some(0x32));
         assert_eq!(scancode("0"), Some(0x0b));
         assert_eq!(scancode("f10"), Some(0x44));
+        assert_eq!(scancode("f13"), Some(0x64));
+        assert_eq!(scancode("f23"), Some(0x6e));
+        assert_eq!(scancode("f25"), None);
         assert_eq!(scancode("left"), Some(0xe04b));
         assert_eq!(scancode("ñ"), None);
     }
@@ -875,6 +788,7 @@ mod tests {
             Input::CancelType,
             Input::Key {
                 key: "a".into(),
+                code: None,
                 down: false,
             },
             Input::Modifier {
@@ -894,6 +808,7 @@ mod tests {
             },
             Input::Key {
                 key: "a".into(),
+                code: None,
                 down: true,
             },
             Input::Modifier {
@@ -906,6 +821,42 @@ mod tests {
             Input::Clipboard("x".into()),
         ];
         assert!(!act.iter().any(Input::passes_view_only));
+        assert!(act.iter().all(Input::is_deliberate));
+        assert!(!release.iter().any(Input::is_deliberate));
+    }
+
+    /// The remote only reaches the Mac's clipboard while the user works on
+    /// that desktop, with less margin when the keyboard is elsewhere.
+    #[test]
+    fn clipboard_needs_recent_input() {
+        let (r, _) = Remote::new(flume::unbounded().0);
+        let ago = |s: u64| Instant::now().checked_sub(Duration::from_secs(s)).unwrap();
+        r.set_focused(true);
+        assert!(!r.clipboard_open(), "nothing done there yet");
+        // The pointer passing over it is not work.
+        r.note_input(&Input::Mouse { x: 1, y: 1, buttons: 0 });
+        assert!(!r.clipboard_open());
+        r.note_input(&Input::Mouse { x: 1, y: 1, buttons: 1 });
+        assert!(r.clipboard_open());
+        for (focused, seconds, open) in [
+            (true, 50, true),
+            (true, 61, false),
+            (false, 5, true),
+            (false, 11, false),
+            (false, 50, false),
+        ] {
+            r.set_focused(focused);
+            r.note_input_at(ago(seconds));
+            assert_eq!(r.clipboard_open(), open, "focused {focused}, {seconds} s ago");
+        }
+        r.note_input_at(Instant::now());
+        r.set_view_only(true);
+        assert!(!r.clipboard_open());
+        r.set_view_only(true);
+        assert_eq!(r.mode_changes(), 1);
+        r.set_view_only(false);
+        assert_eq!(r.mode_changes(), 2);
+        assert!(r.clipboard_open());
     }
 
     #[test]
@@ -932,56 +883,12 @@ mod tests {
         assert!(!unsafe { mac_cursor::transparent_cursor() }.is_null());
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
-    fn vision_ocr_reads_screen_crop() {
-        // Minimal crisp 5x7 bitmap glyphs for digits & dot, rendered onto a white Screen.
-        fn glyph(c: char) -> [u8; 7] {
-            match c {
-                '0' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
-                '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
-                '2' => [0x0E, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1F],
-                '4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
-                '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C],
-                _ => [0; 7],
-            }
-        }
-        let text = "10.0.1.42";
-        let scale = 6u32;
-        let pad = 32u32;
-        let step = 7 * scale;
-        let w = pad * 2 + (text.len() as u32) * step;
-        let h = pad * 2 + 7 * scale;
-        let mut s = Screen::default();
-        s.resize(w, h);
-        // White background in BGRA.
-        for px in s.bgra.as_chunks_mut::<4>().0 {
-            px.copy_from_slice(&[255, 255, 255, 255]);
-        }
-        for (i, ch) in text.chars().enumerate() {
-            let rows = glyph(ch);
-            let gx = pad + (i as u32) * step;
-            for (ry, bits) in rows.iter().enumerate() {
-                for rx in 0..5u32 {
-                    if (bits & (1 << (4 - rx))) != 0 {
-                        for dy in 0..scale {
-                            for dx in 0..scale {
-                                let px_x = gx + rx * scale + dx;
-                                let px_y = pad + (ry as u32) * scale + dy;
-                                let off = ((px_y * w + px_x) * 4) as usize;
-                                s.bgra[off..off + 4].copy_from_slice(&[0, 0, 0, 255]);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        let (cw, ch, rgba) = s.crop_rgba(8, 8, w - 16, h - 16).expect("crop");
-        let recognized = recognize_text_rgba(cw, ch, &rgba).expect("Vision OCR");
-        let compact: String = recognized.chars().filter(|c| !c.is_whitespace()).collect();
-        assert!(
-            compact.contains("10.0.1.42"),
-            "expected Vision OCR to recognize 10.0.1.42, got: {recognized:?}"
-        );
+    fn alt_click_keeps_what_is_held() {
+        let alt = |down| Input::Modifier { which: Mod::Alt, down };
+        let mouse = |buttons| Input::Mouse { x: 3, y: 4, buttons };
+        assert_eq!(alt_click(3, 4, 0), [alt(true), mouse(1), mouse(0), alt(false)]);
+        // The right button, held meanwhile.
+        assert_eq!(alt_click(3, 4, 4), [alt(true), mouse(5), mouse(4), alt(false)]);
     }
 }

@@ -1,6 +1,7 @@
 //! Translate GPUI keystrokes into terminal byte sequences via `libghostty-vt`'s
 //! `GhosttyKeyEncoder` (xterm legacy, modifyOtherKeys, application cursor/keypad,
-//! Option-as-Meta, and the Kitty Keyboard Protocol).
+//! Option-as-Meta, and the Kitty Keyboard Protocol), and the arrow keys a ⌥-click
+//! at the shell prompt types.
 
 use gpui::{Keystroke, Modifiers};
 
@@ -288,6 +289,30 @@ pub fn encode(
     encoded
 }
 
+/// `count` presses (and releases, when the program asked for them) of a
+/// plain key such as `"left"`, encoded for the terminal's current modes
+/// (cursor-key mode, Kitty keyboard): what a ⌥-click at the prompt types.
+pub fn encode_taps(
+    encoder: &mut KeyEncoder,
+    term: &Terminal,
+    key: &str,
+    count: usize,
+    option_as_meta: bool,
+    backspace_ctrl_h: bool,
+) -> Vec<u8> {
+    let Ok(k) = Keystroke::parse(key) else {
+        return Vec::new();
+    };
+    let press = encode(encoder, term, &k, KeyAction::Press, option_as_meta, backspace_ctrl_h).unwrap_or_default();
+    let release = encode(encoder, term, &k, KeyAction::Release, option_as_meta, backspace_ctrl_h).unwrap_or_default();
+    let mut out = Vec::with_capacity((press.len() + release.len()) * count);
+    for _ in 0..count {
+        out.extend_from_slice(&press);
+        out.extend_from_slice(&release);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -314,6 +339,23 @@ mod tests {
                 on_semantic_prompt: Box::new(|_| {}),
             },
         )
+    }
+
+    #[test]
+    fn taps_follow_the_terminal_modes() {
+        let mut term = make_term();
+        let mut enc = KeyEncoder::new();
+        assert_eq!(
+            encode_taps(&mut enc, &term, "left", 3, false, false),
+            b"\x1b[D\x1b[D\x1b[D"
+        );
+        assert_eq!(encode_taps(&mut enc, &term, "right", 0, false, false), b"");
+        term.vt_write(b"\x1b[?1h");
+        assert_eq!(encode_taps(&mut enc, &term, "right", 2, true, false), b"\x1bOC\x1bOC");
+        // Kitty keyboard with event types: each press is followed by its release.
+        term.vt_write(b"\x1b[?1l\x1b[>3u");
+        let both = encode_taps(&mut enc, &term, "left", 1, false, false);
+        assert!(both.starts_with(b"\x1b[") && both.ends_with(b":3D"), "{both:?}");
     }
 
     #[test]

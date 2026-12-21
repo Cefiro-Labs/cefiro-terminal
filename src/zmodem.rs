@@ -4,7 +4,7 @@
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use zmodem2::{Action, Event, FileInfo, Position};
 
@@ -53,6 +53,28 @@ pub fn detect(buf: &[u8]) -> Detect {
         }
     }
     Detect::None
+}
+
+/// Leaves out the requests to send (ZRQINIT) that `sz` repeated while nobody
+/// answered: once refused, asking about them again would make no sense.
+pub fn without_requests(mut buf: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(buf.len());
+    while let Detect::Receive(at) = detect(buf) {
+        // `sz` types "rz\r" before each header, for a shell without autostart.
+        let before = &buf[..at];
+        out.extend_from_slice(before.strip_suffix(b"rz\r").unwrap_or(before));
+        // Type, four bytes of data and the CRC, all in hex; then the line end and XON.
+        let mut end = at + HEX.len();
+        end += buf[end..].iter().take(14).take_while(|b| b.is_ascii_hexdigit()).count();
+        end += buf[end..]
+            .iter()
+            .take(3)
+            .take_while(|b| matches!(**b & 0x7f, b'\r' | b'\n' | 0x11))
+            .count();
+        buf = &buf[end..];
+    }
+    out.extend_from_slice(buf);
+    out
 }
 
 /// What the transfer needs from the session.
@@ -297,10 +319,39 @@ pub fn send(initial: &[u8], io: &mut Io, files: &[PathBuf]) -> Result<Vec<u8>, S
     cancel_peer_on_error(res, io)
 }
 
+/// Blocks (1 KiB) sent before waiting for the peer to acknowledge them, for
+/// peers that take them without pause: at the start, and the most it grows to.
+const WINDOW: usize = 128;
+const MAX_WINDOW: usize = 2048;
+/// A window acknowledged sooner than this doubles the next ones. Waiting for
+/// each caps the speed at one window per round trip; a slow line (serial)
+/// takes longer than this and keeps the first, so ⌃C still stops it soon.
+const GROW_BELOW: Duration = Duration::from_millis(500);
+/// Lets a benchmark compare with a window that doesn't grow.
+#[cfg(test)]
+pub(crate) static FIXED_WINDOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn next_window(window: usize, sent: u64, took: Duration) -> usize {
+    #[cfg(test)]
+    if FIXED_WINDOW.load(std::sync::atomic::Ordering::Relaxed) {
+        return window;
+    }
+    // Only a full window says how the link copes with it.
+    if sent >= window as u64 * 1024 && took < GROW_BELOW {
+        (window * 2).min(MAX_WINDOW)
+    } else {
+        window
+    }
+}
+
 fn send_inner(initial: &[u8], io: &mut Io, files: &[PathBuf]) -> Result<Vec<u8>, String> {
     let mut tx = zmodem2::Sender::new().map_err(|e| format!("{e:?}"))?;
     // The sender applies this only to peers advertising full streaming.
-    tx.set_streaming_window(128);
+    let mut window = WINDOW;
+    tx.set_streaming_window(window);
+    // Where the window under way started in the file, and when.
+    let mut started: Option<(u64, Instant)> = None;
+    let mut waited = false;
     let mut pending = initial.to_vec();
     let mut queue: std::collections::VecDeque<PathBuf> = files.iter().cloned().collect();
     let mut current: Option<(File, String, u64, u64)> = None;
@@ -368,11 +419,20 @@ fn send_inner(initial: &[u8], io: &mut Io, files: &[PathBuf]) -> Result<Vec<u8>,
                 let Some((f, name, total, done)) = current.as_mut() else {
                     return Err(tr!("data request without a file").into());
                 };
-                f.seek(SeekFrom::Start(offset.get() as u64))
-                    .map_err(|e| e.to_string())?;
+                let at = offset.get() as u64;
+                if waited || started.is_none() {
+                    // The first block after an acknowledgement.
+                    if let Some((from, since)) = started {
+                        window = next_window(window, at.saturating_sub(from), since.elapsed());
+                        tx.set_streaming_window(window);
+                    }
+                    started = Some((at, Instant::now()));
+                    waited = false;
+                }
+                f.seek(SeekFrom::Start(at)).map_err(|e| e.to_string())?;
                 read_buf.resize(max_len, 0);
                 let n = f.read(&mut read_buf).map_err(|e| e.to_string())?;
-                *done = offset.get() as u64 + n as u64;
+                *done = at + n as u64;
                 if let Some(l) = progress.line("↑", name, *done, Some(*total), false) {
                     (io.status)(&l);
                 }
@@ -384,6 +444,7 @@ fn send_inner(initial: &[u8], io: &mut Io, files: &[PathBuf]) -> Result<Vec<u8>,
                 {
                     (io.status)(&format!("{l}  ✓"));
                 }
+                started = None;
                 want_next = true;
             }
             Action::Event(Event::SessionCompleted) => {
@@ -397,6 +458,7 @@ fn send_inner(initial: &[u8], io: &mut Io, files: &[PathBuf]) -> Result<Vec<u8>,
             }
             Action::Event(Event::Aborted) => return Err(crate::i18n::tr(PEER_ABORTED).into()),
             Action::Idle if !want_next || backpressured => {
+                waited = true;
                 refill(&mut pending, &mut |b| tx.submit_wire(b), io)?;
             }
             _ => {}
@@ -419,6 +481,30 @@ pub fn download_dir() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_requests_are_left_out() {
+        const REQUEST: &[u8] = b"rz\r**\x18B00000000000000\r\x8a\x11";
+        let mut buf = b"before ".to_vec();
+        buf.extend_from_slice(REQUEST);
+        buf.extend_from_slice(REQUEST);
+        buf.extend_from_slice(b"$ ls 0a1b");
+        assert_eq!(without_requests(&buf), b"before $ ls 0a1b");
+        assert_eq!(without_requests(b"plain **text"), b"plain **text");
+        // Cut short: nothing after it to show.
+        assert_eq!(without_requests(&REQUEST[..12]), b"");
+    }
+
+    /// The window grows only when a full one is acknowledged quickly.
+    #[test]
+    fn send_window_grows_on_fast_links_only() {
+        let (full, fast) = (WINDOW as u64 * 1024, Duration::from_millis(100));
+        assert_eq!(next_window(WINDOW, full, fast), WINDOW * 2);
+        assert_eq!(next_window(WINDOW, full - 1, fast), WINDOW);
+        // 128 KiB at 115200 baud: some 11 s.
+        assert_eq!(next_window(WINDOW, full, Duration::from_secs(11)), WINDOW);
+        assert_eq!(next_window(MAX_WINDOW, full * 100, fast), MAX_WINDOW);
+    }
 
     #[test]
     fn detection() {

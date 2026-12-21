@@ -38,7 +38,7 @@ pub fn fortinet_login_url_with_realm(server: &str, realm: &str) -> Result<String
         || s.bytes()
             .any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'/' | b'?' | b'#' | b'@' | b'\\'))
     {
-        return Err("servidor VPN no válido".into());
+        return Err(msg!("invalid VPN server"));
     }
     let authority = if s.contains(':') && !s.starts_with('[') && s.parse::<std::net::Ipv6Addr>().is_ok() {
         format!("[{s}]")
@@ -51,7 +51,7 @@ pub fn fortinet_login_url_with_realm(server: &str, realm: &str) -> Result<String
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
         {
-            return Err("realm de FortiGate no válido".into());
+            return Err(msg!("invalid FortiGate realm"));
         }
         Ok(format!("https://{authority}/remote/saml/start?redirect=1&realm={r}"))
     } else {
@@ -113,6 +113,17 @@ pub struct Redirect {
 pub struct Waiter {
     listener: TcpListener,
     port: u16,
+    pages: [String; 2],
+}
+
+/// What the browser shows for a request that is not a valid sign-in one.
+pub fn forbidden_page() -> String {
+    msg!("This isn't a valid request for the Cefiro Terminal sign-in.")
+}
+
+/// What the browser shows for a request that is not the sign-in's answer.
+pub fn not_found_page() -> String {
+    msg!("This isn't the sign-in answer Cefiro Terminal is waiting for.")
 }
 
 impl Waiter {
@@ -121,15 +132,25 @@ impl Waiter {
     pub fn bind(port: u16) -> Result<Waiter, String> {
         let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|e| {
             if e.kind() == io::ErrorKind::AddrInUse {
-                format!(
-                    "el puerto {port} del Mac está ocupado (¿está abierto FortiClient o Cisco Secure Client?): ciérralo y vuelve a intentarlo"
-                )
+                msg!("the Mac's port {port} is in use (is FortiClient or Cisco Secure Client open?): close it and try again")
             } else {
-                format!("no se puede escuchar en 127.0.0.1:{port}: {e}")
+                msg!("can't listen on 127.0.0.1:{port}: {e}")
             }
         })?;
         listener.set_nonblocking(true).map_err(|e| e.to_string())?;
-        Ok(Waiter { listener, port })
+        Ok(Waiter {
+            listener,
+            port,
+            pages: [forbidden_page(), not_found_page()],
+        })
+    }
+
+    /// Replaces the texts of the pages the browser gets for requests that
+    /// are not the redirect ([`forbidden_page`], [`not_found_page`]), say
+    /// with their translation.
+    pub fn with_pages(mut self, forbidden: String, not_found: String) -> Waiter {
+        self.pages = [forbidden, not_found];
+        self
     }
 
     pub fn port(&self) -> u16 {
@@ -157,21 +178,15 @@ impl Waiter {
         let bound_port = self.listener.local_addr().map_or(port, |a| a.port());
         loop {
             if cancelled() {
-                return Err("inicio de sesión cancelado".into());
+                return Err(msg!("sign-in cancelled"));
             }
             if start.elapsed() > timeout {
-                return Err(format!(
-                    "el inicio de sesión en el navegador no terminó en {} minutos",
-                    timeout.as_secs() / 60
-                ));
+                let minutes = timeout.as_secs() / 60;
+                return Err(msg!("the sign-in in the browser didn't finish in {minutes} minutes"));
             }
             while let Ok((mut stream, bytes, request_line)) = rx.try_recv() {
                 if !is_valid_saml_request(&bytes, bound_port) {
-                    let _ = reply(
-                        &mut stream,
-                        "403 Forbidden",
-                        "Solicitud no válida para el inicio de sesión de Cefiro Terminal.",
-                    );
+                    let _ = reply(&mut stream, "403 Forbidden", &self.pages[0]);
                     continue;
                 }
                 if wanted(&request_line) {
@@ -181,11 +196,7 @@ impl Waiter {
                         bytes,
                     });
                 }
-                let _ = reply(
-                    &mut stream,
-                    "404 Not Found",
-                    "No es la respuesta del inicio de sesión que espera Cefiro Terminal.",
-                );
+                let _ = reply(&mut stream, "404 Not Found", &self.pages[1]);
             }
             match self.listener.accept() {
                 Ok((mut s, peer)) if peer.ip().is_loopback() => {
@@ -256,7 +267,7 @@ fn read_head(stream: &mut TcpStream) -> io::Result<Vec<u8>> {
     while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
         let rem = deadline
             .checked_duration_since(Instant::now())
-            .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "cabecera agotada"))?;
+            .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "request head timed out"))?;
         stream.set_read_timeout(Some(rem.max(Duration::from_millis(50))))?;
         let n = stream.read(&mut chunk)?;
         if n == 0 {
@@ -394,7 +405,7 @@ mod tests {
         assert!(
             w.wait(Duration::from_secs(5), &|_| true, &|| true)
                 .unwrap_err()
-                .contains("cancelado")
+                .contains("cancelled")
         );
     }
 

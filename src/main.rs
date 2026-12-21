@@ -5,7 +5,11 @@ mod i18n;
 #[cfg(test)]
 mod audit_tests;
 mod cert_store;
+#[cfg(test)]
+mod ci_tests;
+mod cli;
 mod config;
+mod conn_test;
 mod dashboard;
 mod draft;
 mod forward;
@@ -19,6 +23,9 @@ mod keys;
 mod known_hosts;
 mod logs_dialog;
 mod menu;
+mod palette;
+#[cfg(test)]
+mod perf_probes;
 mod profile_editor;
 mod profiles;
 mod program_status;
@@ -38,16 +45,23 @@ mod settings_dialog;
 mod sftp_panel;
 mod shell_integration;
 mod sidebar;
+mod snippets;
+mod snippets_dialog;
 mod ssh;
 mod ssh_config;
+mod ssh_keys;
+mod ssh_keys_dialog;
 #[cfg(test)]
 mod ssh_tests;
 mod state;
 mod telnet;
 mod term_options;
 mod terminal_view;
+mod text_area;
 mod text_input;
 mod theme;
+mod transfer;
+mod transfer_dialog;
 mod truenas;
 mod truenas_view;
 mod ui;
@@ -69,10 +83,10 @@ use terminal_view::{
     ToggleReadOnly, ZoomIn, ZoomOut, ZoomReset,
 };
 use workspace::{
-    About, CheckForUpdates, CloseActive, ConnectGateway, DisconnectGateway, EqualizeSplits, FindInPanes, Hide,
-    HideOthers, Minimize, NewTab, NewWindow, NextTab, OpenSettings, OpenVmSettings, PrevTab, QuickConnect, Quit,
-    SavedLayouts, ShowAll, ShowSessionDetails, SplitDown, SplitRight, ToggleSftp, ToggleSidebar, ToggleSplitZoom,
-    ToggleStatusBar, Zoom,
+    About, CheckForUpdates, CloseActive, CommandPalette, ConnectGateway, DisconnectGateway, EqualizeSplits,
+    FindInPanes, Hide, HideOthers, Minimize, NewTab, NewWindow, NextTab, OpenSettings, OpenSnippets, OpenVmSettings,
+    PrevTab, QuickConnect, Quit, SavedLayouts, ShowAll, ShowSessionDetails, SplitDown, SplitRight, ToggleSftp,
+    ToggleSidebar, ToggleSplitZoom, ToggleStatusBar, Zoom,
 };
 
 fn load_system_mono_fonts(cx: &App) {
@@ -92,7 +106,13 @@ fn load_system_mono_fonts(cx: &App) {
 
 /// The app's menu bar. Rebuilt when the gateways or their tunnels change.
 fn install_menus(gateways: &[gateway::Gateway], cx: &mut App) {
-    cx.set_menus(vec![
+    cx.set_menus(app_menus(gateways));
+}
+
+/// The menus of the menu bar, with the VM `gateways` in theirs. The command
+/// palette lists the same actions with the same labels.
+pub(crate) fn app_menus(gateways: &[gateway::Gateway]) -> Vec<Menu> {
+    vec![
         Menu {
             name: "Cefiro Terminal".into(),
             items: vec![
@@ -136,6 +156,8 @@ fn install_menus(gateways: &[gateway::Gateway], cx: &mut App) {
                 MenuItem::action(tr!("Find in All Panes…"), FindInPanes),
                 MenuItem::action(tr!("Clear Buffer"), ClearBuffer),
                 MenuItem::separator(),
+                MenuItem::action(tr!("Snippets…"), OpenSnippets),
+                MenuItem::separator(),
                 MenuItem::action(tr!("Read-Only Mode"), ToggleReadOnly),
                 MenuItem::action(tr!("Send BREAK (serial)"), SendBreak),
             ],
@@ -143,6 +165,8 @@ fn install_menus(gateways: &[gateway::Gateway], cx: &mut App) {
         Menu {
             name: tr!("View").into(),
             items: vec![
+                MenuItem::action(tr!("Command Palette…"), CommandPalette),
+                MenuItem::separator(),
                 MenuItem::action(tr!("Sidebar"), ToggleSidebar),
                 MenuItem::action(tr!("Status Bar"), ToggleStatusBar),
                 MenuItem::action(tr!("Files (SFTP)"), ToggleSftp),
@@ -170,7 +194,7 @@ fn install_menus(gateways: &[gateway::Gateway], cx: &mut App) {
                 MenuItem::action(tr!("Previous Tab"), PrevTab),
             ],
         },
-    ]);
+    ]
 }
 
 fn load_vm_gateways() -> Vec<gateway::Gateway> {
@@ -270,11 +294,62 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("--vmd") {
         vmd::run_daemon();
     }
+    // `--profile <name|id>` or a destination: confirmed in this app, or
+    // handed to the one already running.
+    let raw_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let request = match cli::parse_args(raw_args.clone()) {
+        Ok(cli::Args::None) => None,
+        Ok(cli::Args::Help) => {
+            println!("{}", cli::usage());
+            return;
+        }
+        Ok(cli::Args::Request(req, wire)) => Some((req, wire)),
+        Err(e) => {
+            eprintln!("cefiro-terminal: {e}\n\n{}", cli::usage());
+            std::process::exit(2);
+        }
+    };
+    if let Some((_, wire)) = &request {
+        match cli::forward(wire) {
+            cli::Forwarded::Sent => {
+                println!(
+                    "{}",
+                    tr!("Sent to the Cefiro Terminal already open: confirm there to connect.")
+                );
+                return;
+            }
+            cli::Forwarded::Refused(e) => {
+                eprintln!("cefiro-terminal: {e}");
+                std::process::exit(1);
+            }
+            cli::Forwarded::NotRunning => {
+                if cli::relaunch_detached(&raw_args) {
+                    return;
+                }
+            }
+        }
+    }
+    let (incoming_tx, incoming_rx) = flume::unbounded::<cli::Incoming>();
     let app = Application::new().with_assets(icons::Assets);
     // Dock icon (or the app opened again) with no visible window: closing the
     // last window keeps the app running, so this must bring one back.
     app.on_reopen(workspace::reopen);
-    app.run(|cx: &mut App| {
+    // ssh://, vnc:// and rdp:// links, at launch or later: queued until the
+    // windows are open, then confirmed one at a time.
+    let links = incoming_tx.clone();
+    app.on_open_urls(move |urls| {
+        for url in urls {
+            let msg = match cli::parse_link(&url) {
+                Ok(t) => cli::Incoming::Request(cli::Request::Target(t), cli::Source::Link),
+                Err(error) => cli::Incoming::Invalid {
+                    what: cli::quote(&url),
+                    error,
+                },
+            };
+            let _ = links.send(msg);
+        }
+    });
+    app.run(move |cx: &mut App| {
         let dark = matches!(
             cx.window_appearance(),
             WindowAppearance::Dark | WindowAppearance::VibrantDark
@@ -311,6 +386,10 @@ fn main() {
                 ws.open_settings(window, cx);
             });
         });
+        // With no window to handle it, it opens one first.
+        cx.on_action(|_: &OpenSnippets, cx| {
+            workspace::with_active_or_new_window(cx, |ws, window, cx| ws.open_snippets(window, cx));
+        });
         cx.on_action(|a: &DisconnectGateway, _| {
             let id = a.id.clone();
             std::thread::spawn(move || {
@@ -335,7 +414,21 @@ fn main() {
         cx.on_action(|_: &Quit, cx| {
             workspace::save_and_quit(cx);
         });
+        // Settings are written on their own thread: finish before quitting.
+        cx.on_app_quit(|_| {
+            settings::flush();
+            async {}
+        })
+        .detach();
+        // Proxy passwords of older versions move to the Keychain.
+        profiles::start_secret_migration();
         workspace::open_initial_windows(cx);
         cx.activate(true);
+        // Later launches with a request hand it over to this app.
+        cli::listen(incoming_tx.clone());
+        if let Some((req, _)) = request {
+            let _ = incoming_tx.send(cli::Incoming::Request(req, cli::Source::CommandLine));
+        }
+        workspace::serve_requests(incoming_rx, cx);
     });
 }

@@ -6,186 +6,51 @@
 //!   are inlined when importing, so the configuration is self-contained and
 //!   can live in the Keychain. `auth-user-pass` is answered with the user and
 //!   password Cefiro Terminal keeps, through a file only the gateway sees.
+//!   What is allowed is decided by the rules the agent checks too
+//!   ([`proto::ovpn`]).
 //! - openconnect (Cisco AnyConnect, GlobalProtect, Ivanti/Pulse, Fortinet…)
 //!   and openfortivpn: server, user and password; the client asks for OTP
 //!   codes while connecting.
-//! - IPsec (IKEv2): server, identities and EAP password or a PKCS#12
-//!   certificate, turned into a swanctl.conf for the gateway's own charon.
+//! - IPsec (IKEv2, IKEv1 with XAuth): typed settings ([`proto::ipsec::Spec`])
+//!   that the agent turns into a swanctl.conf for the gateway's own charon;
+//!   agents of protocol 1 get that file made here, by the same code.
+//!
+//! Errors are [`VpnError`]s: an English `msg!` text (the app translates it
+//! with `vm_text`) and the [`VpnField`] it is about, so the gateway editor
+//! opens that section and focuses the field.
 
+pub use cefiro_terminal_vm_proto as proto;
+pub use proto::{Field as VpnField, Invalid as VpnError, PeerField};
+
+use proto::ovpn;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
-/// Directives whose argument is a file that can be written inline.
-const INLINE: &[&str] = &[
-    "ca",
-    "cert",
-    "key",
-    "tls-auth",
-    "tls-crypt",
-    "tls-crypt-v2",
-    "extra-certs",
-    "dh",
-    "crl-verify",
-];
-
-/// Inline PEM/key blocks whose contents are not OpenVPN directives.
-const OVPN_OPAQUE_TAGS: &[&str] = &[
-    "ca",
-    "cert",
-    "key",
-    "tls-auth",
-    "tls-crypt",
-    "tls-crypt-v2",
-    "extra-certs",
-    "dh",
-    "secret",
-    "crl-verify",
-    "pkcs12",
-];
-
-/// Directives dropped from imported configurations: hooks, logging and
-/// process management that Cefiro Terminal does itself (`--up`, `--down`, its own log),
-/// or that only make sense on the machine the profile was exported for.
-/// Common in real profiles (`setenv FORWARD_COMPATIBLE 1` in OpenVPN Access
-/// Server ones, `script-security 2` + `up update-resolv-conf` on Linux), so
-/// they are removed rather than refused.
-const STRIPPED_OVPN_DIRECTIVES: &[&str] = &[
-    "script-security",
-    "up",
-    "down",
-    "down-pre",
-    "up-delay",
-    "up-restart",
-    "route-up",
-    "route-pre-down",
-    "ipchange",
-    "user",
-    "group",
-    "setenv",
-    "setenv-safe",
-    "log",
-    "log-append",
-    "status",
-    "writepid",
-    "daemon",
-    "cd",
-    "tmp-dir",
-];
-
-/// Directives that load code, run commands, read other files of the VM or
-/// open a control channel: a profile with them is refused.
-const FORBIDDEN_OVPN_DIRECTIVES: &[&str] = &[
-    "client-connect",
-    "client-disconnect",
-    "learn-address",
-    "auth-user-pass-verify",
-    "tls-verify",
-    "tls-crypt-v2-verify",
-    "client-crresponse",
-    "dns-updown",
-    "iproute",
-    "plugin",
-    "pkcs11-providers",
-    "engine",
-    "config",
-    "management",
-    "askpass",
-    "chroot",
-    "ifconfig-pool-persist",
-    "replay-persist",
-    "inetd",
-    "tls-export-cert",
-    "capath",
-    "client-config-dir",
-    "genkey",
-    "dev-node",
-    "http-proxy-user-pass",
-];
-
-const OVPN_FILE_DIRECTIVES: &[&str] = &[
-    "ca",
-    "cert",
-    "key",
-    "tls-auth",
-    "tls-crypt",
-    "tls-crypt-v2",
-    "extra-certs",
-    "dh",
-    "secret",
-    "crl-verify",
-    "pkcs12",
-];
-
 const MAX_INLINE_FILE_BYTES: u64 = 1 << 20;
 
-/// Tokenizes one OpenVPN configuration line, handling single/double quotes,
-/// backslash escapes and `#`/`;` comments.
-fn tokenize_ovpn_line(line: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
-    let mut cur = String::new();
-    let mut in_token = false;
-    let mut quote: Option<char> = None;
-    let mut chars = line.chars().peekable();
-    while let Some(c) = chars.next() {
-        if let Some(q) = quote {
-            if c == '\\' && q == '"' {
-                if let Some(next) = chars.next() {
-                    cur.push(next);
-                }
-            } else if c == q {
-                quote = None;
-            } else {
-                cur.push(c);
-            }
-            continue;
-        }
-        match c {
-            '#' | ';' if !in_token => break,
-            '"' | '\'' => {
-                quote = Some(c);
-                in_token = true;
-            }
-            '\\' => {
-                in_token = true;
-                if let Some(next) = chars.next() {
-                    cur.push(next);
-                }
-            }
-            c if c.is_whitespace() => {
-                if in_token {
-                    tokens.push(std::mem::take(&mut cur));
-                    in_token = false;
-                }
-            }
-            _ => {
-                in_token = true;
-                cur.push(c);
-            }
-        }
-    }
-    if in_token {
-        tokens.push(cur);
-    }
-    tokens
+fn config_error(message: String) -> VpnError {
+    VpnError::new(VpnField::Config, message)
+}
+
+fn one_line(field: VpnField, v: &str) -> Result<(), VpnError> {
+    proto::one_line(field, v)
 }
 
 /// Reads an external file referenced by a `.ovpn`, confined strictly within `dir`
 /// (rejecting absolute paths, `..`, symlink escapes, oversized files and `</` tags).
-fn read_confined_ovpn_file(dir: &Path, file: &str) -> Result<String, String> {
+fn read_confined_ovpn_file(dir: &Path, file: &str) -> Result<String, VpnError> {
     let bytes = read_confined_ovpn_bytes(dir, file)?;
-    let body = String::from_utf8(bytes).map_err(|_| format!("{file}: no es un archivo de texto"))?;
+    let body = String::from_utf8(bytes).map_err(|_| config_error(msg!("{file} isn't a text file")))?;
     if body.contains("</") {
-        return Err(format!(
-            "el archivo {file} contiene una etiqueta de cierre `</` no válida"
-        ));
+        return Err(config_error(msg!("the file {file} has an invalid closing tag `</`")));
     }
     Ok(body)
 }
 
 /// The bytes of a file a `.ovpn` names, confined like [`read_confined_ovpn_file`].
-fn read_confined_ovpn_bytes(dir: &Path, file: &str) -> Result<Vec<u8>, String> {
+fn read_confined_ovpn_bytes(dir: &Path, file: &str) -> Result<Vec<u8>, VpnError> {
     let rel = Path::new(file);
     if file.is_empty()
         || rel.is_absolute()
@@ -194,27 +59,37 @@ fn read_confined_ovpn_bytes(dir: &Path, file: &str) -> Result<Vec<u8>, String> {
             .components()
             .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir))
     {
-        return Err(format!("ruta no permitida en la configuración OpenVPN: {file}"));
+        return Err(config_error(msg!(
+            "path not allowed in the OpenVPN configuration: {file}"
+        )));
     }
-    let base = std::fs::canonicalize(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let target = std::fs::canonicalize(dir.join(rel)).map_err(|e| format!("{file}: {e}"))?;
+    let io = |e: std::io::Error, what: &str| config_error(format!("{what}: {e}"));
+    let base = std::fs::canonicalize(dir).map_err(|e| io(e, &dir.display().to_string()))?;
+    let target = std::fs::canonicalize(dir.join(rel)).map_err(|e| io(e, file))?;
     if !target.starts_with(&base) {
-        return Err(format!(
-            "el archivo {file} apunta fuera de la carpeta del .ovpn y no se leerá"
-        ));
+        return Err(config_error(msg!(
+            "the file {file} points outside the folder of the .ovpn and won't be read"
+        )));
     }
-    let meta = std::fs::metadata(&target).map_err(|e| format!("{file}: {e}"))?;
+    let meta = std::fs::metadata(&target).map_err(|e| io(e, file))?;
     if meta.len() > MAX_INLINE_FILE_BYTES {
-        return Err(format!("el archivo {file} supera el límite de 1 MiB"));
+        return Err(config_error(msg!("the file {file} is over the 1 MiB limit")));
     }
-    std::fs::read(&target).map_err(|e| format!("{file}: {e}"))
+    std::fs::read(&target).map_err(|e| io(e, file))
+}
+
+/// The error for a file a pasted configuration names.
+fn outside_file(file: &str) -> VpnError {
+    config_error(msg!(
+        "the configuration refers to the outside file “{file}”: import the .ovpn from its folder instead of pasting it"
+    ))
 }
 
 /// Inlines the files a `.ovpn` refers to (relative to `dir`, when importing
 /// from disk). Pass `dir = None` when pasting from the clipboard so external
 /// host files are never read. Also returns the user and password of an
 /// `auth-user-pass FILE`, if it names one.
-pub fn inline_ovpn(text: &str, dir: Option<&Path>) -> Result<(String, Option<(String, String)>), String> {
+pub fn inline_ovpn(text: &str, dir: Option<&Path>) -> Result<(String, Option<(String, String)>), VpnError> {
     let mut out = String::with_capacity(text.len());
     let mut creds = None;
     let mut in_tag: Option<String> = None;
@@ -228,30 +103,24 @@ pub fn inline_ovpn(text: &str, dir: Option<&Path>) -> Result<(String, Option<(St
             }
             continue;
         }
-        if let Some(inner) = trimmed.strip_prefix('<').and_then(|s| s.strip_suffix('>')) {
-            let lower = inner.to_ascii_lowercase();
-            if OVPN_OPAQUE_TAGS.contains(&lower.as_str()) {
-                in_tag = Some(lower);
-                out.push_str(line);
-                out.push('\n');
-                continue;
-            }
+        if let Some(tag) = ovpn::opens_tag(trimmed) {
+            in_tag = Some(tag);
+            out.push_str(line);
+            out.push('\n');
+            continue;
         }
-        let words = tokenize_ovpn_line(line);
-        let Some(first) = words.first() else {
+        let words = ovpn::tokenize(line).map_err(|v| config_error(v.message()))?;
+        let Some(directive) = ovpn::directive(&words) else {
             out.push_str(line);
             out.push('\n');
             continue;
         };
-        let directive = first.trim_start_matches('-').to_ascii_lowercase();
-        if INLINE.contains(&directive.as_str())
+        if ovpn::INLINE.contains(&directive.as_str())
             && let Some(file) = words.get(1)
             && file != "[inline]"
         {
             let Some(base) = dir else {
-                return Err(format!(
-                    "la configuración referencia el archivo externo «{file}»; impórtala desde su carpeta con «Importar…»"
-                ));
+                return Err(outside_file(file));
             };
             let body = read_confined_ovpn_file(base, file)?;
             out.push_str(&format!("<{directive}>\n{}\n</{directive}>\n", body.trim_end()));
@@ -269,9 +138,7 @@ pub fn inline_ovpn(text: &str, dir: Option<&Path>) -> Result<(String, Option<(St
             && file != "[inline]"
         {
             let Some(base) = dir else {
-                return Err(format!(
-                    "la configuración referencia el archivo externo «{file}»; impórtala desde su carpeta con «Importar…»"
-                ));
+                return Err(outside_file(file));
             };
             use base64::Engine;
             let body = base64::engine::general_purpose::STANDARD.encode(read_confined_ovpn_bytes(base, file)?);
@@ -314,28 +181,24 @@ pub fn ovpn_needs_password(config: &str) -> bool {
             }
             continue;
         }
-        if let Some(inner) = trimmed.strip_prefix('<').and_then(|s| s.strip_suffix('>')) {
-            let lower = inner.to_ascii_lowercase();
-            if OVPN_OPAQUE_TAGS.contains(&lower.as_str()) {
-                in_tag = Some(lower);
-                continue;
-            }
+        if let Some(tag) = ovpn::opens_tag(trimmed) {
+            in_tag = Some(tag);
+            continue;
         }
-        let words = tokenize_ovpn_line(line);
-        if words
-            .first()
-            .is_some_and(|w| w.trim_start_matches('-').eq_ignore_ascii_case("auth-user-pass"))
-        {
+        let words = ovpn::tokenize(line).unwrap_or_default();
+        if ovpn::directive(&words).as_deref() == Some("auth-user-pass") {
             return true;
         }
     }
     false
 }
 
-/// Sanitizes an OpenVPN config: rejects dangerous execution/file directives,
-/// strips hooks/privilege lines that Cefiro Terminal manages itself, and optionally
-/// rewrites `auth-user-pass` to `auth-user-pass auth.txt`.
-pub fn sanitize_ovpn(config: &str, with_auth_file: bool) -> Result<String, String> {
+/// Sanitizes an OpenVPN config with the rules the agent checks
+/// ([`ovpn::check_guest`]): refuses directives that run commands or read
+/// files, removes hooks and logging that Cefiro Terminal does itself
+/// ([`ovpn::STRIPPED`]), and optionally rewrites `auth-user-pass` to
+/// `auth-user-pass auth.txt`. Whatever it returns, the agent accepts.
+pub fn sanitize_ovpn(config: &str, with_auth_file: bool) -> Result<String, VpnError> {
     let mut out = String::with_capacity(config.len());
     let mut in_tag: Option<String> = None;
     for line in config.lines() {
@@ -348,55 +211,37 @@ pub fn sanitize_ovpn(config: &str, with_auth_file: bool) -> Result<String, Strin
             }
             continue;
         }
-        if let Some(inner) = trimmed.strip_prefix('<').and_then(|s| s.strip_suffix('>')) {
-            let lower = inner.to_ascii_lowercase();
-            if OVPN_OPAQUE_TAGS.contains(&lower.as_str()) {
-                in_tag = Some(lower);
-                out.push_str(line);
-                out.push('\n');
-                continue;
-            }
-            if lower == "connection" || lower == "/connection" {
-                out.push_str(line);
-                out.push('\n');
-                continue;
-            }
+        if let Some(tag) = ovpn::opens_tag(trimmed) {
+            in_tag = Some(tag);
+            out.push_str(line);
+            out.push('\n');
+            continue;
         }
-        let words = tokenize_ovpn_line(line);
-        let Some(first) = words.first() else {
+        if ovpn::is_connection_tag(trimmed) {
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
+        let words = ovpn::tokenize(line).map_err(|v| config_error(v.message()))?;
+        let Some(directive) = ovpn::directive(&words) else {
             out.push_str(line);
             out.push('\n');
             continue;
         };
-        let directive = first.trim_start_matches('-').to_ascii_lowercase();
-        if directive == "providers" {
-            let valid =
-                words.len() == 3 && words[1].eq_ignore_ascii_case("legacy") && words[2].eq_ignore_ascii_case("default");
-            if !valid {
-                return Err(
-                    "la configuración OpenVPN contiene una directiva no permitida por seguridad: providers".into(),
-                );
-            }
-            out.push_str(line);
-            out.push('\n');
-            continue;
+        if ovpn::is_forbidden(&directive, &words) {
+            return Err(config_error(ovpn::Violation::Forbidden(directive).message()));
         }
-        if directive.starts_with("management") || FORBIDDEN_OVPN_DIRECTIVES.contains(&directive.as_str()) {
-            return Err(format!(
-                "la configuración OpenVPN contiene una directiva no permitida por seguridad: {directive}"
-            ));
+        if ovpn::names_outside_file(&directive, &words) {
+            return Err(config_error(msg!(
+                "the directive `{directive}` with an outside file isn't allowed: import the .ovpn again from its folder"
+            )));
         }
-        if OVPN_FILE_DIRECTIVES.contains(&directive.as_str()) && words.get(1).is_some_and(|a| a != "[inline]") {
-            return Err(format!(
-                "la directiva `{directive}` con un archivo externo no está permitida: vuelve a importar el .ovpn desde su carpeta"
-            ));
-        }
-        if STRIPPED_OVPN_DIRECTIVES.contains(&directive.as_str()) {
+        if ovpn::STRIPPED.contains(&directive.as_str()) {
             continue;
         }
         if directive == "auth-user-pass" {
             if with_auth_file {
-                out.push_str("auth-user-pass auth.txt\n");
+                out.push_str(&format!("auth-user-pass {}\n", ovpn::AUTH_FILE));
             } else {
                 out.push_str("auth-user-pass\n");
             }
@@ -406,23 +251,24 @@ pub fn sanitize_ovpn(config: &str, with_auth_file: bool) -> Result<String, Strin
         out.push('\n');
     }
     if let Some(tag) = in_tag {
-        return Err(format!(
-            "etiqueta en línea sin cerrar en la configuración OpenVPN: <{tag}>"
-        ));
+        return Err(config_error(ovpn::Violation::UnclosedTag(tag).message()));
     }
     Ok(out)
 }
 
 /// The `vpn` object of a `gw_up` request for an OpenVPN configuration.
-pub fn openvpn_request(config: &str, user: &str, password: &str) -> Result<Value, String> {
-    one_line("el usuario", user)?;
-    one_line("la contraseña", password)?;
+pub fn openvpn_request(config: &str, user: &str, password: &str) -> Result<Value, VpnError> {
+    one_line(VpnField::User, user)?;
+    one_line(VpnField::Password, password)?;
     if !ovpn_needs_password(config) {
         let clean = sanitize_ovpn(config, false)?;
         return Ok(json!({ "type": "openvpn", "config": clean }));
     }
     if user.is_empty() {
-        return Err("el servidor OpenVPN pide usuario y contraseña: escríbelos en el gateway".into());
+        return Err(VpnError::new(
+            VpnField::User,
+            msg!("the OpenVPN server asks for a user and password: type them in the gateway"),
+        ));
     }
     let clean = sanitize_ovpn(config, true)?;
     Ok(json!({
@@ -443,14 +289,6 @@ pub const OPENCONNECT_PROTOCOLS: &[(&str, &str)] = &[
     ("array", "Array"),
 ];
 
-fn one_line(what: &str, v: &str) -> Result<(), String> {
-    if v.contains(['\n', '\r', '\0']) {
-        Err(format!("{what} no puede tener saltos de línea ni caracteres nulos"))
-    } else {
-        Ok(())
-    }
-}
-
 /// The `vpn` object of a `gw_up` request for openconnect.
 pub fn openconnect_request(
     protocol: &str,
@@ -458,20 +296,20 @@ pub fn openconnect_request(
     user: &str,
     password: &str,
     authgroup: &str,
-) -> Result<Value, String> {
+) -> Result<Value, VpnError> {
     if !OPENCONNECT_PROTOCOLS.iter().any(|(p, _)| *p == protocol) {
-        return Err(format!("protocolo desconocido: {protocol}"));
+        return Err(VpnError::new(VpnField::Protocol, msg!("unknown protocol: {protocol}")));
     }
     if server.trim().is_empty() {
-        return Err("falta el servidor de la VPN".into());
+        return Err(VpnError::new(VpnField::Server, msg!("the VPN server is missing")));
     }
-    for (what, v) in [
-        ("el servidor", server),
-        ("el usuario", user),
-        ("la contraseña", password),
-        ("el grupo", authgroup),
+    for (field, v) in [
+        (VpnField::Server, server),
+        (VpnField::User, user),
+        (VpnField::Password, password),
+        (VpnField::Group, authgroup),
     ] {
-        one_line(what, v)?;
+        one_line(field, v)?;
     }
     Ok(json!({
         "type": "openconnect",
@@ -485,9 +323,12 @@ pub fn openconnect_request(
 
 /// Turns an openconnect request into a single sign-on one (Cisco SAML in
 /// the Mac's browser, see [`crate::saml`]): no password goes to the VM.
-pub fn openconnect_saml(mut req: Value) -> Result<Value, String> {
+pub fn openconnect_saml(mut req: Value) -> Result<Value, VpnError> {
     if req["protocol"] != "anyconnect" {
-        return Err("el inicio de sesión SAML en el navegador solo está disponible para Cisco AnyConnect".into());
+        return Err(VpnError::new(
+            VpnField::Protocol,
+            msg!("single sign-on in the browser is only available for Cisco AnyConnect"),
+        ));
     }
     if let Some(o) = req.as_object_mut() {
         o.remove("password");
@@ -498,16 +339,16 @@ pub fn openconnect_saml(mut req: Value) -> Result<Value, String> {
 
 /// The `vpn` object of a `gw_up` request for openfortivpn. `trusted_cert`
 /// holds SHA-256 digests of server certificates, separated by commas or spaces.
-pub fn openfortivpn_request(server: &str, user: &str, password: &str, trusted_cert: &str) -> Result<Value, String> {
+pub fn openfortivpn_request(server: &str, user: &str, password: &str, trusted_cert: &str) -> Result<Value, VpnError> {
     if server.trim().is_empty() {
-        return Err("falta el servidor de la VPN".into());
+        return Err(VpnError::new(VpnField::Server, msg!("the VPN server is missing")));
     }
-    for (what, v) in [
-        ("el servidor", server),
-        ("el usuario", user),
-        ("la contraseña", password),
+    for (field, v) in [
+        (VpnField::Server, server),
+        (VpnField::User, user),
+        (VpnField::Password, password),
     ] {
-        one_line(what, v)?;
+        one_line(field, v)?;
     }
     let mut certs: Vec<String> = Vec::new();
     for raw in trusted_cert
@@ -516,13 +357,17 @@ pub fn openfortivpn_request(server: &str, user: &str, password: &str, trusted_ce
         .filter(|c| !c.is_empty())
     {
         if !raw.chars().all(|ch| ch.is_ascii_hexdigit() || ch == ':') {
-            return Err(format!("huella de certificado no válida: {raw}"));
+            return Err(VpnError::new(
+                VpnField::ServerCert,
+                msg!("invalid certificate fingerprint: {raw}"),
+            ));
         }
         let hex: String = raw.chars().filter(|&ch| ch != ':').collect();
         if hex.len() != 64 {
-            return Err(format!(
-                "la huella SHA-256 debe tener 64 dígitos hexadecimales (tiene {}): {raw}",
-                hex.len()
+            let n = hex.len();
+            return Err(VpnError::new(
+                VpnField::ServerCert,
+                msg!("the SHA-256 fingerprint must have 64 hex digits (it has {n}): {raw}"),
             ));
         }
         certs.push(hex.to_ascii_lowercase());
@@ -610,297 +455,108 @@ impl IpsecOptions {
     }
 }
 
-/// A swanctl.conf string value, quoted.
-fn swan_str(what: &str, v: &str) -> Result<String, String> {
-    one_line(what, v)?;
-    Ok(format!("\"{}\"", v.replace('\\', "\\\\").replace('"', "\\\"")))
-}
-
-/// A swanctl.conf secret: quoted, or base64 when swanctl would read it as
-/// hex or base64 (`0x…`, `0s…`).
-fn swan_secret(what: &str, v: &str) -> Result<String, String> {
-    use base64::Engine;
-    one_line(what, v)?;
-    let low = v.to_ascii_lowercase();
-    if low.starts_with("0x") || low.starts_with("0s") {
-        Ok(format!(
-            "\"0s{}\"",
-            base64::engine::general_purpose::STANDARD.encode(v.as_bytes())
-        ))
-    } else {
-        swan_str(what, v)
-    }
-}
-
-/// A proposal list as typed (`aes256-sha256-modp2048, aes128…`), checked.
-fn swan_proposals(what: &str, v: &str) -> Result<String, String> {
-    let list: Vec<&str> = v.split([',', ' ']).map(str::trim).filter(|p| !p.is_empty()).collect();
-    if list
-        .iter()
-        .any(|p| !p.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'))
-    {
-        return Err(format!("{what}: solo letras, números y guiones, separados por comas"));
-    }
-    Ok(list.join(","))
-}
-
-/// Networks for `remote_ts` (`10.0.0.0/8, 192.168.1.0/24`), checked.
-fn swan_routes(v: &str) -> Result<String, String> {
-    let mut out = Vec::new();
-    for net in v.split([',', ' ', ';']).map(str::trim).filter(|n| !n.is_empty()) {
-        let (addr, len) = net.split_once('/').unwrap_or((net, ""));
-        let ip: std::net::IpAddr = addr.parse().map_err(|_| format!("red no válida en las rutas: {net}"))?;
-        let max = if ip.is_ipv4() { 32 } else { 128 };
-        if !len.is_empty() && len.parse::<u8>().map_or(true, |l| l > max) {
-            return Err(format!("prefijo no válido en las rutas: {net}"));
-        }
-        out.push(net.to_string());
-    }
-    Ok(out.join(","))
-}
-
-/// Splits a PEM bundle into individual `-----BEGIN CERTIFICATE-----…-----END CERTIFICATE-----`
-/// blocks so strongSwan loads every root and intermediate CA in `x509ca/`.
-fn split_pem_certs(pem: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut inside = false;
-    for line in pem.lines() {
-        if line.contains("-----BEGIN CERTIFICATE-----") {
-            inside = true;
-            cur.clear();
-        }
-        if inside {
-            cur.push_str(line);
-            cur.push('\n');
-        }
-        if inside && line.contains("-----END CERTIFICATE-----") {
-            inside = false;
-            out.push(std::mem::take(&mut cur));
-        }
-    }
-    out
-}
-
-/// XFRM interface id of the gateway's `ipsec0` (the agent's IPSEC_IF_ID).
-const IPSEC_IF_ID: u32 = 0x52;
-
-/// IKEv1 proposals tried when none are given: what Cisco ASA and most
-/// firewalls offer to their "Cisco IPSec" clients, then strongSwan's.
-const IKEV1_IKE: &str = "aes256-sha1-modp1024,aes128-sha1-modp1024,3des-sha1-modp1024,aes256-sha256-modp2048,default";
-const IKEV1_ESP: &str = "aes256-sha1,aes128-sha1,3des-sha1,default";
-
-/// The `vpn` object of a `gw_up` request for IKEv2 with default settings.
-pub fn ipsec_request(server: &str, remote_id: &str, auth: &IpsecAuth, ca_pem: Option<&str>) -> Result<Value, String> {
-    ipsec_request_with(server, remote_id, auth, ca_pem, &IpsecOptions::default())
-}
-
-/// The `vpn` object of a `gw_up` request for IPsec: a swanctl.conf that
-/// routes the tunnel through the gateway's `ipsec0`, plus its files.
+/// The typed settings of an IPsec gateway, as the agent takes them (`vpn.spec`).
 /// `remote_id` defaults to the server name (any, with a pre-shared key);
 /// `ca_pem` replaces the system CAs.
-pub fn ipsec_request_with(
+pub fn ipsec_spec(
     server: &str,
     remote_id: &str,
     auth: &IpsecAuth,
     ca_pem: Option<&str>,
     opts: &IpsecOptions,
-) -> Result<Value, String> {
+) -> Result<proto::ipsec::Spec, VpnError> {
     use base64::Engine;
+    use proto::ipsec::Auth;
     let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
-    let server = server.trim();
-    if server.is_empty() {
-        return Err("falta el servidor de la VPN".into());
-    }
-    let ikev1 = matches!(auth, IpsecAuth::Xauth { .. });
-    let psk = matches!(auth, IpsecAuth::Psk { .. } | IpsecAuth::Xauth { .. });
-    let remote_id = match remote_id.trim() {
-        "" if psk => "%any",
-        "" => server,
-        id => id,
-    };
-    let local_id = opts.local_id.trim();
-    let id_line = |indent: &str| -> Result<String, String> {
-        Ok(if local_id.is_empty() {
-            String::new()
-        } else {
-            format!("{indent}id = {}\n", swan_str("la identidad local", local_id)?)
-        })
-    };
-    let mut files = serde_json::Map::new();
-    let (locals, secrets) = match auth {
-        IpsecAuth::Eap { user, password } => {
-            if user.trim().is_empty() {
-                return Err("falta el usuario".into());
+    let s = |v: &str| v.to_string();
+    let ca = match ca_pem.filter(|c| !c.trim().is_empty()) {
+        Some(pem) => {
+            let certs = proto::ipsec::split_pem_certs(pem);
+            if certs.is_empty() {
+                return Err(VpnError::new(VpnField::Ca, msg!("the CA isn't a PEM certificate")));
             }
-            let user = swan_str("el usuario", user.trim())?;
-            let secret = swan_secret("la contraseña", password)?;
-            (
-                format!(
-                    "    local {{\n      auth = eap\n      eap_id = {user}\n{}    }}\n",
-                    id_line("      ")?
-                ),
-                format!("  eap-cefiro-terminal {{\n    id = {user}\n    secret = {secret}\n  }}\n"),
-            )
+            certs
         }
-        IpsecAuth::Certificate { id, p12, password } => {
-            if p12.is_empty() {
-                return Err("falta el certificado (.p12)".into());
-            }
-            files.insert("pkcs12/client.p12".into(), b64(p12).into());
-            let id_line = if id.trim().is_empty() {
-                String::new()
-            } else {
-                format!("      id = {}\n", swan_str("la identidad", id.trim())?)
-            };
-            (
-                format!("    local {{\n      auth = pubkey\n{id_line}    }}\n"),
-                format!(
-                    "  pkcs12-cefiro-terminal {{\n    file = client.p12\n    secret = {}\n  }}\n",
-                    swan_secret("la contraseña del certificado", password)?
-                ),
-            )
-        }
+        None => Vec::new(),
+    };
+    let auth = match auth {
+        IpsecAuth::Eap { user, password } => Auth::Eap {
+            user: s(user),
+            password: s(password),
+        },
+        IpsecAuth::Certificate { id, p12, password } => Auth::Certificate {
+            id: s(id),
+            p12: b64(p12),
+            password: s(password),
+        },
+        IpsecAuth::Psk { secret } => Auth::Psk { secret: s(secret) },
         IpsecAuth::CertificateEap {
             id,
             p12,
             p12_password,
             user,
             password,
-        } => {
-            if p12.is_empty() {
-                return Err("falta el certificado (.p12)".into());
-            }
-            if user.trim().is_empty() {
-                return Err("falta el usuario".into());
-            }
-            files.insert("pkcs12/client.p12".into(), b64(p12).into());
-            let id_line = if id.trim().is_empty() {
-                String::new()
-            } else {
-                format!("      id = {}\n", swan_str("la identidad", id.trim())?)
-            };
-            let user = swan_str("el usuario", user.trim())?;
-            (
-                format!(
-                    "    local-1 {{\n      auth = pubkey\n{id_line}    }}\n    local-2 {{\n      auth = eap\n      eap_id = {user}\n    }}\n"
-                ),
-                format!(
-                    "  pkcs12-cefiro-terminal {{\n    file = client.p12\n    secret = {}\n  }}\n  eap-cefiro-terminal {{\n    id = {user}\n    secret = {}\n  }}\n",
-                    swan_secret("la contraseña del certificado", p12_password)?,
-                    swan_secret("la contraseña", password)?
-                ),
-            )
-        }
-        IpsecAuth::Psk { secret } => {
-            if secret.is_empty() {
-                return Err("falta la clave compartida".into());
-            }
-            (
-                format!("    local {{\n      auth = psk\n{}    }}\n", id_line("      ")?),
-                format!(
-                    "  ike-cefiro-terminal {{\n    secret = {}\n  }}\n",
-                    swan_secret("la clave compartida", secret)?
-                ),
-            )
-        }
-        IpsecAuth::Xauth { psk, user, password } => {
-            if psk.is_empty() {
-                return Err("falta la clave compartida del grupo".into());
-            }
-            if user.trim().is_empty() {
-                return Err("falta el usuario".into());
-            }
-            let user = swan_str("el usuario", user.trim())?;
-            (
-                format!(
-                    "    local-1 {{\n      auth = psk\n{}    }}\n    local-2 {{\n      auth = xauth\n      xauth_id = {user}\n    }}\n",
-                    id_line("      ")?
-                ),
-                format!(
-                    "  ike-cefiro-terminal {{\n    secret = {}\n  }}\n  xauth-cefiro-terminal {{\n    id = {user}\n    secret = {}\n  }}\n",
-                    swan_secret("la clave compartida", psk)?,
-                    swan_secret("la contraseña", password)?
-                ),
-            )
-        }
+        } => Auth::CertificateEap {
+            id: s(id),
+            p12: b64(p12),
+            p12_password: s(p12_password),
+            user: s(user),
+            password: s(password),
+        },
+        IpsecAuth::Xauth { psk, user, password } => Auth::Xauth {
+            psk: s(psk),
+            user: s(user),
+            password: s(password),
+        },
     };
-    if let Some(ca) = ca_pem.filter(|c| !c.trim().is_empty()) {
-        let certs = split_pem_certs(ca);
-        if certs.is_empty() {
-            return Err("la CA no es un certificado PEM".into());
-        }
-        if certs.len() == 1 {
-            files.insert("x509ca/ca.pem".into(), b64(certs[0].as_bytes()).into());
-        } else {
-            for (i, cert) in certs.iter().enumerate() {
-                files.insert(format!("x509ca/ca-{i}.pem"), b64(cert.as_bytes()).into());
-            }
-        }
-    }
-    // Optional lines: none of them with the default options.
-    let mut conn_extra = String::new();
-    let ike = match swan_proposals("las propuestas IKE", &opts.ike)? {
-        p if p.is_empty() && ikev1 => IKEV1_IKE.to_string(),
-        p => p,
+    let spec = proto::ipsec::Spec {
+        server: server.trim().to_string(),
+        remote_id: remote_id.trim().to_string(),
+        local_id: opts.local_id.trim().to_string(),
+        auth,
+        ike: proto::ipsec::parse_proposals(&opts.ike),
+        esp: proto::ipsec::parse_proposals(&opts.esp),
+        dpd: opts.dpd,
+        no_mobike: opts.no_mobike,
+        routes: proto::ipsec::parse_networks(&opts.routes),
+        ca,
     };
-    if !ike.is_empty() {
-        conn_extra += &format!("    proposals = {ike}\n");
-    }
-    if ikev1 {
-        conn_extra += "    aggressive = yes\n";
-    }
-    if opts.no_mobike && !ikev1 {
-        conn_extra += "    mobike = no\n";
-    }
-    let mut child_extra = String::new();
-    let esp = match swan_proposals("las propuestas ESP", &opts.esp)? {
-        p if p.is_empty() && ikev1 => IKEV1_ESP.to_string(),
-        p => p,
-    };
-    if !esp.is_empty() {
-        child_extra += &format!("        esp_proposals = {esp}\n");
-    }
-    let routes = match swan_routes(&opts.routes)? {
-        r if r.is_empty() => "0.0.0.0/0".to_string(),
-        r => r,
-    };
-    let dpd = if opts.dpd == 0 { 30 } else { opts.dpd.clamp(5, 3600) };
-    let remote_auth = if psk { "psk" } else { "pubkey" };
-    let config = format!(
-        "connections {{
-  cefiro-terminal {{
-    version = {version}
-    remote_addrs = {server}
-    vips = 0.0.0.0
-    if_id_in = {IPSEC_IF_ID}
-    if_id_out = {IPSEC_IF_ID}
-    dpd_delay = {dpd}s
-{conn_extra}{locals}    remote {{
-      auth = {remote_auth}
-      id = {remote_id}
-    }}
-    children {{
-      cefiro-terminal {{
-        remote_ts = {routes}
-{child_extra}        if_id_in = {IPSEC_IF_ID}
-        if_id_out = {IPSEC_IF_ID}
-        set_mark_out = 0/0x1
-        updown = /usr/sbin/cefiro-terminal-vm-agent ipsec-updown
-        start_action = start
-        dpd_action = restart
-      }}
-    }}
-  }}
-}}
-secrets {{
-{secrets}}}
-",
-        version = if ikev1 { 1 } else { 2 },
-        server = swan_str("el servidor", server)?,
-        remote_id = swan_str("la identidad del servidor", remote_id)?,
-    );
-    Ok(json!({ "type": "ipsec", "config": config, "files": files }))
+    // The same checks the agent makes.
+    proto::ipsec::swanctl(&spec, proto::ipsec::UPDOWN)?;
+    Ok(spec)
+}
+
+/// The `vpn` object of a `gw_up` request for IKEv2 with default settings,
+/// as agents of protocol 1 take it.
+pub fn ipsec_request(server: &str, remote_id: &str, auth: &IpsecAuth, ca_pem: Option<&str>) -> Result<Value, VpnError> {
+    ipsec_request_with(server, remote_id, auth, ca_pem, &IpsecOptions::default())
+}
+
+/// The `vpn` object of a `gw_up` request for IPsec as agents of protocol 1
+/// take it: a swanctl.conf, made here, plus its files.
+pub fn ipsec_request_with(
+    server: &str,
+    remote_id: &str,
+    auth: &IpsecAuth,
+    ca_pem: Option<&str>,
+    opts: &IpsecOptions,
+) -> Result<Value, VpnError> {
+    let spec = ipsec_spec(server, remote_id, auth, ca_pem, opts)?;
+    let made = proto::ipsec::swanctl(&spec, proto::ipsec::UPDOWN)?;
+    Ok(json!({ "type": "ipsec", "config": made.config, "files": made.files }))
+}
+
+/// The `vpn` object of a `gw_up` request for IPsec with typed settings
+/// (protocol 2): the agent writes the swanctl.conf itself.
+pub fn ipsec_request_typed(
+    server: &str,
+    remote_id: &str,
+    auth: &IpsecAuth,
+    ca_pem: Option<&str>,
+    opts: &IpsecOptions,
+) -> Result<Value, VpnError> {
+    let spec = ipsec_spec(server, remote_id, auth, ca_pem, opts)?;
+    Ok(json!({ "type": "ipsec", "spec": spec }))
 }
 
 fn is_false(b: &bool) -> bool {
@@ -956,11 +612,11 @@ fn put(req: &mut Value, key: &str, value: impl Into<Value>) {
 /// Minimum TLS versions offered in the editors.
 pub const TLS_VERSIONS: &[&str] = &["1.0", "1.1", "1.2", "1.3"];
 
-fn check_tls(v: &str) -> Result<(), String> {
+fn check_tls(v: &str) -> Result<(), VpnError> {
     if v.is_empty() || TLS_VERSIONS.contains(&v) {
         Ok(())
     } else {
-        Err(format!("versión de TLS no válida: {v}"))
+        Err(VpnError::new(VpnField::Tls, msg!("invalid TLS version: {v}")))
     }
 }
 
@@ -1020,7 +676,7 @@ fn host_port(v: &str) -> (&str, Option<&str>) {
 }
 
 /// Applies `opts` to a sanitized OpenVPN configuration.
-pub fn apply_openvpn_options(config: &str, opts: &OpenvpnOptions) -> Result<String, String> {
+pub fn apply_openvpn_options(config: &str, opts: &OpenvpnOptions) -> Result<String, VpnError> {
     if opts.is_default() {
         return Ok(config.to_string());
     }
@@ -1028,11 +684,11 @@ pub fn apply_openvpn_options(config: &str, opts: &OpenvpnOptions) -> Result<Stri
         "" => None,
         "udp" => Some("udp"),
         "tcp" => Some("tcp-client"),
-        p => return Err(format!("protocolo OpenVPN no válido: {p}")),
+        p => return Err(VpnError::new(VpnField::Protocol, msg!("invalid OpenVPN protocol: {p}"))),
     };
     check_tls(&opts.tls_min)?;
     let server = opts.server.trim();
-    one_line("el servidor", server)?;
+    one_line(VpnField::Server, server)?;
     let mut out = String::with_capacity(config.len() + 256);
     let mut in_tag: Option<String> = None;
     let mut first_port: Option<String> = None;
@@ -1046,23 +702,25 @@ pub fn apply_openvpn_options(config: &str, opts: &OpenvpnOptions) -> Result<Stri
             }
             continue;
         }
-        if let Some(inner) = trimmed.strip_prefix('<').and_then(|s| s.strip_suffix('>')) {
-            let lower = inner.to_ascii_lowercase();
-            if lower == "connection" && !server.is_empty() {
-                return Err("el perfil tiene bloques <connection>: cambia el servidor en el propio .ovpn".into());
-            }
-            if OVPN_OPAQUE_TAGS.contains(&lower.as_str()) {
-                in_tag = Some(lower);
-            }
+        if trimmed.eq_ignore_ascii_case("<connection>") && !server.is_empty() {
+            return Err(VpnError::new(
+                VpnField::Server,
+                msg!("the profile has <connection> blocks: change the server in the .ovpn itself"),
+            ));
+        }
+        if let Some(tag) = ovpn::opens_tag(trimmed) {
+            in_tag = Some(tag);
             out.push_str(line);
             out.push('\n');
             continue;
         }
-        let words = tokenize_ovpn_line(line);
-        let directive = words
-            .first()
-            .map(|w| w.trim_start_matches('-').to_ascii_lowercase())
-            .unwrap_or_default();
+        if trimmed.starts_with('<') && trimmed.ends_with('>') {
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
+        let words = ovpn::tokenize(line).map_err(|v| config_error(v.message()))?;
+        let directive = ovpn::directive(&words).unwrap_or_default();
         match directive.as_str() {
             "remote" => {
                 if first_port.is_none() {
@@ -1084,15 +742,15 @@ pub fn apply_openvpn_options(config: &str, opts: &OpenvpnOptions) -> Result<Stri
         out.push_str(line);
         out.push('\n');
     }
-    out.push_str("# Cefiro Terminal: opciones del editor de gateways\n");
+    out.push_str("# Cefiro Terminal: gateway editor options\n");
     if !server.is_empty() {
         let (host, port) = host_port(server);
         let port = port.map(str::to_string).or(first_port).unwrap_or_else(|| "1194".into());
         if host.is_empty() || host.starts_with('-') || host.contains(char::is_whitespace) {
-            return Err(format!("servidor no válido: {server}"));
+            return Err(VpnError::new(VpnField::Server, msg!("invalid server: {server}")));
         }
         if port.parse::<u16>().map_or(true, |p| p == 0) {
-            return Err(format!("puerto no válido: {port}"));
+            return Err(VpnError::new(VpnField::Server, msg!("invalid port: {port}")));
         }
         out.push_str(&format!("remote {host} {port}\n"));
     }
@@ -1126,13 +784,16 @@ pub fn apply_openvpn_options(config: &str, opts: &OpenvpnOptions) -> Result<Stri
 
 /// Replaces the client certificate and key of an OpenVPN configuration with
 /// an inline PKCS#12 (base64).
-pub fn replace_ovpn_client_cert(config: &str, p12_b64: &str) -> Result<String, String> {
+pub fn replace_ovpn_client_cert(config: &str, p12_b64: &str) -> Result<String, VpnError> {
     use base64::Engine;
     let p12 = base64::engine::general_purpose::STANDARD
         .decode(p12_b64.trim())
-        .map_err(|_| "el certificado de cliente no es válido".to_string())?;
+        .map_err(|_| VpnError::new(VpnField::ClientCert, msg!("the client certificate isn't valid")))?;
     if p12.is_empty() {
-        return Err("falta el certificado de cliente".into());
+        return Err(VpnError::new(
+            VpnField::ClientCert,
+            msg!("the client certificate is missing"),
+        ));
     }
     let mut out = String::with_capacity(config.len() + p12_b64.len() + 32);
     let mut in_tag: Option<(String, bool)> = None;
@@ -1148,23 +809,17 @@ pub fn replace_ovpn_client_cert(config: &str, p12_b64: &str) -> Result<String, S
             }
             continue;
         }
-        if let Some(inner) = trimmed.strip_prefix('<').and_then(|s| s.strip_suffix('>')) {
-            let lower = inner.to_ascii_lowercase();
-            if OVPN_OPAQUE_TAGS.contains(&lower.as_str()) {
-                let skip = matches!(lower.as_str(), "cert" | "key" | "pkcs12");
-                in_tag = Some((lower, skip));
-                if !skip {
-                    out.push_str(line);
-                    out.push('\n');
-                }
-                continue;
+        if let Some(tag) = ovpn::opens_tag(trimmed) {
+            let skip = matches!(tag.as_str(), "cert" | "key" | "pkcs12");
+            in_tag = Some((tag, skip));
+            if !skip {
+                out.push_str(line);
+                out.push('\n');
             }
+            continue;
         }
-        let words = tokenize_ovpn_line(line);
-        let directive = words
-            .first()
-            .map(|w| w.trim_start_matches('-').to_ascii_lowercase())
-            .unwrap_or_default();
+        let words = ovpn::tokenize(line).map_err(|v| config_error(v.message()))?;
+        let directive = ovpn::directive(&words).unwrap_or_default();
         if matches!(directive.as_str(), "cert" | "key" | "pkcs12" | "askpass") {
             continue;
         }
@@ -1190,7 +845,7 @@ pub fn openvpn_request_with(
     password: &str,
     opts: &OpenvpnOptions,
     secrets: &VpnSecrets,
-) -> Result<Value, String> {
+) -> Result<Value, VpnError> {
     let source = if opts.cert {
         replace_ovpn_client_cert(config, &secrets.cert)?
     } else {
@@ -1200,8 +855,8 @@ pub fn openvpn_request_with(
     let mut cfg = apply_openvpn_options(req["config"].as_str().unwrap_or_default(), opts)?;
     let key_password = secrets.key_password.as_str();
     if !key_password.is_empty() {
-        one_line("la contraseña de la clave", key_password)?;
-        cfg.push_str("askpass key-pass.txt\n");
+        one_line(VpnField::CertPassword, key_password)?;
+        cfg.push_str(&format!("askpass {}\n", ovpn::ASKPASS_FILE));
         let files = req
             .as_object_mut()
             .map(|o| o.entry("files").or_insert_with(|| json!({})));
@@ -1276,15 +931,15 @@ impl OpenconnectOptions {
 /// Adds `opts` (and the secrets they use) to an openconnect request. With
 /// default options the request does not change, so existing gateways keep
 /// their fingerprint.
-pub fn openconnect_options(req: &mut Value, opts: &OpenconnectOptions, secrets: &VpnSecrets) -> Result<(), String> {
-    for (what, key, v) in [
-        ("el grupo de usuario", "usergroup", &opts.usergroup),
-        ("el certificado del servidor", "servercert", &opts.servercert),
+pub fn openconnect_options(req: &mut Value, opts: &OpenconnectOptions, secrets: &VpnSecrets) -> Result<(), VpnError> {
+    for (field, key, v) in [
+        (VpnField::UserGroup, "usergroup", &opts.usergroup),
+        (VpnField::ServerCert, "servercert", &opts.servercert),
     ] {
         let v = v.trim();
-        one_line(what, v)?;
+        one_line(field, v)?;
         if v.contains(char::is_whitespace) {
-            return Err(format!("{what} no puede tener espacios"));
+            return Err(VpnError::new(field, msg!("{} can't have spaces", field.what())));
         }
         if !v.is_empty() {
             put(req, key, v);
@@ -1293,17 +948,20 @@ pub fn openconnect_options(req: &mut Value, opts: &OpenconnectOptions, secrets: 
     let mut o = serde_json::Map::new();
     if !opts.os.is_empty() {
         if !OPENCONNECT_OS.iter().any(|(os, _)| *os == opts.os) {
-            return Err(format!("sistema operativo no válido: {}", opts.os));
+            return Err(VpnError::new(
+                VpnField::Os,
+                msg!("invalid operating system: {}", opts.os),
+            ));
         }
         o.insert("os".into(), opts.os.clone().into());
     }
-    for (what, key, v) in [
-        ("el User-Agent", "useragent", &opts.useragent),
-        ("la versión", "version_string", &opts.version_string),
-        ("el nombre del equipo", "local_hostname", &opts.local_hostname),
+    for (field, key, v) in [
+        (VpnField::UserAgent, "useragent", &opts.useragent),
+        (VpnField::VersionString, "version_string", &opts.version_string),
+        (VpnField::LocalHostname, "local_hostname", &opts.local_hostname),
     ] {
         let v = v.trim();
-        one_line(what, v)?;
+        one_line(field, v)?;
         if !v.is_empty() {
             o.insert(key.into(), v.into());
         }
@@ -1325,19 +983,22 @@ pub fn openconnect_options(req: &mut Value, opts: &OpenconnectOptions, secrets: 
         "totp" | "hotp" => {
             let seed = secrets.token.trim();
             if seed.is_empty() {
-                return Err("falta la semilla del token OTP".into());
+                return Err(VpnError::new(VpnField::Token, msg!("the OTP token seed is missing")));
             }
-            one_line("la semilla del token", seed)?;
+            one_line(VpnField::Token, seed)?;
             o.insert("token_mode".into(), opts.token.clone().into());
             o.insert("token_secret".into(), seed.into());
         }
-        t => return Err(format!("tipo de token no válido: {t}")),
+        t => return Err(VpnError::new(VpnField::Token, msg!("invalid token type: {t}"))),
     }
     if opts.cert {
         if secrets.cert.is_empty() {
-            return Err("falta el certificado de cliente".into());
+            return Err(VpnError::new(
+                VpnField::ClientCert,
+                msg!("the client certificate is missing"),
+            ));
         }
-        one_line("la contraseña del certificado", &secrets.key_password)?;
+        one_line(VpnField::CertPassword, &secrets.key_password)?;
         o.insert("cert".into(), secrets.cert.clone().into());
         if !secrets.key_password.is_empty() {
             o.insert("cert_password".into(), secrets.key_password.clone().into());
@@ -1381,7 +1042,7 @@ impl FortivpnOptions {
 }
 
 /// Adds `opts` to an openfortivpn request (unchanged with default options).
-pub fn openfortivpn_options(req: &mut Value, opts: &FortivpnOptions, secrets: &VpnSecrets) -> Result<(), String> {
+pub fn openfortivpn_options(req: &mut Value, opts: &FortivpnOptions, secrets: &VpnSecrets) -> Result<(), VpnError> {
     let mut o = serde_json::Map::new();
     let realm = opts.realm.trim();
     if !realm.is_empty() {
@@ -1389,13 +1050,16 @@ pub fn openfortivpn_options(req: &mut Value, opts: &FortivpnOptions, secrets: &V
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
         {
-            return Err(format!("realm no válido: {realm}"));
+            return Err(VpnError::new(VpnField::Realm, msg!("invalid realm: {realm}")));
         }
         o.insert("realm".into(), realm.into());
     }
     if opts.cert {
         if secrets.cert.is_empty() || secrets.key.is_empty() {
-            return Err("falta el certificado de cliente o su clave privada".into());
+            return Err(VpnError::new(
+                VpnField::ClientCert,
+                msg!("the client certificate or its private key is missing"),
+            ));
         }
         o.insert("user_cert".into(), secrets.cert.clone().into());
         o.insert("user_key".into(), secrets.key.clone().into());
@@ -1530,26 +1194,35 @@ impl WgDoc {
         out
     }
 
-    /// What is wrong with it, if anything.
-    pub fn check_interface(&self) -> Result<(), String> {
+    /// What is wrong with its `[Interface]`, if anything.
+    pub fn check_interface(&self) -> Result<(), VpnError> {
         let fields = [
-            ("la clave privada", &self.private_key),
-            ("las direcciones", &self.address),
-            ("el DNS", &self.dns),
-            ("el MTU", &self.mtu),
-            ("el puerto", &self.listen_port),
+            (VpnField::PrivateKey, &self.private_key),
+            (VpnField::Address, &self.address),
+            (VpnField::Dns, &self.dns),
+            (VpnField::Mtu, &self.mtu),
+            (VpnField::ListenPort, &self.listen_port),
         ];
-        for (what, v) in fields {
-            one_line(what, v)?;
-            if v.contains(['[', ']', '=']) && what != "la clave privada" {
-                return Err(format!("{what} no puede tener «[», «]» ni «=»"));
+        for (field, v) in fields {
+            one_line(field, v)?;
+            if v.contains(['[', ']', '=']) && field != VpnField::PrivateKey {
+                return Err(VpnError::new(
+                    field,
+                    msg!("{} can't have “[”, “]” or “=”", field.what()),
+                ));
             }
         }
         if !wg_key_ok(&self.private_key) {
-            return Err("la clave privada no es válida (32 bytes en base64)".into());
+            return Err(VpnError::new(
+                VpnField::PrivateKey,
+                msg!("the private key isn't valid (32 bytes in base64)"),
+            ));
         }
         if self.address.trim().is_empty() {
-            return Err("falta la dirección de la interfaz (Address)".into());
+            return Err(VpnError::new(
+                VpnField::Address,
+                msg!("the interface address (Address) is missing"),
+            ));
         }
         if !self.mtu.trim().is_empty()
             && self
@@ -1558,43 +1231,72 @@ impl WgDoc {
                 .parse::<u32>()
                 .map_or(true, |m| !(576..=9000).contains(&m))
         {
-            return Err("el MTU debe estar entre 576 y 9000".into());
+            return Err(VpnError::new(
+                VpnField::Mtu,
+                msg!("the MTU must be between 576 and 9000"),
+            ));
         }
         if !self.listen_port.trim().is_empty() && self.listen_port.trim().parse::<u16>().is_err() {
-            return Err("el puerto de escucha no es válido".into());
+            return Err(VpnError::new(
+                VpnField::ListenPort,
+                msg!("the listening port isn't valid"),
+            ));
         }
         Ok(())
     }
-    pub fn check(&self) -> Result<(), String> {
+
+    /// What is wrong with it, if anything.
+    pub fn check(&self) -> Result<(), VpnError> {
         self.check_interface()?;
         if self.peers.is_empty() {
-            return Err("añade al menos un par (peer)".into());
+            return Err(VpnError::new(VpnField::Peers, msg!("add at least one peer")));
         }
         for (i, p) in self.peers.iter().enumerate() {
             let n = i + 1;
-            for v in [
-                &p.public_key,
-                &p.preshared_key,
-                &p.endpoint,
-                &p.allowed_ips,
-                &p.keepalive,
+            let field = |f: PeerField| VpnField::Peer(i, f);
+            for (f, v) in [
+                (PeerField::PublicKey, &p.public_key),
+                (PeerField::PresharedKey, &p.preshared_key),
+                (PeerField::Endpoint, &p.endpoint),
+                (PeerField::AllowedIps, &p.allowed_ips),
+                (PeerField::Keepalive, &p.keepalive),
             ] {
-                one_line("el par", v)?;
+                if v.contains(['\n', '\r', '\0']) {
+                    return Err(VpnError::new(
+                        field(f),
+                        msg!("peer {n} can't have line breaks or null characters"),
+                    ));
+                }
                 if v.contains(['[', ']']) && !v.contains("]:") {
-                    return Err(format!("el par {n} tiene «[» o «]» fuera de un endpoint IPv6"));
+                    return Err(VpnError::new(
+                        field(f),
+                        msg!("peer {n} has “[” or “]” outside an IPv6 endpoint"),
+                    ));
                 }
             }
             if !wg_key_ok(&p.public_key) {
-                return Err(format!("la clave pública del par {n} no es válida"));
+                return Err(VpnError::new(
+                    field(PeerField::PublicKey),
+                    msg!("the public key of peer {n} isn't valid"),
+                ));
             }
             if !p.preshared_key.trim().is_empty() && !wg_key_ok(&p.preshared_key) {
-                return Err(format!("la clave precompartida del par {n} no es válida"));
+                return Err(VpnError::new(
+                    field(PeerField::PresharedKey),
+                    msg!("the preshared key of peer {n} isn't valid"),
+                ));
             }
             if p.allowed_ips.trim().is_empty() {
-                return Err(format!("faltan las IP permitidas (AllowedIPs) del par {n}"));
+                return Err(VpnError::new(
+                    field(PeerField::AllowedIps),
+                    msg!("the allowed IPs (AllowedIPs) of peer {n} are missing"),
+                ));
             }
             if !p.keepalive.trim().is_empty() && p.keepalive.trim().parse::<u16>().is_err() {
-                return Err(format!("el keepalive del par {n} debe ser un número de segundos"));
+                return Err(VpnError::new(
+                    field(PeerField::Keepalive),
+                    msg!("the keepalive of peer {n} must be a number of seconds"),
+                ));
             }
         }
         Ok(())
@@ -1619,13 +1321,13 @@ pub fn wg_public_key(private: &str) -> Option<String> {
 }
 
 /// A new WireGuard private key (`wg genkey`).
-pub fn wg_generate_key() -> Result<String, String> {
+pub fn wg_generate_key() -> Result<String, VpnError> {
     use base64::Engine;
     use std::io::Read;
     let mut k = [0u8; 32];
     std::fs::File::open("/dev/urandom")
         .and_then(|mut f| f.read_exact(&mut k))
-        .map_err(|e| format!("no se pudo generar la clave: {e}"))?;
+        .map_err(|e| VpnError::new(VpnField::PrivateKey, msg!("couldn't generate the key: {e}")))?;
     // Clamped like `wg genkey`, so it reads the same in every tool.
     k[0] &= 248;
     k[31] = (k[31] & 127) | 64;
@@ -1673,6 +1375,15 @@ fn normalize_wireguard(config: &str) -> String {
     out
 }
 
+/// The configuration to take to another device (WireGuard's apps import a
+/// `.conf` or its QR code): what the editor shows, checked as when it is
+/// saved. It holds the private key and the preshared keys, so the editor
+/// warns before it reveals it.
+pub fn wireguard_export(doc: &WgDoc) -> Result<String, VpnError> {
+    doc.check()?;
+    Ok(doc.to_config())
+}
+
 pub fn wireguard_request(config: &str) -> Value {
     json!({ "type": "wireguard", "config": normalize_wireguard(config) })
 }
@@ -1684,7 +1395,8 @@ pub fn fingerprint(vpn: &Value) -> String {
     h.iter().take(5).map(|b| format!("{b:02x}")).collect()
 }
 
-/// One line describing a configuration, for the editor.
+/// One line describing a configuration, for the editor (an English `msg!`
+/// text: show it through `vm_text::translate`).
 pub fn summary(config: &str) -> String {
     let get = |key: &str| {
         config.lines().find_map(|l| {
@@ -1698,31 +1410,31 @@ pub fn summary(config: &str) -> String {
     };
     if config.contains("[Interface]") {
         let peers = config.matches("[Peer]").count();
-        let addr = get("Address").unwrap_or_else(|| "sin dirección".into());
-        let ep = get("Endpoint").unwrap_or_else(|| "sin endpoint".into());
-        format!(
-            "WireGuard · {addr} · {peers} peer{} · {ep}",
-            if peers == 1 { "" } else { "s" }
-        )
+        let addr = get("Address").unwrap_or_else(|| msg!("no address"));
+        let ep = get("Endpoint").unwrap_or_else(|| msg!("no endpoint"));
+        msg!("WireGuard · {addr} · peers: {peers} · {ep}")
     } else {
-        let remote = get("remote").unwrap_or_else(|| "sin servidor (remote)".into());
-        let auth = if ovpn_needs_password(config) {
-            " · usuario y contraseña"
+        let remote = get("remote").unwrap_or_else(|| msg!("no server (remote)"));
+        if ovpn_needs_password(config) {
+            msg!("OpenVPN · {remote} · user and password")
         } else {
-            ""
-        };
-        format!("OpenVPN · {remote}{auth}")
+            msg!("OpenVPN · {remote}")
+        }
     }
 }
 
 /// Checks that `text` looks like the kind of configuration expected.
-pub fn validate(text: &str, wireguard: bool) -> Result<(), String> {
+pub fn validate(text: &str, wireguard: bool) -> Result<(), VpnError> {
     if wireguard {
         if !text.contains("[Interface]") || !text.contains("[Peer]") {
-            return Err("no parece una configuración WireGuard (faltan [Interface] o [Peer])".into());
+            return Err(config_error(msg!(
+                "it doesn't look like a WireGuard configuration ([Interface] or [Peer] is missing)"
+            )));
         }
     } else if !text.lines().any(|l| l.trim_start().starts_with("remote ")) {
-        return Err("no parece una configuración OpenVPN (falta la línea remote)".into());
+        return Err(config_error(msg!(
+            "it doesn't look like an OpenVPN configuration (the remote line is missing)"
+        )));
     }
     Ok(())
 }
@@ -1754,6 +1466,7 @@ mod tests {
         assert!(
             inline_ovpn("ca nope.crt\n", Some(&dir))
                 .unwrap_err()
+                .message
                 .contains("nope.crt")
         );
         // Reject path traversal, absolute paths, clipboard external files, and tag escape.
@@ -1797,6 +1510,159 @@ mod tests {
         assert!(openvpn_request("remote a 1\nauth-user-pass\n", "ana\npw", "x").is_err());
         let r = openvpn_request("remote a 1\n", "", "").unwrap();
         assert!(r.get("files").is_none());
+    }
+
+    /// The import and the agent follow the same rules: whatever the import
+    /// keeps or produces, the agent accepts.
+    #[test]
+    fn import_and_vm_agree_on_openvpn() {
+        use proto::ovpn::{CASES, Import, check_guest};
+        for (profile, import, _) in CASES {
+            let r = sanitize_ovpn(profile, false);
+            match import {
+                Import::Kept => assert_eq!(r.as_deref(), Ok(*profile), "{profile:?}"),
+                Import::Stripped => assert!(r.as_ref().is_ok_and(|c| c != profile), "{profile:?}: {r:?}"),
+                Import::Refused => assert!(r.is_err(), "{profile:?}"),
+            }
+            if let Ok(clean) = &r {
+                assert!(check_guest(clean).is_ok(), "{profile:?} → {clean:?}");
+                for with_auth in [true, false] {
+                    let req = openvpn_request_with(
+                        &format!("{clean}auth-user-pass\n"),
+                        "ana",
+                        "pw",
+                        &OpenvpnOptions {
+                            legacy: true,
+                            mtu: 1400,
+                            ..Default::default()
+                        },
+                        &VpnSecrets {
+                            key_password: if with_auth { "k".into() } else { String::new() },
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+                    let sent = req["config"].as_str().unwrap();
+                    assert!(check_guest(sent).is_ok(), "{sent:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn errors_name_their_field() {
+        let e = openconnect_request("gp", " ", "", "", "").unwrap_err();
+        assert_eq!(
+            (e.field, e.message.as_str()),
+            (VpnField::Server, "the VPN server is missing")
+        );
+        assert_eq!(
+            openconnect_request("gp", "vpn", "a\nb", "", "").unwrap_err().field,
+            VpnField::User
+        );
+        assert_eq!(
+            openconnect_request("gp", "vpn", "", "", "g\0").unwrap_err().field,
+            VpnField::Group
+        );
+        assert_eq!(
+            openfortivpn_request("fw", "", "", "zz").unwrap_err().field,
+            VpnField::ServerCert
+        );
+        let mut req = openconnect_request("gp", "vpn", "", "", "").unwrap();
+        let oc = |o: OpenconnectOptions| openconnect_options(&mut req.clone(), &o, &VpnSecrets::default());
+        assert_eq!(
+            oc(OpenconnectOptions {
+                servercert: "a b".into(),
+                ..Default::default()
+            })
+            .unwrap_err()
+            .field,
+            VpnField::ServerCert
+        );
+        assert_eq!(
+            oc(OpenconnectOptions {
+                token: "totp".into(),
+                ..Default::default()
+            })
+            .unwrap_err()
+            .field,
+            VpnField::Token
+        );
+        assert_eq!(
+            openfortivpn_options(
+                &mut req,
+                &FortivpnOptions {
+                    realm: "a b".into(),
+                    ..Default::default()
+                },
+                &VpnSecrets::default()
+            )
+            .unwrap_err()
+            .field,
+            VpnField::Realm
+        );
+        let e = ipsec_request_with(
+            "vpn",
+            "",
+            &IpsecAuth::Eap {
+                user: "a",
+                password: "",
+            },
+            None,
+            &IpsecOptions {
+                esp: "a;b".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(e.field, VpnField::EspProposals);
+        assert_eq!(validate("x", true).unwrap_err().field, VpnField::Config);
+        let doc = WgDoc::parse(
+            "[Interface]\nPrivateKey = yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=\nAddress = 10.0.0.2/32\n\
+             [Peer]\nPublicKey = HIgo9xNzJMWLKASShiTqIybxZ0U3wGLiUeJ1PKf8ykw=\nAllowedIPs = 0.0.0.0/0\n\
+             [Peer]\nPublicKey = nope\nAllowedIPs = 10.0.0.0/8\n",
+        );
+        let e = doc.check().unwrap_err();
+        assert_eq!(e.field, VpnField::Peer(1, PeerField::PublicKey));
+        assert_eq!(e.message, "the public key of peer 2 isn't valid");
+        let mut no_addr = doc.clone();
+        no_addr.address.clear();
+        assert_eq!(no_addr.check().unwrap_err().field, VpnField::Address);
+    }
+
+    #[test]
+    fn typed_ipsec_makes_the_same_file() {
+        let auth = IpsecAuth::Certificate {
+            id: "ana@corp",
+            p12: b"P12",
+            password: "x",
+        };
+        let opts = IpsecOptions {
+            ike: "aes256-sha256-modp2048".into(),
+            routes: "10.0.0.0/8".into(),
+            ..Default::default()
+        };
+        let typed = ipsec_request_typed(
+            "vpn",
+            "",
+            &auth,
+            Some("-----BEGIN CERTIFICATE-----\nA\n-----END CERTIFICATE-----\n"),
+            &opts,
+        )
+        .unwrap();
+        assert!(typed.get("config").is_none());
+        let spec: proto::ipsec::Spec = serde_json::from_value(typed["spec"].clone()).unwrap();
+        let made = proto::ipsec::swanctl(&spec, proto::ipsec::UPDOWN).unwrap();
+        let legacy = ipsec_request_with(
+            "vpn",
+            "",
+            &auth,
+            Some("-----BEGIN CERTIFICATE-----\nA\n-----END CERTIFICATE-----\n"),
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(legacy["config"], made.config.as_str());
+        assert_eq!(legacy["files"], serde_json::to_value(&made.files).unwrap());
     }
 
     #[test]
@@ -1987,7 +1853,7 @@ mod tests {
         let r = openvpn_request_with(profile, "", "", &opts, &s).unwrap();
         assert_eq!(
             r["config"],
-            "remote a 1\n<ca>\nC\n</ca>\n<pkcs12>\nUDEy\n</pkcs12>\n# Cefiro Terminal: opciones del editor de gateways\naskpass key-pass.txt\n"
+            "remote a 1\n<ca>\nC\n</ca>\n<pkcs12>\nUDEy\n</pkcs12>\n# Cefiro Terminal: gateway editor options\naskpass key-pass.txt\n"
         );
         assert!(openvpn_request_with(profile, "", "", &opts, &VpnSecrets::default()).is_err());
     }
@@ -2272,10 +2138,10 @@ mod tests {
     #[test]
     fn summaries_and_fingerprints() {
         let wg = "[Interface]\nPrivateKey = k\nAddress = 10.8.0.2/24\n[Peer]\nEndpoint = vpn.x:51820\n";
-        assert_eq!(summary(wg), "WireGuard · 10.8.0.2/24 · 1 peer · vpn.x:51820");
+        assert_eq!(summary(wg), "WireGuard · 10.8.0.2/24 · peers: 1 · vpn.x:51820");
         assert_eq!(
             summary("remote vpn.y 443 tcp\nauth-user-pass\n"),
-            "OpenVPN · vpn.y 443 tcp · usuario y contraseña"
+            "OpenVPN · vpn.y 443 tcp · user and password"
         );
         assert!(validate(wg, true).is_ok());
         assert!(validate(wg, false).is_err());

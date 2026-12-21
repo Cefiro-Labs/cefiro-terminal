@@ -9,13 +9,23 @@
 //!   daemon if needed, brings the gateway up with its configuration from the
 //!   Keychain, waits for the tunnel (asking in the tab for the OTP codes or
 //!   push approvals the VPN wants) and returns a stream opened inside it.
-//! - [`console_session`]: the tab of "Conectar" in the Gateways menu.
+//!   A VPN that hangs from another VPN in the sidebar goes out through it:
+//!   the outer ones come up first ([`vm_chain`]), each inside the one above
+//!   it (`gw_up` with `parent`).
+//! - [`console_session`]: the tab of "Connect" in the Gateways menu.
 //! - [`states`]: tunnel states for the sidebar, polled in the background
 //!   while the daemon runs (never starts it).
 //! - [`restart`] and [`reconnect_quietly`]: Settings' Restart VM (also to
 //!   apply new resources), which connects again the gateways that were up.
 //! - [`stats`]: the VM's load, for Settings' Monitoring charts
 //!   ([`crate::vm_monitor`]).
+//! - [`tunnel_log`]: a tunnel's log with its traffic, WireGuard handshake
+//!   and round-trip time ([`Latency`]).
+//!
+//! The VM's agent says what it can do in its `ping` answer ([`AgentCaps`]):
+//! a VM started by an older version (protocol 1) gets requests as it knows
+//! them, and what it cannot do (a VPN inside another, routing rules) fails
+//! with a clear error instead of being ignored.
 //! - [`run_daemon`]: entry point of `cefiro-terminal --vmd`.
 //! - [`stop_for_update`]: stops the daemon for good once an update has
 //!   swapped in the new app (the new app must not keep talking to the old
@@ -52,6 +62,10 @@ pub fn base() -> PathBuf {
 }
 
 fn control() -> PathBuf {
+    #[cfg(test)]
+    if let Some(fake) = tests::FAKE_VM.with_borrow(Clone::clone) {
+        return fake;
+    }
     daemon::control_path(&base())
 }
 
@@ -125,6 +139,54 @@ fn request_raw(req: &Value, timeout: Duration) -> Result<Value, String> {
 /// One request on a fresh control connection; `{"ok":false}` is an error.
 pub fn request(req: &Value) -> Result<Value, String> {
     request_timeout(req, CMD_TIMEOUT)
+}
+
+/// What the running VM's agent can do, from its `ping` answer. Agents of
+/// protocol 1 answer with their version only.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AgentCaps {
+    pub protocol: u32,
+    pub features: Vec<String>,
+}
+
+impl AgentCaps {
+    fn from_ping(v: &Value) -> AgentCaps {
+        AgentCaps {
+            protocol: v["protocol"]
+                .as_u64()
+                .map_or(1, |p| u32::try_from(p).unwrap_or(u32::MAX)),
+            features: v["features"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|f| f.as_str().map(String::from)).collect())
+                .unwrap_or_default(),
+        }
+    }
+
+    pub fn has(&self, feature: &str) -> bool {
+        self.features.iter().any(|f| f == feature)
+    }
+
+    /// `Err` when the agent lacks `feature`, which gateway `name` needs.
+    fn require(&self, feature: &str, name: &str) -> Result<(), String> {
+        if self.has(feature) {
+            Ok(())
+        } else {
+            Err(tr!(
+                "the gateway VM is from an older version of Cefiro Terminal and can't run the VPN “{}” as it is set up: restart the VM in Settings › VPN gateways",
+                name
+            ))
+        }
+    }
+}
+
+/// Asks the running VM what its agent can do.
+fn agent_caps() -> Result<AgentCaps, String> {
+    request_timeout(&json!({ "op": "ping" }), FAST_TIMEOUT).map(|v| AgentCaps::from_ping(&v))
+}
+
+/// A setting the VM code rejected, in the interface language.
+fn vpn_error(e: vpn::VpnError) -> String {
+    crate::vm_text::translate(&e.message)
 }
 
 fn running() -> bool {
@@ -417,8 +479,14 @@ impl IpsecFiles {
     }
 }
 
-/// The `gw_up` request for a gateway, from its Keychain entries.
-fn vpn_request(gw: &Gateway) -> Result<Value, String> {
+/// The `vpn` object of the `gw_up` request for a gateway, from its Keychain
+/// entries, as the VM's agent takes it.
+fn vpn_request(gw: &Gateway, caps: &AgentCaps) -> Result<Value, String> {
+    // The tests' VM never needs what is in the Keychain.
+    #[cfg(test)]
+    if tests::FAKE_VM.with_borrow(Option::is_some) {
+        return Ok(vpn::wireguard_request(&gw.id));
+    }
     let password = || crate::keychain::try_get(&password_account(&gw.id)).map(|o| o.unwrap_or_default());
     let config = || match crate::keychain::try_get(&config_account(&gw.id))? {
         Some(c) => Ok(c),
@@ -431,7 +499,7 @@ fn vpn_request(gw: &Gateway) -> Result<Value, String> {
     match &gw.kind {
         GatewayKind::Wireguard {} => Ok(vpn::wireguard_request(&config()?)),
         GatewayKind::Openvpn { user, options } => {
-            vpn::openvpn_request_with(&config()?, user, &password()?, options, &secrets())
+            vpn::openvpn_request_with(&config()?, user, &password()?, options, &secrets()).map_err(vpn_error)
         }
         GatewayKind::Openconnect {
             protocol,
@@ -441,9 +509,14 @@ fn vpn_request(gw: &Gateway) -> Result<Value, String> {
             saml,
             options,
         } => {
-            let mut req = vpn::openconnect_request(protocol, server, user, &password()?, authgroup)?;
-            vpn::openconnect_options(&mut req, options, &secrets())?;
-            if *saml { vpn::openconnect_saml(req) } else { Ok(req) }
+            let mut req =
+                vpn::openconnect_request(protocol, server, user, &password()?, authgroup).map_err(vpn_error)?;
+            vpn::openconnect_options(&mut req, options, &secrets()).map_err(vpn_error)?;
+            if *saml {
+                vpn::openconnect_saml(req).map_err(vpn_error)
+            } else {
+                Ok(req)
+            }
         }
         GatewayKind::Fortivpn {
             server,
@@ -453,11 +526,12 @@ fn vpn_request(gw: &Gateway) -> Result<Value, String> {
             options,
         } => {
             let mut req = if *saml {
-                vpn::openfortivpn_request(server, "", "", trusted_cert)?
+                vpn::openfortivpn_request(server, "", "", trusted_cert)
             } else {
-                vpn::openfortivpn_request(server, user, &password()?, trusted_cert)?
-            };
-            vpn::openfortivpn_options(&mut req, options, &secrets())?;
+                vpn::openfortivpn_request(server, user, &password()?, trusted_cert)
+            }
+            .map_err(vpn_error)?;
+            vpn::openfortivpn_options(&mut req, options, &secrets()).map_err(vpn_error)?;
             Ok(req)
         }
         GatewayKind::Ipsec {
@@ -508,16 +582,91 @@ fn vpn_request(gw: &Gateway) -> Result<Value, String> {
                     password: &password,
                 }
             };
-            vpn::ipsec_request_with(server, remote_id, &auth, Some(&files.ca), options)
+            // The VM writes the swanctl.conf from typed settings; an older one
+            // takes it made here, by the same code.
+            if caps.has(vpn::proto::FEATURE_IPSEC_SPEC) {
+                vpn::ipsec_request_typed(server, remote_id, &auth, Some(&files.ca), options)
+            } else {
+                vpn::ipsec_request_with(server, remote_id, &auth, Some(&files.ca), options)
+            }
+            .map_err(vpn_error)
         }
         _ => Err(tr!("not a VM gateway").into()),
     }
 }
 
 /// Name of the gateway inside the VM: its id plus a fingerprint of its
-/// configuration, so an edited gateway is recreated.
-fn vm_id(gw: &Gateway, req: &Value) -> String {
-    format!("{}.{}", gw.id, vpn::fingerprint(req))
+/// configuration, of the gateway it goes through (`parent`, its name in the
+/// VM) and of its routing, so an edited gateway, or one whose outer VPN
+/// changed, is recreated. Without either it is the fingerprint of the
+/// configuration alone, as in earlier versions.
+fn vm_id(gw: &Gateway, req: &Value, parent: Option<&str>) -> String {
+    let fingerprint = if parent.is_none() && gw.routing.is_default() {
+        vpn::fingerprint(req)
+    } else {
+        vpn::fingerprint(&json!({ "vpn": req, "parent": parent, "routing": gw.routing }))
+    };
+    format!("{}.{fingerprint}", gw.id)
+}
+
+/// The `gw_up` request that creates gateway `id` in the VM.
+fn up_request(id: &str, vpn: Value, parent: Option<&str>, routing: &vpn::proto::routing::Routing) -> Value {
+    let mut req = json!({ "op": "gw_up", "id": id, "vpn": vpn });
+    if let Some(parent) = parent {
+        req["parent"] = parent.into();
+    }
+    if !routing.is_default() {
+        req["routing"] = serde_json::to_value(routing).unwrap_or_default();
+    }
+    req
+}
+
+/// The VM gateways a connection through `gw` brings up, outermost first and
+/// ending with `gw`: a VPN that hangs from another goes out through it. Only
+/// VPNs of the VM can hold one (a VPN never goes out through a proxy or an
+/// SSH jump host, which run on the Mac), without repeating any and at most
+/// [`vpn::proto::MAX_NESTING`] deep.
+fn vm_chain(gw: &Gateway) -> Result<Vec<&Gateway>, String> {
+    let hops = gw.hops();
+    let mut seen = std::collections::HashSet::new();
+    for g in &hops {
+        if let Some(why) = g.problem() {
+            return Err(why);
+        }
+        if !g.kind.in_vm() {
+            return Err(tr!(
+                "the VPN “{}” is inside the gateway “{}”: a VPN can only go inside other VPNs of the gateway VM",
+                gw.name,
+                g.name
+            ));
+        }
+        if !seen.insert(g.id.as_str()) {
+            return Err(tr!("the gateway “{}” goes through itself", g.name));
+        }
+    }
+    if hops.len() > vpn::proto::MAX_NESTING {
+        return Err(tr!(
+            "the VPN “{}” is inside too many VPNs: at most {} can go inside one another",
+            gw.name,
+            vpn::proto::MAX_NESTING
+        ));
+    }
+    Ok(hops)
+}
+
+/// `gw` with the gateways above it in the sidebar (`via`), when it comes
+/// without them (the Gateways menu, Restart VM). Blocking: reads
+/// `profiles.toml`.
+fn with_route(gw: Gateway) -> Gateway {
+    if gw.via.is_some() || gw.group.is_none() {
+        return gw;
+    }
+    let via = crate::profiles::Store::load()
+        .ok()
+        .and_then(|s| s.gateway_chain(Some(&gw.id)))
+        .filter(|g| g.id == gw.id)
+        .and_then(|g| g.via);
+    Gateway { via, ..gw }
 }
 
 /// Whether a VM gateway id (`<gw_id>.<fingerprint>`) belongs to gateway `gw_id`.
@@ -535,6 +684,9 @@ fn vm_gateways() -> Vec<Value> {
 /// What the VPN client asks the user while connecting, and the lines it
 /// logged just before (they usually explain it: "Enter your OTP code").
 pub struct Question {
+    /// The name of the gateway that asks (with VPNs inside one another, it
+    /// may not be the one the tab connects).
+    pub gateway: String,
     pub prompt: String,
     pub context: Vec<String>,
     /// Whether the answer should not be echoed (passwords).
@@ -542,7 +694,7 @@ pub struct Question {
 }
 
 impl Question {
-    fn new(prompt: &str, log: &[String]) -> Question {
+    fn new(gateway: &str, prompt: &str, log: &[String]) -> Question {
         let prompt = sanitize_server_text(prompt);
         // The last few log lines that are not the agent noting old answers.
         let context: Vec<String> = log
@@ -579,6 +731,7 @@ impl Question {
             .any(|w| lower.contains(w));
         let secret = secret_in(&lower) || (!asks_who && secret_in(&context.join(" ").to_lowercase()));
         Question {
+            gateway: gateway.to_string(),
             prompt,
             context,
             secret,
@@ -661,11 +814,14 @@ fn in_flight_map() -> &'static Mutex<HashMap<String, Arc<InFlight>>> {
     MAP.get_or_init(Default::default)
 }
 
-/// Brings `gw` up in the VM (replacing an outdated copy) and waits until its
-/// tunnel is up, answering the client's questions (OTP, push…) with `ask`
-/// (`None` cancels). Returns its name in the VM.
+/// Brings `gw` up in the VM (replacing an outdated copy) inside the VM
+/// gateway `parent` (its name in the VM; `None`: straight out of the VM)
+/// and waits until its tunnel is up, answering the client's questions (OTP,
+/// push…) with `ask` (`None` cancels). Returns its name in the VM.
 fn gateway_up_cancelable(
     gw: &Gateway,
+    parent: Option<&str>,
+    caps: &AgentCaps,
     progress: &dyn Fn(&str),
     ask: &dyn Fn(&Question) -> Option<String>,
     cancelled: &dyn Fn() -> bool,
@@ -739,7 +895,7 @@ fn gateway_up_cancelable(
             flight: &flight,
             finished: false,
         };
-        let (result, handoff) = gateway_up_leader(gw, progress, ask, cancelled, &flight, inherited_owned);
+        let (result, handoff) = gateway_up_leader(gw, parent, caps, progress, ask, cancelled, &flight, inherited_owned);
         cleanup.finished = true;
         {
             let mut map = in_flight_map().lock().unwrap_or_else(|e| e.into_inner());
@@ -759,19 +915,27 @@ fn gateway_up_cancelable(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn gateway_up_leader(
     gw: &Gateway,
+    parent: Option<&str>,
+    caps: &AgentCaps,
     progress: &dyn Fn(&str),
     ask: &dyn Fn(&Question) -> Option<String>,
     cancelled: &dyn Fn() -> bool,
     flight: &InFlight,
     inherited_owned: bool,
 ) -> (Result<String, String>, bool) {
-    let req = match vpn_request(gw) {
+    if !gw.routing.is_default()
+        && let Err(e) = caps.require(vpn::proto::FEATURE_ROUTING, &gw.name)
+    {
+        return (Err(e), false);
+    }
+    let req = match vpn_request(gw, caps) {
         Ok(r) => r,
-        Err(e) => return (Err(e), false),
+        Err(e) => return (Err(tr!("VPN “{}”: {e}", gw.name, e = e)), false),
     };
-    let id = vm_id(gw, &req);
+    let id = vm_id(gw, &req, parent);
     let mut present = false;
     for g in vm_gateways() {
         let gid = g["id"].as_str().unwrap_or_default();
@@ -823,8 +987,8 @@ fn gateway_up_leader(
             }
         }
         progress(&tr!("Connecting the VPN “{}”…", gw.name));
-        if let Err(e) = request(&json!({ "op": "gw_up", "id": id, "vpn": up_req })) {
-            return (Err(e), false);
+        if let Err(e) = request(&up_request(&id, up_req, parent, &gw.routing)) {
+            return (Err(tr!("VPN “{}”: {e}", gw.name, e = e)), false);
         }
     }
     let mut start = Instant::now();
@@ -886,7 +1050,7 @@ fn gateway_up_leader(
             };
             if !already_answered {
                 let log = gateway_log(&id);
-                let q = Question::new(prompt, &log);
+                let q = Question::new(&gw.name, prompt, &log);
                 match ask(&q) {
                     Some(answer) => {
                         if let Err(e) = request(&json!({ "op": "gw_input", "id": id, "text": answer })) {
@@ -968,7 +1132,7 @@ fn bring_up(gw: &Gateway, tty: &Tty) -> Result<String, String> {
     let cancelled = || tty.is_closed();
     let ask = |q: &Question| {
         for line in &q.context {
-            tty.info(&tr!("VPN “{}”: {line}", gw.name, line = line));
+            tty.info(&tr!("VPN “{}”: {line}", q.gateway, line = line));
         }
         let prompt = format!("{} ", q.prompt.trim_end());
         crate::ssh::runtime()
@@ -976,8 +1140,39 @@ fn bring_up(gw: &Gateway, tty: &Tty) -> Result<String, String> {
             .block_on(tty.read_line(&prompt, !q.secret))
             .ok()
     };
+    let chain = vm_chain(gw)?;
     ensure_running_cancelable(&progress, &cancelled)?;
-    gateway_up_cancelable(gw, &progress, &ask, &cancelled)
+    chain_up(&chain, &progress, &ask, &cancelled)
+}
+
+/// Brings up the gateways of `chain` (as [`vm_chain`] gives it), each inside
+/// the one before it, and returns the name in the VM of the last one. A
+/// failure stops there: nothing behind a VPN that is down ever goes out
+/// another way.
+fn chain_up(
+    chain: &[&Gateway],
+    progress: &dyn Fn(&str),
+    ask: &dyn Fn(&Question) -> Option<String>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<String, String> {
+    let caps = agent_caps()?;
+    if let [.., last] = chain
+        && chain.len() > 1
+    {
+        caps.require(vpn::proto::FEATURE_NESTED, &last.name)?;
+    }
+    let mut parent: Option<String> = None;
+    for g in chain {
+        parent = Some(gateway_up_cancelable(
+            g,
+            parent.as_deref(),
+            &caps,
+            progress,
+            ask,
+            cancelled,
+        )?);
+    }
+    parent.ok_or_else(|| tr!("not a VM gateway").to_string())
 }
 
 /// A tab that connects the VM gateway `gw` with nothing behind it (Gateways
@@ -1008,6 +1203,7 @@ pub fn console_session(gw: Gateway) -> crate::session::Session {
     let tty = Tty::new(screen_tx, keys_rx.clone());
     session.secret_prompt = tty.secret_prompt.clone();
     std::thread::spawn(move || {
+        let gw = with_route(gw);
         loop {
             set_link(&link, LINK_CONNECTING);
             set_down(&down, None);
@@ -1282,7 +1478,8 @@ fn live_gateways(tunnels: &[(String, String)]) -> Vec<String> {
 /// it is left down for its tab ([`console_session`]) to connect it. A SAML
 /// login still opens the browser. Blocking: not from an async task.
 pub fn reconnect_quietly(gw: &Gateway) -> Result<(), String> {
-    gateway_up_cancelable(gw, &|_| {}, &|_| None, &|| false).map(drop)
+    let gw = with_route(gw.clone());
+    chain_up(&vm_chain(&gw)?, &|_| {}, &|_| None, &|| false).map(drop)
 }
 
 /// Tunnels in the VM that are up or coming up, i.e. what stopping the VM
@@ -1429,7 +1626,94 @@ pub fn tunnel_log(gw_id: &str) -> Option<Vec<String>> {
     if let Some(age) = gateway["handshake_age_secs"].as_u64() {
         lines.push(tr!("WireGuard · oldest peer handshake {} s ago", age));
     }
+    lines.push(Latency::of(&gateway).line());
     Some(lines)
+}
+
+/// A sample older than this means the last attempts got no answer (the VM
+/// measures every 10 s and waits 3 s for each).
+const LATENCY_STALE_SECS: u64 = 35;
+
+/// A tunnel's round-trip time, as the VM measured it last (`latency` in
+/// `gw_list`): a DNS query to a server on the other side of the tunnel.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Latency {
+    /// Nothing to show: the VM is from an older version, the tunnel has no
+    /// DNS server to ask or no answer came yet. With why, in English.
+    Unavailable(Option<String>),
+    /// The last answer is older than [`LATENCY_STALE_SECS`].
+    Stale {
+        target: String,
+        rtt_us: u64,
+        age_secs: u64,
+        error: Option<String>,
+    },
+    Current {
+        target: String,
+        rtt_us: u64,
+        age_secs: u64,
+    },
+}
+
+impl Latency {
+    /// From a gateway of `gw_list`.
+    pub fn of(gateway: &Value) -> Latency {
+        let l = &gateway["latency"];
+        let text = |key: &str| l[key].as_str().map(sanitize_server_text);
+        let target = text("target")
+            .map(|t| {
+                t.strip_prefix("dns ")
+                    .map_or(t.clone(), |ip| tr!("the DNS server {}", ip))
+            })
+            .unwrap_or_default();
+        match (l["rtt_us"].as_u64(), l["age_secs"].as_u64()) {
+            (Some(rtt_us), Some(age_secs)) if age_secs > LATENCY_STALE_SECS => Latency::Stale {
+                target,
+                rtt_us,
+                age_secs,
+                error: text("error"),
+            },
+            (Some(rtt_us), Some(age_secs)) => Latency::Current {
+                target,
+                rtt_us,
+                age_secs,
+            },
+            _ => Latency::Unavailable(text("error")),
+        }
+    }
+
+    /// What the logs show, in the interface language.
+    pub fn line(&self) -> String {
+        let ms = |us: &u64| format!("{:.1}", *us as f64 / 1000.);
+        match self {
+            Latency::Current {
+                target,
+                rtt_us,
+                age_secs,
+            } => tr!("Round trip · {} ms to {} · {} s ago", ms(rtt_us), target, age_secs),
+            Latency::Stale {
+                target,
+                rtt_us,
+                age_secs,
+                error,
+            } => {
+                let line = tr!(
+                    "Round trip · out of date: {} ms to {} {} s ago",
+                    ms(rtt_us),
+                    target,
+                    age_secs
+                );
+                match error {
+                    Some(e) => format!("{line} ({})", crate::vm_text::translate(e)),
+                    None => line,
+                }
+            }
+            Latency::Unavailable(Some(why)) => {
+                tr!("Round trip · not measured: {}", crate::vm_text::translate(why))
+            }
+            Latency::Unavailable(None) => tr!("Round trip · not measured").into(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1439,13 +1723,13 @@ mod tests {
     #[test]
     fn a_question_hides_only_secrets() {
         let log = ["Please enter your username and password.".to_string()];
-        assert!(!Question::new("Username:", &log).secret);
-        assert!(Question::new("Password:", &log).secret);
-        assert!(Question::new("Password:", &[]).secret);
+        assert!(!Question::new("VPN", "Username:", &log).secret);
+        assert!(Question::new("VPN", "Password:", &log).secret);
+        assert!(Question::new("VPN", "Password:", &[]).secret);
         // It says nothing by itself: the log does.
-        assert!(Question::new("Response:", &[]).secret);
-        assert!(Question::new(">", &["Enter your OTP code".to_string()]).secret);
-        assert!(!Question::new(">", &["Choose a group".to_string()]).secret);
+        assert!(Question::new("VPN", "Response:", &[]).secret);
+        assert!(Question::new("VPN", ">", &["Enter your OTP code".to_string()]).secret);
+        assert!(!Question::new("VPN", ">", &["Choose a group".to_string()]).secret);
     }
 
     #[test]
@@ -1588,6 +1872,254 @@ mod tests {
         assert_eq!(err, updating_error());
         release_update_hold();
         assert!(!updating());
+    }
+
+    fn vpn_gw(id: &str, via: Option<Gateway>) -> Gateway {
+        Gateway {
+            id: id.into(),
+            name: id.to_uppercase(),
+            kind: GatewayKind::Wireguard {},
+            via: via.map(Box::new),
+            ..Gateway::new_socks5()
+        }
+    }
+
+    #[test]
+    fn what_the_agent_can_do() {
+        // An agent of protocol 1 answers with its version only.
+        let old = AgentCaps::from_ping(&json!({ "ok": true, "version": "0.3.0" }));
+        assert_eq!(old.protocol, 1);
+        assert!(!old.has(vpn::proto::FEATURE_NESTED));
+        assert!(old.require(vpn::proto::FEATURE_ROUTING, "Office").is_err());
+        let new = AgentCaps::from_ping(&json!({
+            "ok": true,
+            "version": "0.5.0",
+            "protocol": vpn::proto::PROTOCOL,
+            "features": vpn::proto::features(),
+        }));
+        assert_eq!(new.protocol, vpn::proto::PROTOCOL);
+        for f in vpn::proto::features() {
+            assert!(new.has(f) && new.require(f, "Office").is_ok());
+        }
+    }
+
+    #[test]
+    fn the_vm_id_only_changes_with_what_changes_the_tunnel() {
+        let vpn = json!({ "type": "wireguard", "config": "[Interface]" });
+        let plain = vpn_gw("gwa", None);
+        // Without parent or routing: the id of earlier versions.
+        assert_eq!(
+            vm_id(&plain, &vpn, None),
+            format!("gwa.{}", cefiro_terminal_vmm::vpn::fingerprint(&vpn))
+        );
+        let inside = vm_id(&plain, &vpn, Some("gwp.0011223344"));
+        assert_ne!(inside, vm_id(&plain, &vpn, None));
+        assert_ne!(inside, vm_id(&plain, &vpn, Some("gwp.5566778899")));
+        let routed = Gateway {
+            routing: vpn::proto::routing::Routing::parse("10.0.0.0/8", true, "", "").unwrap(),
+            ..plain.clone()
+        };
+        assert_ne!(vm_id(&routed, &vpn, None), vm_id(&plain, &vpn, None));
+        assert!(vm_id_matches(&vm_id(&routed, &vpn, Some("gwp.1")), "gwa"));
+
+        let up = up_request("gwa.1", vpn.clone(), None, &plain.routing);
+        assert!(
+            up.get("parent").is_none() && up.get("routing").is_none(),
+            "as protocol 1 takes it"
+        );
+        let up = up_request("gwa.1", vpn, Some("gwp.1"), &routed.routing);
+        assert_eq!(up["parent"], "gwp.1");
+        assert_eq!(up["routing"]["routes"][0], "10.0.0.0/8");
+        assert_eq!(up["routing"]["direct"], true);
+    }
+
+    #[test]
+    fn vpns_go_only_inside_vpns() {
+        let outer = vpn_gw("gwo", None);
+        let inner = vpn_gw("gwi", Some(outer.clone()));
+        let ids = |c: Vec<&Gateway>| c.iter().map(|g| g.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(vm_chain(&outer).unwrap()), ["gwo"]);
+        assert_eq!(ids(vm_chain(&inner).unwrap()), ["gwo", "gwi"]);
+        // Never through something that runs on the Mac, nor a deleted one.
+        let proxy = Gateway {
+            id: "gwproxy".into(),
+            name: "Proxy".into(),
+            ..Gateway::new_socks5()
+        };
+        let mut over_proxy = vpn_gw("gwi", Some(proxy));
+        if let Some(p) = over_proxy.via.as_deref_mut()
+            && let GatewayKind::Proxy { proxy } = &mut p.kind
+        {
+            proxy.value = "127.0.0.1:1080".into();
+        }
+        assert!(vm_chain(&over_proxy).unwrap_err().contains("Proxy"));
+        assert!(vm_chain(&vpn_gw("gwi", Some(Gateway::missing("gwgone")))).is_err());
+        // No gateway twice, and a limit.
+        assert!(vm_chain(&vpn_gw("gwo", Some(vpn_gw("gwo", None)))).is_err());
+        let mut deep = vpn_gw("gw0", None);
+        for i in 1..vpn::proto::MAX_NESTING {
+            deep = vpn_gw(&format!("gw{i}"), Some(deep));
+        }
+        assert_eq!(vm_chain(&deep).unwrap().len(), vpn::proto::MAX_NESTING);
+        assert!(vm_chain(&vpn_gw("gwtoo", Some(deep))).is_err());
+    }
+
+    #[test]
+    fn round_trip_samples() {
+        let gw = |latency: Value| json!({ "id": "gwa.1", "state": "up", "latency": latency });
+        // An older VM sends no latency at all.
+        assert_eq!(Latency::of(&json!({ "id": "gwa.1" })), Latency::Unavailable(None));
+        assert_eq!(
+            Latency::of(&gw(json!({ "error": "no DNS server in the tunnel to measure" }))),
+            Latency::Unavailable(Some("no DNS server in the tunnel to measure".into()))
+        );
+        let current = Latency::of(&gw(
+            json!({ "target": "dns 10.0.0.53", "rtt_us": 12345, "age_secs": 4 }),
+        ));
+        assert_eq!(
+            current,
+            Latency::Current {
+                target: "the DNS server 10.0.0.53".into(),
+                rtt_us: 12345,
+                age_secs: 4
+            }
+        );
+        assert!(current.line().contains("12.3 ms") && current.line().contains("10.0.0.53"));
+        let stale = Latency::of(&gw(json!({
+            "target": "dns 10.0.0.53", "rtt_us": 9000, "age_secs": 120, "error": "timed out"
+        })));
+        assert!(matches!(stale, Latency::Stale { age_secs: 120, .. }));
+        assert!(stale.line().contains("out of date") && stale.line().contains("timed out"));
+    }
+
+    thread_local! {
+        /// The control socket of the test's [`FakeVm`]: whatever this thread
+        /// asks the VM goes there, never to the user's.
+        pub(super) static FAKE_VM: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// A VM that keeps what it is asked. Its gateways take the state given
+    /// for them (by gateway id; `up` when there is none).
+    struct FakeVm {
+        _dir: TempDir,
+        asked: Arc<Mutex<Vec<Value>>>,
+    }
+
+    impl FakeVm {
+        fn start(name: &str, ping: Value, states: &'static [(&'static str, &'static str)]) -> FakeVm {
+            let dir = TempDir::new(name);
+            let path = dir.0.join("c.sock");
+            let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+            let asked = Arc::new(Mutex::new(Vec::<Value>::new()));
+            let log = asked.clone();
+            std::thread::spawn(move || {
+                let mut up: Vec<Value> = Vec::new();
+                for conn in listener.incoming() {
+                    let Ok(mut conn) = conn else { return };
+                    let mut line = String::new();
+                    let _ = BufReader::new(&conn).read_line(&mut line);
+                    let Ok(req) = serde_json::from_str::<Value>(&line) else {
+                        continue;
+                    };
+                    let mut answer = json!({ "ok": true });
+                    match req["op"].as_str().unwrap_or_default() {
+                        "ping" => answer = ping.clone(),
+                        "gw_list" => answer["gateways"] = up.clone().into(),
+                        "gw_up" => {
+                            let state = states
+                                .iter()
+                                .find(|(id, _)| vm_id_matches(req["id"].as_str().unwrap(), id))
+                                .map_or("up", |(_, state)| state);
+                            up.push(json!({ "id": req["id"], "state": state }));
+                        }
+                        "gw_down" => up.retain(|g| g["id"] != req["id"]),
+                        _ => {}
+                    }
+                    log.lock().unwrap().push(req);
+                    let _ = writeln!(conn, "{answer}");
+                }
+            });
+            FAKE_VM.set(Some(path));
+            FakeVm { _dir: dir, asked }
+        }
+
+        /// The gateways brought up and down, as `up gwi in gwo` or `down gwi`.
+        fn changes(&self) -> Vec<String> {
+            let id = |v: &Value| {
+                v.as_str()
+                    .and_then(|s| s.rsplit_once('.'))
+                    .map(|(id, _)| id.to_string())
+            };
+            self.asked
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|r| match (r["op"].as_str()?, id(&r["id"]), id(&r["parent"])) {
+                    ("gw_up", Some(gw), Some(parent)) => Some(format!("up {gw} in {parent}")),
+                    ("gw_up", Some(gw), None) => Some(format!("up {gw}")),
+                    ("gw_down", Some(gw), _) => Some(format!("down {gw}")),
+                    _ => None,
+                })
+                .collect()
+        }
+    }
+
+    impl Drop for FakeVm {
+        fn drop(&mut self) {
+            FAKE_VM.set(None);
+        }
+    }
+
+    fn new_agent() -> Value {
+        json!({ "ok": true, "protocol": vpn::proto::PROTOCOL, "features": vpn::proto::features() })
+    }
+
+    /// Connects `inner` inside `outer`, cancelling when `cancel` says so.
+    fn connect_inside(vm: &FakeVm, inner: &str, outer: &str, cancel: &str) -> Result<String, String> {
+        let gw = vpn_gw(inner, Some(vpn_gw(outer, None)));
+        chain_up(&vm_chain(&gw)?, &|_| {}, &|_| None, &|| {
+            vm.changes().iter().any(|c| c == cancel)
+        })
+    }
+
+    #[test]
+    fn a_vpn_inside_another_connects_through_it() {
+        let vm = FakeVm::start("nest-ok", new_agent(), &[]);
+        let id = connect_inside(&vm, "gwi1", "gwo1", "never").unwrap();
+        assert!(vm_id_matches(&id, "gwi1"));
+        assert_eq!(vm.changes(), ["up gwo1", "up gwi1 in gwo1"]);
+        // Again with both up: nothing to do.
+        connect_inside(&vm, "gwi1", "gwo1", "never").unwrap();
+        assert_eq!(vm.changes().len(), 2);
+    }
+
+    #[test]
+    fn cancelling_a_vpn_inside_another_never_sends_it_directly() {
+        // While the inner one connects: it goes, and the outer one stays.
+        let vm = FakeVm::start("nest-inner", new_agent(), &[("gwi2", "connecting")]);
+        let e = connect_inside(&vm, "gwi2", "gwo2", "up gwi2 in gwo2").unwrap_err();
+        assert!(e.contains("GWI2") && e.contains("cancelled"), "{e}");
+        assert_eq!(vm.changes(), ["up gwo2", "up gwi2 in gwo2", "down gwi2"]);
+        drop(vm);
+        // While the outer one connects: the inner one is never asked for.
+        let vm = FakeVm::start("nest-outer", new_agent(), &[("gwo3", "connecting")]);
+        let e = connect_inside(&vm, "gwi3", "gwo3", "up gwo3").unwrap_err();
+        assert!(e.contains("GWO3") && e.contains("cancelled"), "{e}");
+        assert_eq!(vm.changes(), ["up gwo3", "down gwo3"]);
+    }
+
+    #[test]
+    fn a_vpn_inside_one_that_fails_stays_down() {
+        let vm = FakeVm::start("nest-down", new_agent(), &[("gwo4", "down (exit code 1)")]);
+        let e = connect_inside(&vm, "gwi4", "gwo4", "never").unwrap_err();
+        assert!(e.contains("GWO4"), "{e}");
+        assert_eq!(vm.changes(), ["up gwo4"]);
+        drop(vm);
+        // A VM from before nesting would ignore `parent`: nothing is asked.
+        let vm = FakeVm::start("nest-old", json!({ "ok": true, "version": "0.3.0" }), &[]);
+        let e = connect_inside(&vm, "gwi5", "gwo5", "never").unwrap_err();
+        assert!(e.contains("restart the VM"), "{e}");
+        assert!(vm.changes().is_empty());
     }
 
     #[test]

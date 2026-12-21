@@ -1,9 +1,12 @@
-//! `cefiro-terminal-vm-agent nsrun [--dir DIR] NETNS -- ARGV…`: runs a VPN client inside a gateway.
+//! `cefiro-terminal-vm-agent nsrun [--dir DIR] [--dns "IP…"] NETNS -- ARGV…`: runs a VPN client inside a gateway.
 //!
 //! Joins the gateway's network namespace and creates private mount and PID
 //! namespaces, so the client gets its own `/etc` (an overlay), `/run`, `/tmp`,
 //! and `/var/lib/cefiro-terminal` (only its own state dir when `--dir` is given), and
-//! everything it starts dies with it.
+//! everything it starts dies with it. With `--dns`, its `/etc/resolv.conf`
+//! names those servers instead of the VM's uplink ones: a VPN inside another
+//! gateway resolves its server through that gateway, never through the Mac
+//! (an empty list leaves it without DNS).
 //! The process forks: the child is PID 1 of the new PID namespace and execs
 //! the client; the parent waits, forwarding signals and the exit code.
 //!
@@ -30,10 +33,22 @@ extern "C" fn forward_signal(sig: libc::c_int) {
 }
 
 pub fn run(args: &[String]) -> Result<(), String> {
-    let (gw_dir, rest) = match args {
-        [flag, dir, rest @ ..] if flag == "--dir" => (Some(dir.as_str()), rest),
-        _ => (None, args),
-    };
+    let mut gw_dir = None;
+    let mut dns: Option<&str> = None;
+    let mut rest = args;
+    loop {
+        match rest {
+            [flag, dir, more @ ..] if flag == "--dir" => {
+                gw_dir = Some(dir.as_str());
+                rest = more;
+            }
+            [flag, servers, more @ ..] if flag == "--dns" => {
+                dns = Some(servers.as_str());
+                rest = more;
+            }
+            _ => break,
+        }
+    }
     let [netns, dashdash, argv @ ..] = rest else {
         return Err("usage: cefiro-terminal-vm-agent nsrun [--dir DIR] NETNS -- COMMAND…".into());
     };
@@ -48,6 +63,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
     // Mounts made from now on must not propagate back to the VM.
     mount("none", "/", "", libc::MS_REC | libc::MS_PRIVATE, None)?;
     private_etc()?;
+    if let Some(servers) = dns {
+        std::fs::write("/etc/resolv.conf", inherited_resolv_conf(servers))
+            .map_err(|e| format!("/etc/resolv.conf: {e}"))?;
+    }
     // Pid files, control sockets (pppd, charon) and cefiro-terminal-dns/marker live here.
     mount(
         "tmpfs",
@@ -110,6 +129,19 @@ pub fn run(args: &[String]) -> Result<(), String> {
         128 + libc::WTERMSIG(status)
     };
     std::process::exit(code);
+}
+
+/// The `/etc/resolv.conf` of a client whose DNS comes from the gateway it
+/// goes through: `servers` separated by spaces (only addresses are kept).
+fn inherited_resolv_conf(servers: &str) -> String {
+    let mut out = String::from("# The DNS servers of the gateway this one goes through.\n");
+    for ip in servers
+        .split_whitespace()
+        .filter(|s| s.parse::<std::net::IpAddr>().is_ok())
+    {
+        out.push_str(&format!("nameserver {ip}\n"));
+    }
+    out
 }
 
 /// Mounts a writable overlay over `/etc`, preserving `/etc/resolv.conf` so
@@ -416,6 +448,15 @@ pub fn ovpn_down() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inherited_dns() {
+        assert_eq!(
+            inherited_resolv_conf("10.0.0.53 bogus;rm 10.0.0.54"),
+            "# The DNS servers of the gateway this one goes through.\nnameserver 10.0.0.53\nnameserver 10.0.0.54\n"
+        );
+        assert!(!inherited_resolv_conf("").contains("nameserver"));
+    }
 
     #[test]
     fn reads_pushed_dns() {

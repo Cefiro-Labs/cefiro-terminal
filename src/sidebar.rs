@@ -234,6 +234,29 @@ enum ContextTarget {
     Create(Option<String>),
 }
 
+/// «Export…» for a folder or gateway (with what is inside it), or
+/// «Export connections…» for a choice of everything.
+fn export_entry(id: Option<String>) -> MenuEntry {
+    let label = match id {
+        Some(_) => tr!("Export…"),
+        None => tr!("Export connections…"),
+    };
+    MenuEntry::item(label, move |window, cx| {
+        let id = id.clone();
+        window.defer(cx, move |window, cx| {
+            crate::transfer_dialog::open(crate::transfer_dialog::Mode::Export, id, window, cx)
+        });
+    })
+}
+
+fn import_entry() -> MenuEntry {
+    MenuEntry::item(tr!("Import connections…"), |window, cx| {
+        window.defer(cx, |window, cx| {
+            crate::transfer_dialog::open(crate::transfer_dialog::Mode::Import, None, window, cx)
+        });
+    })
+}
+
 #[derive(Clone)]
 enum DraggedNode {
     Profile { id: String, label: String },
@@ -275,6 +298,8 @@ pub struct Sidebar {
     gateways: Vec<crate::gateway::Gateway>,
     items: Vec<Item>,
     error: Option<String>,
+    /// A drag and drop is being saved (off the interface thread).
+    moving: bool,
     search: Entity<TextInput>,
     query: String,
     /// Selected index while filtering with the search box.
@@ -414,6 +439,7 @@ impl Sidebar {
             gateways: Vec::new(),
             items: Vec::new(),
             error: None,
+            moving: false,
             search,
             query: String::new(),
             selected: 0,
@@ -785,30 +811,44 @@ impl Sidebar {
     }
 
     fn handle_drop(&mut self, dragged: &DraggedNode, target_folder: Option<String>, cx: &mut Context<Self>) {
-        let res = Store::edit(|s| {
-            let changed = match dragged {
-                DraggedNode::Profile { id, .. } => s.move_profile(id, target_folder.clone())?,
-                DraggedNode::Folder { id, .. } => s.move_folder(id, target_folder.clone())?,
-                DraggedNode::Gateway { id, .. } => s.move_gateway(id, target_folder.clone())?,
-            };
-            Ok(changed)
-        });
-        match res {
-            Ok(true) => {
-                if let Some(fid) = &target_folder
-                    && self.collapsed.remove(fid)
-                {
-                    self.save_collapsed();
-                }
-                self.error = None;
-                self.with_ws(cx, |ws, cx| ws.profiles_changed(cx));
-            }
-            Ok(false) => {}
-            Err(e) => {
-                self.error = Some(e);
-                cx.notify();
-            }
+        // Moved off the interface thread (the catalogue is written durably);
+        // a drop while the previous one is still saving is ignored.
+        if self.moving {
+            return;
         }
+        self.moving = true;
+        let dragged = dragged.clone();
+        let target = target_folder.clone();
+        let job = cx.background_executor().spawn(async move {
+            Store::edit(|s| match &dragged {
+                DraggedNode::Profile { id, .. } => s.move_profile(id, target.clone()),
+                DraggedNode::Folder { id, .. } => s.move_folder(id, target.clone()),
+                DraggedNode::Gateway { id, .. } => s.move_gateway(id, target.clone()),
+            })
+        });
+        cx.spawn(async move |this, cx| {
+            let res = job.await;
+            let _ = this.update(cx, |this, cx| {
+                this.moving = false;
+                match res {
+                    Ok(true) => {
+                        if let Some(fid) = &target_folder
+                            && this.collapsed.remove(fid)
+                        {
+                            this.save_collapsed();
+                        }
+                        this.error = None;
+                        this.with_ws(cx, |ws, cx| ws.profiles_changed(cx));
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        this.error = Some(e);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     fn new_profile(&self, group: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
@@ -898,7 +938,7 @@ impl Sidebar {
         let entries: Vec<MenuEntry> = match target {
             ContextTarget::Folder(g) => {
                 let (w1, w2, w3, w4, w5) = (weak.clone(), weak.clone(), weak.clone(), weak.clone(), weak.clone());
-                let (id_prof, id_sub, id_gw) = (g.id.clone(), g.id.clone(), g.id.clone());
+                let (id_prof, id_sub, id_gw, id_exp) = (g.id.clone(), g.id.clone(), g.id.clone(), g.id.clone());
                 let (g_edit, g_del) = (g.clone(), g);
                 vec![
                     MenuEntry::item(tr!("New connection here…"), move |window, cx| {
@@ -923,6 +963,7 @@ impl Sidebar {
                             sb.with_ws(cx, |ws, cx| ws.group_dialog(Some(f), None, window, cx))
                         });
                     }),
+                    export_entry(Some(id_exp)),
                     MenuEntry::item(tr!("Delete folder…"), move |window, cx| {
                         let f = g_del.clone();
                         let _ = w4.update(cx, |sb, cx| sb.with_ws(cx, |ws, cx| ws.delete_group(f, window, cx)));
@@ -1089,6 +1130,7 @@ impl Sidebar {
                 let (g1, g2, g3, g4) = (g.clone(), g.clone(), g.clone(), g);
                 let (w5, w6, w7) = (weak.clone(), weak.clone(), weak.clone());
                 let (id_prof, id_gw, id_dir) = (g4.id.clone(), g4.id.clone(), g4.id.clone());
+                let id_exp = g4.id.clone();
                 // What hangs from a gateway goes out through it.
                 let mut entries = vec![
                     MenuEntry::item(tr!("New connection here…"), move |window, cx| {
@@ -1143,6 +1185,7 @@ impl Sidebar {
                     }));
                 }
                 entries.extend([
+                    export_entry(Some(id_exp)),
                     MenuEntry::Separator,
                     MenuEntry::item(tr!("Delete gateway…"), move |window, cx| {
                         let g = g2.clone();
@@ -1168,6 +1211,9 @@ impl Sidebar {
                             sb.with_ws(cx, |ws, cx| ws.gateway_dialog(None, None, window, cx))
                         });
                     }),
+                    MenuEntry::Separator,
+                    import_entry(),
+                    export_entry(None),
                 ]
             }
             ContextTarget::Create(parent) => {
@@ -1204,6 +1250,9 @@ impl Sidebar {
                             let _ = w4.update(cx, |sb, cx| sb.with_ws(cx, |ws, cx| ws.new_local_profile(window, cx)));
                         })
                         .icon("terminal"),
+                        MenuEntry::Separator,
+                        import_entry().icon("download"),
+                        export_entry(None).icon("upload"),
                     ])
                     .collect()
             }

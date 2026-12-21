@@ -29,6 +29,28 @@ pub enum Tab {
     Gateways,
 }
 
+impl Tab {
+    /// Every page, in the rail's order (the command palette lists them).
+    pub const ALL: [Tab; 5] = [
+        Tab::Appearance,
+        Tab::Typography,
+        Tab::Behavior,
+        Tab::Updates,
+        Tab::Gateways,
+    ];
+
+    /// The page's name and icon, as its rail shows them.
+    pub fn label_and_icon(self) -> (&'static str, &'static str) {
+        match self {
+            Tab::Appearance => (tr!("Appearance"), "palette"),
+            Tab::Typography => (tr!("Typography"), "type"),
+            Tab::Behavior => (tr!("Behavior"), "sliders"),
+            Tab::Updates => (tr!("Updates"), "download"),
+            Tab::Gateways => (tr!("VPN gateways"), "gateway"),
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ThemeFilter {
     All,
@@ -1555,6 +1577,22 @@ impl SettingsDialog {
                                 )
                                 .on_click(|_, _, cx| {
                                     change(|s| s.mouse_hide_while_typing = !s.mouse_hide_while_typing, cx)
+                                }),
+                            ),
+                        )
+                        .child(ui::divider())
+                        .child(
+                            div().w_full().min_w_0().px(px(14.)).py(px(11.)).child(
+                                ui::switch_row(
+                                    "clip-background",
+                                    st.clipboard_write_background,
+                                    tr!("Let background panes copy"),
+                                    Some(tr!(
+                                        "Programs in panes without focus copy without asking (OSC 52); read-only panes never can"
+                                    )),
+                                )
+                                .on_click(|_, _, cx| {
+                                    change(|s| s.clipboard_write_background = !s.clipboard_write_background, cx)
                                 }),
                             ),
                         )

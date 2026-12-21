@@ -7,6 +7,14 @@
 //! switched to view-only while connected; a Proxmox or TrueNAS server pane
 //! shows its dashboard instead. Reports what the status bar shows about the
 //! pane (`PaneStatus`).
+//!
+//! Terminal side: copies selections as plain text and HTML with their colors,
+//! selects prompt-aware lines and moves the shell's cursor on ⌥-click at an
+//! editable prompt (OSC 133), applies the clipboard-write policy for
+//! programs (OSC 52: the focused, writable pane writes; others ask or are
+//! refused), shows where links really go before opening or copying them, and
+//! drives the incremental find bar. Selection anchors are tracked references
+//! and every handle is rebuilt if the terminal underneath is replaced.
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -19,6 +27,8 @@ use regex::Regex;
 use crate::keys::{self, KeyAction};
 use crate::menu::{Entry, context_menu};
 use crate::profiles::Launch;
+use crate::remote::keyboard;
+use crate::remote::picture::{Placement, TextDrag};
 use crate::remote::{Input as RemoteInput, Mod, Remote};
 use crate::session::{DownInfo, DownWait, GridSize, Session, SessionEvent};
 use crate::settings::RightClick;
@@ -27,9 +37,9 @@ use crate::text_input::{InputEvent, TextInput};
 use crate::theme::{Rgb, Theme, to_hsla};
 use crate::vt::sys;
 use crate::vt::{
-    CellWide, CompressionResult, CursorShape, ImageLayer, ImagePlacement, KeyEncoder, MouseEncoder, MouseShape,
-    ProgressReport, ProgressState, RenderCursor, RenderDirty, RenderState, ScrollViewport, Search as VtSearch,
-    Selection, SemanticPromptEvent, UnderlineKind, ViewportSpan,
+    CellWide, ClipboardPolicy, ClipboardWrite, CompressionResult, CursorShape, ImageLayer, ImagePlacement, KeyEncoder,
+    MouseEncoder, MouseShape, ProgressReport, ProgressState, RenderCursor, RenderDirty, RenderState, ScrollViewport,
+    Search as VtSearch, Selection, SemanticPromptEvent, TrackedRef, UnderlineKind, ViewportSpan,
 };
 
 const PADDING_X: f32 = 16.0;
@@ -37,6 +47,10 @@ const PADDING_Y: f32 = 12.0;
 const MIN_FONT_SIZE: f32 = 8.0;
 const MAX_FONT_SIZE: f32 = 36.0;
 const ZOOM_STEP: f32 = 1.0;
+/// Time the find bar may spend searching per frame (see `Search::refresh`).
+const SEARCH_FRAME_BUDGET: std::time::Duration = std::time::Duration::from_millis(4);
+/// Reading text from a remote desktop for longer than this shows a hint.
+const OCR_SLOW: std::time::Duration = std::time::Duration::from_secs(3);
 
 actions!(
     terminal,
@@ -148,6 +162,9 @@ pub struct PaneStatus {
     pub view_only: Option<bool>,
     /// macOS Secure Keyboard Input is held by this pane (password prompt).
     pub secure_input: bool,
+    /// How much of the way a remote desktop's traffic is encrypted
+    /// (`remote::Encryption::summary`); `None` if not reported.
+    pub encryption: Option<String>,
     /// A remote desktop is shown (its connect console, before, is text).
     pub is_remote_desktop: bool,
     /// A Proxmox launch (server dashboard or machine console).
@@ -185,7 +202,7 @@ enum SelectionKind {
 }
 
 /// Short bottom pill about the clipboard: a copy, or a paste that did not go.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum ClipboardNotice {
     TooLong,
     /// Triggered by the user (e.g. right-click on a selection or OCR copy).
@@ -194,10 +211,35 @@ enum ClipboardNotice {
     ProgramCopied,
     /// OCR capture finished without detecting readable text.
     OcrNoText,
+    /// The text could not be recognized, and why.
+    OcrFailed(String),
     /// Paste refused: the pane is read-only.
     PasteReadOnly,
     /// Paste refused: the connection is down (keys go to the reconnect prompt).
     PasteOffline,
+    /// A program's clipboard write refused: the pane is read-only.
+    ProgramCopyBlocked,
+}
+
+/// Where the shell is, from its OSC 133 marks: only `Editing` accepts a
+/// ⌥-click to move the cursor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PromptPhase {
+    /// No marks yet (no shell integration), or the command ended.
+    Unknown,
+    /// Drawing the prompt.
+    Prompt,
+    /// The line editor is reading a command.
+    Editing,
+    /// A command is running.
+    Running,
+}
+
+/// A program's clipboard write held for the user (the pane was not focused).
+struct PendingClipboard {
+    text: String,
+    /// The connection it came from: a reconnect drops it.
+    epoch: u64,
 }
 
 /// The part of [`PaneStatus`] that can change without new output, to emit
@@ -209,6 +251,8 @@ struct StatusSig {
     view_only: Option<bool>,
     secure_input: bool,
     down: Option<DownInfo>,
+    /// Changes with a serial port's modem lines (`SerialLines::generation`).
+    serial: Option<u64>,
 }
 
 pub struct TerminalView {
@@ -230,15 +274,30 @@ pub struct TerminalView {
     /// Mouse button held down while reporting to the app (vim, htop...).
     reporting_button: Option<MouseButton>,
     selecting: bool,
-    /// Selection anchor in screen coordinates (column, row incl. scrollback).
-    /// Grid refs are untracked and go stale on the next write, so only the
-    /// coordinates are kept between mouse events.
-    sel_anchor: Option<(u16, u32)>,
-    /// Initial word/line selection span in screen coordinates so dragging keeps
-    /// the original double/triple-clicked span anchored.
-    sel_init_span: Option<((u16, u32), (u16, u32))>,
+    /// Selection anchor: a tracked reference that follows its cell while
+    /// output scrolls, history is evicted or the pane reflows.
+    sel_anchor: Option<TrackedRef>,
+    /// Initial word/line selection span (tracked) so dragging keeps the
+    /// original double/triple-clicked span anchored.
+    sel_init_span: Option<(TrackedRef, TrackedRef)>,
+    /// Shell state from OSC 133, for ⌥-click cursor moves.
+    prompt_phase: PromptPhase,
+    /// Generation of the terminal the render state, images and search were
+    /// built for; a different one (restored snapshot) rebuilds them.
+    term_generation: u64,
+    /// When the next self-requested redraw is due (see [`Self::redraw_in`]).
+    redraw_at: Option<std::time::Instant>,
+    /// Terminal revision `hover_link` was looked up at: it is looked up again
+    /// when the contents change under a still pointer.
+    hover_revision: u64,
+    /// The link under the pointer when the context menu opened.
+    menu_link: Option<Link>,
+    /// A program's clipboard write waiting for the user.
+    pending_clipboard: Option<PendingClipboard>,
     sel_kind: SelectionKind,
     sel_dragged: bool,
+    /// Cell the selection started on (viewport `col`, `row`), for ⌥-click.
+    sel_click: Option<(usize, usize)>,
     search: Option<Search>,
     /// URL under the mouse while ⌘ is held.
     hover_link: Option<Link>,
@@ -246,28 +305,28 @@ pub struct TerminalView {
     menu: Option<Point<Pixels>>,
     /// Remote desktop: last uploaded frame and where it was drawn.
     video: Option<(u64, Arc<RenderImage>)>,
-    video_rect: Option<Bounds<Pixels>>,
+    picture: Option<Placement>,
     /// The remote pointer image, uploaded (by its generation).
     cursor_img: Option<(u64, Arc<RenderImage>)>,
-    remote_buttons: u8,
-    /// Where the remote desktop last saw the pointer, to let go of the buttons
-    /// there when the window or the pane stops being active.
-    remote_pointer: Option<(u16, u16)>,
-    remote_mods: Modifiers,
-    /// Keys sent as key-down, to send their key-up.
-    remote_keys: HashSet<String>,
+    /// Keys, modifiers and buttons held on the remote desktop, let go when
+    /// the window or the pane stops being active.
+    remote_held: keyboard::Held,
     /// True while the pointer is hovering the remote desktop pane (not behind a modal).
     remote_hovered: bool,
     /// True while the pointer is hovering the floating remote toolbar.
     remote_toolbar_hovered: bool,
-    /// True while the local macOS cursor is replaced with a transparent cursor over `video_rect`.
+    /// True while the local macOS cursor is replaced with a transparent cursor over the picture.
     remote_over_video: bool,
     /// Remote desktop OCR capture mode (`⇧⌘C` or toolbar button): next drag copies text via Vision.
     ocr_mode: bool,
-    /// Active OCR drag rectangle in window coordinates `(start, end)`.
-    ocr_drag: Option<(Point<Pixels>, Point<Pixels>)>,
+    /// The ⌥ or OCR press on the desktop: until it moves, it may be a click.
+    ocr_drag: Option<TextDrag>,
     /// True while a background Vision OCR request is in flight.
     ocr_busy: bool,
+    /// That reading is taking long (`OCR_SLOW`): a hint says why.
+    ocr_slow: bool,
+    /// Counts the OCR requests: only the last one goes to the clipboard.
+    ocr_runs: u64,
     /// Highlighted words of the profile, and those currently on screen.
     words: Option<Regex>,
     words_visible: Vec<ViewportSpan>,
@@ -280,6 +339,8 @@ pub struct TerminalView {
     /// `libghostty-vt` incremental render state & input encoders.
     render_state: RenderState,
     key_encoder: KeyEncoder,
+    /// What programs in this pane may do with the clipboard right now.
+    clipboard_gate: crate::vt::ClipboardGate,
     mouse_encoder: MouseEncoder,
     /// Cached per-row cell data + GPUI `ShapedLine` segments.
     row_cache: Vec<CachedRow>,
@@ -379,6 +440,18 @@ impl Broadcast {
     }
 }
 
+/// Why [`TerminalView::insert_text_with_preview`] did not open its card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InsertRefused {
+    /// A remote desktop or a server dashboard: there is no terminal to type in.
+    NotATerminal,
+    /// Another paste awaits confirmation, or the session ended.
+    Busy,
+    /// Read-only or disconnected; the pane shows why.
+    Blocked,
+    Empty,
+}
+
 #[derive(PartialEq)]
 struct PastePeer {
     id: EntityId,
@@ -398,6 +471,9 @@ struct PendingPaste {
     /// opens so they cannot change under it.
     dest_name: SharedString,
     dest_address: String,
+    /// The broadcast group changed while the card was open: it shows the
+    /// new destinations and must be confirmed again.
+    destinations_changed: bool,
 }
 
 impl PendingPaste {
@@ -412,6 +488,7 @@ impl PendingPaste {
             bracketed,
             dest_name,
             dest_address,
+            destinations_changed: false,
         }
     }
 
@@ -450,6 +527,11 @@ struct Search {
     total: usize,
     index: Option<usize>,
     not_found: bool,
+    /// Still going through the history.
+    searching: bool,
+    /// Match to select once the search gets to it: the newest one for a new
+    /// query, or the one chosen in Find in All Panes.
+    pending_jump: Option<usize>,
     _sub: Subscription,
 }
 
@@ -459,6 +541,33 @@ pub struct Link {
     start: usize,
     end: usize,
     uri: String,
+    /// Set by the program (OSC 8) rather than found in the text.
+    osc8: bool,
+    /// The visible text of the link, to spot text that names another address.
+    text: String,
+}
+
+impl Link {
+    /// Whether it may be opened or copied (see [`is_safe_url`]).
+    fn allowed(&self) -> bool {
+        is_safe_url(&self.uri)
+    }
+
+    /// What to say next to the destination when it could be misread: the text
+    /// names another address, or the host is too long to be shown whole.
+    fn warning(&self) -> Option<String> {
+        let real = url_host(&self.uri)?;
+        if self.osc8
+            && let Some(shown) = misleading_host(&self.text, &self.uri)
+        {
+            return Some(tr!(
+                "⚠ Opens {real}, not {shown}",
+                real = short_host(&real),
+                shown = short_host(&shown)
+            ));
+        }
+        (real.chars().count() > MAX_HOST_CHARS).then(|| tr!("⚠ Opens {}", short_host(&real)))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -489,13 +598,25 @@ fn metrics(window: &Window, opts: &TermOptions, delta: f32) -> Metrics {
     }
 }
 
-/// Only allow safe web/mail URI schemes to be launched via macOS LaunchServices.
+/// Characters that hide or reorder what a link shows: zero-width, joiners,
+/// bidi controls and other invisible format characters.
+fn is_deceptive_char(c: char) -> bool {
+    matches!(c,
+        '\u{00AD}' | '\u{034F}' | '\u{061C}' | '\u{115F}' | '\u{1160}' | '\u{17B4}' | '\u{17B5}'
+        | '\u{180B}'..='\u{180F}' | '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{206F}'
+        | '\u{3164}' | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}' | '\u{FFA0}' | '\u{FFF9}'..='\u{FFFB}')
+}
+
+/// Only allow safe web/mail URI schemes to be launched via macOS LaunchServices
+/// (or copied from a link): no control, blank or invisible characters.
 pub fn is_safe_url(uri: &str) -> bool {
-    let trimmed = uri.trim();
-    if trimmed.is_empty() || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+    if uri
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || is_deceptive_char(c))
+    {
         return false;
     }
-    let lower = trimmed.to_ascii_lowercase();
+    let lower = uri.to_ascii_lowercase();
     if let Some(rest) = lower.strip_prefix("https://").or_else(|| lower.strip_prefix("http://")) {
         let host = rest.split(['/', '?', '#']).next().unwrap_or("");
         !host.is_empty()
@@ -504,6 +625,106 @@ pub fn is_safe_url(uri: &str) -> bool {
     } else {
         false
     }
+}
+
+/// A link destination as the menu and the hover pill show it: control and
+/// invisible characters made visible (␛, `\u{202E}`…) and, past `max`
+/// characters, the middle replaced by «…» so both ends stay readable.
+pub fn display_uri(uri: &str, max: usize) -> String {
+    let mut chars: Vec<char> = Vec::with_capacity(uri.len());
+    for c in uri.chars() {
+        match c {
+            '\u{0}'..='\u{1f}' => chars.push(char::from_u32(0x2400 + c as u32).unwrap_or('\u{FFFD}')),
+            '\u{7f}' => chars.push('\u{2421}'),
+            c if c.is_control() || is_deceptive_char(c) || (c.is_whitespace() && c != ' ') => {
+                chars.extend(format!("\\u{{{:04X}}}", c as u32).chars())
+            }
+            c => chars.push(c),
+        }
+    }
+    let max = max.max(8);
+    if chars.len() <= max {
+        return chars.into_iter().collect();
+    }
+    let head = max * 2 / 3;
+    let tail = max - head - 1;
+    let mut out: String = chars[..head].iter().collect();
+    out.push('…');
+    out.extend(&chars[chars.len() - tail..]);
+    out
+}
+
+/// The host a `scheme://` URL goes to: lowercased, without user, port,
+/// trailing dot or `www.`.
+fn url_host(uri: &str) -> Option<String> {
+    let lower = uri.trim().to_lowercase();
+    let rest = lower.split_once("://")?.1;
+    let authority = rest.split(['/', '?', '#', '\\']).next()?;
+    let host_port = authority.rsplit('@').next()?;
+    let host = if let Some(v6) = host_port.strip_prefix('[') {
+        v6.split(']').next()?
+    } else {
+        host_port.split(':').next()?
+    };
+    let host = host.trim_end_matches('.');
+    let host = host.strip_prefix("www.").unwrap_or(host);
+    (!host.is_empty()).then(|| host.to_string())
+}
+
+/// Longest host shown whole.
+const MAX_HOST_CHARS: usize = 32;
+
+/// A host for a warning: a long one keeps its end, which is the part that
+/// says who owns it (`bank.com.….evil.example`).
+fn short_host(host: &str) -> String {
+    let host = display_uri(host, usize::MAX);
+    let n = host.chars().count();
+    if n <= MAX_HOST_CHARS {
+        return host;
+    }
+    let tail: String = host.chars().skip(n - (MAX_HOST_CHARS - 1)).collect();
+    format!("…{tail}")
+}
+
+/// Whether a bare name such as `bank.com` reads as a web address rather than
+/// as a file (`README.md`, `main.rs` and `build.sh` are far more common in a
+/// terminal than domains of those countries).
+fn reads_as_domain(host: &str) -> bool {
+    const GENERIC: &[&str] = &[
+        "app", "biz", "cloud", "com", "dev", "edu", "gov", "info", "int", "mil", "net", "online", "org", "shop",
+        "site", "store", "tech", "xyz",
+    ];
+    const FILES: &[&str] = &[
+        "am", "as", "cc", "cs", "db", "gz", "go", "hs", "in", "js", "kt", "lz", "md", "ml", "mm", "pl", "pm", "ps",
+        "py", "rb", "rs", "sh", "so", "st", "ts", "vb", "xz", "zz",
+    ];
+    let Some((name, tld)) = host.rsplit_once('.') else {
+        return false;
+    };
+    let country = tld.len() == 2 && tld.chars().all(|c| c.is_ascii_alphabetic()) && !FILES.contains(&tld);
+    !name.is_empty() && (country || GENERIC.contains(&tld))
+}
+
+/// When the visible text of a program's link (OSC 8) names an address that
+/// is not where it goes, that address (the link text cannot be trusted).
+fn misleading_host(text: &str, uri: &str) -> Option<String> {
+    let real = url_host(uri)?;
+    let shown = text.split_whitespace().find_map(|word| {
+        let w = word
+            .trim_matches(|c: char| "()[]{}<>\"'.,;:!?".contains(c))
+            .to_lowercase();
+        if w.contains("://") {
+            url_host(&w)
+        } else if w.starts_with("www.") {
+            url_host(&format!("https://{w}"))
+        } else if w.contains('@') {
+            None
+        } else {
+            url_host(&format!("https://{w}")).filter(|h| reads_as_domain(h))
+        }
+    })?;
+    // The address itself, or part of it (docs.example.com for example.com).
+    (shown != real && !real.ends_with(&format!(".{shown}"))).then_some(shown)
 }
 
 /// URL around column `col` of a row of `(col, char)` pairs (wide-char safe).
@@ -552,6 +773,7 @@ impl TerminalView {
     pub fn new(session: Session, title: impl Into<SharedString>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         cx.on_release(|view, cx| view.release_images(cx, None)).detach();
         let events = session.events.clone();
+        let clipboard_gate = session.term.lock().unwrap_or_else(|e| e.into_inner()).clipboard_gate();
         let words = session
             .terminal
             .highlight_pattern()
@@ -584,6 +806,13 @@ impl TerminalView {
                     {
                         view.pending_paste = None;
                     }
+                    if view
+                        .pending_clipboard
+                        .as_ref()
+                        .is_some_and(|p| p.epoch != view.session.link.epoch())
+                    {
+                        view.pending_clipboard = None;
+                    }
                     for ev in batch {
                         match ev {
                             SessionEvent::Wakeup => {}
@@ -592,10 +821,7 @@ impl TerminalView {
                                 view.title = t.into();
                                 cx.emit(TerminalEvent::TitleChanged);
                             }
-                            SessionEvent::SetClipboard(text) => {
-                                cx.write_to_clipboard(ClipboardItem::new_string(text));
-                                view.show_clipboard_notice(ClipboardNotice::ProgramCopied, cx);
-                            }
+                            SessionEvent::SetClipboard(write) => view.deliver_program_clipboard(write, cx),
                             SessionEvent::Notify { title, body } => {
                                 let heading = if title.is_empty() {
                                     view.title.as_ref()
@@ -619,9 +845,11 @@ impl TerminalView {
                             }
                             SessionEvent::SemanticPrompt(ev) => match ev {
                                 SemanticPromptEvent::OutputStart { command } => {
+                                    view.prompt_phase = PromptPhase::Running;
                                     view.running_cmd = Some((std::time::Instant::now(), command));
                                 }
                                 SemanticPromptEvent::CommandEnd { exit_code } => {
+                                    view.prompt_phase = PromptPhase::Unknown;
                                     if let Some((started, cmd)) = view.running_cmd.take() {
                                         let threshold = crate::settings::get().notify_command_secs;
                                         let elapsed = started.elapsed().as_secs();
@@ -643,16 +871,19 @@ impl TerminalView {
                                     }
                                 }
                                 SemanticPromptEvent::PromptStart => {
+                                    view.prompt_phase = PromptPhase::Prompt;
                                     view.running_cmd = None;
                                     if view.programs.finish(view.is_pane_focused) {
                                         cx.emit(TerminalEvent::ProgressChanged);
                                     }
                                 }
-                                SemanticPromptEvent::InputStart => {}
+                                SemanticPromptEvent::InputStart => view.prompt_phase = PromptPhase::Editing,
                             },
                             SessionEvent::ZmodemPick => view.pick_zmodem_files(cx),
                             SessionEvent::Exited => {
                                 view.pending_paste = None;
+                                view.pending_clipboard = None;
+                                view.prompt_phase = PromptPhase::Unknown;
                                 view.running_cmd = None;
                                 view.sync_secure_input(false);
                                 if view.programs.finish(view.is_pane_focused) | view.progress.take().is_some() {
@@ -675,7 +906,7 @@ impl TerminalView {
                         for (_, image) in view.video.take().into_iter().chain(view.cursor_img.take()) {
                             cx.drop_image(image, None);
                         }
-                        view.video_rect = None;
+                        view.picture = None;
                     }
                     view.sync_status(cx);
                     cx.notify();
@@ -805,24 +1036,30 @@ impl TerminalView {
             selecting: false,
             sel_anchor: None,
             sel_init_span: None,
+            prompt_phase: PromptPhase::Unknown,
+            term_generation: 0,
+            redraw_at: None,
+            hover_revision: 0,
+            menu_link: None,
+            pending_clipboard: None,
             sel_kind: SelectionKind::Simple,
             sel_dragged: false,
+            sel_click: None,
             search: None,
             hover_link: None,
             menu: None,
             video: None,
-            video_rect: None,
+            picture: None,
             cursor_img: None,
-            remote_buttons: 0,
-            remote_pointer: None,
-            remote_mods: Modifiers::default(),
-            remote_keys: Default::default(),
+            remote_held: Default::default(),
             remote_hovered: false,
             remote_toolbar_hovered: false,
             remote_over_video: false,
             ocr_mode: false,
             ocr_drag: None,
             ocr_busy: false,
+            ocr_slow: false,
+            ocr_runs: 0,
             words,
             words_visible: Vec::new(),
             flash_until: None,
@@ -830,6 +1067,7 @@ impl TerminalView {
             exit_hold: false,
             render_state: RenderState::new(),
             key_encoder: KeyEncoder::new(),
+            clipboard_gate,
             mouse_encoder: MouseEncoder::new(),
             row_cache: Vec::new(),
             cached_cols: 0,
@@ -899,26 +1137,151 @@ impl TerminalView {
     /// Shows a brief clipboard confirmation pill at the bottom of the pane.
     fn show_clipboard_notice(&mut self, kind: ClipboardNotice, cx: &mut Context<Self>) {
         let d = match kind {
+            ClipboardNotice::OcrFailed(_) => std::time::Duration::from_secs(5),
             ClipboardNotice::Copied => std::time::Duration::from_millis(1200),
             ClipboardNotice::ProgramCopied
+            | ClipboardNotice::ProgramCopyBlocked
             | ClipboardNotice::TooLong
             | ClipboardNotice::OcrNoText
             | ClipboardNotice::PasteReadOnly
             | ClipboardNotice::PasteOffline => std::time::Duration::from_millis(1800),
         };
         let until = std::time::Instant::now() + d;
-        self.clipboard_notice = Some((until, kind));
+        self.clipboard_notice = Some((until, kind.clone()));
         cx.notify();
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(d).await;
             let _ = this.update(cx, |v, cx| {
-                if v.clipboard_notice == Some((until, kind)) {
+                if v.clipboard_notice.as_ref() == Some(&(until, kind)) {
                     v.clipboard_notice = None;
                     cx.notify();
                 }
             });
         })
         .detach();
+    }
+
+    /// Tell the terminal whether this pane is focused and writable, which
+    /// decides what programs may do with the clipboard (see `ClipboardGate`).
+    fn sync_clipboard_gate(&self) {
+        crate::vt::set_background_clipboard_writes(crate::settings::get().clipboard_write_background);
+        self.clipboard_gate.set_pane(self.is_pane_focused, self.read_only);
+    }
+
+    /// A program wrote to the clipboard (OSC 52). It goes through only if the
+    /// pane allowed it both when the program sent it and now, since focus can
+    /// change in between: a pane without focus asks, a read-only one refuses.
+    fn deliver_program_clipboard(&mut self, write: ClipboardWrite, cx: &mut Context<Self>) {
+        let background = crate::settings::get().clipboard_write_background;
+        crate::vt::set_background_clipboard_writes(background);
+        let now = ClipboardPolicy::for_pane(self.is_pane_focused, self.read_only, background);
+        match write.policy.min(now) {
+            ClipboardPolicy::Allow => {
+                self.pending_clipboard = None;
+                cx.write_to_clipboard(ClipboardItem::new_string(write.text));
+                self.show_clipboard_notice(ClipboardNotice::ProgramCopied, cx);
+            }
+            ClipboardPolicy::Ask => {
+                // Only the latest request waits: each one replaces the last.
+                self.pending_clipboard = Some(PendingClipboard {
+                    text: write.text,
+                    epoch: self.session.link.epoch(),
+                });
+                cx.notify();
+            }
+            ClipboardPolicy::Deny => {
+                self.pending_clipboard = None;
+                self.show_clipboard_notice(ClipboardNotice::ProgramCopyBlocked, cx);
+            }
+        }
+    }
+
+    fn accept_pending_clipboard(&mut self, cx: &mut Context<Self>) {
+        if let Some(p) = self.pending_clipboard.take() {
+            if self.read_only {
+                self.show_clipboard_notice(ClipboardNotice::ProgramCopyBlocked, cx);
+                return;
+            }
+            cx.write_to_clipboard(ClipboardItem::new_string(p.text));
+            self.show_clipboard_notice(ClipboardNotice::Copied, cx);
+        }
+    }
+
+    fn dismiss_pending_clipboard(&mut self, cx: &mut Context<Self>) {
+        if self.pending_clipboard.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Card asking whether a program in a pane that was not focused may copy.
+    fn render_clipboard_ask(
+        &self,
+        p: &PendingClipboard,
+        bottom: Pixels,
+        th: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let count = p.text.chars().count();
+        let preview = display_uri(&p.text.split_whitespace().collect::<Vec<_>>().join(" "), 80);
+        div()
+            .absolute()
+            .bottom(bottom)
+            .left_0()
+            .right_0()
+            .flex()
+            .justify_center()
+            .child(
+                div()
+                    .id("clipboard-ask")
+                    .max_w(relative(0.92))
+                    .w(px(460.))
+                    .px(px(12.))
+                    .py(px(8.))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .rounded(px(10.))
+                    .bg(crate::theme::surface_elevated(th))
+                    .border_1()
+                    .border_color(crate::theme::hairline_strong(th))
+                    .shadow_md()
+                    .font_family(".SystemUIFont")
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(crate::ui::icon("clipboard", 14., to_hsla(th.ansi[3])))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(to_hsla(th.foreground))
+                                    .child(tr!("A program in this pane wants to copy {} characters", count)),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .font_family(crate::theme::mono_font())
+                                    .text_size(px(11.))
+                                    .text_color(to_hsla(th.muted))
+                                    .child(preview),
+                            ),
+                    )
+                    .child(
+                        crate::ui::btn_with(th, "clipboard-ignore", tr!("Ignore"), crate::ui::ButtonKind::Secondary)
+                            .on_click(cx.listener(|v, _, _, cx| v.dismiss_pending_clipboard(cx))),
+                    )
+                    .child(
+                        crate::ui::btn_with(th, "clipboard-allow", tr!("Copy"), crate::ui::ButtonKind::Primary)
+                            .on_click(cx.listener(|v, _, _, cx| v.accept_pending_clipboard(cx))),
+                    ),
+            )
+            .into_any_element()
     }
 
     /// A local shell ended: whether its profile keeps the tab open. If so,
@@ -982,8 +1345,10 @@ impl TerminalView {
                 group.stopped.set(true);
             }
             self.pending_paste = None;
+            self.pending_clipboard = None;
             self.marked = None;
         }
+        self.sync_clipboard_gate();
         self.sync_status(cx);
         cx.notify();
     }
@@ -997,6 +1362,7 @@ impl TerminalView {
                 .map(|r| r.view_only.load(std::sync::atomic::Ordering::Relaxed)),
             secure_input: self.secure_input_on,
             down: self.down_info(),
+            serial: self.session.serial_lines.as_ref().map(|l| l.generation()),
         }
     }
 
@@ -1112,6 +1478,9 @@ impl TerminalView {
                 .as_ref()
                 .map(|r| r.view_only.load(std::sync::atomic::Ordering::Relaxed)),
             secure_input: self.secure_input_on,
+            encryption: desktop
+                .as_ref()
+                .and_then(|r| r.encryption.lock().unwrap_or_else(|e| e.into_inner()).summary()),
             is_remote_desktop: desktop.is_some(),
             is_proxmox: kind == crate::profiles::KindTag::Proxmox,
             is_dashboard: self.proxmox_browser.is_some() || self.truenas_browser.is_some(),
@@ -1137,7 +1506,7 @@ impl TerminalView {
     /// to it; OCR still works) or control it again. For this connection
     /// only: the profile's setting is just how it starts.
     fn set_view_only(&mut self, r: &Remote, on: bool, window: &mut Window, cx: &mut Context<Self>) {
-        r.view_only.store(on, std::sync::atomic::Ordering::Relaxed);
+        r.set_view_only(on);
         if on {
             // Leave nothing typing or held down on the desktop.
             if r.typing_paste.load(std::sync::atomic::Ordering::Relaxed) {
@@ -1171,6 +1540,33 @@ impl TerminalView {
             ..PendingPaste::new(text, bracketed, self.paste_destination())
         });
         cx.notify();
+    }
+
+    /// Insert `text` (a snippet) through the paste confirmation card, always
+    /// shown and listing the broadcast group's other panes, like ⋯ › Safe
+    /// paste. It types `text` and nothing more: no Return is added. Read-only
+    /// and disconnected panes say why themselves and refuse it.
+    pub fn insert_text_with_preview(&mut self, text: String, cx: &mut Context<Self>) -> Result<(), InsertRefused> {
+        if self.active_remote().is_some() || self.proxmox_browser.is_some() || self.truenas_browser.is_some() {
+            return Err(InsertRefused::NotATerminal);
+        }
+        if self.pending_paste.is_some() || self.exited || self.exit_hold {
+            return Err(InsertRefused::Busy);
+        }
+        if self.paste_blocked(cx) {
+            return Err(InsertRefused::Blocked);
+        }
+        if text.is_empty() {
+            return Err(InsertRefused::Empty);
+        }
+        let bracketed = self.bracketed_paste();
+        self.pending_paste = Some(PendingPaste {
+            peers: self.paste_peers(cx),
+            epoch: self.session.link.epoch(),
+            ..PendingPaste::new(text, bracketed, self.paste_destination())
+        });
+        cx.notify();
+        Ok(())
     }
 
     /// Whether this pane was opened from a saved profile that can be edited.
@@ -1242,7 +1638,7 @@ impl TerminalView {
         vec![
             cx.on_focus(focus, window, |view, window, cx| {
                 let active = window.is_window_active();
-                view.is_pane_focused = active;
+                view.set_pane_focused(active);
                 if active && view.programs.seen() {
                     cx.emit(TerminalEvent::ProgressChanged);
                 }
@@ -1252,7 +1648,7 @@ impl TerminalView {
                 cx.notify();
             }),
             cx.on_blur(focus, window, |view, _, cx| {
-                view.is_pane_focused = false;
+                view.set_pane_focused(false);
                 view.mouse_hidden = false;
                 view.ocr_drag = None;
                 view.release_remote_input();
@@ -1273,7 +1669,7 @@ impl TerminalView {
                     }
                 }
                 let focused_here = active && view.focus.is_focused(window);
-                view.is_pane_focused = focused_here;
+                view.set_pane_focused(focused_here);
                 if focused_here && view.programs.seen() {
                     cx.emit(TerminalEvent::ProgressChanged);
                 }
@@ -1292,8 +1688,18 @@ impl TerminalView {
         self.release_images(cx, Some(window));
         self._window_subs = Self::bind_window_subs(&self.focus, window, cx);
         let active = window.is_window_active() && self.focus.is_focused(window);
-        self.is_pane_focused = active;
+        self.set_pane_focused(active);
         self.sync_secure_input(active);
+    }
+
+    /// This pane has the keyboard in the active window, or no longer. A remote
+    /// desktop without it gets less access to the Mac's clipboard.
+    fn set_pane_focused(&mut self, on: bool) {
+        self.is_pane_focused = on;
+        self.sync_clipboard_gate();
+        if let Some(r) = &self.session.remote {
+            r.set_focused(on);
+        }
     }
 
     /// Hold macOS Secure Keyboard Input while this pane, focused in the
@@ -1379,22 +1785,19 @@ impl TerminalView {
 
     /// Window position -> remote pixel, if over the picture (or clamped when `clamp` is true).
     fn remote_point_opt(&self, r: &Remote, pos: Point<Pixels>, clamp: bool) -> Option<(u16, u16)> {
-        let rect = self.video_rect?;
+        let picture = self.picture?;
+        if !clamp && !picture.visible().contains(&pos) {
+            return None;
+        }
         let (w, h) = {
             let s = r.screen.lock().unwrap_or_else(|e| e.into_inner());
             (s.width, s.height)
         };
-        let rw = f32::from(rect.size.width);
-        let rh = f32::from(rect.size.height);
-        if w == 0 || h == 0 || rw <= 0.0 || rh <= 0.0 {
+        if w == 0 || h == 0 {
             return None;
         }
-        if !clamp && !rect.contains(&pos) {
-            return None;
-        }
-        let x = f32::from(pos.x - rect.origin.x) / rw * w as f32;
-        let y = f32::from(pos.y - rect.origin.y) / rh * h as f32;
-        Some((x.clamp(0.0, w as f32 - 1.0) as u16, y.clamp(0.0, h as f32 - 1.0) as u16))
+        let (x, y) = picture.pixel(pos);
+        Some((x.min(w as f32 - 1.0) as u16, y.min(h as f32 - 1.0) as u16))
     }
 
     fn remote_point(&self, r: &Remote, pos: Point<Pixels>) -> Option<(u16, u16)> {
@@ -1403,13 +1806,13 @@ impl TerminalView {
 
     fn remote_mouse(&mut self, r: &Remote, pos: Point<Pixels>) {
         if let Some((x, y)) = self.remote_point(r, pos) {
-            self.remote_pointer = Some((x, y));
+            self.remote_held.pointer = Some((x, y));
             Self::send_remote(
                 r,
                 RemoteInput::Mouse {
                     x,
                     y,
-                    buttons: self.remote_buttons,
+                    buttons: self.remote_held.buttons,
                 },
             );
         }
@@ -1419,11 +1822,15 @@ impl TerminalView {
         active
             && self.remote_hovered
             && !self.remote_toolbar_hovered
-            && !self.ocr_mode
-            && self.ocr_drag.is_none()
+            && !self.ocr_active()
             && !r.view_only.load(std::sync::atomic::Ordering::Relaxed)
             && !r.default_pointer.load(std::sync::atomic::Ordering::Relaxed)
-            && self.video_rect.is_some_and(|rect| rect.contains(&pos))
+            && self.picture.is_some_and(|p| p.visible().contains(&pos))
+    }
+
+    /// Choosing text to copy: the mode is on, or ⌥ is dragging.
+    fn ocr_active(&self) -> bool {
+        self.ocr_mode || self.ocr_drag.is_some_and(|d| d.dragged())
     }
 
     /// Hide the local macOS cursor with a transparent `NSCursor` while the
@@ -1463,77 +1870,95 @@ impl TerminalView {
         cx.notify();
     }
 
-    /// Crop the selected region of the remote framebuffer and run macOS Vision
-    /// text recognition on a background thread, copying recognized text.
-    fn finish_ocr_drag(&mut self, r: &Remote, start: Point<Pixels>, end: Point<Pixels>, cx: &mut Context<Self>) {
-        let Some(rect) = self.video_rect else {
-            return;
-        };
-        let rw = f32::from(rect.size.width);
-        let rh = f32::from(rect.size.height);
-        if rw <= 0.0 || rh <= 0.0 {
-            return;
-        }
-        let lx0 = f32::from(start.x.min(end.x) - rect.origin.x).clamp(0.0, rw);
-        let ly0 = f32::from(start.y.min(end.y) - rect.origin.y).clamp(0.0, rh);
-        let lx1 = f32::from(start.x.max(end.x) - rect.origin.x).clamp(0.0, rw);
-        let ly1 = f32::from(start.y.max(end.y) - rect.origin.y).clamp(0.0, rh);
-        if lx1 - lx0 < 4.0 || ly1 - ly0 < 4.0 {
-            return;
-        }
-        let cropped = {
+    /// Run macOS Vision text recognition on that part of the remote picture
+    /// on a background thread, and copy the text.
+    fn copy_remote_text(&mut self, r: &Remote, crop: Option<(u32, u32, u32, u32)>, cx: &mut Context<Self>) {
+        let cropped = crop.and_then(|(x, y, w, h)| {
             let s = r.screen.lock().unwrap_or_else(|e| e.into_inner());
-            if s.width == 0 || s.height == 0 {
-                None
-            } else {
-                let sx = ((lx0 / rw) * s.width as f32).floor().clamp(0.0, (s.width - 1) as f32) as u32;
-                let sy = ((ly0 / rh) * s.height as f32).floor().clamp(0.0, (s.height - 1) as f32) as u32;
-                let sx2 = ((lx1 / rw) * s.width as f32).ceil().clamp(0.0, s.width as f32) as u32;
-                let sy2 = ((ly1 / rh) * s.height as f32).ceil().clamp(0.0, s.height as f32) as u32;
-                s.crop_rgba(sx, sy, sx2.saturating_sub(sx), sy2.saturating_sub(sy))
-            }
-        };
+            s.crop_rgba(x, y, w, h)
+        });
         let Some((cw, ch, rgba)) = cropped else {
             self.show_clipboard_notice(ClipboardNotice::OcrNoText, cx);
             return;
         };
         self.ocr_busy = true;
+        self.ocr_slow = false;
+        self.ocr_runs += 1;
+        let run = self.ocr_runs;
         cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(OCR_SLOW).await;
+            let _ = this.update(cx, |v, cx| {
+                if v.ocr_busy && v.ocr_runs == run {
+                    v.ocr_slow = true;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move { crate::remote::recognize_text_rgba(cw, ch, &rgba) })
                 .await;
             let _ = this.update(cx, |v, cx| {
-                v.ocr_busy = false;
-                match result {
-                    Ok(text) if !text.trim().is_empty() => {
-                        cx.write_to_clipboard(ClipboardItem::new_string(text));
-                        v.show_clipboard_notice(ClipboardNotice::Copied, cx);
-                    }
-                    _ => {
-                        v.show_clipboard_notice(ClipboardNotice::OcrNoText, cx);
-                    }
+                // Another selection was made since: that one goes.
+                if v.ocr_runs != run {
+                    return;
                 }
-                cx.notify();
+                v.ocr_busy = false;
+                v.ocr_slow = false;
+                let notice = match result {
+                    Ok(text) if text.trim().is_empty() => ClipboardNotice::OcrNoText,
+                    Ok(text) => {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        ClipboardNotice::Copied
+                    }
+                    Err(e) => ClipboardNotice::OcrFailed(e),
+                };
+                v.show_clipboard_notice(notice, cx);
             });
         })
         .detach();
     }
 
+    /// Hand the Mac's clipboard to the desktop on a click there, if it takes it.
+    fn offer_clipboard(r: &Remote, cx: &mut Context<Self>) {
+        if (r.clipboard_sync.load(std::sync::atomic::Ordering::Relaxed)
+            || r.offer_clipboard.load(std::sync::atomic::Ordering::Relaxed))
+            && let Some(t) = cx.read_from_clipboard().and_then(|c| c.text())
+        {
+            Self::send_remote(r, RemoteInput::Clipboard(t.to_string()));
+        }
+    }
+
     fn render_clipboard_notice(&self, bottom: Pixels, th: &Theme) -> Option<AnyElement> {
-        let (_, kind) = self.clipboard_notice?;
-        let (icon_name, icon_color, text) = match kind {
-            ClipboardNotice::Copied => ("check", to_hsla(th.ansi[2]), tr!("Copied to clipboard")),
-            ClipboardNotice::ProgramCopied => ("check", to_hsla(th.ansi[2]), tr!("Copied to clipboard by the program")),
+        let (_, kind) = self.clipboard_notice.as_ref()?;
+        let (icon_name, icon_color, text): (_, _, SharedString) = match kind {
+            ClipboardNotice::Copied => ("check", to_hsla(th.ansi[2]), tr!("Copied to clipboard").into()),
+            ClipboardNotice::ProgramCopied => (
+                "check",
+                to_hsla(th.ansi[2]),
+                tr!("Copied to clipboard by the program").into(),
+            ),
             ClipboardNotice::TooLong => (
                 "alert",
                 to_hsla(th.ansi[3]),
-                tr!("Paste up to 10,000 characters at a time."),
+                tr!("Paste up to 10,000 characters at a time.").into(),
             ),
-            ClipboardNotice::OcrNoText => ("scan-text", to_hsla(th.muted), tr!("No text found")),
-            ClipboardNotice::PasteReadOnly => ("lock", to_hsla(th.ansi[3]), tr!("Read-only: paste blocked")),
-            ClipboardNotice::PasteOffline => ("alert", to_hsla(th.ansi[1]), tr!("Disconnected: paste blocked")),
+            ClipboardNotice::OcrNoText => ("scan-text", to_hsla(th.muted), tr!("No text found").into()),
+            ClipboardNotice::OcrFailed(e) => (
+                "alert",
+                to_hsla(th.ansi[1]),
+                tr!("The text couldn't be read: {}", e).into(),
+            ),
+            ClipboardNotice::PasteReadOnly => ("lock", to_hsla(th.ansi[3]), tr!("Read-only: paste blocked").into()),
+            ClipboardNotice::PasteOffline => ("alert", to_hsla(th.ansi[1]), tr!("Disconnected: paste blocked").into()),
+            ClipboardNotice::ProgramCopyBlocked => (
+                "lock",
+                to_hsla(th.ansi[3]),
+                tr!("Read-only: the program's copy was blocked").into(),
+            ),
         };
         Some(
             div()
@@ -1546,6 +1971,7 @@ impl TerminalView {
                 .child(
                     div()
                         .id("clipboard-notice")
+                        .max_w(relative(0.94))
                         .px(px(10.))
                         .h(px(26.))
                         .flex()
@@ -1561,7 +1987,7 @@ impl TerminalView {
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(to_hsla(th.foreground))
                         .child(crate::ui::icon(icon_name, 12., icon_color))
-                        .child(text),
+                        .child(div().min_w_0().truncate().child(text)),
                 )
                 .into_any_element(),
         )
@@ -1614,6 +2040,8 @@ impl TerminalView {
             cx.stop_propagation();
             return;
         }
+        let native = keyboard::native_key();
+        let code = native.map(|n| n.code);
         if m.platform && r.cmd_as_ctrl.load(std::sync::atomic::Ordering::Relaxed) && !cefiro_terminal_shortcut(k) {
             if k.key == "v"
                 && (r.offer_clipboard.load(std::sync::atomic::Ordering::Relaxed)
@@ -1634,6 +2062,7 @@ impl TerminalView {
                     r,
                     RemoteInput::Key {
                         key: k.key.clone(),
+                        code,
                         down,
                     },
                 );
@@ -1661,7 +2090,14 @@ impl TerminalView {
                             },
                         );
                         for down in [true, false] {
-                            Self::send_remote(r, RemoteInput::Key { key: "v".into(), down });
+                            Self::send_remote(
+                                r,
+                                RemoteInput::Key {
+                                    key: "v".into(),
+                                    code,
+                                    down,
+                                },
+                            );
                         }
                         Self::send_remote(
                             r,
@@ -1678,51 +2114,26 @@ impl TerminalView {
             }
             return;
         }
-        if self.marked.is_some() {
+        if !keyboard::goes_as_key(&k.key, m.control, m.alt, self.marked.is_some()) {
             return;
         }
-        if !m.control && !m.alt && k.key == "space" {
-            return;
+        // Back in this window with ⌃ or ⇧ already held, no change is reported.
+        if let Some(n) = native {
+            for input in self.remote_held.set_modifiers(n.shift, n.control) {
+                Self::send_remote(r, input);
+            }
         }
-        let special = k.key.chars().count() > 1;
-        if !special && !m.control {
-            return;
-        }
+        let key = keyboard::key_with_shift(&k.key, m.shift);
         if m.alt {
-            Self::send_remote(
-                r,
-                RemoteInput::Modifier {
-                    which: Mod::Alt,
-                    down: true,
-                },
-            );
-        }
-        Self::send_remote(
-            r,
-            RemoteInput::Key {
-                key: k.key.clone(),
-                down: true,
-            },
-        );
-        if !ev.is_held {
-            self.remote_keys.insert(k.key.clone());
-        }
-        if m.alt {
-            Self::send_remote(
-                r,
-                RemoteInput::Key {
-                    key: k.key.clone(),
-                    down: false,
-                },
-            );
-            Self::send_remote(
-                r,
-                RemoteInput::Modifier {
-                    which: Mod::Alt,
-                    down: false,
-                },
-            );
-            self.remote_keys.remove(&k.key);
+            let alt = |down| Self::send_remote(r, RemoteInput::Modifier { which: Mod::Alt, down });
+            alt(true);
+            for down in [true, false] {
+                let key = key.clone();
+                Self::send_remote(r, RemoteInput::Key { key, code, down });
+            }
+            alt(false);
+        } else {
+            Self::send_remote(r, self.remote_held.press(key, code));
         }
         cx.stop_propagation();
     }
@@ -1730,36 +2141,18 @@ impl TerminalView {
     /// Let go of every key and modifier held on the remote desktop.
     fn release_remote_input(&mut self) {
         let Some(r) = self.session.remote.clone() else { return };
-        for key in self.remote_keys.drain() {
-            Self::send_remote(&r, RemoteInput::Key { key, down: false });
-        }
-        for (held, which) in [
-            (self.remote_mods.shift, Mod::Shift),
-            (self.remote_mods.control, Mod::Control),
-        ] {
-            if held {
-                Self::send_remote(&r, RemoteInput::Modifier { which, down: false });
-            }
-        }
-        self.remote_mods = Modifiers::default();
-        if self.remote_buttons != 0 {
-            self.remote_buttons = 0;
-            if let Some((x, y)) = self.remote_pointer {
-                Self::send_remote(&r, RemoteInput::Mouse { x, y, buttons: 0 });
-            }
+        // A composition left half way would hold back the next keys.
+        self.marked = None;
+        for input in self.remote_held.release_all() {
+            Self::send_remote(&r, input);
         }
     }
 
     fn on_key_up(&mut self, ev: &KeyUpEvent, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(r) = self.active_remote() {
-            if self.remote_keys.remove(&ev.keystroke.key) {
-                Self::send_remote(
-                    &r,
-                    RemoteInput::Key {
-                        key: ev.keystroke.key.clone(),
-                        down: false,
-                    },
-                );
+            let code = keyboard::native_key().map(|n| n.code);
+            if let Some(input) = self.remote_held.release(&ev.keystroke.key, code) {
+                Self::send_remote(&r, input);
                 cx.stop_propagation();
             }
             return;
@@ -1791,15 +2184,9 @@ impl TerminalView {
         if r.view_only.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
-        for (old, new, which) in [
-            (self.remote_mods.shift, m.shift, Mod::Shift),
-            (self.remote_mods.control, m.control, Mod::Control),
-        ] {
-            if old != new {
-                Self::send_remote(r, RemoteInput::Modifier { which, down: new });
-            }
+        for input in self.remote_held.set_modifiers(m.shift, m.control) {
+            Self::send_remote(r, input);
         }
-        self.remote_mods = m;
     }
 
     // ---- search --------------------------------------------------------------
@@ -1846,6 +2233,8 @@ impl TerminalView {
             total: 0,
             index: None,
             not_found: false,
+            searching: false,
+            pending_jump: None,
             _sub: sub,
         });
         self.set_query(&initial);
@@ -1864,8 +2253,9 @@ impl TerminalView {
         // Restart even if a pane already had this exact search open.
         self.set_query("");
         self.set_query(query);
-        for _ in 0..index {
-            self.search_step(true);
+        // Match numbers count the whole history: step once it is all searched.
+        if let Some(s) = self.search.as_mut() {
+            s.pending_jump = Some(index);
         }
         cx.notify();
     }
@@ -1884,12 +2274,66 @@ impl TerminalView {
         s.not_found = false;
         s.total = 0;
         s.index = None;
+        s.searching = false;
+        s.pending_jump = None;
         s.has_needle = !text.is_empty();
         s.engine.set_needle(text);
         if s.has_needle {
             self.search_step(true);
+            if let Some(s) = self.search.as_mut() {
+                s.pending_jump = Some(0);
+            }
         }
         self.invalidate_all_rows();
+    }
+
+    /// After the find bar's refresh (outside the terminal lock): replace a
+    /// search whose terminal was replaced, select the match that was waiting
+    /// for the search to reach it, and come back while it is still catching up.
+    fn after_search_refresh(&mut self, mut wake: Option<std::time::Duration>, cx: &mut Context<Self>) {
+        let Some(s) = self.search.as_mut() else { return };
+        if s.engine.is_stale() {
+            s.engine = VtSearch::new(self.session.term.clone());
+            let text = s.input.read(cx).text().to_string();
+            self.set_query(&text);
+            wake = Some(std::time::Duration::ZERO);
+        } else if let Some(n) = s.pending_jump
+            // The newest match can be shown as soon as there is one.
+            && (!s.searching || (n == 0 && s.total > 0))
+        {
+            s.pending_jump = None;
+            if s.index != Some(n) && s.total > 0 {
+                s.engine.select_index(n);
+                s.total = s.engine.total_matches();
+                s.index = s.engine.selected_index();
+                self.invalidate_all_rows();
+                wake = Some(std::time::Duration::ZERO);
+            }
+        }
+        if let Some(d) = wake {
+            self.redraw_in(d, cx);
+        }
+    }
+
+    /// Draw again after `d`: what changes while drawing shows on the next
+    /// frame. One request at a time; the earliest wins.
+    fn redraw_in(&mut self, d: std::time::Duration, cx: &mut Context<Self>) {
+        let d = d.max(std::time::Duration::from_millis(4));
+        let at = std::time::Instant::now() + d;
+        if self.redraw_at.is_some_and(|t| t <= at) {
+            return;
+        }
+        self.redraw_at = Some(at);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(d).await;
+            let _ = this.update(cx, |v, cx| {
+                if v.redraw_at == Some(at) {
+                    v.redraw_at = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// Jump to the next match: `older == true` moves upward into history, `false` downward.
@@ -1898,6 +2342,7 @@ impl TerminalView {
         if !s.has_needle {
             return;
         }
+        s.pending_jump = None;
         let ok = if older {
             s.engine.select_next()
         } else {
@@ -1916,11 +2361,105 @@ impl TerminalView {
         if row >= term.rows() as usize || col >= term.cols() as usize {
             return None;
         }
-        if let Some((start, end, uri)) = term.osc8_link_at(col as u16, row as u16) {
-            return is_safe_url(&uri).then_some(Link { row, start, end, uri });
-        }
         let chars = term.viewport_row_chars(row as u16);
-        find_url_cols(&chars, col).map(|(start, end, uri)| Link { row, start, end, uri })
+        if let Some((start, end, uri)) = term.osc8_link_at(col as u16, row as u16) {
+            // Kept even when its scheme is refused, so the menu and the
+            // hover pill can say where it would go instead of hiding it.
+            let text = chars
+                .iter()
+                .filter(|(c, _)| (start..end).contains(c))
+                .map(|(_, ch)| *ch)
+                .collect();
+            return Some(Link {
+                row,
+                start,
+                end,
+                uri,
+                osc8: true,
+                text,
+            });
+        }
+        find_url_cols(&chars, col).map(|(start, end, uri)| Link {
+            row,
+            start,
+            end,
+            text: uri.clone(),
+            uri,
+            osc8: false,
+        })
+    }
+
+    /// ⌥-click at an editable shell prompt: move the line editor's cursor to
+    /// the clicked character with as many arrow keys as it takes. Only while
+    /// shell integration (OSC 133) says a command is being edited, on the
+    /// line being edited, with the pane writable and connected, and with the
+    /// viewport at the bottom (the cursor's screen, not history).
+    fn move_prompt_cursor(&mut self, col: usize, row: usize) {
+        if self.prompt_phase != PromptPhase::Editing
+            || self.read_only
+            || self.pending_paste.is_some()
+            || self.marked.is_some()
+            // The other panes would not follow: their lines can differ.
+            || self.broadcast.upgrade().is_some_and(|g| g.active())
+            || matches!(
+                self.pane_link(),
+                PaneLink::Down | PaneLink::Connecting | PaneLink::Ended
+            )
+        {
+            return;
+        }
+        let bytes = {
+            let t = self.session.term.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(delta) = t.prompt_click(col, row).filter(|d| *d != 0) else {
+                return;
+            };
+            let st = crate::settings::get();
+            keys::encode_taps(
+                &mut self.key_encoder,
+                &t,
+                if delta < 0 { "left" } else { "right" },
+                delta.unsigned_abs().min(4096),
+                st.option_as_meta,
+                self.session.terminal.backspace_ctrl_h,
+            )
+        };
+        if !bytes.is_empty() {
+            self.session.write(bytes);
+        }
+    }
+
+    /// Open the context menu at `pos`, remembering the link under it now:
+    /// output that arrives while the menu is open must not change it.
+    fn open_menu(&mut self, pos: Point<Pixels>, row: usize, col: usize, cx: &mut Context<Self>) {
+        self.menu_link = self
+            .hover_link
+            .clone()
+            .filter(|l| l.row == row && (l.start..l.end).contains(&col))
+            .or_else(|| self.link_at(row, col));
+        self.menu = Some(pos);
+        cx.notify();
+    }
+
+    /// Where a link goes, for the menu: its destination, a warning when its
+    /// text names another address, and whether it was refused.
+    fn link_menu_entries(link: &Link) -> Vec<Entry> {
+        let mut entries = vec![Entry::label(display_uri(&link.uri, 52))];
+        if let Some(warning) = link.warning() {
+            entries.push(Entry::label(warning));
+        }
+        let allowed = link.allowed();
+        if !allowed {
+            entries.push(Entry::label(tr!("Blocked: only http, https and mailto links open")));
+        }
+        let (u1, u2) = (link.uri.clone(), link.uri.clone());
+        entries.push(Entry::item(tr!("Open link"), move |_, cx| cx.open_url(&u1)).enabled(allowed));
+        entries.push(
+            Entry::item(tr!("Copy link"), move |_, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(u2.clone()))
+            })
+            .enabled(allowed),
+        );
+        entries
     }
 
     // ---- context menu --------------------------------------------------------
@@ -1939,6 +2478,7 @@ impl TerminalView {
         let on_close = std::rc::Rc::new(move |_: &mut Window, cx: &mut App| {
             let _ = w.update(cx, |v, cx| {
                 v.menu = None;
+                v.menu_link = None;
                 cx.notify();
             });
         });
@@ -1953,17 +2493,8 @@ impl TerminalView {
             entries.push(Entry::item(tr!("Reconnect"), act(|v, w, cx| v.reconnect(w, cx))).shortcut("R"));
             entries.push(Entry::Separator);
         }
-        if let Some(link) = self.hover_link.clone().or_else(|| {
-            let (row, col) = self.cell_at(pos)?;
-            self.link_at(row, col)
-        }) {
-            let (u1, u2) = (link.uri.clone(), link.uri.clone());
-            if is_safe_url(&u1) {
-                entries.push(Entry::item(tr!("Open link"), move |_, cx| cx.open_url(&u1)));
-            }
-            entries.push(Entry::item(tr!("Copy link"), move |_, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(u2.clone()))
-            }));
+        if let Some(link) = &self.menu_link {
+            entries.extend(Self::link_menu_entries(link));
             entries.push(Entry::Separator);
         }
         entries.extend([
@@ -2329,8 +2860,16 @@ impl TerminalView {
                 return;
             }
             // Reject the whole operation if a recipient, connection,
-            // destination or bracketed-paste mode changed during preview.
-            if self.paste_peers(cx) != p.peers {
+            // destination or bracketed-paste mode changed during preview:
+            // a changed group asks again, listing who would receive it now.
+            let peers = self.paste_peers(cx);
+            if peers != p.peers {
+                self.pending_paste = Some(PendingPaste {
+                    peers,
+                    epoch: p.epoch,
+                    destinations_changed: true,
+                    ..PendingPaste::new(p.text, self.bracketed_paste(), self.paste_destination())
+                });
                 cx.notify();
                 return;
             }
@@ -2405,6 +2944,11 @@ impl TerminalView {
                 .collect::<Vec<_>>()
                 .join(", ");
             format!("{} · {}", tr!("Also sending to {}", others), subtitle)
+        };
+        let subtitle = if p.destinations_changed {
+            format!("{} {}", tr!("The destinations changed: check them again."), subtitle)
+        } else {
+            subtitle
         };
         let preview = format_paste_preview(&p.text);
         let kind = self
@@ -2693,36 +3237,55 @@ impl TerminalView {
     }
 
     fn copy(&mut self, cx: &mut Context<Self>) {
-        let text = self
-            .session
-            .term
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .selection_to_string();
-        if let Some(text) = text
-            && !text.is_empty()
-        {
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        if let Some((text, html)) = self.selection_for_copy(false) {
+            self.write_copy(text, html, cx);
         }
     }
 
     /// Copy the active selection to the clipboard and clear it; returns `true`
     /// when non-empty text was copied.
     fn copy_and_clear_selection(&mut self, cx: &mut Context<Self>) -> bool {
-        let text = {
-            let mut t = self.session.term.lock().unwrap_or_else(|e| e.into_inner());
-            let text = t.selection_to_string().filter(|s| !s.is_empty());
-            if text.is_some() {
-                t.set_selection(None);
-            }
-            text
-        };
-        if let Some(text) = text {
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        if let Some((text, html)) = self.selection_for_copy(true) {
+            self.write_copy(text, html, cx);
             cx.notify();
             true
         } else {
             false
+        }
+    }
+
+    /// The selection as plain text and as the formatter's HTML, from one lock.
+    fn selection_for_copy(&self, clear: bool) -> Option<(String, Option<String>)> {
+        let mut t = self.session.term.lock().unwrap_or_else(|e| e.into_inner());
+        let sel = t.selection()?;
+        let text = t.format_selection(&sel).filter(|s| !s.is_empty())?;
+        let html = t.format_selection_html(&sel);
+        if clear {
+            t.set_selection(None);
+        }
+        Some((text, html))
+    }
+
+    /// Put `text` on the clipboard and, with it, the same selection as HTML in
+    /// the pane's colors and font, so apps that take rich text keep them.
+    fn write_copy(&self, text: String, raw_html: Option<String>, cx: &mut Context<Self>) {
+        let rich = raw_html.map(|raw| {
+            let st = crate::settings::get();
+            let (family, size) = self.effective_font(&st);
+            let colors = self.render_state.colors();
+            let style = crate::vt::html::FragmentStyle {
+                foreground: colors.foreground,
+                background: colors.background,
+                font_family: &family,
+                font_size_px: size,
+            };
+            crate::vt::html::fragment(&raw, &style, &is_safe_url)
+        });
+        if !rich
+            .as_deref()
+            .is_some_and(|html| pasteboard::write_text_and_html(&text, html))
+        {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
         }
     }
 
@@ -2825,11 +3388,14 @@ impl TerminalView {
                 cx.notify();
                 return;
             }
+            // In copy mode a drag may also start on the black bands: it counts
+            // from the edge of the picture.
             if ev.button == MouseButton::Left
                 && (self.ocr_mode || ev.modifiers.alt)
-                && self.video_rect.is_some_and(|rect| rect.contains(&ev.position))
+                && let Some(picture) = self.picture
+                && (self.ocr_mode || picture.visible().contains(&ev.position))
             {
-                self.ocr_drag = Some((ev.position, ev.position));
+                self.ocr_drag = Some(TextDrag::new(ev.position, &picture));
                 self.sync_remote_cursor(&r, ev.position, window.is_window_active(), cx);
                 cx.notify();
                 return;
@@ -2838,13 +3404,8 @@ impl TerminalView {
             if r.view_only.load(std::sync::atomic::Ordering::Relaxed) {
                 return;
             }
-            if (r.clipboard_sync.load(std::sync::atomic::Ordering::Relaxed)
-                || r.offer_clipboard.load(std::sync::atomic::Ordering::Relaxed))
-                && let Some(t) = cx.read_from_clipboard().and_then(|c| c.text())
-            {
-                Self::send_remote(&r, RemoteInput::Clipboard(t.to_string()));
-            }
-            self.remote_buttons |= Self::button_bit(ev.button);
+            Self::offer_clipboard(&r, cx);
+            self.remote_held.buttons |= Self::button_bit(ev.button);
             self.remote_mouse(&r, ev.position);
             return;
         }
@@ -2854,7 +3415,7 @@ impl TerminalView {
         if ev.button == MouseButton::Left
             && ev.modifiers.platform
             && let Some(link) = self.link_at(row, col)
-            && is_safe_url(&link.uri)
+            && link.allowed()
         {
             cx.open_url(&link.uri);
             return;
@@ -2863,8 +3424,7 @@ impl TerminalView {
             // Shift+right-click or Cmd+right-click always opens the context menu,
             // even in Copy/Paste mode or when an app captures mouse events.
             if ev.modifiers.shift || ev.modifiers.platform {
-                self.menu = Some(ev.position);
-                cx.notify();
+                self.open_menu(ev.position, row, col, cx);
                 return;
             }
             if !self.wants_mouse(&ev.modifiers) {
@@ -2876,10 +3436,7 @@ impl TerminalView {
                             self.paste(cx);
                         }
                     }
-                    RightClick::Menu => {
-                        self.menu = Some(ev.position);
-                        cx.notify();
-                    }
+                    RightClick::Menu => self.open_menu(ev.position, row, col, cx),
                 }
                 return;
             }
@@ -2904,21 +3461,22 @@ impl TerminalView {
         let mut t = self.session.term.lock().unwrap_or_else(|e| e.into_inner());
         self.sel_kind = kind;
         self.sel_dragged = false;
-        self.sel_anchor = t
-            .viewport_grid_ref(col as u16, row as u16)
-            .and_then(|r| t.grid_ref_to_screen(&r));
-        self.sel_init_span = match kind {
-            SelectionKind::Word => t
-                .select_word(col as u16, row as u16)
-                .and_then(|sel| Some((t.grid_ref_to_screen(&sel.0.start)?, t.grid_ref_to_screen(&sel.0.end)?))),
-            SelectionKind::Line => t
-                .select_line(col as u16, row as u16)
-                .and_then(|sel| Some((t.grid_ref_to_screen(&sel.0.start)?, t.grid_ref_to_screen(&sel.0.end)?))),
+        self.sel_click = Some((col, row));
+        // Tracked, so the anchor stays on its cell while output keeps coming.
+        self.sel_anchor = t.track_viewport(col as u16, row as u16);
+        let span = match kind {
+            SelectionKind::Word => t.select_word(col as u16, row as u16),
+            SelectionKind::Line => t.select_line(col as u16, row as u16),
             SelectionKind::Simple | SelectionKind::Block => {
                 t.set_selection(None);
                 None
             }
         };
+        self.sel_init_span = span.and_then(|sel| {
+            let (sx, sy) = t.grid_ref_to_screen(&sel.0.start)?;
+            let (ex, ey) = t.grid_ref_to_screen(&sel.0.end)?;
+            Some((t.track_screen(sx, sy)?, t.track_screen(ex, ey)?))
+        });
         drop(t);
         self.selecting = true;
         cx.notify();
@@ -2931,8 +3489,8 @@ impl TerminalView {
         }
         if let Some(r) = self.active_remote() {
             self.remote_hovered = true;
-            if let Some((start, _)) = self.ocr_drag {
-                self.ocr_drag = Some((start, ev.position));
+            if let (Some(drag), Some(picture)) = (&mut self.ocr_drag, &self.picture) {
+                drag.move_to(ev.position, picture);
                 self.sync_remote_cursor(&r, ev.position, window.is_window_active(), cx);
                 cx.notify();
                 return;
@@ -2976,19 +3534,18 @@ impl TerminalView {
             let mut t = self.session.term.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(end_ref) = t.viewport_grid_ref(col as u16, row as u16) {
                 let end_screen = t.grid_ref_to_screen(&end_ref);
-                let anchor_coords = match (self.sel_init_span, end_screen) {
+                let anchor_ref = match (&self.sel_init_span, end_screen) {
                     (Some((s0, e0)), Some(cur))
                         if matches!(self.sel_kind, SelectionKind::Word | SelectionKind::Line) =>
                     {
-                        if (cur.1, cur.0) < (s0.1, s0.0) {
-                            Some(e0)
-                        } else {
-                            Some(s0)
+                        match t.tracked_to_screen(s0) {
+                            Some(s) if (cur.1, cur.0) < (s.1, s.0) => t.resolve(e0),
+                            _ => t.resolve(s0),
                         }
                     }
-                    _ => self.sel_anchor,
+                    _ => self.sel_anchor.as_ref().and_then(|a| t.resolve(a)),
                 };
-                if let Some(anchor) = anchor_coords.and_then(|(x, y)| t.screen_grid_ref(x, y)) {
+                if let Some(anchor) = anchor_ref {
                     if anchor != end_ref {
                         self.sel_dragged = true;
                     }
@@ -3010,10 +3567,24 @@ impl TerminalView {
     fn on_mouse_up(&mut self, ev: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(r) = self.active_remote() {
             if ev.button == MouseButton::Left
-                && let Some((start, end)) = self.ocr_drag.take()
+                && let Some(mut drag) = self.ocr_drag.take()
             {
-                self.ocr_mode = false;
-                self.finish_ocr_drag(&r, start, end, cx);
+                if let Some(picture) = &self.picture {
+                    drag.move_to(ev.position, picture);
+                }
+                if drag.dragged() {
+                    self.ocr_mode = false;
+                    self.copy_remote_text(&r, drag.crop(), cx);
+                } else if !self.ocr_mode && !r.view_only.load(std::sync::atomic::Ordering::Relaxed) {
+                    // ⌥ without dragging: that click is for the desktop.
+                    Self::offer_clipboard(&r, cx);
+                    if let Some((x, y)) = self.remote_point_opt(&r, ev.position, true) {
+                        self.remote_held.pointer = Some((x, y));
+                        for input in crate::remote::alt_click(x, y, self.remote_held.buttons) {
+                            Self::send_remote(&r, input);
+                        }
+                    }
+                }
                 self.sync_remote_cursor(&r, ev.position, window.is_window_active(), cx);
                 cx.notify();
                 return;
@@ -3022,21 +3593,21 @@ impl TerminalView {
             // Not pressed on the desktop (a click on the band above it): no
             // release to send, or the pointer would jump to the picture's
             // edge. A drag from the desktop released over the band still is.
-            if self.remote_buttons & bit == 0 {
+            if self.remote_held.buttons & bit == 0 {
                 return;
             }
-            self.remote_buttons &= !bit;
+            self.remote_held.buttons &= !bit;
             if r.view_only.load(std::sync::atomic::Ordering::Relaxed) {
                 return;
             }
             if let Some((x, y)) = self.remote_point_opt(&r, ev.position, true) {
-                self.remote_pointer = Some((x, y));
+                self.remote_held.pointer = Some((x, y));
                 Self::send_remote(
                     &r,
                     RemoteInput::Mouse {
                         x,
                         y,
-                        buttons: self.remote_buttons,
+                        buttons: self.remote_held.buttons,
                     },
                 );
             }
@@ -3054,6 +3625,15 @@ impl TerminalView {
             self.selecting = false;
             self.sel_anchor = None;
             self.sel_init_span = None;
+            let click = self.sel_click.take();
+            if ev.button == MouseButton::Left
+                && self.sel_kind == SelectionKind::Block
+                && !self.sel_dragged
+                && ev.modifiers.alt
+                && let Some((col, row)) = click
+            {
+                self.move_prompt_cursor(col, row);
+            }
             let has_sel = self
                 .session
                 .term
@@ -3244,10 +3824,19 @@ impl EntityInputHandler for TerminalView {
     fn bounds_for_range(
         &mut self,
         _range: Range<usize>,
-        _element_bounds: Bounds<Pixels>,
+        element_bounds: Bounds<Pixels>,
         _w: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
+        // Over a remote desktop, below what is being composed (see
+        // `render_remote`): where its text cursor is isn't known.
+        if self.active_remote().is_some() {
+            let b = self.picture?.visible().intersect(&element_bounds);
+            return Some(Bounds::new(
+                point(b.center().x, b.bottom() - px(14.)),
+                size(px(1.), px(14.)),
+            ));
+        }
         // Place the IME candidate window at the cursor.
         let m = self.metrics?;
         let (cx, cy) = self.session.term.lock().unwrap_or_else(|e| e.into_inner()).cursor_pos();
@@ -3575,7 +4164,14 @@ impl TerminalView {
     /// 2. Outside the lock: `render_state.end_update`, Kitty Graphics
     ///    textures, dirty-row cell copy, and
     ///    `ShapedLine` rebuilding ONLY for rows whose cells or overlays changed.
-    fn sync_render_cache(&mut self, bounds: Bounds<Pixels>, m: Metrics, focused: bool, window: &mut Window) {
+    fn sync_render_cache(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        m: Metrics,
+        focused: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let st = crate::settings::get();
         let th = self.session.terminal.theme();
         let (family, font_size) = self.effective_font(&st);
@@ -3607,22 +4203,67 @@ impl TerminalView {
         }
 
         // ---- Phase 1: brief terminal lock -----------------------------------
+        let mut search_wake = None;
+        let revision;
         {
             let term = self.session.term.lock().unwrap_or_else(|e| e.into_inner());
+            if term.generation() != self.term_generation {
+                // Another C terminal (a restored snapshot): nothing taken from
+                // the old one may be used with it.
+                if self.term_generation != 0 {
+                    self.render_state = RenderState::new();
+                    for (_, (_, img)) in self.kitty_images.drain() {
+                        cx.drop_image(img, Some(window));
+                    }
+                    self.kitty_placements.clear();
+                    self.kitty_placements_gen = u64::MAX;
+                    self.sel_anchor = None;
+                    self.sel_init_span = None;
+                    self.hover_link = None;
+                    self.menu_link = None;
+                    self.render_state.mark_full_dirty();
+                    for row in &mut self.row_cache {
+                        row.shaped_dirty = true;
+                    }
+                }
+                self.term_generation = term.generation();
+            }
+            revision = term.revision();
             self.scrolled_up = term.scrollbar().is_scrolled_up();
             self.mouse_shape = term.mouse_shape();
             self.render_state.begin_update(&term);
 
             if let Some(s) = self.search.as_mut() {
-                if s.has_needle {
-                    let (vis, cur) = s.engine.collect_viewport_spans(&term);
-                    s.visible = vis;
-                    s.current = cur;
-                    s.total = s.engine.total_matches();
-                    s.index = s.engine.selected_index();
+                if s.has_needle && !s.engine.is_stale() {
+                    // A few milliseconds per frame: a long history is searched
+                    // over several frames instead of freezing one.
+                    let f = s.engine.refresh(&term, SEARCH_FRAME_BUDGET);
+                    s.visible = f.visible;
+                    s.current = f.current;
+                    // The bar was laid out before this: draw its new count.
+                    let changed = (s.total, s.index, s.searching) != (f.total, f.index, f.searching);
+                    s.total = f.total;
+                    s.index = f.index;
+                    s.searching = f.searching;
+                    search_wake = if changed {
+                        Some(std::time::Duration::ZERO)
+                    } else {
+                        f.wake_in
+                    };
                 } else {
                     s.visible.clear();
                     s.current.clear();
+                    s.searching = false;
+                }
+            }
+        }
+        self.after_search_refresh(search_wake, cx);
+        if revision != self.hover_revision {
+            self.hover_revision = revision;
+            if let Some(old) = self.hover_link.take() {
+                self.hover_link = self.link_at(old.row, old.start);
+                if self.hover_link.as_ref() != Some(&old) {
+                    self.redraw_in(std::time::Duration::ZERO, cx);
                 }
             }
         }
@@ -4310,13 +4951,13 @@ impl Render for TerminalView {
         let entity = cx.entity();
         let focused = self.focus.is_focused(window);
         let active_focused = focused && window.is_window_active();
-        self.is_pane_focused = active_focused;
+        self.set_pane_focused(active_focused);
         if self.sync_secure_input(active_focused) {
             // Not from inside the draw: the workspace repaints on the event.
             cx.defer_in(window, |v, _, cx| v.sync_status(cx));
         }
         let focus = self.focus.clone();
-        let link_cursor = self.hover_link.is_some();
+        let link_cursor = self.hover_link.as_ref().is_some_and(Link::allowed);
         let hide_cursor = self.mouse_hidden && !link_cursor && self.menu.is_none() && self.pending_paste.is_none();
         let cursor_style = if hide_cursor {
             CursorStyle::None
@@ -4458,7 +5099,18 @@ impl Render for TerminalView {
         } else {
             px(14.)
         };
-        let clipboard_notice = self.render_clipboard_notice(notice_bottom, th);
+        let clipboard_ask = self
+            .pending_clipboard
+            .as_ref()
+            .map(|p| self.render_clipboard_ask(p, notice_bottom, th, cx));
+        let clipboard_notice = self.render_clipboard_notice(
+            if clipboard_ask.is_some() {
+                notice_bottom + px(58.)
+            } else {
+                notice_bottom
+            },
+            th,
+        );
         let paste_modal = self
             .pending_paste
             .as_ref()
@@ -4466,6 +5118,13 @@ impl Render for TerminalView {
         let search_bar = self.search.as_ref().map(|s| {
             let status = if !s.has_needle {
                 String::new()
+            } else if s.searching && s.index.is_none() {
+                // Still going through the history: the count can grow.
+                if s.total == 0 {
+                    tr!("Searching…").into()
+                } else {
+                    format!("{}…", s.total)
+                }
             } else if s.not_found && s.total == 0 {
                 tr!("No results").into()
             } else {
@@ -4502,7 +5161,11 @@ impl Render for TerminalView {
                             .bg(to_hsla(th.surface_hover))
                             .text_size(px(11.))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(to_hsla(if s.total == 0 { th.ansi[1] } else { th.muted }))
+                            .text_color(to_hsla(if s.total == 0 && !s.searching {
+                                th.ansi[1]
+                            } else {
+                                th.muted
+                            }))
                             .child(status),
                     )
                 })
@@ -4557,23 +5220,38 @@ impl Render for TerminalView {
                 }))
         });
         let menu = self.menu.map(|pos| self.render_menu(pos, window, cx));
-        let hover_uri_pill = self.hover_link.as_ref().filter(|l| is_safe_url(&l.uri)).map(|l| {
-            let uri = l.uri.clone();
+        let hover_uri_pill = self.hover_link.as_ref().map(|l| {
+            let shown = display_uri(&l.uri, 72);
+            let uri = if !l.allowed() {
+                tr!("Blocked link: {}", shown)
+            } else if let Some(warning) = l.warning() {
+                format!("{warning} · {shown}")
+            } else {
+                shown
+            };
+            // In a row of the pane's width: placed on its own, a text that can
+            // be cut is measured without any width and shows only «…».
             div()
                 .absolute()
                 .bottom(px(8.))
                 .left(px(10.))
-                .max_w(px(520.))
-                .px(px(8.))
-                .py(px(3.))
-                .rounded(px(6.))
-                .bg(crate::theme::surface_elevated(th))
-                .border_1()
-                .border_color(crate::theme::hairline_strong(th))
-                .text_size(px(11.5))
-                .text_color(to_hsla(th.foreground))
-                .truncate()
-                .child(uri)
+                .right(px(10.))
+                .flex()
+                .child(
+                    div()
+                        .min_w_0()
+                        .max_w(px(520.))
+                        .px(px(8.))
+                        .py(px(3.))
+                        .rounded(px(6.))
+                        .bg(crate::theme::surface_elevated(th))
+                        .border_1()
+                        .border_color(crate::theme::hairline_strong(th))
+                        .text_size(px(11.5))
+                        .text_color(to_hsla(th.foreground))
+                        .truncate()
+                        .child(uri),
+                )
         });
         let incident_band = self.render_incident_band(th, cx);
 
@@ -4666,7 +5344,7 @@ impl Render for TerminalView {
                                         (metrics(window, &v.session.terminal, v.font_size_delta), s)
                                     };
                                     let scale = window.scale_factor();
-                                    let (frame, opts) = entity.update(cx, |view, _| {
+                                    let (frame, opts) = entity.update(cx, |view, cx| {
                                         if let Some(r) = &view.session.remote {
                                             *r.viewport.lock().unwrap_or_else(|e| e.into_inner()) =
                                                 (f32::from(bounds.size.width), f32::from(bounds.size.height), scale);
@@ -4674,7 +5352,7 @@ impl Render for TerminalView {
                                         view.metrics = Some(m);
                                         view.grid_origin = bounds.origin;
                                         view.grid_size_px = bounds.size;
-                                        view.sync_render_cache(bounds, m, focused, window);
+                                        view.sync_render_cache(bounds, m, focused, window, cx);
                                         let cursor_wide = view.cached_cursor.is_some_and(|c| {
                                             view.row_cache
                                                 .get(c.viewport_y as usize)
@@ -4715,6 +5393,7 @@ impl Render for TerminalView {
                     .children(read_only_pill)
                     .children(secure_input_pill)
                     .children(font_zoom_pill)
+                    .children(clipboard_ask)
                     .children(clipboard_notice)
                     .children(search_bar)
                     .children(scroll_bottom_pill)
@@ -4724,16 +5403,6 @@ impl Render for TerminalView {
             .children(paste_modal)
             .children(menu)
             .into_any_element()
-    }
-}
-
-/// Where a picture of length `content` starts inside `view`: centred when it
-/// fits, else panned so `pointer` (0..1 across the view) shows that part.
-fn pan_offset(view: f32, content: f32, pointer: f32) -> f32 {
-    if content <= view {
-        (view - content) / 2.0
-    } else {
-        -(content - view) * pointer.clamp(0.0, 1.0)
     }
 }
 
@@ -4807,7 +5476,7 @@ impl TerminalView {
         let typing_paste = r.typing_paste.load(std::sync::atomic::Ordering::Relaxed);
         let ocr_mode = self.ocr_mode;
         let ocr_busy = self.ocr_busy;
-        let ocr_active = ocr_mode || self.ocr_drag.is_some();
+        let ocr_active = self.ocr_active();
         let mouse = window.mouse_position();
         let over_video = self.wants_hidden_remote_cursor(&r, mouse, window.is_window_active());
         self.remote_over_video = over_video;
@@ -4855,6 +5524,30 @@ impl TerminalView {
         let shortcut = |keys: &'static str| hints.then(|| div().text_size(px(10.5)).text_color(muted).child(keys));
         let r_paste = r.clone();
         let r_cad = r.clone();
+        // Which part of the way is encrypted: a quiet shield when all of it,
+        // a word when not.
+        let encryption = r.encryption.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let shield = encryption.summary().map(|tip| {
+            use crate::remote::Encryption;
+            let (color, word) = match &encryption {
+                Encryption::EndToEnd(_) => (to_hsla(th.ansi[2]), None),
+                Encryption::ToGateway(_) => (to_hsla(th.ansi[3]), Some(tr!("Partly encrypted"))),
+                _ => (to_hsla(th.ansi[3]), Some(tr!("Not encrypted"))),
+            };
+            div()
+                .id("remote-encryption")
+                .flex_none()
+                .h(px(26.))
+                .px(px(6.))
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .text_size(px(12.))
+                .text_color(muted)
+                .child(crate::ui::icon("shield", 14., color))
+                .children(word.filter(|_| hints))
+                .tooltip(crate::ui::tooltip(tip))
+        });
         // A band above the picture, so it never hides part of the desktop.
         let toolbar = div()
             .id("remote-toolbar")
@@ -4935,6 +5628,7 @@ impl TerminalView {
                 )
             })
             .child(div().flex_1())
+            .children(shield)
             // The status bar has the switch: here it only says why Paste and
             // Ctrl+Alt+Del are gone, unless the bar is hidden.
             .map(|d| {
@@ -5016,6 +5710,14 @@ impl TerminalView {
                     .child(tr!("Drag over text to copy · Esc to cancel")),
             )
         });
+        // macOS prepares its text recognition the first time an app uses it.
+        let ocr_slow = (self.ocr_slow && !ocr_active && !typing_paste && self.clipboard_notice.is_none()).then(|| {
+            bottom_center().child(
+                pill("ocr-slow", crate::theme::hairline(th))
+                    .child(crate::ui::icon("scan-text", 12., muted))
+                    .child(tr!("macOS is preparing text recognition · Only the first time")),
+            )
+        });
         // Where the clipboard is being typed, and how to stop it.
         let typing_hint = (typing_paste && !ocr_active && self.clipboard_notice.is_none()).then(|| {
             let amber = to_hsla(th.ansi[3]);
@@ -5025,7 +5727,16 @@ impl TerminalView {
                     .child(tr!("Typing the clipboard into “{}”… · Esc to stop", self.origin)),
             )
         });
-        let clipboard_notice = self.render_clipboard_notice(px(14.), th);
+        // What an input method is composing: the desktop only gets the result.
+        // Not a dead key waiting for its letter.
+        let composing = self
+            .marked
+            .clone()
+            .filter(|m| m.chars().any(char::is_alphanumeric) && !ocr_active)
+            .map(|m| bottom_center().child(pill("composing", accent.opacity(0.55)).child(m)));
+        let clipboard_notice = self
+            .render_clipboard_notice(px(14.), th)
+            .filter(|_| composing.is_none());
         div()
             .id("remote")
             .track_focus(&self.focus)
@@ -5116,46 +5827,30 @@ impl TerminalView {
                                 window.handle_input(&focus, ElementInputHandler::new(bounds, entity.clone()), cx);
                                 let Some(img) = img else { return };
                                 let isize = img.size(0);
-                                let (iw, ih) = (isize.width.0 as f32, isize.height.0 as f32);
-                                if iw <= 0.0 || ih <= 0.0 {
-                                    return;
-                                }
-                                let (bw, bh) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
                                 let actual = rp.actual_size.load(std::sync::atomic::Ordering::Relaxed);
-                                let k = if actual { 1.0 } else { (bw / iw).min(bh / ih) };
-                                let (dw, dh) = (iw * k, ih * k);
+                                let image = (isize.width.0 as u32, isize.height.0 as u32);
+                                let Some(picture) = Placement::new(bounds, image, actual) else {
+                                    return;
+                                };
+                                let k = picture.scale();
                                 let mouse = window.mouse_position();
-                                let mx = f32::from(mouse.x - bounds.origin.x) / bw;
-                                let my = f32::from(mouse.y - bounds.origin.y) / bh;
-                                let dest = Bounds::new(
-                                    point(
-                                        bounds.origin.x + px(pan_offset(bw, dw, mx)),
-                                        bounds.origin.y + px(pan_offset(bh, dh, my)),
-                                    ),
-                                    size(px(dw), px(dh)),
-                                );
-                                let ocr_drag = entity.read(cx).ocr_drag;
+                                let dest = picture.rect(mouse);
+                                let ocr_drag = entity.read(cx).ocr_drag.filter(|d| d.dragged());
                                 window.with_content_mask(Some(ContentMask { bounds }), |window| {
                                     let _ = window.paint_image(dest, Corners::default(), img, 0, false);
-                                    if let Some((start, end)) = ocr_drag {
-                                        let x0 = start.x.min(end.x).max(dest.origin.x);
-                                        let y0 = start.y.min(end.y).max(dest.origin.y);
-                                        let x1 = start.x.max(end.x).min(dest.origin.x + dest.size.width);
-                                        let y1 = start.y.max(end.y).min(dest.origin.y + dest.size.height);
-                                        if x1 > x0 && y1 > y0 {
-                                            window.paint_quad(quad(
-                                                Bounds::new(point(x0, y0), size(x1 - x0, y1 - y0)),
-                                                px(3.),
-                                                accent.opacity(0.18),
-                                                px(1.5),
-                                                accent,
-                                                BorderStyle::Solid,
-                                            ));
-                                        }
+                                    if let Some(drag) = ocr_drag {
+                                        window.paint_quad(quad(
+                                            drag.rect(dest, k),
+                                            px(3.),
+                                            accent.opacity(0.18),
+                                            px(1.5),
+                                            accent,
+                                            BorderStyle::Solid,
+                                        ));
                                     }
                                 });
                                 let hide_remote_pointer = entity.update(cx, |v, cx| {
-                                    v.video_rect = Some(dest);
+                                    v.picture = Some(picture);
                                     let want = v.wants_hidden_remote_cursor(&rp, mouse, window.is_window_active());
                                     if want != v.remote_over_video {
                                         v.remote_over_video = want;
@@ -5166,7 +5861,7 @@ impl TerminalView {
                                         }
                                         cx.notify();
                                     }
-                                    v.ocr_mode || v.ocr_drag.is_some() || v.remote_toolbar_hovered
+                                    v.ocr_active() || v.remote_toolbar_hovered
                                 });
                                 // The remote pointer, where the mouse is.
                                 let cursor = rp.cursor.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -5213,28 +5908,161 @@ impl TerminalView {
                         .size_full(),
                     )
                     .children(ocr_hint)
+                    .children(ocr_slow)
                     .children(typing_hint)
+                    .children(composing)
                     .children(clipboard_notice),
             )
             .into_any_element()
     }
 }
 
+/// Writes the general pasteboard directly, since gpui's clipboard only
+/// carries plain text: one item with both the text and its HTML.
+mod pasteboard {
+    use std::ffi::{CStr, c_char, c_void};
+
+    type Id = *mut c_void;
+    type Sel = *mut c_void;
+
+    #[link(name = "AppKit", kind = "framework")]
+    unsafe extern "C" {}
+    #[link(name = "objc")]
+    unsafe extern "C" {
+        fn objc_getClass(name: *const c_char) -> Id;
+        fn sel_registerName(name: *const c_char) -> Sel;
+        fn objc_autoreleasePoolPush() -> *mut c_void;
+        fn objc_autoreleasePoolPop(pool: *mut c_void);
+        fn objc_msgSend();
+    }
+
+    const NS_UTF8_STRING_ENCODING: usize = 4;
+
+    fn sel(name: &CStr) -> Sel {
+        unsafe { sel_registerName(name.as_ptr()) }
+    }
+
+    unsafe fn msg_id(obj: Id, sel: Sel) -> Id {
+        let f: unsafe extern "C" fn(Id, Sel) -> Id = unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+        unsafe { f(obj, sel) }
+    }
+
+    /// An autoreleased `NSString`, or null.
+    unsafe fn ns_string(s: &str) -> Id {
+        let cls = unsafe { objc_getClass(c"NSString".as_ptr()) };
+        if cls.is_null() {
+            return std::ptr::null_mut();
+        }
+        let obj = unsafe { msg_id(cls, sel(c"alloc")) };
+        let init: unsafe extern "C" fn(Id, Sel, *const c_void, usize, usize) -> Id =
+            unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+        let obj = unsafe {
+            init(
+                obj,
+                sel(c"initWithBytes:length:encoding:"),
+                s.as_ptr().cast(),
+                s.len(),
+                NS_UTF8_STRING_ENCODING,
+            )
+        };
+        if obj.is_null() {
+            return obj;
+        }
+        unsafe { msg_id(obj, sel(c"autorelease")) }
+    }
+
+    /// `false` if the pasteboard did not take both.
+    pub fn write_text_and_html(text: &str, html: &str) -> bool {
+        unsafe {
+            let pool = objc_autoreleasePoolPush();
+            let ok = write(board(c"generalPasteboard"), text, html);
+            objc_autoreleasePoolPop(pool);
+            ok
+        }
+    }
+
+    unsafe fn board(which: &CStr) -> Id {
+        let cls = unsafe { objc_getClass(c"NSPasteboard".as_ptr()) };
+        if cls.is_null() {
+            return std::ptr::null_mut();
+        }
+        unsafe { msg_id(cls, sel(which)) }
+    }
+
+    unsafe fn write(board: Id, text: &str, html: &str) -> bool {
+        if board.is_null() {
+            return false;
+        }
+        let strings = unsafe {
+            [
+                ns_string(text),
+                ns_string("public.utf8-plain-text"),
+                ns_string(html),
+                ns_string("public.html"),
+            ]
+        };
+        if strings.iter().any(|s| s.is_null()) {
+            return false;
+        }
+        let clear: unsafe extern "C" fn(Id, Sel) -> isize =
+            unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+        let set: unsafe extern "C" fn(Id, Sel, Id, Id) -> u8 =
+            unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+        unsafe {
+            clear(board, sel(c"clearContents"));
+            let plain = set(board, sel(c"setString:forType:"), strings[0], strings[1]) != 0;
+            let rich = set(board, sel(c"setString:forType:"), strings[2], strings[3]) != 0;
+            plain && rich
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        unsafe fn read(board: Id, kind: &str) -> Option<String> {
+            unsafe {
+                let get: unsafe extern "C" fn(Id, Sel, Id) -> Id = std::mem::transmute(objc_msgSend as *const c_void);
+                let s = get(board, sel(c"stringForType:"), ns_string(kind));
+                if s.is_null() {
+                    return None;
+                }
+                let utf8: unsafe extern "C" fn(Id, Sel) -> *const c_char =
+                    std::mem::transmute(objc_msgSend as *const c_void);
+                let p = utf8(s, sel(c"UTF8String"));
+                (!p.is_null()).then(|| CStr::from_ptr(p).to_string_lossy().into_owned())
+            }
+        }
+
+        /// On a private pasteboard, never the user's.
+        #[test]
+        fn one_copy_offers_plain_text_and_html() {
+            unsafe {
+                let pool = objc_autoreleasePoolPush();
+                let board = board(c"pasteboardWithUniqueName");
+                let (text, html) = ("日本 <b>\n👩‍👧", "<pre>日本 &lt;b&gt;\n👩‍👧</pre>");
+                assert!(write(board, text, html));
+                assert_eq!(read(board, "public.utf8-plain-text").as_deref(), Some(text));
+                assert_eq!(read(board, "public.html").as_deref(), Some(html));
+                // The next copy replaces both.
+                assert!(write(board, "a", "<pre>a</pre>"));
+                assert_eq!(read(board, "public.html").as_deref(), Some("<pre>a</pre>"));
+                let release: unsafe extern "C" fn(Id, Sel) = std::mem::transmute(objc_msgSend as *const c_void);
+                release(board, sel(c"releaseGlobally"));
+                objc_autoreleasePoolPop(pool);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        PendingPaste, abbreviate_home, find_url, format_paste_preview, pan_offset, paste_address, reconnect_key,
+        Link, PendingPaste, abbreviate_home, display_uri, find_url, format_paste_preview, is_safe_url, misleading_host,
+        paste_address, reconnect_key, url_host,
     };
     use crate::session::{GridSize, Session};
     use crate::vt::Search as VtSearch;
-
-    #[test]
-    fn panning() {
-        assert_eq!(pan_offset(100.0, 60.0, 0.9), 20.0);
-        assert_eq!(pan_offset(100.0, 300.0, 0.0), 0.0);
-        assert_eq!(pan_offset(100.0, 300.0, 1.0), -200.0);
-        assert_eq!(pan_offset(100.0, 300.0, 0.5), -100.0);
-    }
 
     #[test]
     fn urls() {
@@ -5244,6 +6072,105 @@ mod tests {
         assert_eq!((s, e), (4, 4 + u.chars().count()));
         assert_eq!(find_url(&row, 40).unwrap().2, "http://x.io/p");
         assert!(find_url(&row, 1).is_none());
+    }
+
+    #[test]
+    fn only_plain_web_and_mail_links_are_allowed() {
+        for ok in [
+            "https://example.com/a?b=1",
+            "HTTP://EXAMPLE.com",
+            "mailto:a@b.c",
+            "https://ñandú.es/á",
+        ] {
+            assert!(is_safe_url(ok), "{ok}");
+        }
+        for bad in [
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "ssh://host",
+            "x-apple.systempreferences:",
+            "https://",
+            "https:///path",
+            "",
+            "https://a.com/\u{1b}[31m",
+            "https://a.com/\u{85}",
+            "https://a.com/ b",
+            "https://a.com/\u{202e}gpj.exe",
+            "https://a\u{200b}pple.com",
+            "\u{feff}https://a.com",
+        ] {
+            assert!(!is_safe_url(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn destinations_are_shown_without_tricks() {
+        assert_eq!(display_uri("https://a.com/x", 64), "https://a.com/x");
+        assert_eq!(
+            display_uri("https://a.com/\u{1b}[2J\u{7f}\u{202e}\u{9b}\n", 64),
+            "https://a.com/␛[2J␡\\u{202E}\\u{009B}␊"
+        );
+        let long = format!("https://a.com/{}/end", "x".repeat(500));
+        let shown = display_uri(&long, 60);
+        assert_eq!(shown.chars().count(), 60);
+        assert!(shown.starts_with("https://a.com/") && shown.contains('…') && shown.ends_with("/end"));
+        // Escapes cannot push it past the limit either.
+        assert_eq!(display_uri(&"\u{202e}".repeat(100), 40).chars().count(), 40);
+    }
+
+    #[test]
+    fn link_text_that_names_another_address_is_noticed() {
+        let evil = "https://evil.example/login";
+        assert_eq!(
+            misleading_host("https://bank.com/login", evil).as_deref(),
+            Some("bank.com")
+        );
+        assert_eq!(
+            misleading_host("go to www.Bank.com now", evil).as_deref(),
+            Some("bank.com")
+        );
+        assert_eq!(misleading_host("(bank.com)", evil).as_deref(), Some("bank.com"));
+        // The user part of a URL is not where it goes.
+        assert_eq!(
+            misleading_host("bank.com", "https://bank.com@evil.example/").as_deref(),
+            Some("bank.com")
+        );
+        assert_eq!(
+            misleading_host("bаnk.com", "https://bank.com").as_deref(),
+            Some("bаnk.com")
+        );
+        for (text, uri) in [
+            ("click here", evil),
+            ("README.md", "https://github.com/x/README.md#a"),
+            ("src/main.rs:12", "https://github.com/x/main.rs"),
+            ("app.tar.gz", evil),
+            ("v1.2", evil),
+            ("bank.com", "https://www.bank.com/x"),
+            ("bank.com", "https://online.bank.com:8443/x"),
+            ("user@bank.com", "mailto:user@bank.com"),
+        ] {
+            assert_eq!(misleading_host(text, uri), None, "{text} → {uri}");
+        }
+        assert_eq!(url_host("https://u:p@Host.COM.:8080/x?y").as_deref(), Some("host.com"));
+        assert_eq!(url_host("http://[::1]:80/").as_deref(), Some("::1"));
+        assert_eq!(url_host("mailto:a@b.c"), None);
+
+        let link = |text: &str, uri: &str| Link {
+            row: 0,
+            start: 0,
+            end: 1,
+            uri: uri.into(),
+            osc8: true,
+            text: text.into(),
+        };
+        assert!(link("bank.com", "https://bank.com/").warning().is_none());
+        let w = link("bank.com", evil).warning().unwrap();
+        assert!(w.contains("evil.example") && w.contains("bank.com"), "{w}");
+        // The owner of a long host stays visible.
+        let long = format!("https://bank.com.{}evil.example/", "login.".repeat(20));
+        let w = link("click", &long).warning().unwrap();
+        assert!(w.ends_with("evil.example") && w.contains('…'), "{w}");
+        assert!(!link("click", "file:///etc/passwd").allowed());
     }
 
     /// Stepping through matches walks upwards (older first), then down again.
@@ -5267,17 +6194,23 @@ mod tests {
 
         assert!(search.select_next());
         assert_eq!(search.selected_index(), Some(0)); // newest ("Error" on line 2)
-        let (_, cur1) = search.collect_viewport_spans(&s.term.lock().unwrap());
+        let cur1 = search
+            .refresh(&s.term.lock().unwrap(), std::time::Duration::from_millis(50))
+            .current;
         assert_eq!(cur1[0].row, 2);
 
         assert!(search.select_next());
         assert_eq!(search.selected_index(), Some(1)); // older ("error" on line 0)
-        let (_, cur2) = search.collect_viewport_spans(&s.term.lock().unwrap());
+        let cur2 = search
+            .refresh(&s.term.lock().unwrap(), std::time::Duration::from_millis(50))
+            .current;
         assert_eq!(cur2[0].row, 0);
 
         assert!(search.select_prev());
         assert_eq!(search.selected_index(), Some(0)); // back to line 2
-        let (_, cur3) = search.collect_viewport_spans(&s.term.lock().unwrap());
+        let cur3 = search
+            .refresh(&s.term.lock().unwrap(), std::time::Duration::from_millis(50))
+            .current;
         assert_eq!(cur3[0].row, 2);
     }
 

@@ -2,8 +2,11 @@
 //!
 //! Automatically enabled while the focused terminal pane of an active window is
 //! at a password prompt (local PTY `ICANON && !ECHO`, Cefiro Terminal SSH/VNC/RDP/VPN
-//! secret prompt, or `libghostty-vt`'s `password_input` cursor flag) and always
-//! released on blur, window deactivation, prompt completion, or pane close.
+//! secret prompt, or `libghostty-vt`'s `password_input` cursor flag), or while a
+//! masked text field of a dialog (`text_input.rs`) has the focus in the active
+//! window; always released on blur, window deactivation, prompt completion, or
+//! when the pane or field goes away. Each holder is an owner: the system call is
+//! made once when the first claims it and once when the last lets go.
 
 use std::collections::HashSet;
 use std::sync::{LazyLock, Mutex};
@@ -105,5 +108,40 @@ mod tests {
         assert_eq!(s.update(2, false), Transition::Disable);
         s.enabled = false;
         assert_eq!(s.update(2, false), Transition::None);
+    }
+
+    /// Moving the focus between two password fields, in whichever order
+    /// gpui reports blur and focus, then deactivating the window.
+    #[test]
+    fn field_changes_and_deactivation_stay_balanced() {
+        for blur_first in [true, false] {
+            let mut s = State::default();
+            let mut calls = 0;
+            let mut apply = |s: &mut State, owner, on| match s.update(owner, on) {
+                Transition::Enable => {
+                    s.enabled = true;
+                    calls += 1;
+                }
+                Transition::Disable => {
+                    s.enabled = false;
+                    calls += 1;
+                }
+                Transition::None => {}
+            };
+            apply(&mut s, 10, true);
+            if blur_first {
+                apply(&mut s, 10, false);
+                apply(&mut s, 11, true);
+            } else {
+                apply(&mut s, 11, true);
+                apply(&mut s, 10, false);
+            }
+            assert!(s.enabled);
+            // Window deactivated; then the dialog closes (drop releases again).
+            apply(&mut s, 11, false);
+            apply(&mut s, 11, false);
+            assert!(!s.enabled);
+            assert_eq!(calls, if blur_first { 4 } else { 2 }, "every enable has its disable");
+        }
     }
 }

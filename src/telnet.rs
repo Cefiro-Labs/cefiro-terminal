@@ -394,6 +394,7 @@ pub fn connect_session_with_snapshot(
     // growing without limit.
     let (screen_tx, screen_rx) = flume::bounded::<Vec<u8>>(256);
     let (keys_tx, keys_rx) = flume::unbounded::<Vec<u8>>();
+    let backlog = keys_tx.downgrade();
     let (binary_tx, binary_rx) = flume::unbounded::<Vec<u8>>();
     let (resize_tx, resize_rx) = flume::unbounded::<GridSize>();
     let mut session = Session::from_streams_with_snapshot(
@@ -413,6 +414,7 @@ pub fn connect_session_with_snapshot(
         gateway: gateway.clone(),
     });
     session.set_binary_out(binary_tx);
+    session.watch_backlog(backlog);
 
     let link = session.link.clone();
     let down = session.down.clone();

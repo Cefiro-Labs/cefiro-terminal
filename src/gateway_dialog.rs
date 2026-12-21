@@ -20,6 +20,19 @@
 //! - IPsec: IKEv2 (EAP, certificate or pre-shared key) or IKEv1 with XAuth
 //!   (Cisco IPSec), proposals, DPD, MOBIKE and split routes.
 //!
+//! Every VPN also has a Routing page (split tunnelling and resolver rules,
+//! `vm/proto`'s `routing`), and WireGuard can be taken to another device as a
+//! `.conf` or a QR code, after a warning: both hold the private key.
+//!
+//! A setting the VM's code rejects comes with the field it is about
+//! ([`VpnField`]), never told apart by its text: [`GatewayDialog::locate`]
+//! says on which page it is and which input to focus.
+//!
+//! The Keychain, `profiles.toml` and the files imported or exported are
+//! only written (and the Keychain and files read) off the UI thread. A reply
+//! that comes after the type changed is dropped (`epoch`), and a save that
+//! fails keeps what was typed.
+//!
 //! Wherever the client takes a client certificate (openconnect, FortiGate,
 //! IPsec, OpenVPN), it can be an electronic certificate chosen from the
 //! macOS Keychain (see `cert_store`) or a file.
@@ -30,8 +43,10 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use cefiro_terminal_vmm::vpn::proto::routing::Routing;
 use cefiro_terminal_vmm::vpn::{
-    FortivpnOptions, IpsecOptions, OpenconnectOptions, OpenvpnOptions, VpnSecrets, WgDoc, WgPeer,
+    FortivpnOptions, IpsecOptions, OpenconnectOptions, OpenvpnOptions, PeerField, VpnError, VpnField, VpnSecrets,
+    WgDoc, WgPeer,
 };
 use gpui::prelude::FluentBuilder;
 use gpui::*;
@@ -73,6 +88,8 @@ enum Page {
     Advanced,
     /// WireGuard peers.
     Peers,
+    /// Split tunnelling and resolver rules.
+    Routing,
     /// What the VPN client of a saved VPN logged in the micro-VM.
     Logs,
 }
@@ -117,11 +134,11 @@ impl Kind {
     fn pages(self) -> &'static [Page] {
         use Page::*;
         match self {
-            Kind::Wireguard => &[General, Server, Peers],
-            Kind::Openvpn => &[General, Server, Advanced, Security],
-            Kind::Openconnect => &[General, Server, Auth, Security, Advanced],
-            Kind::Fortivpn => &[General, Server, Auth, Security],
-            Kind::Ipsec => &[General, Server, Auth, Advanced],
+            Kind::Wireguard => &[General, Server, Peers, Routing],
+            Kind::Openvpn => &[General, Server, Advanced, Security, Routing],
+            Kind::Openconnect => &[General, Server, Auth, Security, Advanced, Routing],
+            Kind::Fortivpn => &[General, Server, Auth, Security, Routing],
+            Kind::Ipsec => &[General, Server, Auth, Advanced, Routing],
             _ => &[General],
         }
     }
@@ -137,6 +154,7 @@ impl Kind {
             (_, Page::Security) => tr!("Security"),
             (_, Page::Advanced) => tr!("Advanced"),
             (_, Page::Peers) => tr!("Peers"),
+            (_, Page::Routing) => tr!("Routing"),
             (_, Page::Logs) => tr!("Logs"),
         }
     }
@@ -152,6 +170,7 @@ impl Kind {
             (_, Page::Security) => "shield",
             (_, Page::Advanced) => "settings",
             (_, Page::Peers) => "link",
+            (_, Page::Routing) => "gateway",
             (_, Page::Logs) => "terminal",
         }
     }
@@ -165,6 +184,7 @@ impl Kind {
                 proxy: Proxy {
                     kind: ProxyKind::Command,
                     value: String::new(),
+                    ..Default::default()
                 },
             },
             k if k.is_vpn() => GatewayKind::Wireguard {},
@@ -207,7 +227,7 @@ impl Kind {
 
     fn placeholder(self) -> &'static str {
         match self {
-            Kind::Socks5 => tr!("127.0.0.1:1080 or user:password@proxy:1080"),
+            Kind::Socks5 => tr!("127.0.0.1:1080 or user@proxy:1080"),
             Kind::Http => "proxy.example.lan:3128",
             Kind::Command => "nc -X 5 -x 127.0.0.1:1080 %h %p",
             Kind::Ssh => tr!("bastion, user@jump.example.com:22 or a,b"),
@@ -254,6 +274,7 @@ impl Kind {
             proxy: Proxy {
                 kind,
                 value: value.clone(),
+                ..Default::default()
             },
         };
         match self {
@@ -351,12 +372,84 @@ const INPUTS: &[(&str, &str, bool)] = &[
     ("wg_dns", "Empty: the network's · 10.0.0.1, example.lan", false),
     ("wg_mtu", "Empty: automatic", false),
     ("wg_port", "Empty: random", false),
+    (
+        "split_routes",
+        "Empty: every destination · 10.0.0.0/8, 192.168.1.0/24",
+        false,
+    ),
+    ("dns_rules", "corp.example = 10.0.0.53; lab.example", false),
+    ("dns_search", "corp.example, lab.example", false),
 ];
 
 /// A validation failure identifies the input independently of the language.
 struct InvalidNumber {
     key: &'static str,
     message: String,
+}
+
+/// Why a VPN can't be saved, with the setting it is about.
+#[derive(Debug, PartialEq)]
+enum Problem {
+    /// The VM's code rejected it (its message in English, as it wrote it).
+    Vm(VpnError),
+    /// The editor asks for it, in the interface language.
+    Missing(VpnField, String),
+}
+
+/// Why a save failed in the background.
+enum Failed {
+    /// With the page it is about.
+    At(Page, String),
+    /// The name is taken.
+    Name(String),
+    Vm(VpnError),
+    /// The Keychain or `profiles.toml`: the page stays.
+    Store(String),
+}
+
+/// A VPN configuration ready for the editor (see [`read_config`]).
+enum Config {
+    Wireguard(String),
+    /// The clean `.ovpn` and the credentials its `auth-user-pass` brought.
+    Openvpn(String, Option<(String, String)>),
+}
+
+/// Checks a configuration for a gateway of type `kind`, from a file in `dir`
+/// or pasted (`None`). It reads the files a `.ovpn` names, so for a file it
+/// runs off the UI thread.
+fn read_config(kind: Kind, text: String, dir: Option<&std::path::Path>) -> Result<Config, VpnError> {
+    use cefiro_terminal_vmm::vpn;
+    if kind == Kind::Wireguard {
+        vpn::validate(&text, true)?;
+        return Ok(Config::Wireguard(text));
+    }
+    vpn::validate(&text, false)?;
+    let (inlined, creds) = vpn::inline_ovpn(&text, dir)?;
+    Ok(Config::Openvpn(vpn::sanitize_ovpn(&inlined, false)?, creds))
+}
+
+/// One line describing a configuration, in the interface language.
+fn summary(config: &str) -> String {
+    crate::vm_text::translate(&cefiro_terminal_vmm::vpn::summary(config))
+}
+
+/// The initial text of the Routing page's fields.
+fn routing_text(key: &str, r: &Routing) -> Option<String> {
+    match key {
+        "split_routes" => Some(r.routes.join(", ")),
+        "dns_rules" => Some(r.dns_text()),
+        "dns_search" => Some(r.search.join(", ")),
+        _ => None,
+    }
+}
+
+/// The QR code of `text`: modules per side and which ones are dark, row by
+/// row. `None` when it doesn't fit in one.
+fn qr_code(text: &str) -> Option<(usize, Vec<bool>)> {
+    let qr = qrcodegen::QrCode::encode_text(text, qrcodegen::QrCodeEcc::Low).ok()?;
+    let n = qr.size();
+    let modules = (0..n * n).map(|i| qr.get_module(i % n, i / n)).collect();
+    Some((usize::try_from(n).ok()?, modules))
 }
 
 /// What the VPN pages hold, read when saving.
@@ -485,6 +578,9 @@ pub struct GatewayDialog {
     secrets: VpnSecrets,
     /// VPNs: minutes without connections before it disconnects (0: never).
     idle_minutes: u32,
+    /// VPNs: what isn't in the tunnel's networks leaves through the Mac's
+    /// network (the networks and DNS rules are in `inputs`).
+    split_direct: bool,
     /// IPsec CA and certificate (saved on Guardar).
     ipsec_files: crate::vmd::IpsecFiles,
     /// An OpenVPN configuration imported in this session (saved on Guardar).
@@ -508,12 +604,22 @@ pub struct GatewayDialog {
     cert_from_keychain: bool,
     /// A Keychain certificate being exported (macOS may be asking).
     exporting: bool,
+    /// A file panel is open, or its file is being read.
+    picking: bool,
+    /// Changes with the type: a reply asked for before it is dropped.
+    epoch: u64,
+    /// WireGuard: the QR code on show, with the private key in it.
+    qr: Option<(usize, Vec<bool>)>,
+    /// A `.conf` is being exported (the warning, the panel or the write).
+    exporting_conf: bool,
     /// Brief visual confirmation after copying the WireGuard public key.
     copied_pub: bool,
     has_password: bool,
     clear_password: bool,
     loading_secrets: bool,
     saving: bool,
+    /// It was saved, but edited while it was being saved: it stays open.
+    saved_older: bool,
     initial_fp: crate::draft::Baseline,
     error: Option<String>,
     /// The tunnel's log on the Logs page: `None` until the first read, then
@@ -649,6 +755,15 @@ impl GatewayDialog {
         };
         let initial_was_vpn = is_existing && gw.kind.in_vm();
         let (kind, value) = Kind::of(&gw.kind);
+        // D01: a proxy's password goes in the password field (and the Keychain), not the address.
+        let (value, proxy_password, proxy_saved) = match &gw.kind {
+            GatewayKind::Proxy { proxy } if proxy.kind.has_address() => (
+                proxy.without_password().value,
+                proxy.inline_password().unwrap_or_default(),
+                proxy.keychain_id.is_some(),
+            ),
+            _ => (value, String::new(), false),
+        };
         let name = cx.new(|cx| TextInput::new(tr!("Client A, Office, Lab…"), cx).with_text(gw.name.clone()));
         let value = cx.new(|cx| TextInput::new(kind.placeholder(), cx).with_text(value));
         let on_event = |d: &mut Self,
@@ -663,7 +778,17 @@ impl GatewayDialog {
                 _ => {}
             }
         };
-        let password = cx.new(|cx| TextInput::new(tr!("Password"), cx).masked().revealable());
+        let password = cx.new(|cx| {
+            let placeholder = if proxy_saved {
+                tr!("•••••• (saved)")
+            } else {
+                tr!("Password")
+            };
+            TextInput::new(placeholder, cx)
+                .masked()
+                .revealable()
+                .with_text(proxy_password)
+        });
         let saml = matches!(
             gw.kind,
             GatewayKind::Openconnect { saml: true, .. } | GatewayKind::Fortivpn { saml: true, .. }
@@ -744,7 +869,7 @@ impl GatewayDialog {
         ];
         let mut inputs = BTreeMap::new();
         for &(key, placeholder, masked) in INPUTS {
-            let text = initial_text(key, &gw.kind);
+            let text = routing_text(key, &gw.routing).unwrap_or_else(|| initial_text(key, &gw.kind));
             let input = cx.new(|cx| {
                 let i = TextInput::new(crate::i18n::tr(placeholder), cx).with_text(text);
                 if masked { i.masked().revealable() } else { i }
@@ -783,7 +908,7 @@ impl GatewayDialog {
                         if orig_kind == Kind::Wireguard {
                             d.set_wireguard(WgDoc::parse(&c), window, cx);
                         }
-                        d.saved_config = Some((orig_kind, cefiro_terminal_vmm::vpn::summary(&c)));
+                        d.saved_config = Some((orig_kind, summary(&c)));
                     }
                     d.has_password = has_pw;
                     if d.ipsec_files.ca.is_empty() && d.ipsec_files.p12.is_empty() {
@@ -870,6 +995,7 @@ impl GatewayDialog {
             ipsec,
             secrets: VpnSecrets::default(),
             idle_minutes: gw.idle_minutes,
+            split_direct: gw.routing.direct,
             ipsec_files: Default::default(),
             imported: None,
             pre_import: None,
@@ -881,11 +1007,16 @@ impl GatewayDialog {
             keychain_filter,
             cert_from_keychain: false,
             exporting: false,
+            picking: false,
+            epoch: 0,
+            qr: None,
+            exporting_conf: false,
             copied_pub: false,
-            has_password: false,
+            has_password: proxy_saved,
             clear_password: false,
             loading_secrets,
             saving: false,
+            saved_older: false,
             initial_fp: Default::default(),
             error: None,
             log: None,
@@ -1016,6 +1147,7 @@ impl GatewayDialog {
                 self.cert,
                 self.saml,
                 self.idle_minutes,
+                self.split_direct,
                 self.clear_password,
                 self.imported.as_ref().map(|(kind, _)| kind)
             )
@@ -1080,6 +1212,8 @@ impl GatewayDialog {
         }
         let prev = self.kind;
         self.kind = next;
+        self.epoch += 1;
+        self.qr = None;
         if next.is_vpn() {
             self.last_vpn = next;
         } else {
@@ -1095,6 +1229,12 @@ impl GatewayDialog {
                 i.set_text("");
                 cx.notify();
             });
+            if matches!(prev, Kind::Socks5 | Kind::Http) {
+                self.password.update(cx, |i, cx| {
+                    i.set_text("");
+                    cx.notify();
+                });
+            }
         }
         // `extra` has incompatible semantics across Openconnect / Fortivpn / Ipsec,
         // and so do the certificate files (PKCS#12 for one, PEM for the other).
@@ -1231,6 +1371,105 @@ impl GatewayDialog {
         cx.notify();
     }
 
+    /// Where a setting is in the editor: its page and the input to focus, if
+    /// it has one (switches, files and the configuration don't).
+    fn locate(&self, field: VpnField) -> (Page, Option<Entity<TextInput>>) {
+        use VpnField as F;
+        let kind = self.kind;
+        let input = |key: &str| Some(self.input(key));
+        let ovpn = kind == Kind::Openvpn;
+        match field {
+            F::Config | F::Ca => (Page::Server, None),
+            F::Protocol if ovpn => (Page::Advanced, None),
+            F::Protocol => (Page::General, None),
+            F::Server if ovpn => (Page::Advanced, input("ovpn_server")),
+            F::Server => (Page::Server, Some(self.value.clone())),
+            F::User if ovpn => (Page::Server, Some(self.value.clone())),
+            F::User => (Page::Auth, Some(self.user.clone())),
+            F::Password if ovpn => (Page::Server, Some(self.password.clone())),
+            F::Password => (Page::Auth, Some(self.password.clone())),
+            F::Group | F::RemoteId => (Page::Server, Some(self.extra.clone())),
+            F::UserGroup => (Page::Server, input("usergroup")),
+            F::ServerCert if kind == Kind::Fortivpn => (Page::Security, Some(self.extra.clone())),
+            F::ServerCert => (Page::Security, input("servercert")),
+            F::Realm => (Page::Server, input("realm")),
+            F::ClientCert if ovpn => (Page::Server, None),
+            F::ClientCert => (Page::Auth, None),
+            F::CertPassword if ovpn => (Page::Server, input("key_password")),
+            F::CertPassword => (Page::Auth, input("cert_password")),
+            F::Token => (Page::Auth, input("token")),
+            F::Psk => (Page::Auth, input("psk")),
+            F::LocalId => (Page::Auth, input("local_id")),
+            F::IkeProposals => (Page::Advanced, input("ike")),
+            F::EspProposals => (Page::Advanced, input("esp")),
+            F::Tls => (Page::Security, None),
+            F::Os => (Page::Advanced, None),
+            F::UserAgent => (Page::Advanced, input("useragent")),
+            F::VersionString => (Page::Advanced, input("version_string")),
+            F::LocalHostname => (Page::Advanced, input("local_hostname")),
+            F::Mtu => match kind {
+                Kind::Wireguard => (Page::Server, input("wg_mtu")),
+                Kind::Openvpn => (Page::Advanced, input("ovpn_mtu")),
+                _ => (Page::Advanced, input("oc_mtu")),
+            },
+            F::PrivateKey => (Page::Server, input("wg_private")),
+            F::Address => (Page::Server, input("wg_address")),
+            F::Dns => (Page::Server, input("wg_dns")),
+            F::ListenPort => (Page::Server, input("wg_port")),
+            F::Peers => (Page::Peers, None),
+            F::Peer(i, field) => (
+                Page::Peers,
+                self.peers.get(i).map(|p| {
+                    match field {
+                        PeerField::PublicKey => &p.public_key,
+                        PeerField::PresharedKey => &p.preshared_key,
+                        PeerField::Endpoint => &p.endpoint,
+                        PeerField::AllowedIps => &p.allowed_ips,
+                        PeerField::Keepalive => &p.keepalive,
+                    }
+                    .clone()
+                }),
+            ),
+            // The IPsec proposal's networks; the tunnel's are on Routing.
+            F::Routes => (Page::Advanced, input("routes")),
+            F::DnsRules => (Page::Routing, input("dns_rules")),
+            F::Search => (Page::Routing, input("dns_search")),
+        }
+    }
+
+    /// Shows what is wrong with `field`, on its page and with it focused.
+    fn fail_at(
+        &mut self,
+        (page, input): (Page, Option<Entity<TextInput>>),
+        e: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.fail(page, e, cx);
+        match input {
+            Some(i) => i.read(cx).focus(window),
+            None => window.focus(&self.focus),
+        }
+    }
+
+    /// Shows a setting the VM's code rejected.
+    fn fail_vm(&mut self, e: &VpnError, window: &mut Window, cx: &mut Context<Self>) {
+        self.fail_at(self.locate(e.field), sentence(e), window, cx);
+    }
+
+    /// Split tunnelling and resolver rules, as the Routing page shows them.
+    fn routing(&self, cx: &App) -> Result<Routing, VpnError> {
+        if !self.kind.is_vpn() {
+            return Ok(Routing::default());
+        }
+        Routing::parse(
+            &self.text("split_routes", cx),
+            self.split_direct,
+            &self.text("dns_rules", cx),
+            &self.text("dns_search", cx),
+        )
+    }
+
     /// The pages in the rail: the kind's, plus the tunnel's log for a saved VPN.
     fn nav_pages(&self) -> Vec<Page> {
         let mut pages = self.kind.pages().to_vec();
@@ -1314,9 +1553,27 @@ impl GatewayDialog {
             }
         };
         let password = self.password.read(cx).text().to_string();
-        if let Some((page, e)) = self.check_vpn(&value, &password, &fields) {
-            return self.fail(page, e, cx);
+        match self.check_vpn(&value, &password, &fields) {
+            Some(Problem::Vm(e)) => return self.fail_vm(&e, window, cx),
+            Some(Problem::Missing(field, e)) => return self.fail_at(self.locate(field), e, window, cx),
+            None => {}
         }
+        // D01: SOCKS5/HTTP: `[user@]host:port`, its password in the Keychain.
+        let (value, proxy_password) = if matches!(self.kind, Kind::Socks5 | Kind::Http) {
+            if let Err(e) = crate::proxy::validate_address(&value) {
+                self.value.read(cx).focus(window);
+                return self.fail(Page::General, e, cx);
+            }
+            let (addr, inline) = crate::proxy::split_password(&value);
+            let typed = if password.is_empty() {
+                inline.unwrap_or_default()
+            } else {
+                password.clone()
+            };
+            (addr, typed)
+        } else {
+            (value, String::new())
+        };
         let kind = self.kind;
         // WireGuard: the configuration is whatever the pages show.
         let wg_imported = if kind == Kind::Wireguard {
@@ -1329,12 +1586,7 @@ impl GatewayDialog {
                 );
             }
             if let Err(e) = doc.check() {
-                let page = if doc.check_interface().is_ok() {
-                    Page::Peers
-                } else {
-                    Page::Server
-                };
-                return self.fail(page, format!("{}.", capitalize(e)), cx);
+                return self.fail_vm(&e, window, cx);
             }
             Some(doc.to_config())
         } else {
@@ -1354,7 +1606,18 @@ impl GatewayDialog {
                 cx,
             );
         }
-        let gw = Gateway {
+        let routing = match self.routing(cx) {
+            Ok(r) => r,
+            Err(e) => {
+                let input = match e.field {
+                    VpnField::DnsRules => "dns_rules",
+                    VpnField::Search => "dns_search",
+                    _ => "split_routes",
+                };
+                return self.fail_at((Page::Routing, Some(self.input(input))), sentence(&e), window, cx);
+            }
+        };
+        let mut gw = Gateway {
             id: self.id.clone(),
             name: name.clone(),
             color: self.color.clone(),
@@ -1362,20 +1625,22 @@ impl GatewayDialog {
             via: None,
             idle_minutes: if kind.is_vpn() { self.idle_minutes } else { 0 },
             kind: kind.build(value.clone(), &fields),
+            routing,
         };
-        // Where it hangs: never inside itself, and not every kind can go
-        // out through another gateway. Checked before any secret is written.
-        if let Ok(store) = Store::load() {
-            if let Some(parent) = &gw.group
-                && store.is_descendant(parent, &gw.id)
-            {
-                return self.fail(Page::General, tr!("A gateway can't go inside itself.").into(), cx);
+        let proxy_account = crate::proxy::keychain_account(&gw.id);
+        // `None`: leave the saved proxy password as it is.
+        let proxy_change: Option<Option<String>> = match &mut gw.kind {
+            GatewayKind::Proxy { proxy } if proxy.kind.has_address() && proxy.user().is_some() => {
+                let keep = proxy_password.is_empty() && self.effective_has_password();
+                proxy.keychain_id = (keep || !proxy_password.is_empty()).then(|| proxy_account.clone());
+                if keep {
+                    None
+                } else {
+                    Some((!proxy_password.is_empty()).then(|| proxy_password.clone()))
+                }
             }
-            let outer = store.gateway_chain(gw.group.as_deref());
-            if let Some(why) = crate::profiles::nesting_problem(&gw.kind, outer.as_ref()) {
-                return self.fail(Page::General, why, cx);
-            }
-        }
+            _ => Some(None),
+        };
         let secrets = fields.secrets;
         let ipsec_files = crate::vmd::IpsecFiles {
             ca: self.ipsec_files.ca.clone(),
@@ -1387,32 +1652,62 @@ impl GatewayDialog {
         let old_gw = self.original_gateway.clone();
 
         self.saving = true;
+        self.saved_older = false;
         self.error = None;
         cx.notify();
+        let saved = gw.clone();
+        let saved_fp = self.fingerprint(cx);
+        let has_password_after = !password.is_empty() || effective_has_pw;
 
         cx.spawn_in(window, async move |this, cx| {
-            let res: Result<(), String> = cx
+            let res: Result<(), Failed> = cx
                 .background_executor()
                 .spawn(async move {
                     if kind.has_config() {
                         let config = match imported.clone() {
                             Some(c) => c,
-                            None => crate::keychain::get(&crate::vmd::config_account(&gw.id))
-                                .ok_or_else(|| tr!("Import the VPN configuration (file or clipboard).").to_string())?,
+                            // A locked or denied Keychain is not a missing configuration.
+                            None => crate::keychain::try_get(&crate::vmd::config_account(&gw.id))
+                                .map_err(Failed::Store)?
+                                .ok_or_else(|| {
+                                    Failed::At(
+                                        Page::Server,
+                                        tr!("Import the VPN configuration (file or clipboard).").into(),
+                                    )
+                                })?,
                         };
                         if let GatewayKind::Openvpn { options, .. } = &gw.kind {
-                            let clean = cefiro_terminal_vmm::vpn::sanitize_ovpn(&config, false)?;
-                            cefiro_terminal_vmm::vpn::apply_openvpn_options(&clean, options)?;
+                            let clean = cefiro_terminal_vmm::vpn::sanitize_ovpn(&config, false).map_err(Failed::Vm)?;
+                            cefiro_terminal_vmm::vpn::apply_openvpn_options(&clean, options).map_err(Failed::Vm)?;
                             if cefiro_terminal_vmm::vpn::ovpn_needs_password(&config)
                                 && (value.is_empty() || (password.is_empty() && !effective_has_pw))
                             {
-                                return Err(tr!("This OpenVPN server asks for a user and password.").into());
+                                return Err(Failed::At(
+                                    Page::Server,
+                                    tr!("This OpenVPN server asks for a user and password.").into(),
+                                ));
                             }
                         }
                     }
-                    Store::edit_credentials(|s, changes| {
+                    // What this closure refuses itself, told apart from a
+                    // failure of the Keychain or `profiles.toml`.
+                    let mut refused: Option<fn(String) -> Failed> = None;
+                    let edited = Store::edit_credentials(|s, changes| {
                         if s.gateways.iter().any(|g| g.name == name && g.id != gw.id) {
+                            refused = Some(Failed::Name);
                             return Err(tr!("A gateway named “{name}” already exists.", name = name));
+                        }
+                        // Where it hangs: never inside itself, and not every
+                        // kind can go out through another gateway.
+                        let place = if gw.group.as_deref().is_some_and(|p| s.is_descendant(p, &gw.id)) {
+                            Some(tr!("A gateway can't go inside itself.").to_string())
+                        } else {
+                            let outer = s.gateway_chain(gw.group.as_deref());
+                            crate::profiles::nesting_problem(&gw.kind, outer.as_ref())
+                        };
+                        if let Some(why) = place {
+                            refused = Some(|e| Failed::At(Page::General, e));
+                            return Err(why);
                         }
                         if kind.is_vpn() {
                             let config = crate::vmd::config_account(&gw.id);
@@ -1443,9 +1738,24 @@ impl GatewayDialog {
                         if forget_old_vpn {
                             crate::profiles::clear_vpn_credentials(&gw.id, changes);
                         }
+                        match proxy_change {
+                            Some(None) if !s.credential_slots.contains_key(&proxy_account) => {}
+                            Some(secret) => {
+                                changes.insert(proxy_account.clone(), secret.clone());
+                            }
+                            None => {}
+                        }
+                        // And what hangs from it must still fit inside it
+                        // (a tree that already didn't stays editable).
+                        let fitted = s.nesting_problem_below(&gw.id).is_none();
                         s.upsert_gateway(gw.clone());
+                        if fitted && let Some(why) = s.nesting_problem_below(&gw.id) {
+                            refused = Some(|e| Failed::At(Page::General, e));
+                            return Err(why);
+                        }
                         Ok(())
-                    })?;
+                    });
+                    edited.map_err(refused.unwrap_or(Failed::Store))?;
                     if forget_old_vpn && let Some(old) = old_gw {
                         crate::vmd::disconnect(&old);
                     }
@@ -1457,14 +1767,33 @@ impl GatewayDialog {
                 d.saving = false;
                 match res {
                     Ok(()) => {
+                        // Edited while it was being saved: that isn't lost.
+                        let newer = d.fingerprint(cx) != saved_fp;
+                        if newer {
+                            d.existing = true;
+                            d.initial_was_vpn = saved.kind.in_vm();
+                            d.original_gateway = Some(saved);
+                            d.has_password = has_password_after;
+                            d.initial_fp = saved_fp;
+                            d.saved_older = true;
+                            cx.notify();
+                        }
                         if let Some(ws) = d.workspace.upgrade() {
                             ws.update(cx, |ws, cx| {
                                 ws.profiles_changed(cx);
-                                ws.close_modal(window, cx);
+                                if !newer {
+                                    ws.close_modal(window, cx);
+                                }
                             });
                         }
                     }
-                    Err(e) => {
+                    Err(Failed::At(page, e)) => d.fail(page, e, cx),
+                    Err(Failed::Name(e)) => {
+                        let name = d.name.clone();
+                        d.fail_at((Page::General, Some(name)), e, window, cx);
+                    }
+                    Err(Failed::Vm(e)) => d.fail_vm(&e, window, cx),
+                    Err(Failed::Store(e)) => {
                         d.error = Some(e);
                         cx.notify();
                     }
@@ -1474,165 +1803,20 @@ impl GatewayDialog {
         .detach();
     }
 
-    /// What is missing or wrong in a VPN, and the page to show for it.
-    fn check_vpn(&self, server: &str, password: &str, v: &VpnFields) -> Option<(Page, String)> {
-        use cefiro_terminal_vmm::vpn;
+    /// What is missing or wrong in a VPN's settings, with the one it is about.
+    fn check_vpn(&self, server: &str, password: &str, v: &VpnFields) -> Option<Problem> {
         let has_password = !password.is_empty() || self.effective_has_password();
-        let pw_or_saved = if password.is_empty() && has_password {
-            "x"
-        } else {
-            password
-        };
-        let on = |page: Page, r: Result<(), String>| r.err().map(|e| (page, format!("{}.", capitalize(e))));
-        match self.kind {
-            Kind::Openvpn => on(
-                Page::Advanced,
-                vpn::apply_openvpn_options("remote vpn.example 1194\n", &v.ovpn).map(drop),
-            )
-            .or_else(|| {
-                on(
-                    Page::Server,
-                    vpn::openvpn_request_with(
-                        "remote vpn.example 1194\n",
-                        "",
-                        "",
-                        &OpenvpnOptions {
-                            cert: v.ovpn.cert,
-                            ..Default::default()
-                        },
-                        &v.secrets,
-                    )
-                    .map(drop),
-                )
-            }),
-            Kind::Openconnect => {
-                let login = if v.saml && v.protocol == "anyconnect" {
-                    vpn::openconnect_request(v.protocol, server, &v.user, "", &v.extra).and_then(vpn::openconnect_saml)
-                } else {
-                    vpn::openconnect_request(v.protocol, server, &v.user, password, &v.extra)
-                };
-                match login {
-                    Err(e) => on(
-                        if e.contains("servidor") {
-                            Page::Server
-                        } else {
-                            Page::Auth
-                        },
-                        Err(e),
-                    ),
-                    Ok(mut req) => {
-                        let r = vpn::openconnect_options(&mut req, &v.oc, &v.secrets);
-                        let page = match &r {
-                            Err(e) if e.contains("token") || e.contains("certificado de cliente") => Page::Auth,
-                            Err(e) if e.contains("certificado del servidor") => Page::Security,
-                            Err(e) if e.contains("grupo") => Page::Server,
-                            _ => Page::Advanced,
-                        };
-                        on(page, r)
-                    }
-                }
-            }
-            Kind::Fortivpn => match vpn::openfortivpn_request(server, &v.user, password, &v.extra) {
-                Err(e) => on(
-                    if e.contains("huella") {
-                        Page::Security
-                    } else {
-                        Page::Server
-                    },
-                    Err(e),
-                ),
-                Ok(mut req) => {
-                    let r = vpn::openfortivpn_options(&mut req, &v.forti, &v.secrets);
-                    let page = match &r {
-                        Err(e) if e.contains("realm") => Page::Server,
-                        Err(e) if e.contains("certificado") => Page::Auth,
-                        _ => Page::Security,
-                    };
-                    on(page, r)
-                }
-            },
-            Kind::Ipsec => {
-                let p12 = [0u8];
-                let auth = if v.ipsec.ikev1 {
-                    if v.ipsec.local_id.is_empty() {
-                        return Some((Page::Auth, tr!("Type the group name.").into()));
-                    }
-                    if !has_password {
-                        return Some((
-                            Page::Auth,
-                            tr!("Type the password (IPsec doesn't ask for it when connecting).").into(),
-                        ));
-                    }
-                    vpn::IpsecAuth::Xauth {
-                        psk: &v.secrets.psk,
-                        user: &v.user,
-                        password: pw_or_saved,
-                    }
-                } else if v.ipsec.psk {
-                    vpn::IpsecAuth::Psk { secret: &v.secrets.psk }
-                } else if v.cert && self.ipsec_files.p12.is_empty() {
-                    return Some((Page::Auth, tr!("Pick or import the certificate.").into()));
-                } else if v.cert && v.ipsec.cert_eap {
-                    if v.user.is_empty() {
-                        return Some((Page::Auth, tr!("Type the user.").into()));
-                    }
-                    if !has_password {
-                        return Some((
-                            Page::Auth,
-                            tr!("Type the password (IPsec doesn't ask for it when connecting).").into(),
-                        ));
-                    }
-                    vpn::IpsecAuth::CertificateEap {
-                        id: &v.ipsec.local_id,
-                        p12: &p12,
-                        p12_password: &v.secrets.key_password,
-                        user: &v.user,
-                        password: pw_or_saved,
-                    }
-                } else if v.cert {
-                    vpn::IpsecAuth::Certificate {
-                        id: &v.user,
-                        p12: &p12,
-                        password: &v.secrets.key_password,
-                    }
-                } else {
-                    if v.user.is_empty() {
-                        return Some((Page::Auth, tr!("Type the user.").into()));
-                    }
-                    if !has_password {
-                        return Some((
-                            Page::Auth,
-                            tr!("Type the password (IPsec doesn't ask for it when connecting).").into(),
-                        ));
-                    }
-                    vpn::IpsecAuth::Eap {
-                        user: &v.user,
-                        password: pw_or_saved,
-                    }
-                };
-                match vpn::ipsec_request_with(server, &v.extra, &auth, None, &v.ipsec) {
-                    Ok(_) => None,
-                    Err(e) => {
-                        let page = if e.contains("servidor") {
-                            Page::Server
-                        } else if e.contains("propuestas") || e.contains("red") || e.contains("prefijo") {
-                            Page::Advanced
-                        } else {
-                            Page::Auth
-                        };
-                        on(page, Err(e))
-                    }
-                }
-            }
-            _ => None,
-        }
+        let has_p12 = !self.ipsec_files.p12.is_empty();
+        check_vpn(self.kind, server, password, has_password, has_p12, v)
     }
 
     /// Reads a certificate or key file off the UI thread.
     fn import_file_into(&mut self, target: FileTarget, cx: &mut Context<Self>) {
-        if self.exporting {
+        if self.exporting || self.picking {
             return;
         }
+        self.picking = true;
+        let epoch = self.epoch;
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -1640,7 +1824,8 @@ impl GatewayDialog {
             prompt: Some(target.prompt().into()),
         });
         cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = rx.await
+            let picked = rx.await;
+            if let Ok(Ok(Some(paths))) = picked
                 && let Some(p) = paths.first().cloned()
             {
                 let file_name = p
@@ -1653,6 +1838,9 @@ impl GatewayDialog {
                     .await;
                 let _ =
                     this.update(cx, |d, cx| {
+                        if d.epoch != epoch {
+                            return; // the type changed meanwhile
+                        }
                         use base64::Engine;
                         let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
                         let pem = |b: &[u8], marker: &str| std::str::from_utf8(b).is_ok_and(|s| s.contains(marker));
@@ -1702,6 +1890,7 @@ impl GatewayDialog {
                         cx.notify();
                     });
             }
+            let _ = this.update(cx, |d, _| d.picking = false);
         })
         .detach();
     }
@@ -1778,6 +1967,7 @@ impl GatewayDialog {
         }
         self.exporting = true;
         self.error = None;
+        let epoch = self.epoch;
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
             let res = cx
@@ -1788,6 +1978,11 @@ impl GatewayDialog {
                 use base64::Engine;
                 let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
                 d.exporting = false;
+                if d.epoch != epoch {
+                    // The type changed meanwhile: the certificate isn't for it.
+                    cx.notify();
+                    return;
+                }
                 match res {
                     Err(e) => d.error = Some(format!("{}.", capitalize(e))),
                     Ok(x) => match d.kind {
@@ -1839,37 +2034,181 @@ impl GatewayDialog {
         .detach();
     }
 
-    /// Takes a VPN configuration (from a file in `dir`, or pasted when `dir` is `None`).
-    fn take_config(
-        &mut self,
-        text: String,
-        dir: Option<&std::path::Path>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let wg = self.kind == Kind::Wireguard;
-        if wg {
-            match cefiro_terminal_vmm::vpn::validate(&text, true) {
-                Ok(()) => {
-                    self.set_wireguard(WgDoc::parse(&text), window, cx);
-                    self.notice = Some(tr!(
-                        "Imported: {}. Check the interface and peers, and save.",
-                        cefiro_terminal_vmm::vpn::summary(&text)
-                    ));
-                    self.error = None;
-                }
-                Err(e) => self.error = Some(tr!("Can't be used: {e}.", e = e)),
-            }
-            cx.notify();
+    /// WireGuard: takes the configuration on the pages to another device, as
+    /// a QR code on screen or a `.conf`, once the user agrees to reveal the
+    /// private key it holds.
+    fn export_wireguard(&mut self, as_qr: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.exporting_conf || self.saving || self.loading_secrets || self.kind != Kind::Wireguard {
             return;
         }
-        let result = cefiro_terminal_vmm::vpn::validate(&text, false).and_then(|()| {
-            let (inlined, creds) = cefiro_terminal_vmm::vpn::inline_ovpn(&text, dir)?;
-            let clean = cefiro_terminal_vmm::vpn::sanitize_ovpn(&inlined, false)?;
-            Ok((clean, creds))
-        });
-        match result {
-            Ok((config, creds)) => {
+        let text = match cefiro_terminal_vmm::vpn::wireguard_export(&self.wireguard_doc(cx)) {
+            Ok(t) => t,
+            Err(e) => return self.fail_vm(&e, window, cx),
+        };
+        self.exporting_conf = true;
+        self.error = None;
+        cx.notify();
+        let epoch = self.epoch;
+        let file_name = conf_file_name(self.name.read(cx).text());
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            tr!("Reveal the private key?"),
+            Some(if as_qr {
+                tr!("The QR code holds this gateway's private key and preshared keys. Anyone who sees it or takes a picture of it can connect as this gateway.")
+            } else {
+                tr!("The .conf file holds this gateway's private key and preshared keys, unencrypted. Anyone who gets it can connect as this gateway: delete it once you have imported it.")
+            }),
+            &[
+                if as_qr { tr!("Show QR code") } else { tr!("Export…") },
+                tr!("Cancel"),
+            ],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let agreed = answer.await == Ok(0);
+            if agreed && as_qr {
+                let _ = this.update_in(cx, |d, window, cx| {
+                    if d.epoch != epoch {
+                        return;
+                    }
+                    d.qr = qr_code(&text);
+                    if d.qr.is_none() {
+                        d.error =
+                            Some(tr!("The configuration is too long for a QR code: export it as a .conf file.").into());
+                    }
+                    window.focus(&d.focus);
+                    cx.notify();
+                });
+            } else if agreed {
+                let folder = dirs::download_dir().or_else(dirs::home_dir).unwrap_or_default();
+                if let Ok(rx) = cx.update(|_, cx| cx.prompt_for_new_path(&folder, Some(&file_name)))
+                    && let Ok(Ok(Some(path))) = rx.await
+                {
+                    let shown = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    let written = cx
+                        .background_executor()
+                        .spawn(async move {
+                            crate::profiles::atomic_write_private(&path, &text)
+                                .map_err(|e| format!("{}: {e}", path.display()))
+                        })
+                        .await;
+                    let _ = this.update(cx, |d, cx| {
+                        match written {
+                            Ok(()) if d.epoch == epoch => d.notice = Some(tr!("Exported to {}.", shown)),
+                            Ok(()) => {}
+                            Err(e) => d.error = Some(e),
+                        }
+                        cx.notify();
+                    });
+                }
+            }
+            let _ = this.update(cx, |d, cx| {
+                d.exporting_conf = false;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The QR code of a WireGuard configuration, over the editor.
+    fn render_qr(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        let (n, modules) = self.qr.as_ref()?;
+        let t = theme();
+        let n = *n;
+        // Whole pixels per module, plus the four light ones every reader wants around it.
+        let cell = (360 / (n + 8)).max(3) as f32;
+        let side = cell * (n + 8) as f32;
+        // Black on white in every theme: phone cameras don't read it reversed or tinted.
+        let mut code = div()
+            .relative()
+            .flex_none()
+            .size(px(side))
+            .rounded(px(6.))
+            .bg(gpui::white());
+        for (y, row) in modules.chunks(n).enumerate() {
+            let mut x = 0;
+            while x < n {
+                let run = row[x..].iter().take_while(|dark| **dark == row[x]).count();
+                if row[x] {
+                    code = code.child(
+                        div()
+                            .absolute()
+                            .left(px((x + 4) as f32 * cell))
+                            .top(px((y + 4) as f32 * cell))
+                            .w(px(run as f32 * cell))
+                            .h(px(cell))
+                            .bg(gpui::black()),
+                    );
+                }
+                x += run;
+            }
+        }
+        let hide = |d: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+            d.qr = None;
+            window.focus(&d.focus);
+            cx.notify();
+        };
+        let sheet = crate::ui::sheet_frame(side + 60.)
+            .id("wg-qr")
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .px(px(18.))
+                    .pt(px(15.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .text_size(px(14.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(to_hsla(t.foreground))
+                            .child(tr!("WireGuard QR code")),
+                    )
+                    .child(note(tr!(
+                        "Scan it with the WireGuard app: Add tunnel, from a QR code. It holds the private key."
+                    ))),
+            )
+            .child(div().py(px(16.)).flex().justify_center().child(code))
+            .child(
+                crate::ui::sheet_footer().child(div().flex_1()).child(
+                    crate::ui::btn("wg-qr-hide", tr!("Hide"), crate::ui::ButtonKind::Primary)
+                        .on_click(cx.listener(move |d, _, window, cx| hide(d, window, cx))),
+                ),
+            );
+        Some(
+            div()
+                .id("wg-qr-backdrop")
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(black().opacity(0.45))
+                .occlude()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |d, _, window, cx| hide(d, window, cx)),
+                )
+                .child(sheet),
+        )
+    }
+
+    /// Takes a VPN configuration [`read_config`] checked.
+    fn take_config(&mut self, config: Result<Config, VpnError>, window: &mut Window, cx: &mut Context<Self>) {
+        match config {
+            Ok(Config::Wireguard(text)) => {
+                self.set_wireguard(WgDoc::parse(&text), window, cx);
+                self.notice = Some(tr!(
+                    "Imported: {}. Check the interface and peers, and save.",
+                    summary(&text)
+                ));
+                self.error = None;
+            }
+            Ok(Config::Openvpn(config, creds)) => {
                 if let Some((user, pass)) = creds {
                     if self.pre_import.is_none() {
                         self.pre_import = Some((
@@ -1888,16 +2227,23 @@ impl GatewayDialog {
                     });
                     self.clear_password = false;
                 }
-                self.imported = Some((self.kind, config));
+                self.imported = Some((Kind::Openvpn, config));
                 self.notice = None;
                 self.error = None;
             }
-            Err(e) => self.error = Some(tr!("Can't be used: {e}.", e = e)),
+            Err(e) => {
+                self.error = Some(tr!("Can't be used: {e}.", e = crate::vm_text::translate(&e.message)));
+            }
         }
         cx.notify();
     }
 
     fn import_config_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.picking {
+            return;
+        }
+        self.picking = true;
+        let (kind, epoch) = (self.kind, self.epoch);
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -1915,32 +2261,153 @@ impl GatewayDialog {
             if let Ok(Ok(Some(paths))) = rx.await
                 && let Some(p) = paths.first().cloned()
             {
-                let parent = p.parent().map(std::path::Path::to_path_buf);
                 let read = cx
                     .background_executor()
-                    .spawn(async move { std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display())) })
+                    .spawn(async move {
+                        let text = std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+                        Ok::<_, String>(read_config(kind, text, p.parent()))
+                    })
                     .await;
                 let _ = this.update_in(cx, |d, window, cx| match read {
-                    Ok(text) => d.take_config(text, parent.as_deref(), window, cx),
+                    // The type changed meanwhile: the file isn't for it.
+                    _ if d.epoch != epoch => {}
+                    Ok(config) => d.take_config(config, window, cx),
                     Err(e) => {
                         d.error = Some(e);
                         cx.notify();
                     }
                 });
             }
+            let _ = this.update(cx, |d, _| d.picking = false);
         })
         .detach();
     }
 
     fn paste_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match cx.read_from_clipboard().and_then(|c| c.text()) {
-            Some(text) => self.take_config(text, None, window, cx),
+            Some(text) => self.take_config(read_config(self.kind, text, None), window, cx),
             None => {
                 self.error = Some(tr!("The clipboard has no text.").into());
                 cx.notify();
             }
         }
     }
+}
+
+/// Why the VM's code rejected a setting, as a sentence in the interface language.
+fn sentence(e: &VpnError) -> String {
+    format!("{}.", capitalize(crate::vm_text::translate(&e.message)))
+}
+
+/// The settings of a VPN that are missing or wrong, checked by building the
+/// request Save's configuration would give the VM. `has_password`: typed now
+/// or saved; `has_p12`: IPsec's client certificate is there.
+fn check_vpn(
+    kind: Kind,
+    server: &str,
+    password: &str,
+    has_password: bool,
+    has_p12: bool,
+    v: &VpnFields,
+) -> Option<Problem> {
+    use cefiro_terminal_vmm::vpn;
+    let pw_or_saved = if password.is_empty() && has_password {
+        "x"
+    } else {
+        password
+    };
+    let missing = |field, text: &str| Some(Problem::Missing(field, text.into()));
+    let no_password = || {
+        missing(
+            VpnField::Password,
+            tr!("Type the password (IPsec doesn't ask for it when connecting)."),
+        )
+    };
+    let checked = match kind {
+        Kind::Openvpn => vpn::apply_openvpn_options("remote vpn.example 1194\n", &v.ovpn).and_then(|_| {
+            let certificate = OpenvpnOptions {
+                cert: v.ovpn.cert,
+                ..Default::default()
+            };
+            vpn::openvpn_request_with("remote vpn.example 1194\n", "", "", &certificate, &v.secrets).map(drop)
+        }),
+        Kind::Openconnect => {
+            let login = if v.saml && v.protocol == "anyconnect" {
+                vpn::openconnect_request(v.protocol, server, &v.user, "", &v.extra).and_then(vpn::openconnect_saml)
+            } else {
+                vpn::openconnect_request(v.protocol, server, &v.user, password, &v.extra)
+            };
+            login.and_then(|mut req| vpn::openconnect_options(&mut req, &v.oc, &v.secrets))
+        }
+        Kind::Fortivpn => vpn::openfortivpn_request(server, &v.user, password, &v.extra)
+            .and_then(|mut req| vpn::openfortivpn_options(&mut req, &v.forti, &v.secrets)),
+        Kind::Ipsec => {
+            let p12 = [0u8];
+            let auth = if v.ipsec.ikev1 {
+                if v.ipsec.local_id.is_empty() {
+                    return missing(VpnField::LocalId, tr!("Type the group name."));
+                }
+                if !has_password {
+                    return no_password();
+                }
+                vpn::IpsecAuth::Xauth {
+                    psk: &v.secrets.psk,
+                    user: &v.user,
+                    password: pw_or_saved,
+                }
+            } else if v.ipsec.psk {
+                vpn::IpsecAuth::Psk { secret: &v.secrets.psk }
+            } else if v.cert && !has_p12 {
+                return missing(VpnField::ClientCert, tr!("Pick or import the certificate."));
+            } else if v.cert && !v.ipsec.cert_eap {
+                vpn::IpsecAuth::Certificate {
+                    id: &v.user,
+                    p12: &p12,
+                    password: &v.secrets.key_password,
+                }
+            } else {
+                if v.user.is_empty() {
+                    return missing(VpnField::User, tr!("Type the user."));
+                }
+                if !has_password {
+                    return no_password();
+                }
+                if v.cert {
+                    vpn::IpsecAuth::CertificateEap {
+                        id: &v.ipsec.local_id,
+                        p12: &p12,
+                        p12_password: &v.secrets.key_password,
+                        user: &v.user,
+                        password: pw_or_saved,
+                    }
+                } else {
+                    vpn::IpsecAuth::Eap {
+                        user: &v.user,
+                        password: pw_or_saved,
+                    }
+                }
+            };
+            vpn::ipsec_request_with(server, &v.extra, &auth, None, &v.ipsec).map(drop)
+        }
+        _ => Ok(()),
+    };
+    checked.err().map(Problem::Vm)
+}
+
+/// File name of an exported WireGuard configuration: WireGuard's apps name
+/// the tunnel after it, with up to 15 letters, digits and `_=+.-`.
+fn conf_file_name(gateway: &str) -> String {
+    let mut name = String::new();
+    for c in gateway.trim().chars() {
+        if c.is_ascii_alphanumeric() || "_=+.-".contains(c) {
+            name.push(c);
+        } else if !name.is_empty() && !name.ends_with('-') {
+            name.push('-');
+        }
+    }
+    name.truncate(15);
+    let name = name.trim_matches(['-', '.']);
+    format!("{}.conf", if name.is_empty() { "wg0" } else { name })
 }
 
 fn capitalize(mut e: String) -> String {
@@ -2477,6 +2944,9 @@ impl GatewayDialog {
                 Some(hint) => d.child(field_hint(self.kind.field(), self.value.clone(), hint)),
                 None => d.child(field(self.kind.field(), self.value.clone())),
             })
+            .when(matches!(self.kind, Kind::Socks5 | Kind::Http), |d| {
+                d.child(self.password_field(tr!("Proxy password"), cx))
+            })
             .when(is_vpn, |d| d.child(self.idle_field(cx)))
             .child(field(tr!("Color"), colors));
         let route = div().child(field(tr!("Location"), folder)).child(self.route_card(cx));
@@ -2671,13 +3141,14 @@ impl GatewayDialog {
                 None => (tr!("Import a file or fill in the fields below.").to_string(), false),
             }
         } else if let Some((_, c)) = imported {
-            (tr!("Imported: {}", cefiro_terminal_vmm::vpn::summary(c)), true)
+            (tr!("Imported: {}", summary(c)), true)
         } else if let Some((_, s)) = saved {
             (tr!("Saved: {s}", s = s), true)
         } else {
             (tr!("No configuration yet.").to_string(), false)
         };
-        let busy = self.loading_secrets;
+        let busy = self.loading_secrets || self.picking;
+        let export_busy = self.loading_secrets || self.exporting_conf;
         let buttons = div()
             .flex()
             .flex_wrap()
@@ -2700,6 +3171,18 @@ impl GatewayDialog {
                         }
                     })),
             )
+            .when(wg && !self.peers.is_empty(), |d| {
+                d.child(
+                    crate::ui::btn("gw-export-conf", tr!("Export .conf…"), crate::ui::ButtonKind::Ghost)
+                        .when(export_busy, |b| b.opacity(0.55).cursor_default())
+                        .on_click(cx.listener(|d, _, window, cx| d.export_wireguard(false, window, cx))),
+                )
+                .child(
+                    crate::ui::btn("gw-export-qr", tr!("QR code…"), crate::ui::ButtonKind::Ghost)
+                        .when(export_busy, |b| b.opacity(0.55).cursor_default())
+                        .on_click(cx.listener(|d, _, window, cx| d.export_wireguard(true, window, cx))),
+                )
+            })
             // An imported .ovpn can be dropped to keep the saved one (or none).
             .when(!wg && imported.is_some(), |d| {
                 d.child(
@@ -2780,16 +3263,13 @@ impl GatewayDialog {
                 crate::ui::btn("wg-genkey", tr!("Generate"), crate::ui::ButtonKind::Secondary)
                     .tooltip(crate::ui::tooltip(tr!("Creates a new key pair, like wg genkey")))
                     .on_click(
-                        cx.listener(|d, _, _, cx| match cefiro_terminal_vmm::vpn::wg_generate_key() {
+                        cx.listener(|d, _, window, cx| match cefiro_terminal_vmm::vpn::wg_generate_key() {
                             Ok(k) => {
                                 d.copied_pub = false;
                                 d.set_input("wg_private", &k, cx);
                                 cx.notify();
                             }
-                            Err(e) => {
-                                d.error = Some(e);
-                                cx.notify();
-                            }
+                            Err(e) => d.fail_vm(&e, window, cx),
                         }),
                     ),
             );
@@ -2933,6 +3413,50 @@ impl GatewayDialog {
                 },
             )),
         ))
+    }
+
+    // -- Every VPN
+
+    fn page_routing(&mut self, cx: &mut Context<Self>) -> Div {
+        let direct = self.toggle(
+            "split-direct",
+            self.split_direct,
+            tr!("Other destinations go direct"),
+            tr!("They leave outside the tunnel (through this Mac's network, or the VPN this one is inside) instead of being refused."),
+            |d| d.split_direct = !d.split_direct,
+            cx,
+        );
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(16.))
+            .child(section(
+                tr!("SPLIT TUNNEL"),
+                div()
+                    .child(field_hint(
+                        tr!("Networks through the tunnel"),
+                        self.input("split_routes"),
+                        tr!("Comma-separated, with prefix. What belongs to the tunnel is blocked while it is down."),
+                    ))
+                    .child(direct),
+            ))
+            .child(section(
+                "DNS",
+                div()
+                    .child(field_hint(
+                        tr!("DNS rules"),
+                        self.input("dns_rules"),
+                        tr!("Each domain with its own servers, separated by semicolons. Without servers, the tunnel's DNS resolves it."),
+                    ))
+                    .child(field_hint(
+                        tr!("Search domains"),
+                        self.input("dns_search"),
+                        tr!("Tried after a short name, besides the ones the VPN gives."),
+                    )),
+            ))
+            .child(note(tr!(
+                "They only apply to the connections that go out through this gateway: the Mac's routes and DNS don't change."
+            )))
     }
 
     // -- OpenVPN
@@ -3740,6 +4264,12 @@ impl GatewayDialog {
         let non_empty = |k: &str| usize::from(!self.text(k, cx).is_empty());
         match (self.kind, page) {
             (Kind::Wireguard, Page::Peers) => self.peers.len(),
+            (_, Page::Routing) => {
+                non_empty("split_routes")
+                    + non_empty("dns_rules")
+                    + non_empty("dns_search")
+                    + usize::from(self.split_direct)
+            }
             (Kind::Openvpn, Page::Advanced) => {
                 non_empty("ovpn_server")
                     + usize::from(!self.ovpn.proto.is_empty())
@@ -3783,6 +4313,7 @@ impl GatewayDialog {
         match (self.kind, page) {
             (_, Page::General) => self.page_general(cx),
             (_, Page::Logs) => self.page_logs(cx),
+            (_, Page::Routing) => self.page_routing(cx),
             (Kind::Wireguard, Page::Server) => self.page_wg_interface(cx),
             (Kind::Wireguard, Page::Peers) => self.page_wg_peers(cx),
             (Kind::Openvpn, Page::Server) => self.page_ovpn_profile(cx),
@@ -3910,6 +4441,8 @@ impl Render for GatewayDialog {
         };
         let picker_overlay = self.render_keychain_picker(cx);
         let show_main_error = picker_overlay.is_none();
+        let qr_overlay = self.render_qr(cx);
+        let saved_older = self.saved_older && !self.saving;
         let folder_overlay = self.folder_picker.as_ref().map(|picker| {
             render_folder_picker(
                 tr!("Choose location"),
@@ -3940,6 +4473,15 @@ impl Render for GatewayDialog {
                     }
                     cx.stop_propagation();
                     cx.notify();
+                    return;
+                }
+                if d.qr.is_some() {
+                    if matches!(ev.keystroke.key.as_str(), "escape" | "enter") {
+                        d.qr = None;
+                        window.focus(&d.focus);
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
                     return;
                 }
                 if d.keychain.is_some() {
@@ -4007,7 +4549,11 @@ impl Render for GatewayDialog {
                                 })),
                         )
                     })
-                    .child(div().flex_1())
+                    .child(div().flex_1().min_w_0().when(saved_older, |d| {
+                        d.child(note(tr!(
+                            "Saved. What you changed meanwhile isn't: save again to keep it."
+                        )))
+                    }))
                     .child(
                         crate::ui::btn("gw-cancel", tr!("Cancel"), crate::ui::ButtonKind::Ghost)
                             .when(self.saving, |d| d.opacity(0.55).cursor_default())
@@ -4028,14 +4574,19 @@ impl Render for GatewayDialog {
             .justify_center()
             .child(main_dialog)
             .children(picker_overlay)
+            .children(qr_overlay)
             .children(folder_overlay)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Kind, inherited_by, route_line};
+    use super::{
+        Config, Kind, Page, Problem, Routing, VpnFields, check_vpn, conf_file_name, inherited_by, qr_code, read_config,
+        route_line, routing_text, sentence,
+    };
     use crate::profiles::Store;
+    use cefiro_terminal_vmm::vpn::{self, VpnField};
 
     /// Office VPN at the root, a bastion and a folder inside it, and
     /// connections at every level (plus a local shell and a serial port,
@@ -4135,14 +4686,20 @@ host = "printer"
     }
 
     #[test]
-    fn only_commands_and_vpns_cant_nest() {
+    fn vpns_nest_only_inside_vpns_and_commands_never() {
         let s = store();
+        // Inside the office VPN.
         let outer = s.gateway_chain(Some("g1"));
         assert!(Kind::Command.nesting_problem(outer.as_ref()).is_some());
-        assert!(Kind::Openvpn.nesting_problem(outer.as_ref()).is_some());
-        assert!(Kind::Wireguard.nesting_problem(outer.as_ref()).is_some());
+        assert!(Kind::Openvpn.nesting_problem(outer.as_ref()).is_none());
+        assert!(Kind::Wireguard.nesting_problem(outer.as_ref()).is_none());
         assert!(Kind::Ssh.nesting_problem(outer.as_ref()).is_none());
         assert!(Kind::Socks5.nesting_problem(outer.as_ref()).is_none());
+        // Inside the bastion, which is inside the office VPN.
+        let outer = s.gateway_chain(Some("gwjump"));
+        assert!(Kind::Openvpn.nesting_problem(outer.as_ref()).is_some());
+        assert!(Kind::Ipsec.nesting_problem(outer.as_ref()).is_some());
+        assert!(Kind::Ssh.nesting_problem(outer.as_ref()).is_none());
         // At the root, or in a folder outside every gateway, anything goes.
         assert!(Kind::Command.nesting_problem(None).is_none());
         assert!(
@@ -4150,6 +4707,177 @@ host = "printer"
                 .nesting_problem(s.gateway_chain(Some("g2")).as_ref())
                 .is_none()
         );
+    }
+
+    fn fields() -> VpnFields {
+        VpnFields {
+            protocol: "anyconnect",
+            user: "ana".into(),
+            extra: String::new(),
+            cert: false,
+            saml: false,
+            ovpn: Default::default(),
+            oc: Default::default(),
+            forti: Default::default(),
+            ipsec: Default::default(),
+            secrets: Default::default(),
+        }
+    }
+
+    /// Every rejected setting names its field, whatever the language.
+    #[test]
+    fn problems_name_their_field() {
+        let field = |kind, server: &str, password: &str, v: &VpnFields| match check_vpn(
+            kind,
+            server,
+            password,
+            !password.is_empty(),
+            false,
+            v,
+        ) {
+            Some(Problem::Vm(e)) => Some(e.field),
+            Some(Problem::Missing(f, _)) => Some(f),
+            None => None,
+        };
+        let mut v = fields();
+        for kind in [Kind::Openvpn, Kind::Openconnect, Kind::Fortivpn, Kind::Ipsec] {
+            assert_eq!(field(kind, "vpn.example.com", "x", &v), None, "{kind:?}");
+        }
+        assert_eq!(field(Kind::Openconnect, "", "x", &v), Some(VpnField::Server));
+        assert_eq!(field(Kind::Fortivpn, "", "x", &v), Some(VpnField::Server));
+        assert_eq!(field(Kind::Ipsec, "vpn example", "x", &v), Some(VpnField::Server));
+        assert_eq!(field(Kind::Ipsec, "vpn.example.com", "", &v), Some(VpnField::Password));
+        v.ipsec.ike = "aes;256".into();
+        assert_eq!(
+            field(Kind::Ipsec, "vpn.example.com", "x", &v),
+            Some(VpnField::IkeProposals)
+        );
+        v.ipsec.ike.clear();
+        v.ipsec.routes = "10.0.0.0/99".into();
+        assert_eq!(field(Kind::Ipsec, "vpn.example.com", "x", &v), Some(VpnField::Routes));
+        v.ipsec.routes.clear();
+        v.ipsec.psk = true;
+        assert_eq!(field(Kind::Ipsec, "vpn.example.com", "", &v), Some(VpnField::Psk));
+        v.ipsec.psk = false;
+        v.cert = true;
+        assert_eq!(
+            field(Kind::Ipsec, "vpn.example.com", "x", &v),
+            Some(VpnField::ClientCert)
+        );
+        v.cert = false;
+        v.extra = "not-a-digest".into();
+        assert_eq!(
+            field(Kind::Fortivpn, "vpn.example.com", "x", &v),
+            Some(VpnField::ServerCert)
+        );
+        v.extra.clear();
+        v.oc.token = "totp".into();
+        assert_eq!(
+            field(Kind::Openconnect, "vpn.example.com", "x", &v),
+            Some(VpnField::Token)
+        );
+        v.ovpn.proto = "sctp".into();
+        assert_eq!(field(Kind::Openvpn, "", "", &v), Some(VpnField::Protocol));
+    }
+
+    #[test]
+    fn a_configuration_is_checked_for_its_type() {
+        let key = vpn::wg_generate_key().unwrap();
+        let peer = vpn::wg_public_key(&vpn::wg_generate_key().unwrap()).unwrap();
+        let wg = format!(
+            "[Interface]\nPrivateKey = {key}\nAddress = 10.0.0.2/32\n\n[Peer]\nPublicKey = {peer}\nEndpoint = vpn.example.com:51820\nAllowedIPs = 0.0.0.0/0\n"
+        );
+        assert!(matches!(read_config(Kind::Wireguard, wg.clone(), None), Ok(Config::Wireguard(t)) if t == wg));
+        // A file for the other type is refused, not taken as this one.
+        let e = read_config(Kind::Openvpn, wg, None).err().unwrap();
+        assert!(sentence(&e).ends_with('.'));
+        let e = read_config(Kind::Openvpn, "client\nremote a 1194\nca missing.pem\n".into(), None);
+        assert_eq!(e.err().unwrap().field, VpnField::Config);
+    }
+
+    /// What the editor exports is what it imports, on disk and only for its
+    /// owner, and fits in a QR code. The keys are made here and thrown away.
+    #[test]
+    fn wireguard_export_round_trip() {
+        use std::os::unix::fs::PermissionsExt;
+        let public = |private: &str| vpn::wg_public_key(private).unwrap();
+        let doc = vpn::WgDoc {
+            private_key: vpn::wg_generate_key().unwrap(),
+            address: "10.0.0.2/32, fd00::2/128".into(),
+            dns: "10.0.0.1, example.lan".into(),
+            mtu: "1380".into(),
+            listen_port: String::new(),
+            extra: vec!["Table = off".into()],
+            peers: (0..2)
+                .map(|i| vpn::WgPeer {
+                    public_key: public(&vpn::wg_generate_key().unwrap()),
+                    preshared_key: vpn::wg_generate_key().unwrap(),
+                    endpoint: format!("vpn{i}.example.com:51820"),
+                    allowed_ips: format!("10.{i}.0.0/16"),
+                    keepalive: "25".into(),
+                    extra: Vec::new(),
+                })
+                .collect(),
+        };
+        let text = vpn::wireguard_export(&doc).unwrap();
+        let dir = std::env::temp_dir().join(format!("cefiro-terminal-wg-export-{}", std::process::id()));
+        let path = dir.join(conf_file_name("Office VPN (Madrid)"));
+        crate::profiles::atomic_write_private(&path, &text).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        let back = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(mode, 0o600);
+        let Ok(Config::Wireguard(back)) = read_config(Kind::Wireguard, back, None) else {
+            panic!("the exported file can't be imported");
+        };
+        assert_eq!(vpn::WgDoc::parse(&back), doc);
+
+        let (n, modules) = qr_code(&text).unwrap();
+        assert_eq!(modules.len(), n * n);
+        // The corner every QR code has: a dark ring, a light one and a dark core.
+        assert!(modules[0] && modules[6] && !modules[n + 1] && modules[2 * n + 2]);
+        assert!(qr_code(&"x".repeat(4000)).is_none(), "too long for one code");
+
+        // Nothing leaves with a setting that isn't valid.
+        let broken = vpn::WgDoc {
+            private_key: "nope".into(),
+            ..doc
+        };
+        assert_eq!(vpn::wireguard_export(&broken).unwrap_err().field, VpnField::PrivateKey);
+    }
+
+    #[test]
+    fn exported_file_names() {
+        assert_eq!(conf_file_name("Office"), "Office.conf");
+        assert_eq!(conf_file_name(" Client A / Madrid & co "), "Client-A-Madrid.conf");
+        assert_eq!(conf_file_name("../../etc"), "etc.conf");
+        assert_eq!(conf_file_name("日本"), "wg0.conf");
+    }
+
+    #[test]
+    fn the_routing_page_shows_what_was_saved() {
+        let r = Routing::parse(
+            "10.0.0.0/8, fd00::/8",
+            true,
+            "corp.example = 10.0.0.53, 10.0.0.54; lab.example",
+            "corp.example",
+        )
+        .unwrap();
+        let text = |key| routing_text(key, &r).unwrap();
+        assert_eq!(
+            Routing::parse(&text("split_routes"), true, &text("dns_rules"), &text("dns_search")).unwrap(),
+            r
+        );
+        for (key, _, _) in super::INPUTS {
+            assert_eq!(
+                routing_text(key, &r).is_some(),
+                key.starts_with("split_") || key.starts_with("dns_")
+            );
+        }
+        for k in Kind::VPN_KINDS {
+            assert!(k.pages().contains(&Page::Routing));
+        }
+        assert!(!Kind::Ssh.pages().contains(&Page::Routing));
     }
 
     #[test]

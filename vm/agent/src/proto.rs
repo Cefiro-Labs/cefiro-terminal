@@ -5,7 +5,14 @@
 //! successful `connect` reply the connection stops being line based and
 //! becomes a raw byte pipe to the requested host, so the host opens one
 //! control connection per proxied TCP connection.
+//!
+//! The protocol has a version ([`shared::PROTOCOL`]) and a list of features,
+//! both in the `ping` answer; agents before version 2 answer `ping` with
+//! their `version` only. Fields added since are optional (`serde(default)`),
+//! and the host only sends what the agent says it understands, because an
+//! older agent ignores fields it does not know.
 
+pub use cefiro_terminal_vm_proto as shared;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -22,6 +29,13 @@ pub enum Request {
     GwUp {
         id: String,
         vpn: Vpn,
+        /// The gateway this one goes out through (protocol 2): its
+        /// namespace takes the place of the VM's uplink.
+        #[serde(default)]
+        parent: Option<String>,
+        /// Split tunnelling and resolver rules (protocol 2).
+        #[serde(default)]
+        routing: shared::routing::Routing,
     },
     GwDown {
         id: String,
@@ -117,13 +131,18 @@ pub enum Vpn {
         #[serde(default)]
         options: FortiOptions,
     },
-    /// strongSwan (IKEv2/IPsec): a swanctl.conf and the files it refers to,
-    /// keyed by their path under the swanctl directory (`x509ca/ca.pem`…),
-    /// base64 encoded.
+    /// strongSwan (IKEv2/IPsec, IKEv1 with XAuth): typed settings the
+    /// agent turns into a swanctl.conf (`spec`, protocol 2), or, from hosts
+    /// of protocol 1, a ready swanctl.conf and the files it refers to, keyed
+    /// by their path under the swanctl directory (`x509ca/ca.pem`…), base64
+    /// encoded, which is checked against an allowlist.
     Ipsec {
+        #[serde(default)]
         config: String,
         #[serde(default)]
         files: BTreeMap<String, String>,
+        #[serde(default)]
+        spec: Option<Box<shared::ipsec::Spec>>,
     },
     /// Any other client, run inside the gateway's namespaces.
     Command { argv: Vec<String> },
@@ -206,6 +225,30 @@ pub struct GatewayInfo {
     /// Single sign-on URL the VPN client wants opened in a browser.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub saml_url: Option<String>,
+    /// The gateway this one goes out through.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    /// Round trip through the tunnel (protocol 2).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latency: Option<Latency>,
+}
+
+/// The last round-trip measurement through a tunnel: a DNS query to a
+/// server on the other side, every few seconds while the tunnel is up.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct Latency {
+    /// What is measured (`dns 10.0.0.53`), if there is anything to measure.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    /// The last round trip that got an answer, in microseconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rtt_us: Option<u64>,
+    /// Seconds since that answer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub age_secs: Option<u64>,
+    /// Why the last attempt got no answer, or why nothing is measured.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 pub fn ok(extra: serde_json::Value) -> String {
@@ -270,6 +313,38 @@ mod tests {
             panic!("openconnect")
         };
         assert!(options.no_dtls && options.os == "win" && options.mtu == 0);
+        // Requests of protocol 1 parse as before; protocol 2 adds optional fields.
+        let r: Request = serde_json::from_str(
+            r#"{"op":"gw_up","id":"e","vpn":{"type":"ipsec","config":"connections {}","files":{}}}"#,
+        )
+        .unwrap();
+        let Request::GwUp {
+            vpn: Vpn::Ipsec { spec, config, .. },
+            parent,
+            routing,
+            ..
+        } = r
+        else {
+            panic!("ipsec")
+        };
+        assert!(spec.is_none() && !config.is_empty() && parent.is_none() && routing.is_default());
+        let r: Request = serde_json::from_str(
+            r#"{"op":"gw_up","id":"f","parent":"p.1","routing":{"routes":["10.0.0.0/8"],"direct":true},
+                "vpn":{"type":"ipsec","spec":{"server":"vpn","auth":{"method":"psk","secret":"k"}}}}"#,
+        )
+        .unwrap();
+        let Request::GwUp {
+            vpn: Vpn::Ipsec { spec, config, .. },
+            parent,
+            routing,
+            ..
+        } = r
+        else {
+            panic!("ipsec")
+        };
+        assert!(spec.is_some_and(|s| s.server == "vpn") && config.is_empty());
+        assert_eq!(parent.as_deref(), Some("p.1"));
+        assert!(routing.direct && routing.routes == ["10.0.0.0/8"]);
         let r: Request = serde_json::from_str(r#"{"op":"gw_input","id":"c","text":"123456"}"#).unwrap();
         assert!(matches!(r, Request::GwInput { .. }));
         assert!(serde_json::from_str::<Request>(r#"{"op":"nope"}"#).is_err());

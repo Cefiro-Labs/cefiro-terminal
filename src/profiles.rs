@@ -998,15 +998,30 @@ pub fn is_gateway_id(id: &str) -> bool {
     id.starts_with("gw")
 }
 
-/// Why a gateway of this kind cannot go out through `outer`, if it cannot:
-/// a command runs on the Mac, and a VPN starts in the micro-VM.
+/// Why a gateway of this kind cannot go out through `outer` (with the
+/// gateways above it in `via`), if it cannot: a command runs on the Mac, and
+/// a VPN starts in the micro-VM, so it only goes inside other VPNs of the VM,
+/// up to `MAX_NESTING` deep.
 pub fn nesting_problem(kind: &crate::gateway::GatewayKind, outer: Option<&Gateway>) -> Option<String> {
     let outer = outer?;
     match kind {
         crate::gateway::GatewayKind::Proxy { proxy } if proxy.kind == crate::proxy::ProxyKind::Command => {
             Some(tr!("A command gateway can't go inside the gateway “{}”.", outer.name))
         }
-        k if k.in_vm() => Some(tr!("A VPN can't go inside another gateway (“{}”) yet.", outer.name)),
+        k if k.in_vm() => {
+            let hops = outer.hops();
+            let max = cefiro_terminal_vmm::vpn::proto::MAX_NESTING;
+            if let Some(g) = hops.iter().find(|g| !g.kind.in_vm()) {
+                Some(tr!(
+                    "A VPN can only go inside another VPN of the gateway VM, not inside “{}”.",
+                    g.name
+                ))
+            } else if hops.len() >= max {
+                Some(tr!("At most {} VPNs can go inside one another.", max))
+            } else {
+                None
+            }
+        }
         _ => None,
     }
 }
@@ -1065,9 +1080,152 @@ pub(crate) fn atomic_write_private(path: &std::path::Path, content: &str) -> Res
 }
 
 pub fn path() -> PathBuf {
-    dirs::home_dir()
-        .unwrap_or_default()
-        .join(".config/cefiro-terminal/profiles.toml")
+    config_dir().join("profiles.toml")
+}
+
+/// `~/.config/cefiro-terminal`. Tests never see the user's: they get a
+/// folder of their own (see [`test_dir`]) or a disposable one per process.
+pub fn config_dir() -> PathBuf {
+    #[cfg(test)]
+    {
+        if let Some(dir) = test_dir::current() {
+            return dir;
+        }
+        if std::env::var_os("CEFIRO_TEST_CATALOG").is_none() {
+            return std::env::temp_dir().join(format!("cefiro-terminal-tests-{}/config", std::process::id()));
+        }
+    }
+    dirs::home_dir().unwrap_or_default().join(".config/cefiro-terminal")
+}
+
+/// A configuration folder for the current test thread only.
+#[cfg(test)]
+pub(crate) mod test_dir {
+    use std::cell::RefCell;
+    use std::path::PathBuf;
+
+    thread_local! {
+        static DIR: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    }
+
+    pub fn current() -> Option<PathBuf> {
+        DIR.with(|d| d.borrow().clone())
+    }
+
+    /// Point this thread at `dir` (threads a test spawns call it too).
+    pub fn set(dir: Option<PathBuf>) {
+        DIR.with(|d| *d.borrow_mut() = dir);
+    }
+
+    /// A new empty folder, used by this thread until the guard drops.
+    pub struct Guard(pub PathBuf);
+
+    pub fn fresh(name: &str) -> Guard {
+        let dir = std::env::temp_dir().join(super::new_id(&format!("cefiro-{name}")));
+        std::fs::create_dir_all(&dir).unwrap();
+        set(Some(dir.clone()));
+        Guard(dir)
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            set(None);
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+}
+
+/// Serializes every change to the catalogue and to the Keychain slots it names.
+pub(crate) fn writer_lock() -> std::sync::MutexGuard<'static, ()> {
+    WRITER.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What identifies one version of a file on disk: an atomic save replaces
+/// the inode, and an edit in place changes the size or the times.
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct FileStamp {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime: (i64, i64),
+    ctime: (i64, i64),
+}
+
+impl FileStamp {
+    fn of(m: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        FileStamp {
+            dev: m.dev(),
+            ino: m.ino(),
+            len: m.len(),
+            mtime: (m.mtime(), m.mtime_nsec()),
+            ctime: (m.ctime(), m.ctime_nsec()),
+        }
+    }
+}
+
+/// The last catalogue parsed, by path and file version. `Store::load` is
+/// called for every pane restored and every Keychain lookup; parsing a large
+/// `profiles.toml` each time stalls the interface (see
+/// `docs/reviews/backlog/E18.md`). Any save, here or by another program,
+/// changes the stamp, so a stale catalogue (or credential mapping) is never
+/// returned.
+static CATALOGUE: std::sync::Mutex<Option<(PathBuf, FileStamp, std::sync::Arc<Store>)>> = std::sync::Mutex::new(None);
+
+/// Parse the catalogue at `path`: `Ok(None)` when there is none.
+fn read_catalogue(path: &std::path::Path) -> Result<Option<std::sync::Arc<Store>>, String> {
+    use std::io::Read;
+    let cached = |stamp: &FileStamp| {
+        CATALOGUE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|(p, s, _)| p == path && s == stamp)
+            .map(|(_, _, store)| store.clone())
+    };
+    match std::fs::metadata(path) {
+        Ok(m) => {
+            if let Some(store) = cached(&FileStamp::of(&m)) {
+                return Ok(Some(store));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("profiles.toml: {e}")),
+    }
+    // Stamp the file actually read, not the path: it may be replaced meanwhile.
+    let mut f = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("profiles.toml: {e}")),
+    };
+    let stamp = FileStamp::of(&f.metadata().map_err(|e| format!("profiles.toml: {e}"))?);
+    let mut text = String::new();
+    f.read_to_string(&mut text).map_err(|e| format!("profiles.toml: {e}"))?;
+    let mut store: Store = toml::from_str(&text).map_err(|e| format!("profiles.toml: {e}"))?;
+    store.migrate_gateway_choices();
+    let store = std::sync::Arc::new(store);
+    *CATALOGUE.lock().unwrap_or_else(|e| e.into_inner()) = Some((path.to_path_buf(), stamp, store.clone()));
+    Ok(Some(store))
+}
+
+fn forget_catalogue() {
+    *CATALOGUE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// The Keychain revisions named by the catalogue at `path` (none if it doesn't exist).
+pub(crate) fn credential_slots_at(path: &std::path::Path) -> Result<BTreeMap<String, String>, String> {
+    Ok(read_catalogue(path)?
+        .map(|s| s.credential_slots.clone())
+        .unwrap_or_default())
+}
+
+/// The profile or gateway a Keychain account belongs to: `gateway:<id>…`
+/// for a VPN, `<id>:…` (a proxy password) or the bare id.
+pub(crate) fn credential_owner(account: &str) -> &str {
+    match account.strip_prefix("gateway:") {
+        Some(rest) => rest.split(':').next().unwrap_or(rest),
+        None => account.split(':').next().unwrap_or(account),
+    }
 }
 
 /// A secret typed in a server dashboard (Proxmox, TrueNAS) with “Save in
@@ -1090,6 +1248,33 @@ pub fn keep_server_secret(keychain_id: &str, profile_id: Option<&str>, secret: &
     })
 }
 
+/// Move the proxy passwords that older versions wrote in `profiles.toml`
+/// (`user:password@host:port`, SSH profiles and proxy gateways) to the
+/// Keychain. Every secret is staged before the catalogue is rewritten: if
+/// the Keychain is locked, its prompt is cancelled or a write fails, the
+/// file is left as it was, the old addresses keep connecting, and the move
+/// is tried again on the next launch. Returns how many moved.
+pub fn migrate_proxy_secrets() -> Result<usize, String> {
+    // Most catalogues have nothing to move: don't take the writer lock then.
+    if !Store::load()?.has_inline_proxy_secrets() {
+        return Ok(0);
+    }
+    Store::edit_credentials(|s, changes| Ok(s.move_proxy_secrets(changes)))
+}
+
+/// [`migrate_proxy_secrets`] on its own thread, at startup; then the saved
+/// session loses any proxy password an older version wrote there.
+pub fn start_secret_migration() {
+    std::thread::spawn(|| {
+        match migrate_proxy_secrets() {
+            Ok(0) => {}
+            Ok(n) => eprintln!("cefiro-terminal: moved {n} proxy password(s) to the Keychain"),
+            Err(e) => eprintln!("cefiro-terminal: proxy passwords stay in profiles.toml for now: {e}"),
+        }
+        crate::state::scrub_saved_file();
+    });
+}
+
 pub(crate) type SecretChanges = std::collections::BTreeMap<String, Option<String>>;
 pub(crate) fn clear_vpn_credentials(id: &str, changes: &mut SecretChanges) {
     use crate::vmd::{config_account, password_account, secrets_account};
@@ -1108,7 +1293,7 @@ impl Store {
     pub fn edit_credentials<T>(
         f: impl FnOnce(&mut Store, &mut SecretChanges) -> Result<T, String>,
     ) -> Result<T, String> {
-        let _guard = WRITER.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = writer_lock();
         let before = Self::load()?;
         let mut next = before.clone();
         let mut changes = SecretChanges::new();
@@ -1144,6 +1329,14 @@ impl Store {
         let mut staged = Vec::new();
         let mut retired = Vec::new();
         let commit = (|| {
+            // Secrets of a profile or gateway that is gone go with it, even
+            // when the edit that removed it didn't list them.
+            for (account, revision) in &before.credential_slots {
+                if !changes.contains_key(account) && !next.has_owner(credential_owner(account)) {
+                    retired.push(crate::keychain::slot(account, Some(revision)));
+                    next.credential_slots.remove(account);
+                }
+            }
             for (id, new) in changes {
                 retired.push(crate::keychain::slot(&id, before.credential_slots.get(&id)));
                 let revision = new_id("k");
@@ -1152,14 +1345,7 @@ impl Store {
                     stage(&target, &value)?;
                     staged.push(target);
                     next.credential_slots.insert(id, revision);
-                } else if next.profiles.iter().any(|p| p.id == id)
-                    || next.gateways.iter().any(|g| {
-                        g.kind.in_vm()
-                            && (id == crate::vmd::password_account(&g.id)
-                                || id == crate::vmd::config_account(&g.id)
-                                || id == crate::vmd::secrets_account(&g.id))
-                    })
-                {
+                } else if next.keeps_account(&id) {
                     next.credential_slots.insert(id, revision);
                 } else {
                     next.credential_slots.remove(&id);
@@ -1187,6 +1373,50 @@ impl Store {
         }
     }
 
+    /// Save a copy of `p` as `name`, with its own copy of its saved secrets.
+    /// It reads the Keychain, which may ask: call it off the interface thread.
+    pub fn duplicate_profile(p: &Profile, name: String) -> Result<(), String> {
+        let (copy, secrets) = Self::copy_with_secrets(p, name, crate::keychain::try_get)?;
+        Self::edit_credentials(|s, changes| {
+            changes.extend(secrets);
+            s.upsert(copy);
+            Ok(())
+        })
+    }
+
+    /// The copy and the secrets it needs under its own accounts: the proxy
+    /// password and the credentials of its own Proxmox or TrueNAS server. A
+    /// denied read stops the copy.
+    fn copy_with_secrets(
+        p: &Profile,
+        name: String,
+        read: impl Fn(&str) -> Result<Option<String>, String>,
+    ) -> Result<(Profile, SecretChanges), String> {
+        let mut copy = p.clone();
+        copy.id = new_id("p");
+        copy.name = name;
+        let mut secrets = SecretChanges::new();
+        let own_server = match &p.kind {
+            ProfileKind::Proxmox { server_id, .. } | ProfileKind::TrueNas { server_id, .. } => server_id.is_none(),
+            _ => false,
+        };
+        if own_server
+            && p.kind.keeps_password()
+            && let Some(secret) = read(&p.id)?
+        {
+            secrets.insert(copy.id.clone(), Some(secret));
+        }
+        if let ProfileKind::Ssh { proxy, .. } = &mut copy.kind
+            && let Some(account) = proxy.keychain_id.take()
+            && let Some(password) = read(&account)?
+        {
+            let own = crate::proxy::keychain_account(&copy.id);
+            secrets.insert(own.clone(), Some(password));
+            proxy.keychain_id = Some(own);
+        }
+        Ok((copy, secrets))
+    }
+
     pub fn delete_profile(id: &str) -> Result<(), String> {
         let res = Self::edit_credentials(|s, changes| {
             s.remove_profile(id);
@@ -1201,27 +1431,84 @@ impl Store {
 
     /// Load profiles.toml; on first run (NotFound only), import hosts from the old config.toml.
     pub fn load() -> Result<Store, String> {
-        match std::fs::read_to_string(path()) {
-            Ok(text) => {
-                let mut store: Store = toml::from_str(&text).map_err(|e| format!("profiles.toml: {e}"))?;
-                store.migrate_gateway_choices();
-                Ok(store)
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+        match read_catalogue(&path())? {
+            Some(store) => Ok((*store).clone()),
+            None => {
                 let store = Store::import_legacy();
                 if !store.profiles.is_empty() {
                     let _ = store.save();
                 }
                 Ok(store)
             }
-            Err(e) => Err(format!("profiles.toml: {e}")),
         }
     }
 
     pub fn save(&self) -> Result<(), String> {
         let p = path();
         let text = toml::to_string_pretty(self).map_err(|e| e.to_string())?;
-        atomic_write_private(&p, &text)
+        let res = atomic_write_private(&p, &text);
+        forget_catalogue();
+        res
+    }
+
+    /// Whether a profile or gateway still keeps a proxy password in its address.
+    pub fn has_inline_proxy_secrets(&self) -> bool {
+        self.profiles
+            .iter()
+            .any(|p| matches!(&p.kind, ProfileKind::Ssh { proxy, .. } if proxy.inline_password().is_some()))
+            || self.gateways.iter().any(
+                |g| matches!(&g.kind, crate::gateway::GatewayKind::Proxy { proxy } if proxy.inline_password().is_some()),
+            )
+    }
+
+    /// Take the passwords out of proxy addresses into `changes`, pointing
+    /// each proxy at its Keychain account. An empty password just goes.
+    pub(crate) fn move_proxy_secrets(&mut self, changes: &mut SecretChanges) -> usize {
+        fn take(owner: &str, proxy: &mut crate::proxy::Proxy, changes: &mut SecretChanges) -> bool {
+            let Some(password) = proxy.inline_password() else {
+                return false;
+            };
+            *proxy = proxy.without_password();
+            if !password.is_empty() {
+                let account = crate::proxy::keychain_account(owner);
+                changes.insert(account.clone(), Some(password));
+                proxy.keychain_id = Some(account);
+            }
+            true
+        }
+        let mut moved = 0;
+        for p in &mut self.profiles {
+            if let ProfileKind::Ssh { proxy, .. } = &mut p.kind {
+                moved += usize::from(take(&p.id, proxy, changes));
+            }
+        }
+        for g in &mut self.gateways {
+            if let crate::gateway::GatewayKind::Proxy { proxy } = &mut g.kind {
+                moved += usize::from(take(&g.id, proxy, changes));
+            }
+        }
+        moved
+    }
+
+    /// Whether the profile or gateway `owner` still exists.
+    fn has_owner(&self, owner: &str) -> bool {
+        self.profiles.iter().any(|p| p.id == owner) || self.gateways.iter().any(|g| g.id == owner)
+    }
+
+    /// Whether a removed secret's account is still in use, so it gets an
+    /// empty revision (and never falls back to a legacy item) instead of
+    /// being dropped from the catalogue.
+    fn keeps_account(&self, id: &str) -> bool {
+        self.profiles.iter().any(|p| {
+            p.id == id
+                || matches!(&p.kind, ProfileKind::Ssh { proxy, .. } if proxy.keychain_id.as_deref() == Some(id))
+        }) || self.gateways.iter().any(|g| {
+            (g.kind.in_vm()
+                && (id == crate::vmd::password_account(&g.id)
+                    || id == crate::vmd::config_account(&g.id)
+                    || id == crate::vmd::secrets_account(&g.id)))
+                || matches!(&g.kind, crate::gateway::GatewayKind::Proxy { proxy } if proxy.keychain_id.as_deref() == Some(id))
+        })
     }
 
     fn import_legacy() -> Store {
@@ -1532,6 +1819,15 @@ impl Store {
         via.map(|b| *b)
     }
 
+    /// Why some gateway below the folder or gateway `id`, at any depth, can't
+    /// go out through what is above it (see [`nesting_problem`]).
+    pub fn nesting_problem_below(&self, id: &str) -> Option<String> {
+        self.gateways
+            .iter()
+            .filter(|g| g.id != id && g.group.as_deref().is_some_and(|p| self.is_descendant(p, id)))
+            .find_map(|g| nesting_problem(&g.kind, self.gateway_chain(g.group.as_deref()).as_ref()))
+    }
+
     /// Earlier versions chose a gateway in the profile or folder editor; now
     /// what hangs from a gateway goes through it. Each choice becomes a place
     /// in the tree: a folder (outermost first) or profile that chose gateway X
@@ -1799,14 +2095,14 @@ impl Store {
         if let Some(why) = nesting_problem(&g_kind, outer.as_ref()) {
             return Err(why);
         }
-        if let Some(outer) = outer.as_ref() {
-            for desc in &self.gateways {
-                if desc.id != gateway_id
-                    && desc.group.as_deref().is_some_and(|p| self.is_descendant(p, gateway_id))
-                    && let Some(why) = nesting_problem(&desc.kind, Some(outer))
-                {
-                    return Err(why);
-                }
+        if outer.is_some() {
+            // What hangs from it goes out through it and the target's chain.
+            let mut moved = self.clone();
+            if let Some(g) = moved.gateways.iter_mut().find(|g| g.id == gateway_id) {
+                g.group = valid_target.clone();
+            }
+            if let Some(why) = moved.nesting_problem_below(gateway_id) {
+                return Err(why);
             }
         }
         let Some(g) = self.gateways.iter_mut().find(|g| g.id == gateway_id) else {
@@ -1843,9 +2139,7 @@ impl Store {
         {
             return Err(tr!("There is already a folder “{name}” there.", name = name));
         }
-        if valid_parent.is_some()
-            && let Some(outer) = self.gateway_chain(valid_parent.as_deref())
-        {
+        if valid_parent.is_some() && self.gateway_chain(valid_parent.as_deref()).is_some() {
             if let Some(p) = self.profiles.iter().find(|p| {
                 !p.kind.tag().uses_gateway() && p.group.as_deref().is_some_and(|g| self.is_descendant(g, folder_id))
             }) {
@@ -1854,12 +2148,12 @@ impl Store {
                     p.name
                 ));
             }
-            for gw in &self.gateways {
-                if gw.group.as_deref().is_some_and(|g| self.is_descendant(g, folder_id))
-                    && let Some(why) = nesting_problem(&gw.kind, Some(&outer))
-                {
-                    return Err(why);
-                }
+            let mut moved = self.clone();
+            if let Some(g) = moved.groups.iter_mut().find(|g| g.id == folder_id) {
+                g.parent = valid_parent.clone();
+            }
+            if let Some(why) = moved.nesting_problem_below(folder_id) {
+                return Err(why);
             }
         }
         if let Some(g) = self.groups.iter_mut().find(|g| g.id == folder_id) {
@@ -2177,6 +2471,7 @@ mod tests {
                     proxy: crate::proxy::Proxy {
                         kind: crate::proxy::ProxyKind::Http,
                         value: "p:3128".into(),
+                        ..Default::default()
                     },
                     shell: "zsh".into(),
                     options: crate::ssh::SshOptions {
@@ -2294,7 +2589,7 @@ mod tests {
         s.profiles.push(local.clone());
         assert!(s.move_profile(&local.id, Some("gwjump".into())).is_err());
         assert!(s.move_profile(&local.id, Some(top.clone())).unwrap());
-        // No cycles, and a VPN cannot go inside another gateway yet.
+        // No cycles, and a VPN only goes inside VPNs of the VM.
         assert!(s.move_gateway("gwjump", Some("gwproxy".into())).is_err());
         s.upsert_gateway(crate::gateway::Gateway {
             kind: crate::gateway::GatewayKind::Wireguard {},
@@ -2302,6 +2597,21 @@ mod tests {
         });
         assert!(s.move_gateway("gwvpn", Some(inner.clone())).is_err());
         assert!(s.move_gateway("gwvpn", Some(top.clone())).unwrap());
+        s.upsert_gateway(crate::gateway::Gateway {
+            kind: crate::gateway::GatewayKind::Wireguard {},
+            ..gw("gwvpn2", None)
+        });
+        assert!(s.move_gateway("gwvpn2", Some("gwvpn".into())).unwrap());
+        assert_eq!(
+            s.gateway_chain(Some("gwvpn2")).unwrap().route_label(),
+            "GW gwvpn → GW gwvpn2"
+        );
+        // Moving the outer one under a proxy would put the inner one there too.
+        s.upsert_gateway(gw("gwhost", None));
+        assert!(s.move_gateway("gwvpn", Some("gwhost".into())).is_err());
+        // Nor can a jump host go between them.
+        assert!(s.move_gateway("gwhost", Some("gwvpn".into())).unwrap());
+        assert!(s.move_gateway("gwvpn2", Some("gwhost".into())).is_err());
     }
 
     /// Gateway and profile choices of earlier versions become places in the tree.
@@ -2830,6 +3140,37 @@ resource = "host"
     }
 
     #[test]
+    fn a_sidebar_copy_owns_its_proxy_password() {
+        let mut p = Profile::new_ssh(None, "");
+        let account = crate::proxy::keychain_account(&p.id);
+        let ProfileKind::Ssh { proxy, .. } = &mut p.kind else {
+            unreachable!()
+        };
+        proxy.keychain_id = Some(account.clone());
+        let proxy_account = |p: &Profile| match &p.kind {
+            ProfileKind::Ssh { proxy, .. } => proxy.keychain_id.clone(),
+            _ => None,
+        };
+
+        let read = |id: &str| {
+            assert_eq!(id, account);
+            Ok(Some("synthetic".to_owned()))
+        };
+        let (copy, secrets) = Store::copy_with_secrets(&p, "copy".into(), read).unwrap();
+        let own = crate::proxy::keychain_account(&copy.id);
+        assert_ne!(own, account);
+        assert_eq!(proxy_account(&copy).as_deref(), Some(own.as_str()));
+        assert_eq!(secrets, SecretChanges::from([(own, Some("synthetic".into()))]));
+
+        // Nothing saved: the copy asks instead of pointing at the original's.
+        let (copy, secrets) = Store::copy_with_secrets(&p, "copy".into(), |_| Ok(None)).unwrap();
+        assert_eq!(proxy_account(&copy), None);
+        assert!(secrets.is_empty());
+        // A denied read makes no copy.
+        assert!(Store::copy_with_secrets(&p, "copy".into(), |_| Err("denied".into())).is_err());
+    }
+
+    #[test]
     fn unresolved_containers_never_fall_back_to_direct() {
         let mut store = Store::default();
         let p = telnet("t", Some("folder".into()), None);
@@ -2847,6 +3188,337 @@ resource = "host"
                 l.gateway().map(|g| &g.kind),
                 Some(crate::gateway::GatewayKind::Missing)
             ));
+        }
+    }
+
+    fn ssh_with_proxy(id: &str, value: &str) -> Profile {
+        let mut p = Profile::new_ssh(None, "10.9.9.9");
+        p.id = id.into();
+        if let ProfileKind::Ssh { proxy, .. } = &mut p.kind {
+            *proxy = crate::proxy::Proxy {
+                kind: crate::proxy::ProxyKind::Socks5,
+                value: value.into(),
+                keychain_id: None,
+            };
+        }
+        p
+    }
+
+    fn proxy_gateway(id: &str, value: &str) -> crate::gateway::Gateway {
+        let mut g = crate::gateway::Gateway::new_socks5();
+        g.id = id.into();
+        g.name = id.into();
+        if let crate::gateway::GatewayKind::Proxy { proxy } = &mut g.kind {
+            proxy.value = value.into();
+        }
+        g
+    }
+
+    fn proxy_of(store: &Store, id: &str) -> crate::proxy::Proxy {
+        if let Some(p) = store.profiles.iter().find(|p| p.id == id)
+            && let ProfileKind::Ssh { proxy, .. } = &p.kind
+        {
+            return proxy.clone();
+        }
+        match &store.gateways.iter().find(|g| g.id == id).unwrap().kind {
+            crate::gateway::GatewayKind::Proxy { proxy } => proxy.clone(),
+            _ => panic!("no proxy"),
+        }
+    }
+
+    /// D01: legacy `user:password@host:port` addresses move to the
+    /// Keychain; afterwards the catalogue has no trace of the password and
+    /// every proxy resolves it from its own account.
+    #[test]
+    fn proxy_passwords_migrate_to_the_keychain() {
+        let _dir = test_dir::fresh("migrate");
+        let pid = new_id("pmig");
+        let gid = new_id("gwmig");
+        let mut s = Store::default();
+        s.profiles.push(ssh_with_proxy(&pid, "ana:synthetic-p@proxy.lan:1080"));
+        s.gateways.push(proxy_gateway(&gid, "bob:synthetic-g@[::1]:1080"));
+        s.profiles.push(ssh_with_proxy(&new_id("pnopw"), "proxy.lan:1080"));
+        s.save().unwrap();
+        assert!(Store::load().unwrap().has_inline_proxy_secrets());
+
+        assert_eq!(migrate_proxy_secrets().unwrap(), 2);
+        let text = std::fs::read_to_string(path()).unwrap();
+        assert!(!text.contains("synthetic"), "{text}");
+        let after = Store::load().unwrap();
+        assert!(!after.has_inline_proxy_secrets());
+        for (owner, secret, addr) in [
+            (&pid, "synthetic-p", "ana@proxy.lan:1080"),
+            (&gid, "synthetic-g", "bob@[::1]:1080"),
+        ] {
+            let proxy = proxy_of(&after, owner);
+            assert_eq!(proxy.value, addr);
+            let account = proxy.keychain_id.clone().unwrap();
+            assert_eq!(account, crate::proxy::keychain_account(owner));
+            assert_eq!(crate::keychain::try_get(&account).unwrap().as_deref(), Some(secret));
+        }
+        // Nothing left to move: no lock taken, no rewrite.
+        assert_eq!(migrate_proxy_secrets().unwrap(), 0);
+        assert_eq!(std::fs::read_to_string(path()).unwrap(), text);
+    }
+
+    /// D01: a locked Keychain (or a cancelled prompt, or a failed write)
+    /// leaves `profiles.toml` as it was, still usable, and no staged item.
+    #[test]
+    fn a_failed_migration_keeps_the_old_catalogue() {
+        let _dir = test_dir::fresh("migrate-fail");
+        let pid = new_id("pmigfail");
+        let gid = new_id("gwmigfail");
+        let mut s = Store::default();
+        s.profiles.push(ssh_with_proxy(&pid, "ana:synthetic-1@proxy.lan:1080"));
+        s.gateways.push(proxy_gateway(&gid, "bob:synthetic-2@proxy.lan:1080"));
+        s.save().unwrap();
+        let before = std::fs::read_to_string(path()).unwrap();
+        for code in [-25308, -128, -34018] {
+            crate::keychain::mock::fail(&gid, crate::keychain::mock::Op::Set, code);
+            assert!(migrate_proxy_secrets().is_err());
+            crate::keychain::mock::heal(&gid);
+            assert_eq!(std::fs::read_to_string(path()).unwrap(), before);
+            assert!(crate::keychain::mock::items(&pid).is_empty(), "staged item rolled back");
+            assert_eq!(
+                proxy_of(&Store::load().unwrap(), &pid).inline_password().as_deref(),
+                Some("synthetic-1"),
+                "the old address still connects"
+            );
+        }
+        assert_eq!(migrate_proxy_secrets().unwrap(), 2, "the next launch moves them");
+    }
+
+    /// A profile or gateway that goes takes its proxy password with it,
+    /// even through edits that don't list it (deleting a gateway from the
+    /// sidebar). Unknown kinds of accounts of a live owner are kept.
+    #[test]
+    fn deleting_an_owner_retires_its_secrets() {
+        let _dir = test_dir::fresh("retire");
+        let pid = new_id("pret");
+        let gid = new_id("gwret");
+        let mut s = Store::default();
+        s.profiles.push(ssh_with_proxy(&pid, "ana:synthetic-a@proxy.lan:1080"));
+        s.gateways.push(proxy_gateway(&gid, "bob:synthetic-b@proxy.lan:1080"));
+        s.save().unwrap();
+        migrate_proxy_secrets().unwrap();
+        Store::edit_credentials(|_, changes| {
+            changes.insert(format!("{pid}:future-kind"), Some("synthetic-c".into()));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(crate::keychain::mock::items(&pid).len(), 2);
+
+        Store::edit(|s| {
+            s.remove_gateway(&gid);
+            Ok(())
+        })
+        .unwrap();
+        assert!(crate::keychain::mock::items(&gid).is_empty());
+        assert_eq!(crate::keychain::mock::items(&pid).len(), 2, "the profile's stay");
+
+        Store::delete_profile(&pid).unwrap();
+        assert!(crate::keychain::mock::items(&pid).is_empty());
+        assert!(Store::load().unwrap().credential_slots.is_empty());
+    }
+
+    /// E06: a backend saving a password after signing in (`keychain::set`)
+    /// while the editor commits new secrets for the same account: the saved
+    /// catalogue always resolves to a live item, and no item is orphaned.
+    #[test]
+    fn competing_writes_keep_the_catalogue_resolvable() {
+        let dir = test_dir::fresh("compete");
+        let pid = new_id("pcomp");
+        let mut s = Store::default();
+        s.profiles.push(ssh_with_proxy(&pid, "proxy.lan:1080"));
+        s.save().unwrap();
+        std::thread::scope(|scope| {
+            let d = dir.0.clone();
+            let id = pid.clone();
+            scope.spawn(move || {
+                test_dir::set(Some(d));
+                for i in 0..200 {
+                    crate::keychain::set(&id, &format!("synthetic-backend-{i}"));
+                }
+                test_dir::set(None);
+            });
+            let d = dir.0.clone();
+            let id = pid.clone();
+            scope.spawn(move || {
+                test_dir::set(Some(d));
+                for i in 0..60 {
+                    Store::edit_credentials(|_, changes| {
+                        changes.insert(id.clone(), Some(format!("synthetic-editor-{i}")));
+                        Ok(())
+                    })
+                    .unwrap();
+                }
+                test_dir::set(None);
+            });
+        });
+        let store = Store::load().unwrap();
+        let rev = store.credential_slots.get(&pid).unwrap();
+        let live = crate::keychain::slot(&pid, Some(rev));
+        let items = crate::keychain::mock::items(&pid);
+        assert_eq!(
+            items.keys().collect::<Vec<_>>(),
+            [&live],
+            "exactly the published item survives"
+        );
+        assert!(crate::keychain::try_get(&pid).unwrap().is_some());
+    }
+
+    /// E06: denied access, missing entries and an interrupted commit.
+    #[test]
+    fn denied_missing_and_interrupted_commits() {
+        let _dir = test_dir::fresh("interrupt");
+        let pid = new_id("pint");
+        let mut s = Store::default();
+        s.profiles.push(ssh_with_proxy(&pid, "proxy.lan:1080"));
+        s.save().unwrap();
+        Store::edit_credentials(|_, c| {
+            c.insert(pid.clone(), Some("synthetic-old".into()));
+            Ok(())
+        })
+        .unwrap();
+        // Denied write: nothing published, the old secret still resolves.
+        crate::keychain::mock::fail(&pid, crate::keychain::mock::Op::Set, -128);
+        let res = Store::edit_credentials(|_, c| {
+            c.insert(pid.clone(), Some("synthetic-new".into()));
+            Ok(())
+        });
+        crate::keychain::mock::heal(&pid);
+        assert!(res.unwrap_err().contains("cancelled"));
+        assert_eq!(
+            crate::keychain::try_get(&pid).unwrap().as_deref(),
+            Some("synthetic-old")
+        );
+        // Interrupted: the catalogue can't be written after staging.
+        let before = Store::load().unwrap();
+        let res = Store::commit_edits(
+            &before,
+            before.clone(),
+            [(pid.clone(), Some("synthetic-new".to_string()))].into(),
+            crate::keychain::write_slot,
+            crate::keychain::remove_slot,
+            |_| Err("disk full".into()),
+        );
+        assert!(res.is_err());
+        assert_eq!(crate::keychain::mock::items(&pid).len(), 1);
+        assert_eq!(
+            crate::keychain::try_get(&pid).unwrap().as_deref(),
+            Some("synthetic-old")
+        );
+        // Denied read: an error, not "no password".
+        crate::keychain::mock::fail(&pid, crate::keychain::mock::Op::Get, -25308);
+        assert!(crate::keychain::try_get(&pid).is_err());
+        crate::keychain::mock::heal(&pid);
+        // Missing entry (deleted in Keychain Access): no password, no error.
+        for k in crate::keychain::mock::items(&pid).keys() {
+            crate::keychain::remove_slot(k);
+        }
+        assert_eq!(crate::keychain::try_get(&pid), Ok(None));
+    }
+
+    /// E18: the cached catalogue follows every change of the file, made
+    /// here or by another program, and so do the credential mappings.
+    #[test]
+    fn the_catalogue_cache_never_serves_a_stale_file() {
+        let _dir = test_dir::fresh("cache");
+        let mut s = Store::default();
+        s.profiles.push(Profile::new_local(None));
+        s.save().unwrap();
+        assert_eq!(Store::load().unwrap().profiles.len(), 1);
+        // Another program rewrites it in place, same length.
+        let text = std::fs::read_to_string(path()).unwrap();
+        let other = text.replacen("Local terminal", "Local termin4l", 1);
+        assert_eq!(text.len(), other.len());
+        std::fs::write(path(), &other).unwrap();
+        assert_eq!(Store::load().unwrap(), toml::from_str::<Store>(&other).unwrap());
+        // A commit is visible to the next Keychain lookup at once.
+        let id = Store::load().unwrap().profiles[0].id.clone();
+        for i in 0..5 {
+            let secret = format!("synthetic-{i}");
+            Store::edit_credentials(|_, c| {
+                c.insert(id.clone(), Some(secret.clone()));
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(crate::keychain::try_get(&id).unwrap(), Some(secret));
+        }
+        std::fs::remove_file(path()).unwrap();
+        assert!(credential_slots_at(&path()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn credential_owners() {
+        assert_eq!(credential_owner("p-1"), "p-1");
+        assert_eq!(credential_owner("p-1:proxy"), "p-1");
+        assert_eq!(credential_owner("gateway:gw-2"), "gw-2");
+        assert_eq!(credential_owner("gateway:gw-2:password"), "gw-2");
+    }
+
+    /// E18 probe (release, ignored): what loading the catalogue costs per
+    /// pane restored, with and without the cache. Run with
+    /// `cargo test --release catalogue_load_probe -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn catalogue_load_probe() {
+        let _dir = test_dir::fresh("probe");
+        for n in [100usize, 1000, 5000] {
+            let mut s = Store::default();
+            for i in 0..n {
+                let mut p = Profile::new_ssh(Some(format!("g{}", i % 20)), format!("host-{i}.example.lan"));
+                p.id = format!("p-probe-{i}");
+                p.name = format!("Server {i}");
+                s.credential_slots.insert(p.id.clone(), format!("k-{i}"));
+                s.profiles.push(p);
+            }
+            for g in 0..20 {
+                s.groups.push(Group {
+                    id: format!("g{g}"),
+                    name: format!("Folder {g}"),
+                    parent: None,
+                    gateway: None,
+                });
+            }
+            s.save().unwrap();
+            let bytes = std::fs::metadata(path()).unwrap().len();
+            // 50 panes restored: two loads each, as `restore_pane` does.
+            let loads = 100;
+            let mut cold = Vec::new();
+            let mut warm = Vec::new();
+            let mut slots = Vec::new();
+            for _ in 0..5 {
+                let t = std::time::Instant::now();
+                for _ in 0..loads {
+                    forget_catalogue();
+                    std::hint::black_box(Store::load().unwrap());
+                }
+                cold.push(t.elapsed().as_secs_f64() * 1000.0);
+                Store::load().unwrap();
+                let t = std::time::Instant::now();
+                for _ in 0..loads {
+                    std::hint::black_box(Store::load().unwrap());
+                }
+                warm.push(t.elapsed().as_secs_f64() * 1000.0);
+                let t = std::time::Instant::now();
+                for i in 0..loads {
+                    std::hint::black_box(
+                        credential_slots_at(&path())
+                            .unwrap()
+                            .get(&format!("p-probe-{i}"))
+                            .cloned(),
+                    );
+                }
+                slots.push(t.elapsed().as_secs_f64() * 1000.0);
+            }
+            let fmt = |v: &[f64]| v.iter().map(|x| format!("{x:.1}")).collect::<Vec<_>>().join(" / ");
+            println!(
+                "E18 {n} profiles ({bytes} bytes), {loads} loads in ms: uncached {} · cached {} · Keychain slot lookups {}",
+                fmt(&cold),
+                fmt(&warm),
+                fmt(&slots)
+            );
         }
     }
 }

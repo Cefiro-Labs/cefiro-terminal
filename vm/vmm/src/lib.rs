@@ -5,7 +5,8 @@
 //! - [`vpn`]: WireGuard and OpenVPN configurations → `gw_up` requests.
 //! - [`saml`]: single sign-on in the Mac's browser (FortiGate, Cisco).
 //! - [`bridge`]: the agent's control protocol over any stream (vsock here,
-//!   pipes in tests), the control socket and SOCKS5 servers.
+//!   pipes in tests), the control socket and SOCKS5 servers; `identity`
+//!   (macOS) tells Cefiro Terminal's own code from other programs on it.
 //! - `vm` and `sign` (macOS only): Virtualization.framework and the
 //!   entitlement it needs.
 //!
@@ -30,6 +31,8 @@ macro_rules! msg {
 
 pub mod bridge;
 pub mod daemon;
+#[cfg(target_os = "macos")]
+pub mod identity;
 pub mod image;
 pub mod saml;
 #[cfg(target_os = "macos")]
