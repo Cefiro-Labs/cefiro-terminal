@@ -1220,6 +1220,14 @@ async fn authenticate_interactive(
                     .get("ticket")
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| anyhow!("Proxmox TFA challenge missing ticket"))?;
+                if tfa_takes_code(challenge) == Some(false) {
+                    bail!(
+                        "{}",
+                        tr!(
+                            "This account's second factor is a security key (WebAuthn), which only a browser can use. Use an API token for the dashboard."
+                        )
+                    );
+                }
                 let code = tty.read_line(tr!("Proxmox 2FA / TOTP code: "), true).await?;
                 let body2 = format!(
                     "username={}&password={}&tfa-challenge={}",
@@ -1291,8 +1299,11 @@ fn tfa_takes_code(ticket: &str) -> Option<bool> {
     let challenge: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
     let obj = challenge.as_object()?;
     Some(["totp", "yubico", "recovery"].iter().any(|k| {
-        obj.get(*k)
-            .is_some_and(|v| json_is_truthy(v) || v.as_str().is_some_and(|s| s != "unavailable"))
+        obj.get(*k).is_some_and(|v| {
+            json_is_truthy(v)
+                || v.as_str().is_some_and(|s| s != "unavailable")
+                || v.as_array().is_some_and(|a| !a.is_empty())
+        })
     }))
 }
 
@@ -2232,8 +2243,10 @@ pub async fn discover(
         snap.pending_probes.clear();
         return Ok(snap);
     }
-    if let Some(tx) = &progress {
-        let _ = tx.send(DiscoverEvent::Inventory(Box::new(snap.clone())));
+    if let Some(tx) = &progress
+        && tx.send(DiscoverEvent::Inventory(Box::new(snap.clone()))).is_err()
+    {
+        return Ok(snap);
     }
     let pending = std::mem::take(&mut snap.pending_probes);
     let (probed, requests) = probe_configs_parallel(pve, pending, progress.as_ref()).await;
@@ -2545,7 +2558,7 @@ async fn probe_configs_parallel(
     progress: Option<&flume::Sender<DiscoverEvent>>,
 ) -> (Vec<ProbeResult>, usize) {
     use std::sync::atomic::{AtomicBool, AtomicUsize};
-    if pending.is_empty() {
+    if pending.is_empty() || progress.is_some_and(|tx| tx.is_disconnected()) {
         return (Vec::new(), 0);
     }
     let extra = match pending.len() {
@@ -2555,6 +2568,7 @@ async fn probe_configs_parallel(
     };
     let queue = Arc::new(Mutex::new(std::collections::VecDeque::from(pending)));
     let denied = Arc::new(AtomicBool::new(false));
+    let cancelled = Arc::new(AtomicBool::new(false));
     let sent = Arc::new(AtomicUsize::new(0));
     let (done_tx, done_rx) = flume::unbounded::<ProbeResult>();
 
@@ -2562,13 +2576,17 @@ async fn probe_configs_parallel(
         mut pve: Pve,
         queue: Arc<Mutex<std::collections::VecDeque<ProbeResult>>>,
         denied: Arc<AtomicBool>,
+        cancelled: Arc<AtomicBool>,
         sent: Arc<AtomicUsize>,
         done: flume::Sender<ProbeResult>,
         progress: Option<flume::Sender<DiscoverEvent>>,
     ) {
         let before = pve.requests();
         loop {
-            if denied.load(Ordering::SeqCst) {
+            if denied.load(Ordering::SeqCst)
+                || cancelled.load(Ordering::SeqCst)
+                || progress.as_ref().is_some_and(|tx| tx.is_disconnected())
+            {
                 break;
             }
             let Some(mut job) = queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front() else {
@@ -2591,8 +2609,11 @@ async fn probe_configs_parallel(
                     ResourceKind::Lxc => analyze_lxc_config(&cfg),
                     ResourceKind::Node => probe_for_node(),
                 });
-                if let Some(tx) = &progress {
-                    let _ = tx.send(DiscoverEvent::Probe(job.clone()));
+                if let Some(tx) = &progress
+                    && tx.send(DiscoverEvent::Probe(job.clone())).is_err()
+                {
+                    cancelled.store(true, Ordering::SeqCst);
+                    break;
                 }
                 let _ = done.send(job);
             }
@@ -2602,18 +2623,31 @@ async fn probe_configs_parallel(
 
     let mut set = tokio::task::JoinSet::new();
     for _ in 0..extra {
+        if cancelled.load(Ordering::SeqCst) || progress.is_some_and(|tx| tx.is_disconnected()) {
+            break;
+        }
         if let Ok(other) = pve.sibling().await {
             set.spawn(worker(
                 other,
                 queue.clone(),
                 denied.clone(),
+                cancelled.clone(),
                 sent.clone(),
                 done_tx.clone(),
                 progress.cloned(),
             ));
         }
     }
-    worker(pve, queue, denied, sent.clone(), done_tx.clone(), progress.cloned()).await;
+    worker(
+        pve,
+        queue,
+        denied,
+        cancelled,
+        sent.clone(),
+        done_tx.clone(),
+        progress.cloned(),
+    )
+    .await;
     while set.join_next().await.is_some() {}
     drop(done_tx);
     let probed: Vec<ProbeResult> = done_rx.drain().collect();
@@ -2644,6 +2678,20 @@ pub enum TaskOutcome {
     StillRunning,
 }
 
+/// Once a state-changing request has already succeeded, an authentication
+/// expiry while polling its task or status must never surface as
+/// `AccessError::NeedsCode` (which tells the UI that nothing was done).
+fn post_change_auth_error(e: AccessError) -> AccessError {
+    match e {
+        AccessError::NeedsCode { .. } | AccessError::List(ListError::Rejected(_)) => ListError::Other(
+            tr!("The action was sent to Proxmox, but the session expired before its completion could be checked.")
+                .into(),
+        )
+        .into(),
+        other => other,
+    }
+}
+
 /// Follow task `upid` (on `node`, unless its UPID names another) until it
 /// ends or `deadline`, telling `progress` what it is doing.
 async fn wait_task(
@@ -2664,7 +2712,7 @@ async fn wait_task(
     );
     let mut wait = Duration::from_millis(400);
     loop {
-        let resp = pve.get(&path).await?;
+        let resp = pve.get(&path).await.map_err(post_change_auth_error)?;
         if resp.status == 403 {
             return Ok(TaskOutcome::Untracked);
         }
@@ -2723,7 +2771,7 @@ pub async fn power_action_and_wait(
     }
     let path = format!("/api2/json/nodes/{}/{seg}/{vmid}/status/current", url_encode(node));
     loop {
-        let data = pve.get_json(&path).await?;
+        let data = pve.get_json(&path).await.map_err(post_change_auth_error)?;
         if data.get("status").and_then(|v| v.as_str()) == Some("running") {
             return Ok(());
         }
@@ -3126,16 +3174,33 @@ pub async fn spice_file(
 /// A `.vv` file from `entries`, with `proxy` replaced when given.
 pub fn vv_file(entries: &[(String, String)], proxy: Option<&str>) -> String {
     let mut out = String::from("[virt-viewer]\n");
+    let mut replaced_proxy = false;
     for (k, v) in entries {
-        let k: String = k.chars().filter(|c| !c.is_control() && *c != '=').collect();
-        let v = match (k.as_str(), proxy) {
-            ("proxy", Some(p)) => p.to_string(),
-            _ => v.replace('\r', "").replace('\n', "\\n"),
-        };
+        let k: String = k
+            .chars()
+            .filter(|c| !c.is_control() && *c != '=')
+            .collect::<String>()
+            .trim()
+            .to_string();
+        if k.is_empty() {
+            continue;
+        }
+        if k.eq_ignore_ascii_case("proxy")
+            && let Some(p) = proxy
+        {
+            if !replaced_proxy {
+                out.push_str(&format!("proxy={}\n", p.replace('\r', "").replace('\n', "\\n")));
+                replaced_proxy = true;
+            }
+            continue;
+        }
+        let v = v.replace('\r', "").replace('\n', "\\n");
         out.push_str(&format!("{k}={v}\n"));
     }
-    if proxy.is_some() && !entries.iter().any(|(k, _)| k == "proxy") {
-        out.push_str(&format!("proxy={}\n", proxy.unwrap_or_default()));
+    if let Some(p) = proxy
+        && !replaced_proxy
+    {
+        out.push_str(&format!("proxy={}\n", p.replace('\r', "").replace('\n', "\\n")));
     }
     out
 }
@@ -3653,6 +3718,10 @@ mod tests {
         /// What `tasks/{upid}/status` answers, in turn (the last one stays).
         task: Vec<(&'static str, &'static str)>,
         task_polls: usize,
+        /// Expire every issued ticket right after answering a mutating request.
+        expire_after_change: bool,
+        /// Expire every issued ticket right after answering `tasks/{upid}/status`.
+        expire_after_task: bool,
     }
 
     impl Sim {
@@ -3758,13 +3827,21 @@ mod tests {
                 ("POST", ["nodes", n, "qemu", id, "status", _])
                 | ("POST", ["nodes", n, "qemu", id, "snapshot", ..])
                 | ("DELETE", ["nodes", n, "qemu", id, "snapshot", _])
-                | ("POST", ["nodes", n, "qemu", id, "config"]) => ok(serde_json::json!(format!(
-                    "UPID:{n}:0000AAAA:0000BBBB:65000000:qmtask:{id}:root@pam:"
-                ))),
+                | ("POST", ["nodes", n, "qemu", id, "config"]) => {
+                    if self.expire_after_change {
+                        self.valid.clear();
+                    }
+                    ok(serde_json::json!(format!(
+                        "UPID:{n}:0000AAAA:0000BBBB:65000000:qmtask:{id}:root@pam:"
+                    )))
+                }
                 ("GET", ["nodes", _, "qemu", _, "status", "current"]) => ok(serde_json::json!({ "status": "running" })),
                 ("GET", ["nodes", _, "tasks", _, "status"]) => {
                     let (status, exit) = self.task[self.task_polls.min(self.task.len() - 1)];
                     self.task_polls += 1;
+                    if self.expire_after_task {
+                        self.valid.clear();
+                    }
                     ok(serde_json::json!({ "status": status, "exitstatus": exit }))
                 }
                 ("GET", ["access", "permissions"]) => ok(serde_json::json!({
@@ -3982,6 +4059,78 @@ mod tests {
             tfa_takes_code("PVE:!tfa!%7B%22recovery%22%3A%22available%22%7D:1::s"),
             Some(true)
         );
+        // Proxmox 8+ sends recovery indices as a JSON array alongside WebAuthn.
+        assert_eq!(
+            tfa_takes_code("PVE:!tfa!%7B%22webauthn%22%3A%7B%7D%2C%22recovery%22%3A%5B0%2C1%2C2%5D%7D:1::s"),
+            Some(true)
+        );
+        assert_eq!(
+            tfa_takes_code("PVE:!tfa!%7B%22webauthn%22%3A%7B%7D%2C%22recovery%22%3A%5B%5D%7D:1::s"),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn post_change_session_expiry_does_not_return_needs_code() {
+        let host = "pve-post-change-2fa.test";
+        let mut sim = Sim::new(1, 1);
+        sim.totp = Some("123456".into());
+        sim.challenge = "PVE:!tfa!%7B%22totp%22%3Atrue%7D:65000000::sig".into();
+        let (port, sim, log) = fake_pve(host, Duration::ZERO, sim);
+        runtime().block_on(async {
+            let a = |otp| access(host, port, "pw", otp);
+            // Sign in once with 2FA so the ticket is cached.
+            discover(&a(Some("123456")), false, None, None).await.unwrap();
+            lines(&log);
+
+            // Ticket expires right after POST /snapshot succeeds, before wait_task polls.
+            sim.lock().unwrap().expire_after_change = true;
+            let op = GuestOp::CreateSnapshot {
+                name: "snap1".into(),
+                description: String::new(),
+                vmstate: false,
+            };
+            let err = guest_operation(
+                &a(None),
+                ResourceKind::Qemu,
+                "pve1",
+                100,
+                &op,
+                None,
+                Duration::from_secs(5),
+                None,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(&err, AccessError::List(ListError::Other(m)) if m.contains("sent to Proxmox")),
+                "expected post-change expiry error, got {err:?}"
+            );
+            sim.lock().unwrap().expire_after_change = false;
+
+            // Re-sign in, then expire after wait_task completes before status/current polling.
+            discover(&a(Some("123456")), false, None, None).await.unwrap();
+            {
+                let mut s = sim.lock().unwrap();
+                s.task = vec![("stopped", "OK")];
+                s.task_polls = 0;
+                s.expire_after_task = true;
+            }
+            let err = power_action_and_wait(
+                &a(None),
+                ResourceKind::Qemu,
+                "pve1",
+                100,
+                PowerAction::Start,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(&err, AccessError::List(ListError::Other(m)) if m.contains("sent to Proxmox")),
+                "expected post-change status polling error, got {err:?}"
+            );
+        });
     }
 
     #[test]
@@ -4023,7 +4172,42 @@ mod tests {
             let l = lines(&log);
             assert!(l.iter().filter(|x| x.ends_with("/config")).count() <= 4, "{l:?}");
             assert_eq!(denied.resources.len(), 63);
+
+            // Dropping the progress receiver stops probing early.
+            sim.lock().unwrap().config_status = 200;
+            let (tx, rx) = flume::unbounded();
+            let a = access(host, port, "pw", None);
+            let (res, ()) = tokio::join!(discover(&a, true, None, Some(tx)), async move {
+                assert!(matches!(rx.recv_async().await, Ok(DiscoverEvent::Inventory(_))));
+                drop(rx);
+            });
+            res.unwrap();
+            let config_reqs = lines(&log).iter().filter(|x| x.ends_with("/config")).count();
+            assert!(
+                config_reqs < 60,
+                "expected early cancellation, got {config_reqs} /config requests"
+            );
         });
+    }
+
+    #[test]
+    fn vv_file_replaces_proxy_variants_and_skips_empty_keys() {
+        let entries = vec![
+            ("host".into(), "pve1".into()),
+            ("Proxy".into(), "http://old1:3128".into()),
+            ("proxy\r".into(), "http://old2:3128".into()),
+            ("proxy=".into(), "http://old3:3128".into()),
+            ("".into(), "ignored".into()),
+            ("\r\n=\t ".into(), "ignored".into()),
+        ];
+        let vv = vv_file(&entries, Some("http://127.0.0.1:4242"));
+        assert_eq!(vv, "[virt-viewer]\nhost=pve1\nproxy=http://127.0.0.1:4242\n");
+        // When no proxy entry exists, it is appended once.
+        let no_proxy = vec![("host".into(), "pve1".into())];
+        assert_eq!(
+            vv_file(&no_proxy, Some("http://127.0.0.1:4242")),
+            "[virt-viewer]\nhost=pve1\nproxy=http://127.0.0.1:4242\n"
+        );
     }
 
     #[test]

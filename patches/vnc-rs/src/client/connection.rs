@@ -79,22 +79,63 @@ fn unpack_screen(packed: u32) -> (u16, u16) {
     ((packed >> 16) as u16, packed as u16)
 }
 
+type ClipboardCheck = Arc<dyn Fn() -> bool + Send + Sync>;
+
+#[derive(Default)]
+struct ClipboardPolicy {
+    allow_to_remote: Option<ClipboardCheck>,
+    allow_to_local: Option<ClipboardCheck>,
+}
+
 /// Extended Clipboard state shared by the decoder, which hears the server's
 /// capabilities and requests, and the input path, which offers our text.
 #[derive(Default)]
 struct ClipboardState {
-    /// The server sent its Extended Clipboard capabilities: text is UTF-8.
+    /// The server sent its Extended Clipboard capabilities with `FORMAT_TEXT`:
+    /// text is UTF-8.
     unicode: std::sync::atomic::AtomicBool,
     server_actions: AtomicU32,
     /// Largest text the server takes unsolicited (0: it must ask for it).
     server_text_max: AtomicU32,
-    /// Our text, kept until the server asks for it.
+    /// Our text, kept until the server asks for it or takes ownership.
     offered: std::sync::Mutex<Option<String>>,
+    /// Live gating callbacks (unset = always allow).
+    policy: std::sync::Mutex<ClipboardPolicy>,
 }
 
 impl ClipboardState {
     fn offered(&self) -> Option<String> {
         self.offered.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn clear_offered(&self) {
+        *self.offered.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    fn set_policy(&self, allow_to_remote: ClipboardCheck, allow_to_local: ClipboardCheck) {
+        let mut policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
+        policy.allow_to_remote = Some(allow_to_remote);
+        policy.allow_to_local = Some(allow_to_local);
+    }
+
+    fn allows_to_remote(&self) -> bool {
+        let check = self
+            .policy
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .allow_to_remote
+            .clone();
+        check.is_none_or(|f| f())
+    }
+
+    fn allows_to_local(&self) -> bool {
+        let check = self
+            .policy
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .allow_to_local
+            .clone();
+        check.is_none_or(|f| f())
     }
 }
 
@@ -271,7 +312,8 @@ impl VncInner {
             return Ok(ClientMsg::ClientCutText(text));
         }
         let actions = clip.server_actions.load(Ordering::Acquire);
-        let fits = text.len() < clip.server_text_max.load(Ordering::Acquire) as usize;
+        let fits = crate::clipboard::encoded_text_len(&text)
+            <= clip.server_text_max.load(Ordering::Acquire) as usize;
         *clip.offered.lock().unwrap_or_else(|e| e.into_inner()) = Some(text.clone());
         Ok(if actions & crate::clipboard::NOTIFY != 0 {
             ClientMsg::ExtendedCutText(crate::clipboard::notify(true))
@@ -377,6 +419,20 @@ impl VncClient {
             .clipboard
             .unicode
             .load(Ordering::Acquire)
+    }
+
+    /// Gate Extended Clipboard protocol replies (`Notify` -> `Request`,
+    /// `Request` -> `Provide`, `Peek` -> `Notify`) against a live session policy.
+    pub async fn set_clipboard_policy(
+        &self,
+        allow_to_remote: Arc<dyn Fn() -> bool + Send + Sync>,
+        allow_to_local: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) {
+        self.inner
+            .lock()
+            .await
+            .clipboard
+            .set_policy(allow_to_remote, allow_to_local);
     }
 
     /// Last validated ExtendedDesktopSize layout; None means support is unconfirmed.
@@ -687,36 +743,54 @@ where
                 output_func(VncEvent::Bell).await?;
             }
             ServerMsg::ServerCutText(bytes) => {
+                clipboard.clear_offered();
                 output_func(VncEvent::Text(crate::clipboard::decode_classic(&bytes))).await?;
             }
             ServerMsg::ExtendedCutText(payload) => {
                 use crate::clipboard::{self as clip, Message};
                 match clip::parse(&payload, crate::limits::MAX_TEXT) {
-                    Message::Caps { actions, text_max } => {
+                    Message::Caps {
+                        actions,
+                        formats,
+                        text_max,
+                    } => {
+                        let has_text = formats & clip::FORMAT_TEXT != 0;
                         clipboard.server_actions.store(actions, Ordering::Release);
                         clipboard.server_text_max.store(text_max, Ordering::Release);
-                        clipboard.unicode.store(true, Ordering::Release);
+                        clipboard.unicode.store(has_text, Ordering::Release);
                         let ours = clip::caps(crate::limits::MAX_TEXT as u32);
                         replies.send(ClientMsg::ExtendedCutText(ours)).await?;
                     }
                     Message::Notify(formats) => {
-                        let can_ask = clipboard.server_actions.load(Ordering::Acquire) & clip::REQUEST != 0;
-                        if formats & clip::FORMAT_TEXT != 0 && can_ask {
-                            replies.send(ClientMsg::ExtendedCutText(clip::request_text())).await?;
+                        if formats & clip::FORMAT_TEXT != 0 {
+                            clipboard.clear_offered();
+                            let can_ask = clipboard.server_actions.load(Ordering::Acquire) & clip::REQUEST != 0;
+                            if can_ask && clipboard.allows_to_local() {
+                                replies.send(ClientMsg::ExtendedCutText(clip::request_text())).await?;
+                            }
                         }
                     }
                     Message::Request(formats) => {
-                        let text = (formats & clip::FORMAT_TEXT != 0)
+                        let text = (formats & clip::FORMAT_TEXT != 0 && clipboard.allows_to_remote())
                             .then(|| clipboard.offered())
                             .flatten();
-                        replies.send(ClientMsg::ExtendedCutText(clip::provide(text.as_deref())?)).await?;
+                        replies
+                            .send(ClientMsg::ExtendedCutText(clip::provide(text.as_deref())?))
+                            .await?;
                     }
                     Message::Peek => {
-                        let has_text = clipboard.offered().is_some();
-                        replies.send(ClientMsg::ExtendedCutText(clip::notify(has_text))).await?;
+                        let has_text = clipboard.allows_to_remote() && clipboard.offered().is_some();
+                        replies
+                            .send(ClientMsg::ExtendedCutText(clip::notify(has_text)))
+                            .await?;
                     }
-                    Message::Provide(Some(text)) => output_func(VncEvent::Text(text)).await?,
-                    Message::Provide(None) | Message::Unknown => {}
+                    Message::Provide(text) => {
+                        clipboard.clear_offered();
+                        if let Some(text) = text {
+                            output_func(VncEvent::Text(text)).await?;
+                        }
+                    }
+                    Message::Unknown => {}
                 }
             }
             ServerMsg::SkippedCutText => {
@@ -782,3 +856,198 @@ mod resize_tests;
 
 #[cfg(test)]
 mod layout_order_tests;
+
+#[cfg(test)]
+mod clipboard_tests {
+    use super::*;
+    use crate::clipboard::{self as clip, Message};
+    use std::sync::atomic::AtomicBool;
+
+    fn server_extended(payload: &[u8]) -> Vec<u8> {
+        let mut msg = vec![3, 0, 0, 0];
+        msg.extend((-(payload.len() as i32)).to_be_bytes());
+        msg.extend_from_slice(payload);
+        msg
+    }
+
+    fn server_classic(bytes: &[u8]) -> Vec<u8> {
+        let mut msg = vec![3, 0, 0, 0];
+        msg.extend((bytes.len() as u32).to_be_bytes());
+        msg.extend_from_slice(bytes);
+        msg
+    }
+
+    async fn feed(bytes: &[u8], clipboard: &ClipboardState) -> (Vec<VncEvent>, Vec<ClientMsg>) {
+        let events = std::sync::Mutex::new(Vec::new());
+        let (replies_tx, mut replies_rx) = channel(16);
+        let (_stop, mut stopped) = oneshot::channel();
+        let mut slice = bytes;
+        let _ = asycn_vnc_read_loop(
+            &mut slice,
+            &PixelFormat::rgba(),
+            &|ev| {
+                events.lock().unwrap().push(ev);
+                async { Ok(()) }
+            },
+            &mut stopped,
+            &[VncEncoding::ExtendedClipboardPseudo],
+            &AtomicU32::new(pack_screen((64, 64))),
+            &DesktopState::default(),
+            clipboard,
+            &replies_tx,
+        )
+        .await;
+        drop(replies_tx);
+        let mut replies = Vec::new();
+        while let Some(msg) = replies_rx.recv().await {
+            replies.push(msg);
+        }
+        (events.into_inner().unwrap(), replies)
+    }
+
+    fn test_inner(clipboard: Arc<ClipboardState>) -> VncInner {
+        let (input_ch, _) = channel(8);
+        let (_, output_ch) = channel(8);
+        VncInner {
+            name: String::new(),
+            clipboard,
+            screen: Arc::new(AtomicU32::new(pack_screen((64, 64)))),
+            desktop: Arc::new(DesktopState::default()),
+            input_ch,
+            output_ch,
+            decoding_stop: None,
+            net_conn_stop: None,
+            closed: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn caps_without_format_text_keeps_unicode_disabled() {
+        let clipboard = Arc::new(ClipboardState::default());
+        let caps_no_text = (clip::CAPS | clip::REQUEST | clip::NOTIFY | clip::PROVIDE).to_be_bytes();
+        let (_, replies) = feed(&server_extended(&caps_no_text), &clipboard).await;
+        assert_eq!(replies.len(), 1);
+        assert!(!clipboard.unicode.load(Ordering::Acquire));
+        let inner = test_inner(Arc::clone(&clipboard));
+        assert!(matches!(
+            inner.copy_text("hello".into()).unwrap(),
+            ClientMsg::ClientCutText(t) if t == "hello"
+        ));
+    }
+
+    #[test]
+    fn copy_text_checks_crlf_expanded_length_against_server_text_max() {
+        let clipboard = Arc::new(ClipboardState::default());
+        clipboard.unicode.store(true, Ordering::Release);
+        clipboard.server_actions.store(clip::PROVIDE, Ordering::Release);
+        // "a\nb" encodes as "a\r\nb\0" (5 bytes), while LF length is only 3.
+        clipboard.server_text_max.store(4, Ordering::Release);
+        let inner = test_inner(Arc::clone(&clipboard));
+        assert!(matches!(
+            inner.copy_text("a\nb".into()).unwrap(),
+            ClientMsg::ClientCutText(_)
+        ));
+        clipboard.server_text_max.store(5, Ordering::Release);
+        assert!(matches!(
+            inner.copy_text("a\nb".into()).unwrap(),
+            ClientMsg::ExtendedCutText(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn server_ownership_clears_offered_text() {
+        let clipboard = ClipboardState::default();
+        clipboard
+            .server_actions
+            .store(clip::REQUEST | clip::NOTIFY | clip::PROVIDE, Ordering::Release);
+
+        // Notify(0) does not claim text ownership.
+        *clipboard.offered.lock().unwrap() = Some("keep".into());
+        let (_, replies) = feed(&server_extended(&clip::notify(false)), &clipboard).await;
+        assert!(replies.is_empty());
+        assert_eq!(clipboard.offered().as_deref(), Some("keep"));
+
+        // Notify(FORMAT_TEXT) clears offered text.
+        let (_, replies) = feed(&server_extended(&clip::notify(true)), &clipboard).await;
+        assert_eq!(replies.len(), 1);
+        assert_eq!(clipboard.offered(), None);
+
+        // Classic ServerCutText clears offered text.
+        *clipboard.offered.lock().unwrap() = Some("stale".into());
+        let (events, _) = feed(&server_classic(b"remote"), &clipboard).await;
+        assert_eq!(clipboard.offered(), None);
+        assert!(matches!(events.as_slice(), [VncEvent::Text(t)] if t == "remote"));
+
+        // Extended Provide clears offered text (both Some and None).
+        *clipboard.offered.lock().unwrap() = Some("stale2".into());
+        let (events, _) = feed(
+            &server_extended(&clip::provide(Some("pushed")).unwrap()),
+            &clipboard,
+        )
+        .await;
+        assert_eq!(clipboard.offered(), None);
+        assert!(matches!(events.as_slice(), [VncEvent::Text(t)] if t == "pushed"));
+
+        *clipboard.offered.lock().unwrap() = Some("stale3".into());
+        let (_, _) = feed(&server_extended(&clip::provide(None).unwrap()), &clipboard).await;
+        assert_eq!(clipboard.offered(), None);
+    }
+
+    #[tokio::test]
+    async fn clipboard_policy_gates_notify_request_and_peek() {
+        let clipboard = ClipboardState::default();
+        clipboard
+            .server_actions
+            .store(clip::REQUEST | clip::NOTIFY | clip::PROVIDE, Ordering::Release);
+        let to_remote = Arc::new(AtomicBool::new(false));
+        let to_local = Arc::new(AtomicBool::new(false));
+        let tr = Arc::clone(&to_remote);
+        let tl = Arc::clone(&to_local);
+        clipboard.set_policy(
+            Arc::new(move || tr.load(Ordering::Acquire)),
+            Arc::new(move || tl.load(Ordering::Acquire)),
+        );
+
+        // Disallowed to_remote: Request replies empty Provide, Peek replies Notify(0).
+        *clipboard.offered.lock().unwrap() = Some("secret".into());
+        let mut wire = server_extended(&clip::request_text());
+        wire.extend(server_extended(&clip::PEEK.to_be_bytes()));
+        let (_, replies) = feed(&wire, &clipboard).await;
+        assert_eq!(replies.len(), 2);
+        let ClientMsg::ExtendedCutText(p) = &replies[0] else {
+            panic!("{:?}", replies[0]);
+        };
+        assert_eq!(clip::parse(p, 1024), Message::Provide(None));
+        let ClientMsg::ExtendedCutText(n) = &replies[1] else {
+            panic!("{:?}", replies[1]);
+        };
+        assert_eq!(clip::parse(n, 1024), Message::Notify(0));
+
+        // Disallowed to_local: Notify(FORMAT_TEXT) clears offered but does not send REQUEST.
+        let (_, replies) = feed(&server_extended(&clip::notify(true)), &clipboard).await;
+        assert!(replies.is_empty());
+        assert_eq!(clipboard.offered(), None);
+
+        // Once allowed again: Request, Peek, and Notify all proceed normally.
+        to_remote.store(true, Ordering::Release);
+        to_local.store(true, Ordering::Release);
+        *clipboard.offered.lock().unwrap() = Some("allowed".into());
+        let mut wire = server_extended(&clip::request_text());
+        wire.extend(server_extended(&clip::PEEK.to_be_bytes()));
+        wire.extend(server_extended(&clip::notify(true)));
+        let (_, replies) = feed(&wire, &clipboard).await;
+        assert_eq!(replies.len(), 3);
+        let ClientMsg::ExtendedCutText(p) = &replies[0] else {
+            panic!("{:?}", replies[0]);
+        };
+        assert_eq!(clip::parse(p, 1024), Message::Provide(Some("allowed".into())));
+        let ClientMsg::ExtendedCutText(n) = &replies[1] else {
+            panic!("{:?}", replies[1]);
+        };
+        assert_eq!(clip::parse(n, 1024), Message::Notify(clip::FORMAT_TEXT));
+        let ClientMsg::ExtendedCutText(r) = &replies[2] else {
+            panic!("{:?}", replies[2]);
+        };
+        assert_eq!(clip::parse(r, 1024), Message::Request(clip::FORMAT_TEXT));
+    }
+}

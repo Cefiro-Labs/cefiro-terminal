@@ -412,6 +412,14 @@ pub fn set_background_clipboard_writes(allow: bool) {
     BACKGROUND_CLIPBOARD_WRITES.store(allow, Ordering::SeqCst);
 }
 
+#[cfg(test)]
+pub(crate) static CLIPBOARD_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn background_clipboard_writes() -> bool {
+    BACKGROUND_CLIPBOARD_WRITES.load(Ordering::SeqCst)
+}
+
 const GATE_FOCUSED: u8 = 1;
 const GATE_READ_ONLY: u8 = 2;
 
@@ -2790,6 +2798,9 @@ impl Search {
             let status = self.status();
             if status == sys::GHOSTTY_SEARCH_STATUS_RUNNING {
                 self.tick();
+                if self.status() == sys::GHOSTTY_SEARCH_STATUS_COMPLETE {
+                    self.force = true;
+                }
             } else {
                 let changed = self.force || self.cache_revision != Some(term.revision());
                 let throttled =
@@ -2816,9 +2827,9 @@ impl Search {
             self.cache_highlights(term);
         }
         let status = self.status();
-        let wake_in = if status != sys::GHOSTTY_SEARCH_STATUS_COMPLETE {
+        let wake_in = if status != sys::GHOSTTY_SEARCH_STATUS_COMPLETE || self.force {
             Some(Duration::ZERO)
-        } else if self.force || self.cache_revision != Some(term.revision()) {
+        } else if self.cache_revision != Some(term.revision()) {
             Some(
                 self.next_feed
                     .map_or(Duration::ZERO, |t| t.saturating_duration_since(Instant::now())),
@@ -3012,6 +3023,17 @@ impl Search {
             let next = self.selected_index();
             // Past the oldest match it wraps around to the newest one.
             if next.is_none() || (at.is_some() && next <= at) {
+                return false;
+            }
+            at = next;
+        }
+        while at.is_some_and(|i| i > n) {
+            if !self.select_prev() {
+                return false;
+            }
+            let next = self.selected_index();
+            // Past the newest match it wraps around to the oldest one.
+            if next.is_none() || next >= at {
                 return false;
             }
             at = next;
@@ -4175,6 +4197,66 @@ mod tests {
     }
 
     #[test]
+    fn search_refresh_caches_viewport_highlights_when_tick_finishes() {
+        let mut t = Terminal::new(60, 10, dummy_callbacks());
+        t.set_scrollback_lines(20_000);
+        t.vt_write(b"topneedle\r\n");
+        for i in 0..5_000 {
+            t.vt_write(format!("other {i}\r\n").as_bytes());
+        }
+        t.vt_write(b"botneedle\r\n");
+        let term = Arc::new(Mutex::new(t));
+
+        // Scrolled to the very top: the match is in the viewport, at the far end of scrollback.
+        lock(&term).scroll_viewport(ScrollViewport::Top);
+        let mut search = Search::new(term.clone());
+        search.set_needle("topneedle");
+        let f = search_all(&mut search, &term);
+        assert_eq!(f.total, 1);
+        assert_eq!(f.visible.len(), 1);
+        assert_eq!(f.visible[0].row, 0);
+
+        // Same with an unbounded budget so completion happens inside a single refresh() loop.
+        let mut whole = Search::new(term.clone());
+        whole.set_needle("topneedle");
+        let f = whole.refresh(&lock(&term), Duration::MAX);
+        assert_eq!(f.wake_in, None);
+        assert_eq!(f.total, 1);
+        assert_eq!(f.visible.len(), 1);
+        assert_eq!(f.visible[0].row, 0);
+
+        // Scrolled to the bottom: verify the opposite end of history too.
+        lock(&term).scroll_viewport(ScrollViewport::Bottom);
+        let mut bottom = Search::new(term.clone());
+        bottom.set_needle("botneedle");
+        let f = search_all(&mut bottom, &term);
+        assert_eq!(f.total, 1);
+        assert_eq!(f.visible.len(), 1);
+    }
+
+    #[test]
+    fn search_select_index_steps_backwards_to_newer_matches() {
+        let mut t = Terminal::new(60, 10, dummy_callbacks());
+        for i in 0..4 {
+            t.vt_write(format!("needle {i}\r\n").as_bytes());
+        }
+        let term = Arc::new(Mutex::new(t));
+        let mut search = Search::new(term.clone());
+        search.set_needle("needle");
+        assert_eq!(search_all(&mut search, &term).total, 4);
+
+        assert!(search.select_index(3));
+        assert_eq!(search.selected_index(), Some(3));
+        assert!(search.select_index(1));
+        assert_eq!(search.selected_index(), Some(1));
+        assert!(search.select_index(0));
+        assert_eq!(search.selected_index(), Some(0));
+        assert!(search.select_index(2));
+        assert_eq!(search.selected_index(), Some(2));
+        assert!(!search.select_index(4));
+    }
+
+    #[test]
     fn search_forgets_matches_that_left_the_history() {
         let mut t = Terminal::new(80, 6, dummy_callbacks());
         t.set_scrollback_lines(100);
@@ -4484,6 +4566,9 @@ mod tests {
 
     #[test]
     fn clipboard_writes_carry_the_policy_of_when_they_were_sent() {
+        let _lock = CLIPBOARD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_bg = background_clipboard_writes();
+        set_background_clipboard_writes(false);
         let got = Arc::new(Mutex::new(Vec::<ClipboardWrite>::new()));
         let g = got.clone();
         let mut term = Terminal::new(
@@ -4503,6 +4588,7 @@ mod tests {
         term.vt_write(osc);
         gate.set_pane(true, true);
         term.vt_write(osc);
+        set_background_clipboard_writes(prev_bg);
         let got = got.lock().unwrap();
         assert!(got.iter().all(|w| w.text == "hola"));
         assert_eq!(

@@ -70,8 +70,8 @@ pub(super) struct Peer<'a> {
     pub user: &'a str,
 }
 
-/// The server turned the credentials down (X509Plain), or refused the
-/// session after X509None: a saved password may be wrong.
+/// The server turned the credentials down (X509Plain): a saved password may
+/// be wrong.
 #[derive(Debug)]
 pub(super) struct Rejected(pub String);
 
@@ -191,10 +191,12 @@ where
                 names
             )
         };
+        if peer.mode == VncEncryption::IfOffered {
+            in_clear.map_err(anyhow::Error::msg)?;
+        }
         if peer.mode == VncEncryption::Required || !types.iter().any(|t| CLASSIC.contains(t)) {
             bail!("{why}");
         }
-        in_clear.map_err(anyhow::Error::msg)?;
         CLASSIC_ONLY.lock().unwrap_or_else(|e| e.into_inner()).push(id);
         tty.info(&tr!("Not encrypted: {}. Connecting again without TLS…", why));
         return Ok(Outcome::Again);
@@ -239,7 +241,11 @@ where
         } else {
             String::new()
         };
-        return Err(Rejected(reason).into());
+        let rejected = Rejected(reason);
+        if choice == X509_PLAIN {
+            return Err(rejected.into());
+        }
+        return Err(anyhow!("{rejected}"));
     }
     // vnc-rs then sees a server that wants no authentication.
     let mut replay = RFB38.to_vec();
@@ -393,6 +399,8 @@ m9u3dEwFU8QdrP125CFGLtKkieHhnGcwvX1Tn4yjvC0ZlALebA1z5ib2
         other_cert: bool,
         /// The only password X509Plain accepts.
         password: &'static str,
+        /// Reject the SecurityResult after X509None.
+        reject_x509_none: bool,
     }
 
     impl Plan {
@@ -402,6 +410,7 @@ m9u3dEwFU8QdrP125CFGLtKkieHhnGcwvX1Tn4yjvC0ZlALebA1z5ib2
                 subtypes: subtypes.to_vec(),
                 other_cert: false,
                 password: "good",
+                reject_x509_none: false,
             }
         }
     }
@@ -490,7 +499,16 @@ m9u3dEwFU8QdrP125CFGLtKkieHhnGcwvX1Tn4yjvC0ZlALebA1z5ib2
                 let mut tls = acceptor(plan.other_cert).accept(peer).await?;
                 match sub {
                     261 => vnc_auth(&mut tls, seen).await?,
-                    260 => tls.write_u32(0).await?,
+                    260 => {
+                        if plan.reject_x509_none {
+                            let why = b"not allowed";
+                            tls.write_u32(1).await?;
+                            tls.write_u32(why.len() as u32).await?;
+                            tls.write_all(why).await?;
+                            return Ok(());
+                        }
+                        tls.write_u32(0).await?;
+                    }
                     262 => {
                         let (ul, pl) = (tls.read_u32().await?, tls.read_u32().await?);
                         let mut u = vec![0; ul as usize];
@@ -651,20 +669,26 @@ m9u3dEwFU8QdrP125CFGLtKkieHhnGcwvX1Tn4yjvC0ZlALebA1z5ib2
             types: vec![2],
             ..Plan::vencrypt(&[])
         };
+        let anon_only = Plan {
+            types: vec![19],
+            ..Plan::vencrypt(&[258])
+        };
         let (port, rx) = serve(vec![
             Plan::vencrypt(&[260]),
             classic.clone(),
             Plan::vencrypt(&[258, 2]),
+            anon_only,
             classic,
         ]);
         let s = connect_session(target(port, "", VncEncryption::IfOffered));
         wait_for(&s, "(yes/no)?");
         s.write(b"yes\r".to_vec());
         assert!(next(&rx).desktop);
-        for _ in 0..2 {
+        for _ in 0..3 {
             let s = connect_session(target(port, "", VncEncryption::IfOffered));
             let screen = wait_for(&s, "NO LONGER OFFERS THE ENCRYPTION");
             assert!(!screen.contains("VNC password"), "{screen}");
+            assert!(!screen.contains("without a certificate"), "{screen}");
             assert_eq!(next(&rx).vnc_response, None);
         }
         let s = connect_session(target(port, "", VncEncryption::Off));
@@ -710,6 +734,40 @@ m9u3dEwFU8QdrP125CFGLtKkieHhnGcwvX1Tn4yjvC0ZlALebA1z5ib2
         assert!(seen.desktop, "{seen:?}");
         assert!(!s3.screen_text().contains("password"), "{}", s3.screen_text());
         assert_eq!(encryption(&s3), Encryption::EndToEnd("TLS 1.3 · X509None".into()));
+    }
+
+    /// Rejecting X509None sends no password, so a saved Keychain password must
+    /// not be wiped; rejecting X509Plain did send it and forgets it.
+    #[test]
+    fn x509none_rejection_preserves_saved_password() {
+        let reject_none = Plan {
+            reject_x509_none: true,
+            ..Plan::vencrypt(&[260])
+        };
+        let (port, rx) = serve(vec![reject_none]);
+        let id = format!("vencrypt-test-x509none-{port}");
+        crate::keychain::set(&id, "saved-secret");
+        let mut t = target(port, "", VncEncryption::Required);
+        t.keychain_id = Some(id.clone());
+        let s = connect_session(t);
+        wait_for(&s, "(yes/no)?");
+        s.write(b"yes\r".to_vec());
+        wait_for(&s, "the server rejected the sign-in: not allowed");
+        assert_eq!(next(&rx).subtype, Some(260));
+        assert_eq!(crate::keychain::get(&id).as_deref(), Some("saved-secret"));
+
+        // Contrast with X509Plain: credentials were sent and rejected -> forgotten.
+        let (port2, rx2) = serve(vec![Plan::vencrypt(&[262])]);
+        let id2 = format!("vencrypt-test-x509plain-{port2}");
+        crate::keychain::set(&id2, "wrong-secret");
+        let mut t2 = target(port2, "ana", VncEncryption::Required);
+        t2.keychain_id = Some(id2.clone());
+        let s2 = connect_session(t2);
+        wait_for(&s2, "(yes/no)?");
+        s2.write(b"yes\r".to_vec());
+        wait_for(&s2, "the server rejected the sign-in: bad password");
+        assert_eq!(next(&rx2).plain, Some(("ana".into(), "wrong-secret".into())));
+        assert_eq!(crate::keychain::get(&id2), None);
     }
 
     /// When the profile requires encryption, a server without VeNCrypt or

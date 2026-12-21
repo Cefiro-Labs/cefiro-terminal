@@ -187,6 +187,8 @@ struct Transfer {
     remote: String,
     dir: Dir,
     done: u64,
+    /// Bytes already copied before a resumed attempt started (excluded from rate/ETA).
+    resumed_from: u64,
     total: u64,
     status: Option<Result<(), String>>,
     retry: Vec<UploadJob>,
@@ -301,6 +303,8 @@ pub struct SftpPanel {
     slots: Arc<tokio::sync::Semaphore>,
     /// Transfers to resume once SFTP opens again on the new connection.
     pending_resume: Vec<usize>,
+    /// Local edits queued for forced overwrite once SFTP opens again.
+    pending_overwrites: Vec<PathBuf>,
     progress_tx: flume::Sender<Progress>,
     connect_task: Option<Task<()>>,
     connect_gen: u64,
@@ -326,10 +330,11 @@ pub fn human_size(n: u64) -> String {
 }
 
 /// "50% · 512.0 KB · 256.0 KB/s · 2 s left" for a transfer `secs` seconds in;
-/// the percentage and the time left only once the total is known.
-fn progress_text(done: u64, total: u64, secs: f32) -> String {
+/// the percentage and the time left only once the total is known. When resumed
+/// from `resumed_from` bytes, rate and ETA measure only the newly copied bytes.
+fn progress_text(done: u64, total: u64, resumed_from: u64, secs: f32) -> String {
     let secs = secs.max(0.001);
-    let rate = done as f32 / secs;
+    let rate = done.saturating_sub(resumed_from) as f32 / secs;
     let pct = if total > 0 {
         let frac = (done as f32 / total as f32).min(1.0);
         format!("{} · ", tr!("{pct}%", pct = (frac * 100.0).floor() as u32))
@@ -974,6 +979,14 @@ async fn check_upload_resume(
     Ok((part, hasher))
 }
 
+/// What [`upload_core_inner`] actually sent: the SHA-256 (lowercase hex) of
+/// the uploaded bytes and the verified local modification time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Uploaded {
+    digest: String,
+    modified: Option<SystemTime>,
+}
+
 /// [`upload_file`] that keeps the temporary copy on the server when it stops
 /// part-way (`Fail::Partial`, from the last bytes the server confirmed), and
 /// goes on from such a copy with `resume`. A changed destination, or one that
@@ -985,8 +998,24 @@ pub(crate) async fn upload_core(
     cancel: &Cancel,
     x: &XferOpts,
     resume: Option<&Partial>,
-    mut on_bytes: impl FnMut(u64),
+    on_bytes: impl FnMut(u64),
 ) -> Result<bool, Fail> {
+    upload_core_inner(sftp, local, remote, cancel, x, resume, on_bytes)
+        .await
+        .map(|u| u.is_some())
+}
+
+/// Core upload implementation returning the digest and verified mtime of the
+/// exact bytes read and uploaded (`None` when skipped by `should_copy`).
+async fn upload_core_inner(
+    sftp: &SftpSession,
+    local: &Path,
+    remote: String,
+    cancel: &Cancel,
+    x: &XferOpts,
+    resume: Option<&Partial>,
+    mut on_bytes: impl FnMut(u64),
+) -> Result<Option<Uploaded>, Fail> {
     use sha2::Digest;
     let local_meta = tokio::fs::symlink_metadata(local)
         .await
@@ -1016,7 +1045,7 @@ pub(crate) async fn upload_core(
         let src = local_meta.modified().ok().and_then(secs);
         if !should_copy(x.on_exists, src, Some(m.mtime.map(u64::from))) {
             on_bytes(local_meta.len());
-            return Ok(false);
+            return Ok(None);
         }
         if x.on_exists == OnExists::Ask {
             return Err(Fail::Changed(tr!("Destination changed during the transfer.").into()));
@@ -1195,19 +1224,23 @@ pub(crate) async fn upload_core(
                 .await
                 .map_err(|e| e.to_string())?
         {
-            return Ok(true);
+            return Ok(());
         }
         // Standard SFTP rename cannot replace an existing file. Preserve it even on a denied rename.
         sftp.rename(tmp.clone(), remote)
             .await
             .map_err(|e| tr!("Could not rename the upload. Try a new name. {}", e))?;
-        Ok(true)
+        Ok(())
     }
     .await;
-    if commit.is_err() {
+    if let Err(e) = commit {
         let _ = sftp.remove_file(tmp).await;
+        return Err(e);
     }
-    commit
+    Ok(Some(Uploaded {
+        digest: hex(&hasher.finalize()),
+        modified: local_meta.modified().ok(),
+    }))
 }
 
 fn upload_nonce() -> u32 {
@@ -1834,6 +1867,7 @@ impl SftpPanel {
             cursor: None,
             slots: Arc::new(tokio::sync::Semaphore::new(TRANSFER_SLOTS)),
             pending_resume: Vec::new(),
+            pending_overwrites: Vec::new(),
             progress_tx,
             connect_task: None,
             connect_gen: 0,
@@ -1872,6 +1906,38 @@ impl SftpPanel {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+            .filter(|h| !h.is_closed())
+    }
+
+    /// Whether `self.handle` no longer matches the tab's live SSH connection.
+    fn handle_stale(&self) -> bool {
+        match (&self.handle, self.current_handle()) {
+            (Some(a), Some(b)) => !Arc::ptr_eq(a, &b),
+            (Some(_), None) => true,
+            _ => false,
+        }
+    }
+
+    /// Ensure `self.sftp` is open on the tab's current SSH connection.
+    /// Reopens SFTP if the handle changed or dropped (or, when `retry_failed`
+    /// is true, if the previous open attempt failed). Returns `true` when
+    /// `self.sftp` is ready to use on the current handle.
+    fn ensure_fresh_sftp(&mut self, retry_failed: bool, cx: &mut Context<Self>) -> bool {
+        if self.sftp.is_some() && !self.handle_stale() {
+            return true;
+        }
+        if self.source.is_none() {
+            return false;
+        }
+        let reconnect = self.sftp.is_some()
+            || self.handle_stale()
+            || (retry_failed && self.failed)
+            || (!self.failed && self.connect_task.is_none() && self.current_handle().is_some());
+        if reconnect {
+            self.sftp = None;
+            self.connect(cx);
+        }
+        false
     }
 
     /// Open SFTP on the tab's connection, waiting for it to authenticate.
@@ -1883,6 +1949,7 @@ impl SftpPanel {
             self.open(handle, cx);
             return;
         }
+        self.handle = None;
         self.connect_gen = self.connect_gen.wrapping_add(1);
         let epoch = self.connect_gen;
         self.status = Some(tr!("Waiting for the SSH tab to finish connecting…").into());
@@ -1962,6 +2029,12 @@ impl SftpPanel {
                         for id in std::mem::take(&mut p.pending_resume) {
                             p.start_resume(id, cx);
                         }
+                        for path in std::mem::take(&mut p.pending_overwrites) {
+                            if let Some(i) = p.editing.iter().position(|e| e.local == path && !e.busy) {
+                                p.upload_edit(i, true, cx);
+                            }
+                        }
+                        p.check_edits(cx);
                     }
                     Err(e) => {
                         p.loading = false;
@@ -1972,6 +2045,7 @@ impl SftpPanel {
                                 t.status = Some(Err(message.clone()));
                             }
                         }
+                        p.pending_overwrites.clear();
                         p.status = Some(message);
                         p.failed = true;
                         cx.notify();
@@ -2000,12 +2074,7 @@ impl SftpPanel {
 
     /// After a reconnect, errors come from the old session: reopen on the new one.
     fn handle_error(&mut self, e: String, cx: &mut Context<Self>) {
-        let reconnected = match (&self.handle, self.current_handle()) {
-            (Some(a), Some(b)) => !Arc::ptr_eq(a, &b),
-            (Some(_), None) => true,
-            _ => false,
-        };
-        if reconnected {
+        if self.handle_stale() {
             self.sftp = None;
             self.connect(cx);
         } else if self.cwd.is_empty() {
@@ -2137,6 +2206,7 @@ impl SftpPanel {
             remote,
             dir,
             done: 0,
+            resumed_from: 0,
             total,
             status: None,
             retry: vec![],
@@ -2353,6 +2423,7 @@ impl SftpPanel {
                 };
                 let jobs = std::mem::take(&mut t.retry);
                 t.done = 0;
+                t.resumed_from = 0;
                 t.total = jobs
                     .iter()
                     .filter_map(|(path, _)| path.metadata().ok())
@@ -2665,12 +2736,21 @@ impl SftpPanel {
     }
 
     fn upload_edit(&mut self, i: usize, force: bool, cx: &mut Context<Self>) {
-        let Some(sftp) = self.sftp.clone() else { return };
-        let Some(e) = self.editing.get_mut(i) else { return };
+        let Some(e) = self.editing.get(i) else { return };
         // Edits from another route or a deleted connection are never sent from here.
         if e.busy || e.origin != Origin::Here {
             return;
         }
+        let local = e.local.clone();
+        if !self.ensure_fresh_sftp(force, cx) {
+            if force && !self.pending_overwrites.contains(&local) {
+                self.pending_overwrites.push(local);
+            }
+            cx.notify();
+            return;
+        }
+        let Some(sftp) = self.sftp.clone() else { return };
+        let Some(e) = self.editing.get_mut(i) else { return };
         let Some(modified) = mtime(&e.local) else { return };
         e.busy = true;
         e.paused = false;
@@ -2690,27 +2770,23 @@ impl SftpPanel {
                 {
                     leftover = None;
                 }
-                // The bytes this save sends become what the next one checks for.
-                let sending = match local_digest_hex(&path).await {
-                    Ok(d) => d,
-                    Err(e) => return (Err(e.to_string()), false, leftover),
-                };
                 let opts = XferOpts {
                     on_exists: OnExists::Overwrite,
                     expected: (!force).then_some(stamp),
                     expected_digest: base.filter(|_| !force),
                     ..Default::default()
                 };
-                match upload_core(&sftp, &path, remote.clone(), &cancel, &opts, None, |n| {
+                match upload_core_inner(&sftp, &path, remote.clone(), &cancel, &opts, None, |n| {
                     let _ = t.send(Progress::Bytes(idx, n));
                 })
                 .await
                 {
-                    Ok(_) => (
-                        remote_stamp(&sftp, &remote).await.map(|s| (s, sending)),
+                    Ok(Some(uploaded)) => (
+                        remote_stamp(&sftp, &remote).await.map(|s| (s, uploaded)),
                         false,
                         leftover,
                     ),
+                    Ok(None) => unreachable!("OnExists::Overwrite never skips"),
                     Err(fail) => {
                         if let Fail::Partial(_, p) = &fail
                             && !remove_remote_part(&sftp, &p.remote_part).await
@@ -2734,15 +2810,29 @@ impl SftpPanel {
             })
             .await;
             let _ = this.update(cx, |p, cx| {
-                if let Some(e) = p.editing.iter_mut().find(|e| e.local == local) {
+                let failed_msg = if let Some(e) = p.editing.iter_mut().find(|e| e.local == local) {
                     e.busy = false;
                     e.set_leftover(leftover);
-                    let result = res.and_then(|(s, digest)| e.record(s, Some(digest), Some(modified)));
+                    let result = res.and_then(|(s, uploaded)| {
+                        e.record(s, Some(uploaded.digest), uploaded.modified.or(Some(modified)))
+                    });
+                    let err = result.as_ref().err().cloned();
                     e.paused = result.is_err();
                     e.conflict = e.paused && conflict;
                     let _ = tx.send(Progress::Finished(idx, result));
-                    cx.notify();
+                    err
+                } else {
+                    let result = res.map(|_| ());
+                    let err = result.as_ref().err().cloned();
+                    let _ = tx.send(Progress::Finished(idx, result));
+                    err
+                };
+                if let Some(err) = failed_msg
+                    && p.handle_stale()
+                {
+                    p.handle_error(err, cx);
                 }
+                cx.notify();
             });
         })
         .detach();
@@ -2750,15 +2840,18 @@ impl SftpPanel {
     }
 
     fn check_edits(&mut self, cx: &mut Context<Self>) {
-        if self.sftp.is_none() {
-            return;
-        }
         let ready: Vec<usize> = self
             .editing
             .iter()
             .enumerate()
             .filter_map(|(i, e)| (e.origin == Origin::Here && !e.busy && !e.paused && e.dirty()).then_some(i))
             .collect();
+        if ready.is_empty() {
+            return;
+        }
+        if !self.ensure_fresh_sftp(false, cx) {
+            return;
+        }
         for i in ready {
             self.upload_edit(i, false, cx);
         }
@@ -3183,6 +3276,7 @@ impl SftpPanel {
     /// Go on with a transfer that stopped part-way, from the bytes already
     /// copied once they check out. After a reconnect SFTP opens again first.
     fn resume_transfer(&mut self, id: usize, cx: &mut Context<Self>) {
+        let now = self.current_handle();
         let Some(t) = self
             .transfers
             .iter_mut()
@@ -3190,11 +3284,7 @@ impl SftpPanel {
         else {
             return;
         };
-        let Some(now) = self
-            .source
-            .as_ref()
-            .and_then(|s| s.slot.lock().unwrap_or_else(|e| e.into_inner()).clone())
-        else {
+        let Some(now) = now else {
             t.status = Some(Err(
                 tr!("The SSH tab isn't connected. Reconnect it, then resume.").into()
             ));
@@ -3204,15 +3294,16 @@ impl SftpPanel {
         t.status = None;
         t.queued = true;
         t.done = 0;
+        t.resumed_from = t.partial.as_ref().map_or(0, |p| p.offset);
         t.note = None;
         t.cancel = Cancel::default();
-        let same = self.sftp.is_some() && self.handle.as_ref().is_some_and(|h| Arc::ptr_eq(h, &now));
-        if same {
+        let same_handle = self.handle.as_ref().is_some_and(|h| Arc::ptr_eq(h, &now));
+        if self.sftp.is_some() && same_handle {
             self.start_resume(id, cx);
         } else {
             // The tab reconnected: open SFTP on the new connection, then resume.
             self.pending_resume.push(id);
-            if !self.loading || self.sftp.is_some() {
+            if !self.loading || self.sftp.is_some() || !same_handle {
                 self.sftp = None;
                 self.connect(cx);
             }
@@ -3227,6 +3318,7 @@ impl SftpPanel {
             return;
         };
         let Some(part) = t.partial.take() else { return };
+        t.resumed_from = part.offset;
         if t.cancel.check().is_err() {
             t.partial = Some(part);
             t.queued = false;
@@ -3290,6 +3382,11 @@ impl SftpPanel {
                 }
                 // The part no longer checks out: it can't be resumed.
                 Err(Fail::Changed(m)) => {
+                    remove_partial(Some(&sftp), &part).await;
+                    Err(m)
+                }
+                // Cancelled during startup or on a dead session: drop the partial copy.
+                Err(Fail::Plain(m)) if m == CANCELLED => {
                     remove_partial(Some(&sftp), &part).await;
                     Err(m)
                 }
@@ -4098,10 +4195,17 @@ impl SftpPanel {
                     d.child(
                         link(("edit-retry", i), tr!("Retry"), accent_text(t)).on_click(cx.listener(
                             move |p, _, _, cx| {
-                                if let Some(e) = p.editing.get_mut(i) {
+                                let dirty = if let Some(e) = p.editing.get_mut(i) {
                                     e.paused = false;
+                                    e.conflict = false;
+                                    e.dirty()
+                                } else {
+                                    return;
+                                };
+                                if dirty && p.ensure_fresh_sftp(true, cx) {
+                                    p.upload_edit(i, false, cx);
                                 }
-                                p.check_edits(cx);
+                                cx.notify();
                             },
                         )),
                     )
@@ -4245,7 +4349,7 @@ impl SftpPanel {
             let (label, color) = match &tr.status {
                 None if tr.queued => (tr!("Queued").to_string(), t.muted),
                 None => (
-                    progress_text(tr.done, tr.total, tr.started.elapsed().as_secs_f32()),
+                    progress_text(tr.done, tr.total, tr.resumed_from, tr.started.elapsed().as_secs_f32()),
                     t.accent,
                 ),
                 Some(Ok(())) => {
@@ -5040,7 +5144,7 @@ mod tests {
     /// stays; without that change, the save goes through.
     #[tokio::test]
     async fn content_check_catches_same_size_edits_within_a_second() {
-        use super::{Fail, OnExists, XferOpts, local_digest_hex, upload_core};
+        use super::{Fail, OnExists, XferOpts, local_digest_hex, upload_core, upload_core_inner};
         use std::fs;
         let root = std::env::temp_dir().join(crate::profiles::new_id("sftp-content"));
         fs::create_dir_all(root.join("srv")).unwrap();
@@ -5081,8 +5185,12 @@ mod tests {
             .unwrap()
             .set_modified(mtime)
             .unwrap();
-        let r = upload_core(&sftp, &local, "srv/conf".into(), &Default::default(), &x, None, |_| {}).await;
-        assert!(matches!(r, Ok(true)), "{r:?}");
+        let r = upload_core_inner(&sftp, &local, "srv/conf".into(), &Default::default(), &x, None, |_| {}).await;
+        let Ok(Some(uploaded)) = r else {
+            panic!("expected uploaded result: {r:?}");
+        };
+        assert_eq!(uploaded.digest, local_digest_hex(&local).await.unwrap());
+        assert_eq!(uploaded.modified, fs::metadata(&local).unwrap().modified().ok());
         assert_eq!(fs::read(root.join("srv/conf")).unwrap(), b"port = 9090\n");
         fs::remove_dir_all(root).unwrap();
     }
@@ -5131,13 +5239,23 @@ mod tests {
     fn transfer_progress() {
         use super::progress_text;
         assert_eq!(
-            progress_text(512 * 1024, 1024 * 1024, 2.0),
+            progress_text(512 * 1024, 1024 * 1024, 0, 2.0),
             "50% · 512.0 KB · 256.0 KB/s · 2 s left"
         );
         // A folder before its size is known: no percentage nor time left.
-        assert_eq!(progress_text(1536, 0, 0.5), "1.5 KB · 3.0 KB/s");
+        assert_eq!(progress_text(1536, 0, 0, 0.5), "1.5 KB · 3.0 KB/s");
         // Done but not reported yet: no time left.
-        assert_eq!(progress_text(2048, 2048, 2.0), "100% · 2.0 KB · 1.0 KB/s");
+        assert_eq!(progress_text(2048, 2048, 0, 2.0), "100% · 2.0 KB · 1.0 KB/s");
+        // Resumed transfer: displays total done and %, while rate/ETA exclude resumed_from.
+        assert_eq!(
+            progress_text(768 * 1024, 1024 * 1024, 512 * 1024, 2.0),
+            "75% · 768.0 KB · 128.0 KB/s · 2 s left"
+        );
+        // Right after resuming before new bytes arrive: no inflated speed or ETA.
+        assert_eq!(
+            progress_text(512 * 1024, 1024 * 1024, 512 * 1024, 2.0),
+            "50% · 512.0 KB · 0 B/s"
+        );
     }
 
     #[test]

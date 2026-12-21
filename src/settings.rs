@@ -422,6 +422,7 @@ fn apply(s: Settings) {
     let s = sanitize(s);
     crate::theme::set_theme(effective_theme_name(&s));
     crate::i18n::set(crate::i18n::Lang::from_code(&s.language));
+    crate::vt::set_background_clipboard_writes(s.clipboard_write_background);
     *SETTINGS.write().unwrap_or_else(|e| e.into_inner()) = s;
     GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
@@ -436,6 +437,7 @@ pub fn update(f: impl FnOnce(&mut Settings)) -> Settings {
         let next = sanitize(next);
         crate::theme::set_theme(effective_theme_name(&next));
         crate::i18n::set(crate::i18n::Lang::from_code(&next.language));
+        crate::vt::set_background_clipboard_writes(next.clipboard_write_background);
         *guard = next.clone();
         GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         next
@@ -583,10 +585,14 @@ mod tests {
         assert_eq!(toml::from_str::<Settings>(&text).unwrap(), changed);
     }
 
+    /// Serialize tests that mutate the global `SETTINGS` state.
+    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// E16: settings reach the disk from the writer thread, in order, and
     /// `flush` waits for them.
     #[test]
     fn settings_are_written_off_the_caller_in_order() {
+        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let p = path().unwrap();
         for size in [11.0, 12.0, 13.0] {
             update(|s| s.font_size = size);
@@ -595,5 +601,29 @@ mod tests {
         let saved: Settings = toml::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
         assert_eq!(saved.font_size, get().font_size);
         assert_eq!(saved.font_size, 13.0);
+    }
+
+    #[test]
+    fn background_clipboard_writes_syncs_vt() {
+        let _settings_lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _clip_lock = crate::vt::CLIPBOARD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = get();
+        apply(Settings {
+            clipboard_write_background: true,
+            ..prev.clone()
+        });
+        assert!(crate::vt::background_clipboard_writes());
+        apply(Settings {
+            clipboard_write_background: false,
+            ..prev.clone()
+        });
+        assert!(!crate::vt::background_clipboard_writes());
+        update(|s| s.clipboard_write_background = true);
+        assert!(crate::vt::background_clipboard_writes());
+        update(|s| s.clipboard_write_background = prev.clipboard_write_background);
+        assert_eq!(
+            crate::vt::background_clipboard_writes(),
+            prev.clipboard_write_background
+        );
     }
 }

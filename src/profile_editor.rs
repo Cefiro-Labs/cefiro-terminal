@@ -2227,6 +2227,7 @@ impl ProfileEditor {
         let keep_password = profile.kind.keeps_password();
         let saved = profile.clone();
         let job = move || {
+            let mut profile = profile;
             Store::edit_credentials(|s, changes| {
                 let mut target_changed = false;
                 if let Some(prev) = s.profiles.iter().find(|p| p.id == profile.id) {
@@ -2241,15 +2242,8 @@ impl ProfileEditor {
                 {
                     changes.insert(profile.id.clone(), None);
                 }
-                let account = crate::proxy::keychain_account(&profile.id);
-                match proxy_change {
-                    Some(None) if !s.credential_slots.contains_key(&account) => {}
-                    Some(secret) => {
-                        changes.insert(account, secret);
-                    }
-                    None => {}
-                }
-                s.upsert(profile.clone());
+                apply_proxy_change(s, &mut profile, proxy_change, changes);
+                s.upsert(profile);
                 Ok(())
             })
         };
@@ -7443,6 +7437,52 @@ fn parse_port(s: &str, default: u16) -> Result<u16, String> {
     }
 }
 
+/// Proxy identity (kind and address without any inline password) for
+/// deciding whether a saved proxy password still belongs to the same target.
+fn proxy_target(kind: &ProfileKind) -> Option<(ProxyKind, String)> {
+    match kind {
+        ProfileKind::Ssh { proxy, .. } => Some((proxy.kind, proxy.without_password().value)),
+        _ => None,
+    }
+}
+
+/// Apply the form's proxy password change when saving `profile`: if an
+/// existing SSH profile's proxy or gateway route changed and the user didn't
+/// type a new proxy password, retire the saved password and clear
+/// `proxy.keychain_id`.
+fn apply_proxy_change(
+    s: &Store,
+    profile: &mut Profile,
+    proxy_change: Option<Option<String>>,
+    changes: &mut crate::profiles::SecretChanges,
+) {
+    let account = crate::proxy::keychain_account(&profile.id);
+    let mut change = proxy_change;
+    if change.is_none()
+        && let Some(prev) = s.profiles.iter().find(|p| p.id == profile.id)
+    {
+        let route_changed = s.gateway_chain(prev.group.as_deref()) != s.gateway_chain(profile.group.as_deref());
+        let proxy_changed = proxy_target(&prev.kind) != proxy_target(&profile.kind);
+        if proxy_changed || route_changed {
+            if let ProfileKind::Ssh { proxy, .. } = &mut profile.kind {
+                proxy.keychain_id = None;
+            }
+            change = Some(None);
+        }
+    }
+    let had_saved = s.credential_slots.contains_key(&account)
+        || s.profiles.iter().any(|p| {
+            p.id == profile.id && matches!(&p.kind, ProfileKind::Ssh { proxy, .. } if proxy.keychain_id.is_some())
+        });
+    match change {
+        Some(None) if !had_saved => {}
+        Some(secret) => {
+            changes.insert(account, secret);
+        }
+        None => {}
+    }
+}
+
 /// A host name, IPv4 address, IPv6 address (bare or in brackets) or, for
 /// SSH, what `SshTarget::resolve` takes (`alias`, `user@host`, `host:port`,
 /// `[v6]:port`). Other protocols take the port in its own field: their
@@ -7460,6 +7500,9 @@ fn check_host(host: &str, ssh: bool) -> Result<String, String> {
     } else {
         host
     };
+    if rest.is_empty() {
+        return Err(tr!("Invalid host: “{host}”", host = host));
+    }
     if let Some(inner) = rest.strip_prefix('[') {
         let Some((v6, tail)) = inner.split_once(']') else {
             return Err(tr!("Close the IPv6 address with “]”: [2001:db8::1]").into());
@@ -7491,7 +7534,7 @@ fn check_host(host: &str, ssh: bool) -> Result<String, String> {
         };
     }
     match rest.split_once(':') {
-        Some((_, p)) if ssh && !p.is_empty() && parse_port(p, 0).is_ok() => Ok(host.to_string()),
+        Some((h, p)) if ssh && !h.is_empty() && !p.is_empty() && parse_port(p, 0).is_ok() => Ok(host.to_string()),
         Some(_) if ssh => Err(tr!("Invalid host: “{host}”", host = host)),
         Some(_) => Err(tr!("Put the port in the Port field.").into()),
         None => Ok(host.to_string()),
@@ -7601,9 +7644,94 @@ fn quote_word(word: &str) -> String {
 mod tests {
     use gpui::AssetSource;
 
-    use super::{EditorTab, Opens, own_route, parse_port, quote_word, split_words};
-    use crate::profiles::KindTag;
-    use crate::proxy::ProxyKind;
+    use super::{
+        EditorTab, Opens, apply_proxy_change, check_host, check_jump, own_route, parse_port, quote_word, split_words,
+    };
+    use crate::gateway::Gateway;
+    use crate::profiles::{KindTag, Profile, ProfileKind, SecretChanges, Store};
+    use crate::proxy::{Proxy, ProxyKind};
+
+    #[test]
+    fn host_and_jump_reject_empty_hosts() {
+        for bad in ["", "user@", ":2222", "user@:2222", "@host"] {
+            assert!(check_host(bad, true).is_err(), "{bad:?}");
+        }
+        for bad in ["", ":2222"] {
+            assert!(check_host(bad, false).is_err(), "{bad:?}");
+        }
+        for bad in ["ssh://", "ssh://user@", "ssh://:2222", "ssh://user@:2222", "a, user@"] {
+            assert!(check_jump(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(check_host("user@host:2222", true).as_deref(), Ok("user@host:2222"));
+        assert_eq!(check_host("[2001:db8::1]", false).as_deref(), Ok("2001:db8::1"));
+        assert!(check_jump("bastion, ssh://user@jump.lan:2222, [2001:db8::1]:22").is_ok());
+    }
+
+    #[test]
+    fn saving_changed_proxy_or_route_retires_saved_proxy_password() {
+        let mut store = Store::default();
+        store.credential_slots.insert("p-1:proxy".into(), "k-1".into());
+        let mut gw = Gateway::new_socks5();
+        gw.id = "gw-1".into();
+        gw.name = "Office".into();
+        store.gateways.push(gw);
+
+        let mut base = Profile::new_ssh(None, "srv.lan");
+        base.id = "p-1".into();
+        if let ProfileKind::Ssh { proxy, .. } = &mut base.kind {
+            *proxy = Proxy {
+                kind: ProxyKind::Socks5,
+                value: "bob@proxy.lan:1080".into(),
+                keychain_id: Some("p-1:proxy".into()),
+            };
+        }
+        store.profiles.push(base.clone());
+
+        // Unchanged proxy and route keeps the saved password.
+        let mut edited = base.clone();
+        let mut changes = SecretChanges::new();
+        apply_proxy_change(&store, &mut edited, None, &mut changes);
+        assert!(changes.is_empty());
+        assert!(matches!(&edited.kind, ProfileKind::Ssh { proxy, .. } if proxy.keychain_id.is_some()));
+
+        // Changed proxy address without a new password clears keychain_id and retires the slot.
+        let mut edited = base.clone();
+        if let ProfileKind::Ssh { proxy, .. } = &mut edited.kind {
+            proxy.value = "bob@other.lan:1080".into();
+        }
+        let mut changes = SecretChanges::new();
+        apply_proxy_change(&store, &mut edited, None, &mut changes);
+        assert_eq!(changes.get("p-1:proxy"), Some(&None));
+        assert!(matches!(&edited.kind, ProfileKind::Ssh { proxy, .. } if proxy.keychain_id.is_none()));
+
+        // Changed proxy kind without a new password also retires the slot.
+        let mut edited = base.clone();
+        if let ProfileKind::Ssh { proxy, .. } = &mut edited.kind {
+            proxy.kind = ProxyKind::Http;
+        }
+        let mut changes = SecretChanges::new();
+        apply_proxy_change(&store, &mut edited, None, &mut changes);
+        assert_eq!(changes.get("p-1:proxy"), Some(&None));
+        assert!(matches!(&edited.kind, ProfileKind::Ssh { proxy, .. } if proxy.keychain_id.is_none()));
+
+        // Changed gateway route without a new password retires the slot.
+        let mut edited = base.clone();
+        edited.group = Some("gw-1".into());
+        let mut changes = SecretChanges::new();
+        apply_proxy_change(&store, &mut edited, None, &mut changes);
+        assert_eq!(changes.get("p-1:proxy"), Some(&None));
+        assert!(matches!(&edited.kind, ProfileKind::Ssh { proxy, .. } if proxy.keychain_id.is_none()));
+
+        // Changed proxy address WITH a newly typed password writes the new secret.
+        let mut edited = base.clone();
+        if let ProfileKind::Ssh { proxy, .. } = &mut edited.kind {
+            proxy.value = "bob@other.lan:1080".into();
+        }
+        let mut changes = SecretChanges::new();
+        apply_proxy_change(&store, &mut edited, Some(Some("new-secret".into())), &mut changes);
+        assert_eq!(changes.get("p-1:proxy"), Some(&Some("new-secret".into())));
+        assert!(matches!(&edited.kind, ProfileKind::Ssh { proxy, .. } if proxy.keychain_id.is_some()));
+    }
 
     #[test]
     fn quoting_round_trips() {

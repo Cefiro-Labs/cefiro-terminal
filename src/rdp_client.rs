@@ -510,7 +510,10 @@ pub fn connect_session(target: RdpTarget) -> Session {
                     }
                     Err(anyhow!("{}", tr!("RDP: too many redirections in a row")))
                 }
-                r => r,
+                r => {
+                    continuity.lock().unwrap_or_else(|e| e.into_inner()).hops = 0;
+                    r
+                }
             };
             let was_up = remote.link.load(std::sync::atomic::Ordering::Relaxed) == crate::session::LINK_UP;
             let ended = r.as_ref().is_err_and(|e| e.downcast_ref::<SessionEnded>().is_some());
@@ -921,6 +924,11 @@ fn extract_spki_public_key(cert_der: &[u8]) -> Option<&[u8]> {
     Some(&pk_body[1..])
 }
 
+/// «TLS 1.3 · NLA» when CredSSP/NLA was negotiated, else «TLS 1.3».
+fn encryption_label(tls: &str, nla: bool) -> String {
+    if nla { format!("{tls} · NLA") } else { tls.to_string() }
+}
+
 /// «TLS 1.3», for the pane's lock.
 pub(crate) fn tls_version(conn: &rustls::ClientConnection) -> &'static str {
     match conn.protocol_version() {
@@ -1195,18 +1203,18 @@ async fn run(
             connector.auto_reconnect_cookie = Some(c);
             tty.info(tr!("Resuming the session with its reconnection cookie…"));
         }
-        let how = match nla_only {
-            true => format!("{} · NLA", tls_version(tls.get_ref().1)),
-            false => tls_version(tls.get_ref().1).to_string(),
-        };
+        let upgraded = ironrdp_tokio::mark_as_upgraded(should_upgrade, &mut connector);
+        let nla = connector.should_perform_credssp();
+        let how = encryption_label(tls_version(tls.get_ref().1), nla);
         *remote.encryption.lock().unwrap_or_else(|e| e.into_inner()) = crate::remote::Encryption::EndToEnd(how);
-        if !nla_only {
+        if nla {
+            WITHOUT_NLA.lock().unwrap_or_else(|e| e.into_inner()).remove(&server_id);
+        } else {
             WITHOUT_NLA
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(server_id.clone());
         }
-        let upgraded = ironrdp_tokio::mark_as_upgraded(should_upgrade, &mut connector);
         let mut framed = TokioFramed::new_with_leftover(tls, leftover);
         let mut no_network = NoNetwork;
         let outcome = tokio::time::timeout(
@@ -2025,6 +2033,46 @@ mod tests {
             let cfg = config("u".into(), "p".into(), None, (1280, 720, 100), &opts, nla_only);
             assert_eq!(cfg.enable_tls, !nla_only);
             assert!(cfg.enable_credssp && !cfg.enable_standard_rdp_security);
+        }
+    }
+
+    #[test]
+    fn encryption_label_follows_the_negotiated_protocol() {
+        use ironrdp_connector::{ClientConnector, ClientConnectorState, Sequence as _};
+        use ironrdp_pdu::nego::{ConnectionConfirm, ResponseFlags, SecurityProtocol};
+
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 0));
+        let offered = SecurityProtocol::SSL | SecurityProtocol::HYBRID | SecurityProtocol::HYBRID_EX;
+        for (selected, expect_nla, expect_label) in [
+            (SecurityProtocol::HYBRID, true, "TLS 1.3 · NLA"),
+            (SecurityProtocol::HYBRID_EX, true, "TLS 1.3 · NLA"),
+            (SecurityProtocol::SSL, false, "TLS 1.3"),
+        ] {
+            let cfg = config(
+                "u".into(),
+                "p".into(),
+                None,
+                (1280, 720, 100),
+                &RdpOptions::default(),
+                false,
+            );
+            let mut connector = ClientConnector::new(cfg, addr);
+            connector.state = ClientConnectorState::ConnectionInitiationWaitConfirm {
+                requested_protocol: offered,
+            };
+            let confirm =
+                ironrdp_pdu::ironrdp_core::encode_vec(&ironrdp_pdu::x224::X224(ConnectionConfirm::Response {
+                    flags: ResponseFlags::empty(),
+                    protocol: selected,
+                }))
+                .unwrap();
+            connector.step(&confirm, None, &mut Default::default()).unwrap();
+            connector.mark_security_upgrade_as_done();
+            assert_eq!(connector.should_perform_credssp(), expect_nla);
+            assert_eq!(
+                encryption_label("TLS 1.3", connector.should_perform_credssp()),
+                expect_label
+            );
         }
     }
 

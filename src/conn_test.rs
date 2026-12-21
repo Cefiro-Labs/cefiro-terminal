@@ -314,6 +314,20 @@ async fn answer(
     }
 }
 
+/// `user@host` for the SSH tunnel to a VNC server's host (same rules as `vnc_client`).
+fn vnc_ssh_tunnel_login(target: &crate::vnc_client::VncTarget) -> String {
+    let host = target.host.trim();
+    let host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    match target.options.ssh_user.trim() {
+        "" => host,
+        user => format!("{user}@{host}"),
+    }
+}
+
 /// Run the checks for `launch` (see the module docs).
 pub async fn probe(launch: Launch) -> Report {
     let mut r = Report::default();
@@ -323,27 +337,36 @@ pub async fn probe(launch: Launch) -> Report {
                 .proxy_jump
                 .as_deref()
                 .and_then(|j| j.split(',').map(str::trim).find(|h| !h.is_empty()));
-            let cfg;
-            let (route, host, port, user) = match (&t.gateway, jump) {
-                (Some(g), _) => (Route::Gateway(g), t.host.clone(), t.port, t.user.clone()),
-                (None, Some(first)) => {
-                    cfg = tokio::task::spawn_blocking(crate::ssh_config::SshConfig::load_default)
-                        .await
-                        .unwrap_or_default();
-                    let j = crate::ssh::SshTarget::resolve(first, &cfg);
-                    r.untested.push(tr!(
-                        "The jump host “{first}” needs a sign-in: only it was reached, not {addr} behind it.",
-                        first = first,
-                        addr = addr(&t.host, t.port)
-                    ));
-                    (Route::Direct, j.host, j.port, j.user)
-                }
-                (None, None) if t.proxy.kind != ProxyKind::None => {
-                    (Route::Proxy(&t.proxy), t.host.clone(), t.port, t.user.clone())
-                }
-                (None, None) => (Route::Direct, t.host.clone(), t.port, t.user.clone()),
+            let jump_target = if let Some(first) = jump {
+                let cfg = tokio::task::spawn_blocking(crate::ssh_config::SshConfig::load_default)
+                    .await
+                    .unwrap_or_default();
+                let j = crate::ssh::SshTarget::resolve(first, &cfg);
+                r.untested.push(tr!(
+                    "The jump host “{first}” needs a sign-in: only it was reached, not {addr} behind it.",
+                    first = first,
+                    addr = addr(&t.host, t.port)
+                ));
+                Some(j)
+            } else {
+                None
             };
-            if let Some(mut s) = open(&mut r, route, &host, port, &user).await {
+            let (route, host, port, user) = if let Some(j) = &jump_target {
+                let route = match &t.gateway {
+                    Some(g) => Route::Gateway(g),
+                    None if j.proxy.kind != ProxyKind::None => Route::Proxy(&j.proxy),
+                    None => Route::Direct,
+                };
+                (route, j.host.as_str(), j.port, j.user.as_str())
+            } else {
+                let route = match &t.gateway {
+                    Some(g) => Route::Gateway(g),
+                    None if t.proxy.kind != ProxyKind::None => Route::Proxy(&t.proxy),
+                    None => Route::Direct,
+                };
+                (route, t.host.as_str(), t.port, t.user.as_str())
+            };
+            if let Some(mut s) = open(&mut r, route, host, port, user).await {
                 answer(&mut r, tr!("SSH server").into(), ssh_banner(&mut s)).await;
             }
             r.untested
@@ -356,6 +379,27 @@ pub async fn probe(launch: Launch) -> Report {
             open(&mut r, route, host, *port, "").await;
             r.untested
                 .push(tr!("Telnet has nothing to check before the login: it wasn't tried.").into());
+        }
+        Launch::Vnc(t) if t.options.ssh_tunnel => {
+            let login = vnc_ssh_tunnel_login(t);
+            let cfg = tokio::task::spawn_blocking(crate::ssh_config::SshConfig::load_default)
+                .await
+                .unwrap_or_default();
+            let jt = crate::ssh::SshTarget::resolve(&login, &cfg);
+            let route = match &t.gateway {
+                Some(g) => Route::Gateway(g),
+                None if jt.proxy.kind != ProxyKind::None => Route::Proxy(&jt.proxy),
+                None => Route::Direct,
+            };
+            if let Some(mut s) = open(&mut r, route, &jt.host, jt.port, &jt.user).await {
+                answer(&mut r, tr!("SSH server").into(), ssh_banner(&mut s)).await;
+            }
+            r.untested.push(tr!(
+                "The SSH tunnel host “{host}” needs a sign-in: only it was reached, not VNC on port {port} behind it.",
+                host = addr(&jt.host, jt.port),
+                port = t.port
+            ));
+            r.untested.push(tr!("The password wasn't checked.").into());
         }
         Launch::Vnc(t) => {
             let route = t.gateway.as_ref().map_or(Route::Direct, Route::Gateway);
@@ -600,5 +644,85 @@ mod tests {
     #[test]
     fn colors_are_stripped_from_gateway_output() {
         assert_eq!(plain("\x1b[2mGoing through…\x1b[0m\r"), "Going through…");
+    }
+
+    #[test]
+    fn ssh_gateway_with_proxy_jump_reaches_the_jump_host_through_the_gateway() {
+        crate::ssh::runtime().block_on(async {
+            let (jump_port, _) = serve_once(b"SSH-2.0-jump-behind-gw\r\n").await;
+            let (sport, seen) = crate::gateway::testing::socks5_server("never-resolved.invalid");
+            let mut gw = Gateway::new_socks5();
+            gw.name = "Lab".into();
+            if let crate::gateway::GatewayKind::Proxy { proxy } = &mut gw.kind {
+                proxy.value = format!("127.0.0.1:{sport}");
+            }
+            let r = probe(Launch::Ssh(SshTarget {
+                host: "final.internal".into(),
+                port: 2222,
+                user: "u".into(),
+                proxy_jump: Some(format!("127.0.0.1:{jump_port}")),
+                gateway: Some(gw),
+                ..Default::default()
+            }))
+            .await;
+            assert!(r.passed(), "{r:?}");
+            assert!(r.checks[0].what.contains("Lab"), "{r:?}");
+            assert_eq!(r.checks[2].detail.as_deref(), Some("SSH-2.0-jump-behind-gw"));
+            assert_eq!(seen.lock().unwrap().as_slice(), [format!("127.0.0.1:{jump_port}")]);
+            assert!(
+                r.untested.iter().any(|u| u.contains("final.internal:2222")),
+                "{:?}",
+                r.untested
+            );
+        });
+    }
+
+    #[test]
+    fn vnc_with_ssh_tunnel_checks_the_ssh_host_and_not_vnc() {
+        crate::ssh::runtime().block_on(async {
+            let (ssh_port, _) = serve_once(b"SSH-2.0-OpenSSH_9.6 vnc-tunnel\r\n").await;
+            let seen: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let sport = listener.local_addr().unwrap().port();
+            let log = seen.clone();
+            tokio::spawn(async move {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    return;
+                };
+                let Ok((h, p, reply)) = crate::forward::socks_handshake(&mut s).await else {
+                    return;
+                };
+                log.lock().unwrap().push(format!("{h}:{p}"));
+                let Ok(t) = tokio::net::TcpStream::connect(("127.0.0.1", ssh_port)).await else {
+                    let _ = s.write_all(&reply(false)).await;
+                    return;
+                };
+                if s.write_all(&reply(true)).await.is_ok() {
+                    crate::forward::pipe(s, t).await;
+                }
+            });
+            let mut gw = Gateway::new_socks5();
+            gw.name = "Lab".into();
+            if let crate::gateway::GatewayKind::Proxy { proxy } = &mut gw.kind {
+                proxy.value = format!("127.0.0.1:{sport}");
+            }
+            let r = probe(Launch::Vnc(crate::vnc_client::VncTarget {
+                host: "vnc-box.invalid".into(),
+                port: 5901,
+                options: crate::vnc_client::VncOptions {
+                    ssh_tunnel: true,
+                    ssh_user: "ops".into(),
+                    ..Default::default()
+                },
+                gateway: Some(gw),
+                ..Default::default()
+            }))
+            .await;
+            assert!(r.passed(), "{r:?}");
+            assert!(r.checks[0].what.contains("Lab"), "{r:?}");
+            assert_eq!(r.checks[2].detail.as_deref(), Some("SSH-2.0-OpenSSH_9.6 vnc-tunnel"));
+            assert_eq!(seen.lock().unwrap().as_slice(), ["vnc-box.invalid:22"]);
+            assert!(r.untested.iter().any(|u| u.contains("5901")), "{:?}", r.untested);
+        });
     }
 }

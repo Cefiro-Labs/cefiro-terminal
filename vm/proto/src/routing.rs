@@ -112,9 +112,12 @@ impl Routing {
         let routes = crate::ipsec::parse_networks(routes);
         let mut rules = Vec::new();
         for line in dns
-            .split(['\n', ';'])
+            .lines()
             .map(str::trim)
             .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .flat_map(|l| l.split(';'))
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
         {
             let (domain, servers) = match line.split_once('=') {
                 Some((d, s)) => (d.trim(), s),
@@ -220,8 +223,12 @@ impl Routing {
         let name = normalize(name);
         self.dns
             .iter()
-            .filter(|r| name == r.domain || name.ends_with(&format!(".{}", r.domain)))
-            .max_by_key(|r| r.domain.len())
+            .filter_map(|r| {
+                let dom = normalize(&r.domain);
+                (!dom.is_empty() && (name == dom || name.ends_with(&format!(".{dom}")))).then_some((dom.len(), r))
+            })
+            .max_by_key(|(len, _)| *len)
+            .map(|(_, r)| r)
     }
 }
 
@@ -287,5 +294,31 @@ mod tests {
             Field::DnsRules
         );
         assert_eq!(field(Routing::parse("", false, "", "a..b")), Field::Search);
+    }
+
+    #[test]
+    fn comments_cover_the_whole_line_and_rule_for_normalizes_domains() {
+        let r = Routing::parse(
+            "",
+            false,
+            "# comment; ignored.example = 10.0.0.1\n  # another; also.ignored\ncorp.example = 10.0.0.53; lab.example",
+            "",
+        )
+        .unwrap();
+        assert_eq!(r.dns.len(), 2);
+        assert!(r.rule_for("ignored.example").is_none());
+        assert!(r.rule_for("also.ignored").is_none());
+        assert_eq!(r.rule_for("db.corp.example").unwrap().domain, "corp.example");
+        assert_eq!(r.rule_for("lab.example").unwrap().domain, "lab.example");
+
+        // Rules deserialized directly via serde may carry uppercase letters or trailing dots.
+        let loaded: Routing = serde_json::from_str(
+            r#"{"dns":[{"domain":"Corp.Example.","servers":["10.0.0.53"]},{"domain":"Lab.Corp.Example.","servers":["10.0.0.54"]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(loaded.rule_for("corp.example").unwrap().servers, ["10.0.0.53"]);
+        assert_eq!(loaded.rule_for("www.CORP.example.").unwrap().servers, ["10.0.0.53"]);
+        assert_eq!(loaded.rule_for("db.lab.corp.example").unwrap().servers, ["10.0.0.54"]);
+        assert!(loaded.rule_for("other.example").is_none());
     }
 }

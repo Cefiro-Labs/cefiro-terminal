@@ -196,6 +196,9 @@ impl SshKeysDialog {
 
     /// Where the new key goes, through the save panel.
     fn pick_destination(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy() {
+            return;
+        }
         let current = expand(self.path.read(cx).text());
         let dir = current
             .parent()
@@ -263,6 +266,11 @@ impl SshKeysDialog {
                                 cx.notify();
                             });
                         }
+                        let next = tilde(&crate::ssh_keys::free_key_path(&d.ssh_dir));
+                        d.path.update(cx, |i, cx| {
+                            i.set_text(next);
+                            cx.notify();
+                        });
                         d.chosen = Some(info.path.clone());
                         d.keys.retain(|k| k.path != info.path);
                         d.keys.push(info);
@@ -348,6 +356,14 @@ impl SshKeysDialog {
             });
         })
         .detach();
+    }
+}
+
+impl Drop for SshKeysDialog {
+    fn drop(&mut self) {
+        if let Run::Installing(c) = &self.run {
+            c.cancel();
+        }
     }
 }
 
@@ -546,7 +562,10 @@ impl Render for SshKeysDialog {
                         .child(div().flex_1().min_w_0().child(self.path.clone()))
                         .child(
                             crate::ui::btn("keys-dest", tr!("Choose…"), ButtonKind::Secondary)
-                                .on_click(cx.listener(|d, _, w, cx| d.pick_destination(w, cx))),
+                                .when(busy, |b| b.opacity(0.5).cursor_default())
+                                .when(!busy, |b| {
+                                    b.on_click(cx.listener(|d, _, w, cx| d.pick_destination(w, cx)))
+                                }),
                         ),
                 ))
                 .child(note(tr!(

@@ -493,6 +493,7 @@ impl TrueNasView {
                     // Back after a drop: what was missed meanwhile.
                     None => {
                         crate::session::set_link(&self.link, crate::session::LINK_UP);
+                        self.link.inventory_updated();
                         self.dashboard.error = None;
                         self.show_snapshot(snapshot);
                     }
@@ -680,10 +681,11 @@ impl TrueNasView {
                 let Some(gw) = target.gateway.clone() else {
                     return Ok((url, None));
                 };
+                let display_port = crate::truenas::display_uri_port(&url, target.port);
                 let tunnel = crate::web::Tunnel::open(
                     Some(gw),
                     target.host.clone(),
-                    target.port,
+                    display_port,
                     target.user.clone(),
                     DISPLAY_TUNNEL_IDLE,
                 )

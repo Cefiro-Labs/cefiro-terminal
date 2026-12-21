@@ -777,8 +777,9 @@ impl Port {
         }
         done.store(true, Ordering::Relaxed);
         drop(stop);
+        let writer_err = writer_thread.join().ok().flatten();
         self.lines.closed();
-        failure.or(writer_thread.join().ok().flatten())
+        failure.or(writer_err)
     }
 }
 

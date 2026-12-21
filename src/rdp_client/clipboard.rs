@@ -102,15 +102,17 @@ impl ChannelGuard {
         let declared = u32::from_le_bytes([header[0], header[1], header[2], header[3]]) as usize;
         let flags =
             ChannelControlFlags::from_bits_retain(u32::from_le_bytes([header[4], header[5], header[6], header[7]]));
+        let first = flags.contains(ChannelControlFlags::FLAG_FIRST);
         let last = flags.contains(ChannelControlFlags::FLAG_LAST);
-        if flags.contains(ChannelControlFlags::FLAG_FIRST) {
+        if first {
             *pending = Pending::default();
         } else if pending.refused {
-            pending.refused = !last;
+            if last {
+                *pending = Pending::default();
+            }
             return Ok(Verdict::Drop);
         }
-        let first = pending.received == 0;
-        let total = pending.received + chunk.len();
+        let total = pending.received.saturating_add(chunk.len());
         pending.received = if last { 0 } else { total };
         let is_clipboard = self.clipboard == Some(data.channel_id);
         let kind = match chunk.first_chunk::<2>() {
@@ -374,6 +376,7 @@ impl ClipState {
             }
             ClipEvent::RemoteCopy(formats) => {
                 self.local = None;
+                self.from_remote = None;
                 let allowed = mode.to_local() && remote.clipboard_open();
                 let Some(format) = pick_text_format(&formats).filter(|_| allowed) else {
                     return Ok(Vec::new());
@@ -821,5 +824,54 @@ mod tests {
         // Not asked for: ignored.
         b.answer("rdp: nobody asked");
         assert!(!on_mac("rdp: nobody asked"));
+    }
+
+    #[test]
+    fn remote_copy_clears_from_remote() {
+        let mut b = Bench::new(ClipboardMode::Both);
+        assert!(b.remote_copy());
+        b.answer("rdp: copied once");
+        assert!(on_mac("rdp: copied once"));
+        // Same text is not bounced back while the remote still owns it.
+        assert!(!b.offer("rdp: copied once"));
+        // Remote copies a non-text format (e.g. CF_DIB = 8): it no longer has
+        // the old text, so offering the Mac's text again must succeed.
+        let non_text = [8, 0, 0, 0, 0, 0];
+        let answer = b.server(&message(CB_FORMAT_LIST, 0, &non_text));
+        assert_eq!((answer[0].0, answer[0].1), (FORMAT_LIST_RESPONSE, 1));
+        assert!(b.events().is_empty());
+        assert!(b.offer("rdp: copied once"));
+        assert_eq!(b.request(), Some(utf16("rdp: copied once")));
+    }
+
+    #[test]
+    fn guard_resets_refused_state_and_requires_flag_first_for_kind() {
+        let mut b = Bench::new(ClipboardMode::Both);
+        // Refuse an oversized multi-chunk clipboard message and drop its last chunk.
+        let huge = message(CB_FORMAT_DATA_RESPONSE, 1, &vec![b'a'; MAX_CLIP_DATA]);
+        let huge = frames(CLIP, &huge);
+        assert!(matches!(b.guard.check(&huge[0]).unwrap(), Verdict::Replace(_)));
+        for f in &huge[1..] {
+            assert_eq!(b.guard.check(f).unwrap(), Verdict::Drop);
+        }
+        // Pending state is fully zeroed (both refused and received).
+        let pending = b.guard.channels.get(&CLIP).unwrap();
+        assert!(!pending.refused);
+        assert_eq!(pending.received, 0);
+
+        // A continuation chunk (no FLAG_FIRST) whose first bytes look like
+        // CB_FORMAT_DATA_RESPONSE must NOT be treated as a first chunk.
+        let spoof = message(CB_FORMAT_DATA_RESPONSE, 1, &[0; 16]);
+        let bad_cont = frame(CLIP, MAX_CLIP_DATA + 1, ChannelControlFlags::empty(), &spoof);
+        assert!(b.guard.check(&bad_cont).is_err());
+
+        // An empty FLAG_FIRST chunk followed by a continuation chunk must not
+        // misread the continuation's payload bytes as a clipboard control kind.
+        let mut b = Bench::new(ClipboardMode::Both);
+        let empty_first = frame(CLIP, MAX_CLIP_CONTROL + 1, ChannelControlFlags::FLAG_FIRST, &[]);
+        assert_eq!(b.guard.check(&empty_first).unwrap(), Verdict::Pass);
+        let cont_bytes = message(CB_FORMAT_LIST, 0, &[0; 16]);
+        let cont = frame(CLIP, MAX_CLIP_CONTROL + 1, ChannelControlFlags::FLAG_LAST, &cont_bytes);
+        assert_eq!(b.guard.check(&cont).unwrap(), Verdict::Pass);
     }
 }

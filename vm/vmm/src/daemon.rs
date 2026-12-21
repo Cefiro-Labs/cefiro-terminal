@@ -19,7 +19,7 @@
 
 pub use crate::bridge::same_user;
 use crate::bridge::{self, Dial};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -101,6 +101,13 @@ fn transition(id: &str) -> Arc<Mutex<()>> {
     lock
 }
 
+/// Returns the transition mutexes for `ids` in canonical sorted, deduplicated
+/// order so acquiring multiple locks can never deadlock.
+fn transitions<'a>(ids: impl IntoIterator<Item = &'a str>) -> Vec<Arc<Mutex<()>>> {
+    let unique: BTreeSet<&str> = ids.into_iter().collect();
+    unique.into_iter().map(transition).collect()
+}
+
 static USES: Mutex<BTreeMap<String, Use>> = Mutex::new(BTreeMap::new());
 
 fn uses() -> std::sync::MutexGuard<'static, BTreeMap<String, Use>> {
@@ -173,7 +180,7 @@ struct Stream(Vec<String>);
 impl Stream {
     fn open(gw: &str) -> Stream {
         let ids = lineage(gw);
-        let gates: Vec<_> = ids.iter().map(|id| transition(id)).collect();
+        let gates = transitions(ids.iter().map(String::as_str));
         let _guards: Vec<_> = gates
             .iter()
             .map(|g| g.lock().unwrap_or_else(|e| e.into_inner()))
@@ -266,12 +273,6 @@ pub fn serve(
             ) {
                 LAST_USE.store(now_secs(), Ordering::Relaxed);
             }
-            // Clear stale idle bookkeeping on explicit teardown (and on `gw_up` only after agent confirms ok).
-            if op.as_deref() == Some("gw_down")
-                && let Some(id) = req["id"].as_str()
-            {
-                forget(id);
-            }
             let _stream =
                 (op.as_deref() == Some("connect")).then(|| Stream::open(req["gw"].as_str().unwrap_or_default()));
             match op.as_deref() {
@@ -297,31 +298,70 @@ pub fn serve(
                     }
                     let _ = writeln!(client, r#"{{"ok":true}}"#);
                 }
-                _ if op.as_deref() == Some("gw_up") => match dial() {
-                    Ok(mut agent) => {
-                        if writeln!(agent, "{line}").is_ok() {
-                            let _ = agent.set_read_timeout(Some(Duration::from_secs(60)));
-                            if let Ok(reply) = bridge::read_line_unbuffered(&mut agent) {
-                                if serde_json::from_str::<serde_json::Value>(&reply).is_ok_and(|v| v["ok"] == true)
-                                    && let Some(id) = req["id"].as_str()
-                                {
-                                    uses().remove(id);
-                                    if let Some(parent) = req["parent"].as_str() {
-                                        parents().insert(id.to_string(), parent.to_string());
-                                    }
+                Some("gw_down") => {
+                    // Serialize with `gw_up(..., parent)` and idle expiry on `id`.
+                    let gates = transitions(req["id"].as_str());
+                    let _guards: Vec<_> = gates
+                        .iter()
+                        .map(|g| g.lock().unwrap_or_else(|e| e.into_inner()))
+                        .collect();
+                    if let Some(id) = req["id"].as_str() {
+                        forget(id);
+                    }
+                    match dial() {
+                        Ok(mut agent) => {
+                            if writeln!(agent, "{line}").is_ok() {
+                                let _ = agent.set_read_timeout(Some(Duration::from_secs(30)));
+                                if let Ok(reply) = bridge::read_line_unbuffered(&mut agent) {
+                                    let _ = writeln!(client, "{reply}");
                                 }
-                                let _ = writeln!(client, "{reply}");
                             }
                         }
+                        Err(e) => {
+                            let _ = writeln!(
+                                client,
+                                "{}",
+                                serde_json::json!({"ok": false, "error": msg!("the VM doesn't answer: {e}")})
+                            );
+                        }
                     }
-                    Err(e) => {
-                        let _ = writeln!(
-                            client,
-                            "{}",
-                            serde_json::json!({"ok": false, "error": msg!("the VM doesn't answer: {e}")})
-                        );
+                }
+                Some("gw_up") => {
+                    // Lock `id` and `parent` (if any) in canonical order so `expire_idle_gateways`
+                    // and `gw_down` cannot race with `PARENTS` registration.
+                    let gates = transitions(req["id"].as_str().into_iter().chain(req["parent"].as_str()));
+                    let _guards: Vec<_> = gates
+                        .iter()
+                        .map(|g| g.lock().unwrap_or_else(|e| e.into_inner()))
+                        .collect();
+                    match dial() {
+                        Ok(mut agent) => {
+                            if writeln!(agent, "{line}").is_ok() {
+                                let _ = agent.set_read_timeout(Some(Duration::from_secs(60)));
+                                if let Ok(reply) = bridge::read_line_unbuffered(&mut agent) {
+                                    if serde_json::from_str::<serde_json::Value>(&reply).is_ok_and(|v| v["ok"] == true)
+                                        && let Some(id) = req["id"].as_str()
+                                    {
+                                        uses().remove(id);
+                                        if let Some(parent) = req["parent"].as_str() {
+                                            parents().insert(id.to_string(), parent.to_string());
+                                        } else {
+                                            parents().remove(id);
+                                        }
+                                    }
+                                    let _ = writeln!(client, "{reply}");
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            let _ = writeln!(
+                                client,
+                                "{}",
+                                serde_json::json!({"ok": false, "error": msg!("the VM doesn't answer: {e}")})
+                            );
+                        }
                     }
-                },
+                }
                 _ => match dial() {
                     Ok(mut agent) => {
                         if writeln!(agent, "{line}").is_ok() {
@@ -843,6 +883,48 @@ mod tests {
         }
         let a = uses()["a"].clone();
         assert_eq!((a.idle_s, a.active), (600, 0), "the stream was counted and released");
+
+        // `transitions` deduplicates (no self-deadlock when id == parent) and sorts canonically.
+        let pair = transitions(["z-gw", "a-gw", "z-gw"]);
+        assert_eq!(pair.len(), 2);
+        assert!(Arc::ptr_eq(&pair[0], &transition("a-gw")));
+        assert!(Arc::ptr_eq(&pair[1], &transition("z-gw")));
+
+        // `gw_up` with a parent waits on `transition(parent)` before dialing and updating `PARENTS`.
+        let parent_gate = transition("outer-race");
+        let parent_guard = parent_gate.lock().unwrap();
+        let path_up = path.clone();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let up_thread = std::thread::spawn(move || {
+            let mut s = UnixStream::connect(&path_up).unwrap();
+            writeln!(s, r#"{{"op":"gw_up","id":"inner-race","parent":"outer-race"}}"#).unwrap();
+            started_tx.send(()).unwrap();
+            let mut r = String::new();
+            BufReader::new(s).read_line(&mut r).unwrap();
+            serde_json::from_str::<serde_json::Value>(&r).unwrap()
+        });
+        started_rx.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(
+            !parents().contains_key("inner-race"),
+            "gw_up must wait for transition(parent)"
+        );
+        drop(parent_guard);
+        assert_eq!(up_thread.join().unwrap()["ok"], true);
+        assert_eq!(parents().get("inner-race").map(String::as_str), Some("outer-race"));
+
+        // `gw_up` without a parent clears any stale parent entry.
+        assert_eq!(ask(r#"{"op":"gw_up","id":"inner-race"}"#)["ok"], true);
+        assert!(!parents().contains_key("inner-race"));
+
+        // `gw_down` serializes on `transition(id)` and forgets `id` and its children.
+        assert_eq!(
+            ask(r#"{"op":"gw_up","id":"inner-race","parent":"outer-race"}"#)["ok"],
+            true
+        );
+        assert_eq!(ask(r#"{"op":"gw_down","id":"outer-race"}"#)["ok"], true);
+        assert!(!parents().contains_key("inner-race"));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

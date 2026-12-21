@@ -31,6 +31,7 @@ pub const INLINE: &[&str] = &[
     "tls-crypt-v2",
     "extra-certs",
     "dh",
+    "secret",
     "crl-verify",
 ];
 
@@ -202,13 +203,22 @@ pub fn is_connection_tag(trimmed: &str) -> bool {
     trimmed.eq_ignore_ascii_case("<connection>") || trimmed.eq_ignore_ascii_case("</connection>")
 }
 
-/// Whether `directive` is refused everywhere (with its arguments, for
-/// `providers`, the only form allowed is `providers legacy default`).
+/// Whether `directive` is refused everywhere (with its arguments: for
+/// `providers`, only `providers legacy default` is allowed; for `http-proxy`
+/// and `socks-proxy`, authfile/`stdin` arguments are refused).
 pub fn is_forbidden(directive: &str, tokens: &[String]) -> bool {
     if directive == "providers" {
         return !(tokens.len() == 3
             && tokens[1].eq_ignore_ascii_case("legacy")
             && tokens[2].eq_ignore_ascii_case("default"));
+    }
+    if directive == "http-proxy" {
+        return tokens
+            .get(3)
+            .is_some_and(|a| !a.eq_ignore_ascii_case("auto") && !a.eq_ignore_ascii_case("auto-nct"));
+    }
+    if directive == "socks-proxy" {
+        return tokens.len() >= 4;
     }
     directive.starts_with("management") || FORBIDDEN.contains(&directive)
 }
@@ -386,6 +396,42 @@ pub const CASES: &[(&str, Import, Guest)] = &[
         Import::Refused,
         Guest::Refused,
     ),
+    (
+        "remote vpn 1194\nhttp-proxy proxy.example 8080\n",
+        Import::Kept,
+        Guest::Accepted,
+    ),
+    (
+        "remote vpn 1194\nhttp-proxy proxy.example 8080 auto\n",
+        Import::Kept,
+        Guest::Accepted,
+    ),
+    (
+        "remote vpn 1194\nhttp-proxy proxy.example 8080 auto-nct\n",
+        Import::Kept,
+        Guest::Accepted,
+    ),
+    (
+        "remote vpn 1194\nhttp-proxy proxy.example 8080 auth.txt basic\n",
+        Import::Refused,
+        Guest::Refused,
+    ),
+    (
+        "remote vpn 1194\nhttp-proxy proxy.example 8080 stdin\n",
+        Import::Refused,
+        Guest::Refused,
+    ),
+    (
+        "remote vpn 1194\nsocks-proxy proxy.example 1080\n",
+        Import::Kept,
+        Guest::Accepted,
+    ),
+    (
+        "remote vpn 1194\nsocks-proxy proxy.example 1080 auth.txt\n",
+        Import::Refused,
+        Guest::Refused,
+    ),
+    ("remote vpn 1194\nsecret static.key\n", Import::Refused, Guest::Refused),
     ("remote vpn 1194\n<ca>\nunclosed\n", Import::Refused, Guest::Refused),
     ("remote vpn 1194\nremote \"x 1\n", Import::Refused, Guest::Refused),
 ];
@@ -426,6 +472,32 @@ mod tests {
             assert!(check_guest(&format!("{d} file.pem\n")).is_err(), "{d}");
             assert!(check_guest(&format!("{d} [inline]\n<{d}>\nX\n</{d}>\n")).is_ok(), "{d}");
         }
+    }
+
+    #[test]
+    fn proxy_auth_files_and_secret() {
+        assert!(INLINE.contains(&"secret"));
+        assert!(check_guest("remote vpn 1194\nhttp-proxy host 8080\n").is_ok());
+        assert!(check_guest("remote vpn 1194\nhttp-proxy host 8080 auto\n").is_ok());
+        assert!(check_guest("remote vpn 1194\nhttp-proxy host 8080 AUTO-NCT\n").is_ok());
+        assert_eq!(
+            check_guest("remote vpn 1194\nhttp-proxy host 8080 auth.txt basic\n"),
+            Err(Violation::Forbidden("http-proxy".into()))
+        );
+        assert_eq!(
+            check_guest("remote vpn 1194\nhttp-proxy host 8080 stdin\n"),
+            Err(Violation::Forbidden("http-proxy".into()))
+        );
+        assert!(check_guest("remote vpn 1194\nsocks-proxy host 1080\n").is_ok());
+        assert_eq!(
+            check_guest("remote vpn 1194\nsocks-proxy host 1080 auth.txt\n"),
+            Err(Violation::Forbidden("socks-proxy".into()))
+        );
+        assert_eq!(
+            check_guest("remote vpn 1194\nsecret static.key\n"),
+            Err(Violation::OutsideFile("secret".into()))
+        );
+        assert!(check_guest("remote vpn 1194\n<secret>\nKEY\n</secret>\n").is_ok());
     }
 
     #[test]

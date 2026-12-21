@@ -5,7 +5,7 @@ edition = "2024"
 license = "Apache-2.0"
 
 [dependencies]
-aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc"] }
+aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc", "zeroize"] }
 anyhow = "1.0.105"
 argon2 = { version = "0.6", default-features = false, features = ["alloc"] }
 core-foundation = "0.10"

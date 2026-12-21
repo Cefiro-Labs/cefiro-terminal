@@ -45,14 +45,35 @@ pub struct TextArea {
 }
 
 struct Painted {
-    /// Each line's shape and first char index.
-    lines: Vec<(ShapedLine, usize)>,
+    /// Each painted line's shape.
+    lines: Vec<ShapedLine>,
     /// Where line 0 starts, scroll included.
     origin: Point<Pixels>,
 }
 
+/// One line of `text` (without its trailing `\n`), in both char and byte
+/// offsets so slicing each line is O(1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LineSpan {
+    char_start: usize,
+    char_len: usize,
+    byte_start: usize,
+    byte_end: usize,
+}
+
+impl LineSpan {
+    fn slice<'a>(&self, text: &'a str) -> &'a str {
+        &text[self.byte_start..self.byte_end]
+    }
+}
+
 fn byte_at(s: &str, char_idx: usize) -> usize {
     s.char_indices().nth(char_idx).map_or(s.len(), |(b, _)| b)
+}
+
+/// Char offset within `line` corresponding to byte offset `byte`.
+fn char_at_byte(line: &str, byte: usize) -> usize {
+    line.char_indices().take_while(|(b, _)| *b < byte).count()
 }
 
 fn utf16_to_char(s: &str, u16_idx: usize) -> usize {
@@ -70,27 +91,30 @@ fn char_to_utf16(s: &str, char_idx: usize) -> usize {
     s.chars().take(char_idx).map(char::len_utf16).sum()
 }
 
-/// Char index where each line of `text` starts (one more than its `\n`s).
-fn line_starts(text: &str) -> Vec<usize> {
-    let mut v = vec![0];
-    for (i, c) in text.chars().enumerate() {
-        if c == '\n' {
-            v.push(i + 1);
-        }
+/// Split `text` into lines in a single O(N) pass (one more than its `\n`s).
+fn line_spans(text: &str) -> Vec<LineSpan> {
+    let mut out = Vec::new();
+    let mut char_start = 0;
+    let mut byte_start = 0;
+    for line in text.split('\n') {
+        let char_len = line.chars().count();
+        let byte_end = byte_start + line.len();
+        out.push(LineSpan {
+            char_start,
+            char_len,
+            byte_start,
+            byte_end,
+        });
+        char_start += char_len + 1;
+        byte_start = byte_end + 1;
     }
-    v
+    out
 }
 
 /// Line and column (chars) of char index `idx`.
-fn line_col(starts: &[usize], idx: usize) -> (usize, usize) {
-    let line = starts.partition_point(|&s| s <= idx).saturating_sub(1);
-    (line, idx - starts[line])
-}
-
-/// Chars in line `line` (without its `\n`).
-fn line_len(starts: &[usize], total: usize, line: usize) -> usize {
-    let end = starts.get(line + 1).map_or(total, |next| next - 1);
-    end - starts[line]
+fn line_col(lines: &[LineSpan], idx: usize) -> (usize, usize) {
+    let line = lines.partition_point(|l| l.char_start <= idx).saturating_sub(1);
+    (line, idx - lines[line].char_start)
 }
 
 impl TextArea {
@@ -268,47 +292,45 @@ impl TextArea {
     }
 
     fn line_start(&self) -> usize {
-        let starts = line_starts(&self.text);
-        starts[line_col(&starts, self.cursor).0]
+        let spans = line_spans(&self.text);
+        spans[line_col(&spans, self.cursor).0].char_start
     }
 
     fn line_end(&self) -> usize {
-        let starts = line_starts(&self.text);
-        let line = line_col(&starts, self.cursor).0;
-        starts[line] + line_len(&starts, self.len(), line)
+        let spans = line_spans(&self.text);
+        let span = spans[line_col(&spans, self.cursor).0];
+        span.char_start + span.char_len
     }
 
     /// The x of char index `idx` in its painted line, if painted.
     fn x_of(&self, idx: usize) -> Option<Pixels> {
-        let starts = line_starts(&self.text);
-        let (line, col) = line_col(&starts, idx);
-        let (shaped, _) = self.layout.as_ref()?.lines.get(line)?;
-        let text_line: String = self.text.chars().skip(starts[line]).take(col).collect();
-        Some(shaped.x_for_index(text_line.len()))
+        let spans = line_spans(&self.text);
+        let (line, col) = line_col(&spans, idx);
+        let shaped = self.layout.as_ref()?.lines.get(line)?;
+        Some(shaped.x_for_index(byte_at(spans[line].slice(&self.text), col)))
     }
 
     /// The char index nearest `x` in line `line`.
     fn index_at(&self, line: usize, x: Pixels) -> usize {
-        let starts = line_starts(&self.text);
-        let line = line.min(starts.len() - 1);
-        let len = line_len(&starts, self.len(), line);
-        let Some((shaped, _)) = self.layout.as_ref().and_then(|l| l.lines.get(line)) else {
-            return starts[line] + len;
+        let spans = line_spans(&self.text);
+        let line = line.min(spans.len() - 1);
+        let span = spans[line];
+        let Some(shaped) = self.layout.as_ref().and_then(|l| l.lines.get(line)) else {
+            return span.char_start + span.char_len;
         };
         let byte = shaped.closest_index_for_x(x);
-        let text_line: String = self.text.chars().skip(starts[line]).take(len).collect();
-        starts[line] + text_line.char_indices().take_while(|(b, _)| *b < byte).count()
+        span.char_start + char_at_byte(span.slice(&self.text), byte)
     }
 
     /// Move one line up (`-1`) or down (`1`), keeping the column's x.
     fn vertical(&mut self, delta: isize, extend: bool) {
-        let starts = line_starts(&self.text);
-        let (line, _) = line_col(&starts, self.cursor);
+        let spans = line_spans(&self.text);
+        let (line, _) = line_col(&spans, self.cursor);
         let goal = self.goal_x.or_else(|| self.x_of(self.cursor)).unwrap_or(px(0.));
         let target = line as isize + delta;
         let to = if target < 0 {
             0
-        } else if target as usize >= starts.len() {
+        } else if target as usize >= spans.len() {
             self.len()
         } else {
             self.index_at(target as usize, goal)
@@ -446,11 +468,10 @@ impl TextArea {
         let at = self.position_at(ev.position);
         match (ev.click_count, at) {
             (n, Some(at)) if n >= 3 => {
-                let starts = line_starts(&self.text);
-                let line = line_col(&starts, at).0;
-                let start = starts[line];
-                self.move_to(start, false);
-                self.move_to(start + line_len(&starts, self.len(), line), true);
+                let spans = line_spans(&self.text);
+                let span = spans[line_col(&spans, at).0];
+                self.move_to(span.char_start, false);
+                self.move_to(span.char_start + span.char_len, true);
             }
             (2, Some(at)) => {
                 let word = self.word_at(at);
@@ -571,9 +592,11 @@ impl EntityInputHandler for TextArea {
         _w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.edit(false, |this| {
+        if self.edit(false, |this| {
             this.delete_selection();
-        });
+        }) {
+            self.changed(cx);
+        }
         self.marked = (!new_text.is_empty()).then(|| new_text.to_string());
         cx.notify();
     }
@@ -586,8 +609,8 @@ impl EntityInputHandler for TextArea {
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         let painted = self.layout.as_ref()?;
-        let starts = line_starts(&self.text);
-        let (line, _) = line_col(&starts, self.cursor);
+        let spans = line_spans(&self.text);
+        let (line, _) = line_col(&spans, self.cursor);
         let x = self.x_of(self.cursor)?;
         Some(Bounds::new(
             point(painted.origin.x + x, painted.origin.y + px(line as f32 * LINE_H)),
@@ -682,26 +705,24 @@ impl Render for TextArea {
                                 this.scroll_x = px(0.);
                                 this.scroll_y = px(0.);
                                 this.layout = Some(Painted {
-                                    lines: vec![(empty, 0)],
+                                    lines: vec![empty],
                                     origin: bounds.origin,
                                 });
                             });
                             return;
                         }
-                        let starts = line_starts(&text);
-                        let total = text.chars().count();
-                        let (caret_line, caret_col) = line_col(&starts, cursor);
-                        let mut lines = Vec::with_capacity(starts.len());
+                        let spans = line_spans(&text);
+                        let (caret_line, caret_col) = line_col(&spans, cursor);
+                        let mut lines = Vec::with_capacity(spans.len());
                         let mut caret_x = px(0.);
                         let mut widest = px(0.);
-                        for (i, &start) in starts.iter().enumerate() {
-                            let len = line_len(&starts, total, i);
-                            let content: String = text.chars().skip(start).take(len).collect();
+                        for (i, &span) in spans.iter().enumerate() {
+                            let content = span.slice(&text);
                             // Composition text is drawn inline at the caret, underlined.
                             let (shown, runs, caret_byte) = if i == caret_line {
-                                let split = byte_at(&content, caret_col);
+                                let split = byte_at(content, caret_col);
                                 let (before, after) = content.split_at(split);
-                                let m = marked.clone().unwrap_or_default();
+                                let m = marked.as_deref().unwrap_or("");
                                 let mut runs = vec![run(before.len(), fg, false)];
                                 if !m.is_empty() {
                                     runs.push(run(m.len(), fg, true));
@@ -710,8 +731,7 @@ impl Render for TextArea {
                                 runs.retain(|r| r.len > 0);
                                 (format!("{before}{m}{after}"), runs, Some(before.len() + m.len()))
                             } else {
-                                let len = content.len();
-                                (content, vec![run(len, fg, false)], None)
+                                (content.to_string(), vec![run(content.len(), fg, false)], None)
                             };
                             let runs = if shown.is_empty() { vec![] } else { runs };
                             let shaped = window.text_system().shape_line(shown.into(), font_size, &runs, None);
@@ -719,7 +739,7 @@ impl Render for TextArea {
                                 caret_x = shaped.x_for_index(b);
                             }
                             widest = widest.max(shaped.width);
-                            lines.push((shaped, start));
+                            lines.push(shaped);
                         }
                         // Keep the caret in view unless the wheel moved away from it.
                         let (w, h) = (bounds.size.width - px(2.), bounds.size.height);
@@ -746,26 +766,29 @@ impl Render for TextArea {
                         }
                         let origin = point(bounds.left() - sx, bounds.top() - sy);
                         window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                            for (i, (shaped, start)) in lines.iter().enumerate() {
+                            for (i, (shaped, span)) in lines.iter().zip(&spans).enumerate() {
                                 let y = origin.y + px(i as f32 * LINE_H);
                                 if y + line_h < bounds.top() || y > bounds.bottom() {
                                     continue;
                                 }
                                 if let Some(sel) = selection.as_ref().filter(|_| marked.is_none()) {
-                                    let len = line_len(&starts, total, i);
-                                    let (a, b) = (sel.start.max(*start), sel.end.min(start + len));
-                                    let content: String = text.chars().skip(*start).take(len).collect();
-                                    let x0 = shaped.x_for_index(byte_at(&content, a.saturating_sub(*start)));
-                                    let mut x1 = shaped.x_for_index(byte_at(&content, b.saturating_sub(*start)));
-                                    // A selected line break shows as a little room after the line.
-                                    if sel.end > start + len && sel.start <= start + len {
-                                        x1 += px(6.);
-                                    }
-                                    if a <= b && x1 > x0 {
-                                        window.paint_quad(fill(
-                                            Bounds::new(point(origin.x + x0, y), size(x1 - x0, line_h)),
-                                            to_hsla(theme().selection),
-                                        ));
+                                    let start = span.char_start;
+                                    let line_end = start + span.char_len;
+                                    let (a, b) = (sel.start.max(start), sel.end.min(line_end));
+                                    if a <= b {
+                                        let content = span.slice(&text);
+                                        let x0 = shaped.x_for_index(byte_at(content, a - start));
+                                        let mut x1 = shaped.x_for_index(byte_at(content, b - start));
+                                        // A selected line break shows as a little room after the line.
+                                        if sel.end > line_end && sel.start <= line_end {
+                                            x1 += px(6.);
+                                        }
+                                        if x1 > x0 {
+                                            window.paint_quad(fill(
+                                                Bounds::new(point(origin.x + x0, y), size(x1 - x0, line_h)),
+                                                to_hsla(theme().selection),
+                                            ));
+                                        }
                                     }
                                 }
                                 let _ = shaped.paint(point(origin.x, y), line_h, window, cx);
@@ -794,23 +817,48 @@ impl Render for TextArea {
 
 #[cfg(test)]
 mod tests {
-    use super::{line_col, line_len, line_starts};
+    use super::{byte_at, char_at_byte, line_col, line_spans};
 
     #[test]
     fn lines_and_columns() {
         let text = "ab\n\nñandú\n";
-        let starts = line_starts(text);
-        assert_eq!(starts, vec![0, 3, 4, 10]);
-        let total = text.chars().count();
-        assert_eq!(line_col(&starts, 0), (0, 0));
-        assert_eq!(line_col(&starts, 2), (0, 2));
-        assert_eq!(line_col(&starts, 3), (1, 0));
-        assert_eq!(line_col(&starts, 6), (2, 2));
-        assert_eq!(line_col(&starts, 10), (3, 0));
-        assert_eq!(line_len(&starts, total, 0), 2);
-        assert_eq!(line_len(&starts, total, 1), 0);
-        assert_eq!(line_len(&starts, total, 2), 5);
-        assert_eq!(line_len(&starts, total, 3), 0);
-        assert_eq!(line_starts(""), vec![0]);
+        let spans = line_spans(text);
+        assert_eq!(
+            spans.iter().map(|s| s.char_start).collect::<Vec<_>>(),
+            vec![0, 3, 4, 10]
+        );
+        assert_eq!(spans.iter().map(|s| s.char_len).collect::<Vec<_>>(), vec![2, 0, 5, 0]);
+        assert_eq!(
+            spans.iter().map(|s| s.slice(text)).collect::<Vec<_>>(),
+            vec!["ab", "", "ñandú", ""]
+        );
+        assert_eq!(line_col(&spans, 0), (0, 0));
+        assert_eq!(line_col(&spans, 2), (0, 2));
+        assert_eq!(line_col(&spans, 3), (1, 0));
+        assert_eq!(line_col(&spans, 6), (2, 2));
+        assert_eq!(line_col(&spans, 10), (3, 0));
+        assert_eq!(line_spans("").len(), 1);
+        assert_eq!(line_spans("")[0].slice(""), "");
+    }
+
+    #[test]
+    fn multibyte_multiline_slicing_and_hit_testing() {
+        let text = "café\n日本 👩‍👩‍👧\n\nfin";
+        let spans = line_spans(text);
+        assert_eq!(
+            spans.iter().map(|s| s.slice(text)).collect::<Vec<_>>(),
+            vec!["café", "日本 👩‍👩‍👧", "", "fin"]
+        );
+        for (line_idx, span) in spans.iter().enumerate() {
+            let content = span.slice(text);
+            assert_eq!(content.chars().count(), span.char_len);
+            for col in 0..=span.char_len {
+                let char_idx = span.char_start + col;
+                assert_eq!(line_col(&spans, char_idx), (line_idx, col));
+                let byte = byte_at(content, col);
+                assert_eq!(byte, content.chars().take(col).map(char::len_utf8).sum::<usize>());
+                assert_eq!(span.char_start + char_at_byte(content, byte), char_idx);
+            }
+        }
     }
 }

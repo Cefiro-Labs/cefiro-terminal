@@ -124,7 +124,7 @@ pub fn inline_ovpn(text: &str, dir: Option<&Path>) -> Result<(String, Option<(St
             };
             let body = read_confined_ovpn_file(base, file)?;
             out.push_str(&format!("<{directive}>\n{}\n</{directive}>\n", body.trim_end()));
-            if directive == "tls-auth"
+            if (directive == "tls-auth" || directive == "secret")
                 && let Some(dirn) = words.get(2)
             {
                 out.push_str(&format!("key-direction {dirn}\n"));
@@ -1480,6 +1480,12 @@ mod tests {
         assert_eq!(out, "remote a 1\n<pkcs12>\nAAEC/w==\n</pkcs12>\n");
         assert!(sanitize_ovpn(&out, false).is_ok());
         assert!(sanitize_ovpn("pkcs12 client.p12\n", false).is_err());
+        // Static keys (`secret`) are inlined like `tls-auth`, preserving optional direction.
+        std::fs::write(dir.join("static.key"), "STATIC\n").unwrap();
+        let (out, _) = inline_ovpn("remote a 1\nsecret static.key 1\n", Some(&dir)).unwrap();
+        assert_eq!(out, "remote a 1\n<secret>\nSTATIC\n</secret>\nkey-direction 1\n");
+        assert!(sanitize_ovpn(&out, false).is_ok());
+        assert!(sanitize_ovpn("remote a 1\nsecret static.key\n", false).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1504,6 +1510,12 @@ mod tests {
         assert!(openvpn_request("remote a 1\ndns-updown /bin/sh\n", "", "").is_err());
         assert!(openvpn_request("remote a 1\nca /etc/passwd\n", "", "").is_err());
         assert!(openvpn_request("remote a 1\nhttp-proxy-user-pass /etc/passwd\n", "", "").is_err());
+        assert!(openvpn_request("remote a 1\nhttp-proxy host 8080 auth.txt basic\n", "", "").is_err());
+        assert!(openvpn_request("remote a 1\nhttp-proxy host 8080 stdin\n", "", "").is_err());
+        assert!(openvpn_request("remote a 1\nhttp-proxy host 8080 auto\n", "", "").is_ok());
+        assert!(openvpn_request("remote a 1\nhttp-proxy host 8080 auto-nct\n", "", "").is_ok());
+        assert!(openvpn_request("remote a 1\nsocks-proxy host 1080\n", "", "").is_ok());
+        assert!(openvpn_request("remote a 1\nsocks-proxy host 1080 auth.txt\n", "", "").is_err());
         assert!(openvpn_request("remote a 1\n<ca>\nunclosed\n", "", "").is_err());
         assert!(openvpn_request("remote a 1\nproviders legacy default\n", "", "").is_ok());
         assert!(openvpn_request("remote a 1\nproviders /tmp/evil.so\n", "", "").is_err());

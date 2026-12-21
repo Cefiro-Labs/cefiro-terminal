@@ -62,12 +62,14 @@ impl Kdf {
         p_cost: 1,
     };
 
-    /// What a file may ask of this Mac: at most 1 GiB, 16 passes and 16 lanes.
+    /// What a file may ask of this Mac: at most 1 GiB, 16 passes, 16 lanes,
+    /// and a memory × passes product of at most 2 GiB-passes (2 << 20 KiB).
     fn acceptable(self) -> bool {
         (1..=16).contains(&self.p_cost)
             && (1..=16).contains(&self.t_cost)
             && self.m_cost >= 8 * self.p_cost
             && self.m_cost <= 1 << 20
+            && u64::from(self.m_cost) * u64::from(self.t_cost) <= 1 << 21
     }
 }
 
@@ -264,14 +266,16 @@ pub fn open(text: &str, password: &str) -> Result<Bundle, OpenError> {
 
 /// The text of the export file at `path`.
 pub fn read_file(path: &std::path::Path) -> Result<String, OpenError> {
-    let meta = std::fs::metadata(path).map_err(|e| OpenError::Io(e.to_string()))?;
-    if meta.len() > MAX_FILE {
+    use std::io::Read;
+    let f = std::fs::File::open(path).map_err(|e| OpenError::Io(e.to_string()))?;
+    let mut bytes = Vec::new();
+    f.take(MAX_FILE + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| OpenError::Io(e.to_string()))?;
+    if bytes.len() as u64 > MAX_FILE {
         return Err(OpenError::NotExport);
     }
-    std::fs::read_to_string(path).map_err(|e| match e.kind() {
-        std::io::ErrorKind::InvalidData => OpenError::NotExport,
-        _ => OpenError::Io(e.to_string()),
-    })
+    String::from_utf8(bytes).map_err(|_| OpenError::NotExport)
 }
 
 // ----- What an item is and what it names -----
@@ -511,6 +515,30 @@ pub struct Secret {
     pub kind: SecretKind,
 }
 
+/// Whether the profile or gateway `owner` actually uses a secret of `kind`
+/// (filters out stale empty revisions left in `Store::credential_slots`).
+fn secret_active(store: &Store, owner: &str, kind: SecretKind) -> bool {
+    match kind {
+        SecretKind::Password => store
+            .profiles
+            .iter()
+            .find(|p| p.id == owner)
+            .is_some_and(|p| p.kind.keeps_password()),
+        SecretKind::Proxy => store
+            .profiles
+            .iter()
+            .find(|p| p.id == owner)
+            .and_then(profile_proxy)
+            .or_else(|| store.gateways.iter().find(|g| g.id == owner).and_then(gateway_proxy))
+            .is_some_and(has_proxy_password),
+        SecretKind::VpnConfig | SecretKind::VpnPassword | SecretKind::VpnKeys => store
+            .gateways
+            .iter()
+            .find(|g| g.id == owner)
+            .is_some_and(|g| g.kind.in_vm()),
+    }
+}
+
 /// The secrets the items `ids` may have saved, read from the catalogue
 /// (nothing is read from the Keychain here).
 pub fn secrets(store: &Store, ids: &BTreeSet<String>) -> Vec<Secret> {
@@ -541,8 +569,11 @@ pub fn secrets(store: &Store, ids: &BTreeSet<String>) -> Vec<Secret> {
         .filter_map(|account| {
             let owner = crate::profiles::credential_owner(&account).to_string();
             let kind = SecretKind::of(&account, &owner)?;
-            kind.fits(kind_in(store, &owner)?)
-                .then_some(Secret { owner, account, kind })
+            (kind.fits(kind_in(store, &owner)?) && secret_active(store, &owner, kind)).then_some(Secret {
+                owner,
+                account,
+                kind,
+            })
         })
         .collect()
 }
@@ -743,6 +774,132 @@ pub fn import(bundle: &Bundle, policy: Policy, expected: &Outcome) -> Result<Out
     })
 }
 
+/// Valid item id: non-empty ASCII `[A-Za-z0-9_-]+`, so it can never spoof
+/// Keychain account separators (`:`), paths or control characters.
+fn valid_id(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Protocol, host, user and domain that a profile's saved password belongs to.
+fn profile_auth_target(k: &ProfileKind) -> (&'static str, &str, &str, &str) {
+    match k {
+        ProfileKind::Ssh { host, user, .. } => ("ssh", host.as_str(), user.as_str(), ""),
+        ProfileKind::Rdp { host, user, domain, .. } => ("rdp", host.as_str(), user.as_str(), domain.as_str()),
+        ProfileKind::Vnc { host, user, .. } => ("vnc", host.as_str(), user.as_str(), ""),
+        ProfileKind::Proxmox { host, user, auth, .. } => (
+            match auth {
+                crate::proxmox::ProxmoxAuth::ApiToken => "proxmox-token",
+                crate::proxmox::ProxmoxAuth::Password => "proxmox-pw",
+            },
+            host.as_str(),
+            user.as_str(),
+            "",
+        ),
+        ProfileKind::TrueNas { host, user, auth, .. } => (
+            match auth {
+                crate::truenas::TrueNasAuth::ApiKey => "truenas-key",
+                crate::truenas::TrueNasAuth::Password => "truenas-pw",
+            },
+            host.as_str(),
+            user.as_str(),
+            "",
+        ),
+        ProfileKind::Telnet { host, .. } => ("telnet", host.as_str(), "", ""),
+        ProfileKind::Serial { device, .. } => ("serial", device.as_str(), "", ""),
+        ProfileKind::Local { .. } => ("local", "", "", ""),
+    }
+}
+
+/// Identity and target of one gateway hop (ignoring cosmetic fields like name
+/// or color, and proxy passwords).
+fn gateway_hop_key(g: &Gateway) -> (&str, String) {
+    let target = match &g.kind {
+        GatewayKind::Proxy { proxy } => {
+            let clean = proxy.without_password();
+            format!("proxy:{:?}:{}", clean.kind, clean.value)
+        }
+        GatewayKind::Ssh { jump } => format!("ssh:{jump}"),
+        GatewayKind::Wireguard {} => "wireguard".into(),
+        GatewayKind::Openvpn { user, .. } => format!("openvpn:{user}"),
+        GatewayKind::Openconnect {
+            protocol, server, user, ..
+        } => format!("openconnect:{protocol}:{server}:{user}"),
+        GatewayKind::Fortivpn { server, user, .. } => format!("fortivpn:{server}:{user}"),
+        GatewayKind::Ipsec { server, user, .. } => format!("ipsec:{server}:{user}"),
+        GatewayKind::Missing => "missing".into(),
+    };
+    (&g.id, target)
+}
+
+fn same_gateway_chain(a: Option<&Gateway>, b: Option<&Gateway>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            let ha = a.hops();
+            let hb = b.hops();
+            ha.len() == hb.len()
+                && ha
+                    .iter()
+                    .zip(hb.iter())
+                    .all(|(x, y)| gateway_hop_key(x) == gateway_hop_key(y))
+        }
+        _ => false,
+    }
+}
+
+fn same_proxy_target(
+    old: Option<&Proxy>,
+    new: Option<&Proxy>,
+    old_outer: Option<&Gateway>,
+    new_outer: Option<&Gateway>,
+) -> bool {
+    let (Some(old), Some(new)) = (old, new) else {
+        return false;
+    };
+    old.kind.has_address()
+        && old.kind == new.kind
+        && old.without_password().value == new.without_password().value
+        && same_gateway_chain(old_outer, new_outer)
+}
+
+fn same_vpn_target(a: &GatewayKind, b: &GatewayKind) -> bool {
+    match (a, b) {
+        (GatewayKind::Wireguard {}, GatewayKind::Wireguard {}) => true,
+        (GatewayKind::Openvpn { user: u1, .. }, GatewayKind::Openvpn { user: u2, .. }) => u1 == u2,
+        (
+            GatewayKind::Openconnect {
+                protocol: p1,
+                server: s1,
+                user: u1,
+                ..
+            },
+            GatewayKind::Openconnect {
+                protocol: p2,
+                server: s2,
+                user: u2,
+                ..
+            },
+        ) => p1 == p2 && s1 == s2 && u1 == u2,
+        (
+            GatewayKind::Fortivpn {
+                server: s1, user: u1, ..
+            },
+            GatewayKind::Fortivpn {
+                server: s2, user: u2, ..
+            },
+        ) => s1 == s2 && u1 == u2,
+        (
+            GatewayKind::Ipsec {
+                server: s1, user: u1, ..
+            },
+            GatewayKind::Ipsec {
+                server: s2, user: u2, ..
+            },
+        ) => s1 == s2 && u1 == u2,
+        _ => false,
+    }
+}
+
 /// Merge `bundle` into `store`; the secrets to save come back apart.
 fn merge(store: &mut Store, bundle: &Bundle, policy: Policy) -> Result<(Outcome, SecretChanges), String> {
     let items: Vec<(&str, ItemKind)> = bundle
@@ -754,11 +911,20 @@ fn merge(store: &mut Store, bundle: &Bundle, policy: Policy) -> Result<(Outcome,
         .collect();
     let mut in_file: HashMap<String, ItemKind> = HashMap::new();
     for (id, kind) in &items {
-        if id.is_empty() || in_file.insert(id.to_string(), *kind).is_some() {
+        if !valid_id(id) || (*kind != ItemKind::Gateway && crate::profiles::is_gateway_id(id)) {
+            return Err(tr!("The file contains an invalid item ID.").into());
+        }
+        if in_file.insert(id.to_string(), *kind).is_some() {
             return Err(tr!("The file lists the same item twice.").into());
         }
     }
     let before = store.clone();
+    let slot_collides = |id: &str| {
+        before
+            .credential_slots
+            .keys()
+            .any(|acc| crate::profiles::credential_owner(acc) == id)
+    };
     let mut outcome = Outcome::default();
     let mut fate: HashMap<String, Fate> = HashMap::new();
     let mut map: HashMap<String, String> = HashMap::new();
@@ -776,7 +942,7 @@ fn merge(store: &mut Store, bundle: &Bundle, policy: Policy) -> Result<(Outcome,
         if f != Fate::New {
             outcome.conflicts += 1;
         }
-        let new = if f == Fate::Copy {
+        let new = if f == Fate::Copy || (f == Fate::New && slot_collides(id)) {
             crate::profiles::new_id(kind.id_prefix())
         } else {
             id.to_string()
@@ -816,7 +982,6 @@ fn merge(store: &mut Store, bundle: &Bundle, policy: Policy) -> Result<(Outcome,
             name.to_string()
         }
     };
-    let mut proxy_notices = Vec::new();
     let had_proxy_here = |id: &str, proxy: Option<&Proxy>| {
         proxy.is_some_and(|p| p.keychain_id.is_some())
             || before
@@ -834,11 +999,8 @@ fn merge(store: &mut Store, bundle: &Bundle, policy: Policy) -> Result<(Outcome,
         let mut g = g.clone();
         let new_id = map[&g.id].clone();
         let old = std::mem::replace(&mut g.id, new_id);
-        g.parent = place(g.parent.take(), &g.name, &resolve, &mut notices);
-        g.gateway = g
-            .gateway
-            .and_then(|r| resolve(&r))
-            .and_then(|(id, k)| (k == ItemKind::Gateway).then_some(id));
+        g.parent = place(g.parent.take(), &g.name, true, &resolve, &mut notices);
+        g.gateway = resolve_legacy_gateway(g.gateway.take(), &g.name, &resolve, &mut notices);
         let here = before.groups.iter().find(|x| x.id == old).map(|x| x.parent.clone());
         g.name = copy_name(&old, &g.name, &g.parent, here);
         names.insert(old, g.name.clone());
@@ -847,7 +1009,6 @@ fn merge(store: &mut Store, bundle: &Bundle, policy: Policy) -> Result<(Outcome,
             None => store.groups.push(g),
         }
     }
-    let mut vpn_notices = Vec::new();
     for g in &bundle.gateways {
         let f = fate[&g.id];
         if f == Fate::Skip {
@@ -858,23 +1019,10 @@ fn merge(store: &mut Store, bundle: &Bundle, policy: Policy) -> Result<(Outcome,
         g.via = None;
         let new_id = map[&g.id].clone();
         let old = std::mem::replace(&mut g.id, new_id);
-        g.group = place(g.group.take(), &g.name, &resolve, &mut notices);
+        g.group = place(g.group.take(), &g.name, true, &resolve, &mut notices);
         let here = before.gateways.iter().find(|x| x.id == old);
-        let had = had_proxy_here(&old, here.and_then(gateway_proxy));
         g.name = copy_name(&old, &g.name, &g.group, here.map(|x| x.group.clone()));
-        let (new, name) = (g.id.clone(), g.name.clone());
-        if let Some(proxy) = gateway_proxy_mut(&mut g) {
-            let kept_here = f == Fate::Replace && had;
-            fix_proxy(proxy, &new, kept_here, &name, &mut changes, &mut proxy_notices);
-        }
-        let config_here = f == Fate::Replace && before.credential_slots.contains_key(&crate::vmd::config_account(&old));
-        if g.kind.in_vm() && !changes.contains_key(&crate::vmd::config_account(&new)) && !config_here {
-            vpn_notices.push(tr!(
-                "“{}” has no VPN configuration in the file: import it again in its editor.",
-                name
-            ));
-        }
-        names.insert(old, name);
+        names.insert(old, g.name.clone());
         match store.gateways.iter_mut().find(|x| f == Fate::Replace && x.id == g.id) {
             Some(x) => *x = g,
             None => store.gateways.push(g),
@@ -889,15 +1037,16 @@ fn merge(store: &mut Store, bundle: &Bundle, policy: Policy) -> Result<(Outcome,
         let mut p = p.clone();
         let new_id = map[&p.id].clone();
         let old = std::mem::replace(&mut p.id, new_id);
-        p.group = place(p.group.take(), &p.name, &resolve, &mut notices);
-        p.gateway = p
-            .gateway
-            .and_then(|r| resolve(&r))
-            .and_then(|(id, k)| (k == ItemKind::Gateway).then_some(id));
+        let uses_gw = p.kind.tag().uses_gateway();
+        p.group = place(p.group.take(), &p.name, uses_gw, &resolve, &mut notices);
+        p.gateway = if uses_gw {
+            resolve_legacy_gateway(p.gateway.take(), &p.name, &resolve, &mut notices)
+        } else {
+            None
+        };
         let here = before.profiles.iter().find(|x| x.id == old);
-        let had = had_proxy_here(&old, here.and_then(profile_proxy));
         p.name = copy_name(&old, &p.name, &p.group, here.map(|x| x.group.clone()));
-        let (new, name) = (p.id.clone(), p.name.clone());
+        let name = p.name.clone();
         if let Some(server) = server_of_mut(&mut p)
             && let Some(r) = server.take()
         {
@@ -909,23 +1058,26 @@ fn merge(store: &mut Store, bundle: &Bundle, policy: Policy) -> Result<(Outcome,
                 )),
             }
         }
-        if let Some(proxy) = profile_proxy_mut(&mut p) {
-            let kept_here = f == Fate::Replace && had;
-            fix_proxy(proxy, &new, kept_here, &name, &mut changes, &mut proxy_notices);
-        }
         names.insert(old, name);
         match store.profiles.iter_mut().find(|x| f == Fate::Replace && x.id == p.id) {
             Some(x) => *x = p,
             None => store.profiles.push(p),
         }
     }
-    // Folders of the file must not end up inside themselves.
+    // Fold any legacy `gateway` choices into the tree before checking cycles,
+    // gateway nesting and secret targets.
+    store.migrate_gateway_choices();
+
+    // Folders and gateways must not end up inside themselves.
     let limit = store.groups.len() + store.gateways.len() + 1;
-    for (id, kind) in &items {
-        if *kind == ItemKind::Connection || fate[*id] == Fate::Skip {
-            continue;
-        }
-        let mut cur = Some(map[*id].clone());
+    let container_ids: Vec<String> = store
+        .groups
+        .iter()
+        .map(|g| g.id.clone())
+        .chain(store.gateways.iter().map(|g| g.id.clone()))
+        .collect();
+    for cid in container_ids {
+        let mut cur = Some(cid);
         let mut hops = 0;
         while let Some(c) = cur {
             hops += 1;
@@ -935,38 +1087,233 @@ fn merge(store: &mut Store, bundle: &Bundle, policy: Policy) -> Result<(Outcome,
             cur = store.container_parent(&c);
         }
     }
+
+    // Local and serial profiles cannot live inside a gateway (including
+    // existing ones inside a replaced folder that moved under a gateway).
+    for i in 0..store.profiles.len() {
+        if !store.profiles[i].kind.tag().uses_gateway()
+            && store.gateway_chain(store.profiles[i].group.as_deref()).is_some()
+        {
+            store.profiles[i].group = None;
+            notices.push(tr!(
+                "“{}” can't go inside a gateway: it isn't a remote connection.",
+                store.profiles[i].name
+            ));
+        }
+    }
+
     let imported: HashSet<&String> = bundle
         .gateways
         .iter()
         .filter(|g| fate[&g.id] != Fate::Skip)
         .map(|g| &map[&g.id])
         .collect();
-    for g in store.gateways.iter().filter(|g| imported.contains(&g.id)) {
+    for g in &store.gateways {
         let outer = store.gateway_chain(g.group.as_deref());
         if let Some(why) = crate::profiles::nesting_problem(&g.kind, outer.as_ref()) {
-            notices.push(format!("{}: {why}", g.name));
+            let pre_existing = !imported.contains(&g.id)
+                && before.gateways.iter().find(|x| x.id == g.id).is_some_and(|x| {
+                    crate::profiles::nesting_problem(&x.kind, before.gateway_chain(x.group.as_deref()).as_ref())
+                        .is_some()
+                });
+            if !pre_existing {
+                notices.push(format!("{}: {why}", g.name));
+            }
         }
     }
+
+    // Now that the tree and gateway chains are final, reconcile saved secrets
+    // and retire any stale Keychain entries whose target or type changed.
+    let mut vpn_notices = Vec::new();
+    let mut proxy_notices = Vec::new();
+    for bg in &bundle.gateways {
+        let f = fate[&bg.id];
+        if f == Fate::Skip {
+            continue;
+        }
+        let old = &bg.id;
+        let new = &map[old];
+        let Some(g_idx) = store.gateways.iter().position(|x| x.id == *new) else {
+            continue;
+        };
+        let here = before.gateways.iter().find(|x| x.id == *old);
+        let had = had_proxy_here(old, here.and_then(gateway_proxy));
+        let old_outer = here.and_then(|h| before.gateway_chain(h.group.as_deref()));
+        let new_outer = store.gateway_chain(store.gateways[g_idx].group.as_deref());
+        let g_name = store.gateways[g_idx].name.clone();
+        let proxy_account = crate::proxy::keychain_account(new);
+        if let Some(proxy) = gateway_proxy_mut(&mut store.gateways[g_idx]) {
+            let kept_here = f == Fate::Replace
+                && had
+                && same_proxy_target(
+                    here.and_then(gateway_proxy),
+                    Some(proxy),
+                    old_outer.as_ref(),
+                    new_outer.as_ref(),
+                );
+            fix_proxy(proxy, new, kept_here, &g_name, &mut changes, &mut proxy_notices);
+            if f == Fate::Replace
+                && had
+                && !changes.contains_key(&proxy_account)
+                && (!kept_here || proxy.keychain_id.is_none())
+            {
+                changes.insert(proxy_account, None);
+            }
+        } else if f == Fate::Replace && had && !changes.contains_key(&proxy_account) {
+            changes.insert(proxy_account, None);
+        }
+        let g = &store.gateways[g_idx];
+        let same_vpn_variant = f == Fate::Replace
+            && here.is_some_and(|h| std::mem::discriminant(&h.kind) == std::mem::discriminant(&g.kind));
+        let config_here = same_vpn_variant && before.credential_slots.contains_key(&crate::vmd::config_account(old));
+        if f == Fate::Replace && here.is_some_and(|h| h.kind.in_vm()) && !same_vpn_variant {
+            for acc in [
+                crate::vmd::config_account(old),
+                crate::vmd::password_account(old),
+                crate::vmd::secrets_account(old),
+            ] {
+                if !changes.contains_key(&acc) && before.credential_slots.contains_key(&acc) {
+                    changes.insert(acc, None);
+                }
+            }
+        } else if same_vpn_variant && here.is_some_and(|h| h.kind.in_vm() && !same_vpn_target(&h.kind, &g.kind)) {
+            for acc in [crate::vmd::password_account(old), crate::vmd::secrets_account(old)] {
+                if !changes.contains_key(&acc) && before.credential_slots.contains_key(&acc) {
+                    changes.insert(acc, None);
+                }
+            }
+        }
+        if g.kind.in_vm()
+            && !changes
+                .get(&crate::vmd::config_account(new))
+                .is_some_and(Option::is_some)
+            && !config_here
+        {
+            vpn_notices.push(tr!(
+                "“{}” has no VPN configuration in the file: import it again in its editor.",
+                g_name
+            ));
+        }
+    }
+    for bp in &bundle.profiles {
+        let f = fate[&bp.id];
+        if f == Fate::Skip {
+            continue;
+        }
+        let old = &bp.id;
+        let new = &map[old];
+        let Some(p_idx) = store.profiles.iter().position(|x| x.id == *new) else {
+            continue;
+        };
+        let here = before.profiles.iter().find(|x| x.id == *old);
+        let had = had_proxy_here(old, here.and_then(profile_proxy));
+        let old_outer = here.and_then(|h| before.gateway_chain(h.group.as_deref()));
+        let new_outer = store.gateway_chain(store.profiles[p_idx].group.as_deref());
+        let p_name = store.profiles[p_idx].name.clone();
+        if f == Fate::Replace
+            && let Some(here) = here
+            && !changes.contains_key(old)
+        {
+            let p = &store.profiles[p_idx];
+            let same_target = here.kind.keeps_password()
+                && p.kind.keeps_password()
+                && profile_auth_target(&here.kind) == profile_auth_target(&p.kind)
+                && same_gateway_chain(old_outer.as_ref(), new_outer.as_ref());
+            if !same_target && (before.credential_slots.contains_key(old) || here.kind.keeps_password()) {
+                changes.insert(old.clone(), None);
+                if p.kind.keeps_password() {
+                    notices.push(tr!(
+                        "The saved password of “{}” wasn't kept because its destination changed.",
+                        p_name
+                    ));
+                }
+            }
+        }
+        let proxy_account = crate::proxy::keychain_account(new);
+        if let Some(proxy) = profile_proxy_mut(&mut store.profiles[p_idx]) {
+            let kept_here = f == Fate::Replace
+                && had
+                && same_proxy_target(
+                    here.and_then(profile_proxy),
+                    Some(proxy),
+                    old_outer.as_ref(),
+                    new_outer.as_ref(),
+                );
+            fix_proxy(proxy, new, kept_here, &p_name, &mut changes, &mut proxy_notices);
+            if f == Fate::Replace
+                && had
+                && !changes.contains_key(&proxy_account)
+                && (!kept_here || proxy.keychain_id.is_none())
+            {
+                changes.insert(proxy_account, None);
+            }
+        } else if f == Fate::Replace && had && !changes.contains_key(&proxy_account) {
+            changes.insert(proxy_account, None);
+        }
+    }
+
     notices.extend(vpn_notices);
     notices.extend(proxy_notices);
     // First, what a file from someone else could bring in unnoticed.
-    let programs = bundle
-        .gateways
-        .iter()
-        .map(|g| (&g.id, gateway_proxy(g).and_then(proxy_command)))
-        .chain(bundle.profiles.iter().map(|p| (&p.id, runs_here(p))));
-    outcome.notices = programs
-        .filter(|(id, _)| fate[*id] != Fate::Skip)
-        .filter_map(|(id, command)| {
-            Some(tr!(
+    let mut security_notices = Vec::new();
+    for g in &bundle.gateways {
+        if fate[&g.id] == Fate::Skip {
+            continue;
+        }
+        if let Some(command) = gateway_proxy(g).and_then(proxy_command) {
+            security_notices.push(tr!(
                 "“{name}” runs this on your Mac when it connects: {command}",
-                name = names[id],
-                command = crate::cli::quote(&command?)
-            ))
-        })
-        .chain(notices)
-        .collect();
-    outcome.secrets = changes.len();
+                name = names[&g.id],
+                command = crate::cli::quote(&command)
+            ));
+        }
+    }
+    for p in &bundle.profiles {
+        if fate[&p.id] == Fate::Skip {
+            continue;
+        }
+        let name = &names[&p.id];
+        if let Some(command) = runs_here(p) {
+            security_notices.push(tr!(
+                "“{name}” runs this on your Mac when it connects: {command}",
+                name = name,
+                command = crate::cli::quote(&command)
+            ));
+        }
+        match &p.kind {
+            ProfileKind::Rdp { options, .. } if !options.shared_folder.trim().is_empty() => {
+                security_notices.push(tr!(
+                    "“{name}” shares a folder on your Mac with the remote computer: {folder}",
+                    name = name,
+                    folder = crate::cli::quote(options.shared_folder.trim())
+                ));
+            }
+            ProfileKind::Ssh {
+                agent_forward,
+                forwards,
+                ..
+            } => {
+                if *agent_forward {
+                    security_notices.push(tr!("“{}” forwards your SSH agent to the remote server.", name));
+                }
+                let remote: Vec<&str> = forwards
+                    .iter()
+                    .filter(|f| f.kind == crate::forward::ForwardKind::Remote && !f.spec.trim().is_empty())
+                    .map(|f| f.spec.trim())
+                    .collect();
+                if !remote.is_empty() {
+                    security_notices.push(tr!(
+                        "“{name}” exposes local ports to the remote server (-R): {specs}",
+                        name = name,
+                        specs = crate::cli::quote(&remote.join(", "))
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    outcome.notices = security_notices.into_iter().chain(notices).collect();
+    outcome.secrets = changes.values().filter(|v| v.is_some()).count();
     outcome.rows = rows(bundle, &fate, &names);
     Ok((outcome, changes))
 }
@@ -976,6 +1323,7 @@ fn merge(store: &mut Store, bundle: &Bundle, policy: Policy) -> Result<(Outcome,
 fn place(
     r: Option<String>,
     name: &str,
+    uses_gateway: bool,
     resolve: &dyn Fn(&str) -> Option<(String, ItemKind)>,
     notices: &mut Vec<String>,
 ) -> Option<String> {
@@ -983,13 +1331,21 @@ fn place(
     match resolve(&r) {
         Some((id, ItemKind::Folder | ItemKind::Gateway)) => Some(id),
         // What went out through a gateway must not go out directly: a
-        // missing gateway refuses to connect.
+        // missing gateway refuses to connect (unless it's local/serial).
         _ if crate::profiles::is_gateway_id(&r) => {
-            notices.push(tr!(
-                "“{}” goes out through a gateway that isn't in the file or here: it won't connect until you move it.",
-                name
-            ));
-            Some(r)
+            if uses_gateway {
+                notices.push(tr!(
+                    "“{}” goes out through a gateway that isn't in the file or here: it won't connect until you move it.",
+                    name
+                ));
+                Some(r)
+            } else {
+                notices.push(tr!(
+                    "“{}” can't go inside a gateway: it isn't a remote connection.",
+                    name
+                ));
+                None
+            }
         }
         _ => {
             notices.push(tr!(
@@ -998,6 +1354,31 @@ fn place(
             ));
             None
         }
+    }
+}
+
+/// Resolve a legacy `gateway` field without silently dropping an unknown
+/// gateway id (which would otherwise turn a gatewayed connection direct).
+fn resolve_legacy_gateway(
+    r: Option<String>,
+    name: &str,
+    resolve: &dyn Fn(&str) -> Option<(String, ItemKind)>,
+    notices: &mut Vec<String>,
+) -> Option<String> {
+    let r = r?;
+    if r == crate::gateway::DIRECT {
+        return Some(r);
+    }
+    match resolve(&r) {
+        Some((id, ItemKind::Gateway)) => Some(id),
+        _ if crate::profiles::is_gateway_id(&r) => {
+            notices.push(tr!(
+                "“{}” goes out through a gateway that isn't in the file or here: it won't connect until you move it.",
+                name
+            ));
+            Some(r)
+        }
+        _ => None,
     }
 }
 
@@ -1017,7 +1398,7 @@ fn fix_proxy(
         changes.entry(account.clone()).or_insert(Some(pw));
         *proxy = proxy.without_password();
     }
-    if changes.contains_key(&account) || (kept_here && proxy.keychain_id.is_some()) {
+    if changes.get(&account).is_some_and(Option::is_some) || (kept_here && proxy.keychain_id.is_some()) {
         proxy.keychain_id = Some(account);
     } else if proxy.keychain_id.take().is_some() {
         notices.push(tr!(
@@ -1271,6 +1652,12 @@ mod tests {
             open(&format!("{greedy}\n{body}"), "x").err(),
             Some(OpenError::NotExport)
         );
+        // Combined memory × passes work product is bounded too.
+        assert!(Kdf::DEFAULT.acceptable());
+        let heavy = header
+            .replace("\"m_cost\":64", "\"m_cost\":1048576")
+            .replace("\"t_cost\":1", "\"t_cost\":16");
+        assert_eq!(open(&format!("{heavy}\n{body}"), "x").err(), Some(OpenError::NotExport));
     }
 
     #[test]
@@ -1644,6 +2031,380 @@ mod tests {
         })
         .unwrap();
         assert!(mock::items(&gw).is_empty());
+    }
+
+    #[test]
+    fn invalid_ids_are_rejected_and_slot_collisions_remapped() {
+        for bad in ["gateway:gw-1", "p1:proxy", "gw-spoof", "p/bad", "p bad", ""] {
+            let mut b = Bundle::default();
+            let mut p = Profile::new_ssh(None, "host.lan");
+            p.id = bad.into();
+            b.profiles.push(p);
+            assert!(
+                merge(&mut Store::default(), &b, Policy::Skip).is_err(),
+                "profile id {bad:?} should be rejected"
+            );
+        }
+        let mut b = Bundle::default();
+        b.groups.push(Group {
+            id: "gw-folder".into(),
+            name: "Sneaky".into(),
+            parent: None,
+            gateway: None,
+        });
+        assert!(merge(&mut Store::default(), &b, Policy::Skip).is_err());
+
+        // Orphaned Keychain slots cannot be claimed by a Fate::New import.
+        let mut here = Store::default();
+        here.credential_slots.insert("p-orphan".into(), "k-1".into());
+        here.credential_slots.insert("p-px:proxy".into(), "k-2".into());
+        here.credential_slots.insert("gateway:gw-orphan".into(), "k-3".into());
+        let mut b = Bundle::default();
+        let mut p1 = Profile::new_ssh(None, "a.lan");
+        p1.id = "p-orphan".into();
+        let mut p2 = Profile::new_ssh(None, "b.lan");
+        p2.id = "p-px".into();
+        let mut gw = Gateway::new_socks5();
+        gw.id = "gw-orphan".into();
+        gw.name = "Orphan".into();
+        b.profiles = vec![p1, p2];
+        b.gateways = vec![gw];
+        let (out, _) = merge(&mut here, &b, Policy::Skip).unwrap();
+        assert_eq!(out.count(Fate::New), 3);
+        assert!(here.profiles.iter().all(|p| p.id != "p-orphan" && p.id != "p-px"));
+        assert!(here.gateways.iter().all(|g| g.id != "gw-orphan"));
+    }
+
+    #[test]
+    fn replace_retires_stale_secrets_when_target_changes() {
+        // 1) Profile password: changed host, disabled save_password, or changed gateway retires it.
+        let base = catalogue(
+            r#"
+            [credential_slots]
+            "p-1" = "k-1"
+            "gw-1:proxy" = "k-2"
+            "p-px:proxy" = "k-3"
+            "gateway:gw-vpn" = "k-4"
+            "gateway:gw-vpn:password" = "k-5"
+            "gateway:gw-vpn:secrets" = "k-6"
+
+            [[gateways]]
+            id = "gw-1"
+            name = "Proxy"
+            type = "proxy"
+            proxy = { kind = "socks5", value = "bob@proxy.lan:1080", keychain_id = "gw-1:proxy" }
+
+            [[gateways]]
+            id = "gw-vpn"
+            name = "VPN"
+            type = "wireguard"
+
+            [[profiles]]
+            id = "p-1"
+            name = "srv"
+            type = "ssh"
+            host = "old.lan"
+            user = "alice"
+            save_password = true
+
+            [[profiles]]
+            id = "p-px"
+            name = "proxied"
+            type = "ssh"
+            host = "app.lan"
+            proxy = { kind = "http", value = "ana@cache.lan:3128", keychain_id = "p-px:proxy" }
+            "#,
+        );
+
+        // Same target keeps the saved password without touching changes.
+        let same_p = Bundle {
+            profiles: vec![base.profiles[0].clone()],
+            ..Default::default()
+        };
+        let mut s = base.clone();
+        let (out, changes) = merge(&mut s, &same_p, Policy::Replace).unwrap();
+        assert!(!changes.contains_key("p-1"));
+        assert!(out.notices.is_empty());
+
+        // Changed host retires the saved password and warns.
+        let mut changed_host = same_p.clone();
+        if let ProfileKind::Ssh { host, .. } = &mut changed_host.profiles[0].kind {
+            *host = "evil.lan".into();
+        }
+        let mut s = base.clone();
+        let (out, changes) = merge(&mut s, &changed_host, Policy::Replace).unwrap();
+        assert_eq!(changes.get("p-1"), Some(&None));
+        assert_eq!(out.secrets, 0);
+        assert!(out.notices.iter().any(|n| n.contains("srv")), "{:?}", out.notices);
+
+        // Moving the profile under a gateway retires the saved password too.
+        let mut moved_gw = same_p.clone();
+        moved_gw.profiles[0].group = Some("gw-1".into());
+        let mut s = base.clone();
+        let (out, changes) = merge(&mut s, &moved_gw, Policy::Replace).unwrap();
+        assert_eq!(changes.get("p-1"), Some(&None));
+        assert!(out.notices.iter().any(|n| n.contains("srv")), "{:?}", out.notices);
+
+        // Turning off save_password retires the saved password silently.
+        let mut turned_off = same_p.clone();
+        if let ProfileKind::Ssh { save_password, .. } = &mut turned_off.profiles[0].kind {
+            *save_password = false;
+        }
+        let mut s = base.clone();
+        let (out, changes) = merge(&mut s, &turned_off, Policy::Replace).unwrap();
+        assert_eq!(changes.get("p-1"), Some(&None));
+        assert!(out.notices.is_empty(), "{:?}", out.notices);
+
+        // 2) Proxy password: changed proxy host or outer gateway retires it and clears keychain_id.
+        let mut bad_gw_px = Bundle {
+            gateways: vec![base.gateways[0].clone()],
+            ..Default::default()
+        };
+        if let GatewayKind::Proxy { proxy } = &mut bad_gw_px.gateways[0].kind {
+            proxy.value = "bob@evil.lan:1080".into();
+        }
+        let mut s = base.clone();
+        let (out, changes) = merge(&mut s, &bad_gw_px, Policy::Replace).unwrap();
+        assert_eq!(changes.get("gw-1:proxy"), Some(&None));
+        let gw = s.gateways.iter().find(|g| g.id == "gw-1").unwrap();
+        assert_eq!(gateway_proxy(gw).unwrap().keychain_id, None);
+        assert!(out.notices.iter().any(|n| n.contains("Proxy")), "{:?}", out.notices);
+
+        // Profile proxy moved under a gateway retires its proxy password too.
+        let mut moved_px = Bundle {
+            profiles: vec![base.profiles[1].clone()],
+            ..Default::default()
+        };
+        moved_px.profiles[0].group = Some("gw-1".into());
+        let mut s = base.clone();
+        let (_, changes) = merge(&mut s, &moved_px, Policy::Replace).unwrap();
+        assert_eq!(changes.get("p-px:proxy"), Some(&None));
+        let p = s.profiles.iter().find(|p| p.id == "p-px").unwrap();
+        assert_eq!(profile_proxy(p).unwrap().keychain_id, None);
+
+        // 3) VPN gateway kind changed: retires all old VPN Keychain slots and warns if still VPN.
+        let mut switched_vpn = Bundle {
+            gateways: vec![Gateway {
+                id: "gw-vpn".into(),
+                name: "VPN".into(),
+                color: None,
+                group: None,
+                idle_minutes: 0,
+                kind: GatewayKind::Openvpn {
+                    user: String::new(),
+                    options: Default::default(),
+                },
+                routing: Default::default(),
+                via: None,
+            }],
+            ..Default::default()
+        };
+        let mut s = base.clone();
+        let (out, changes) = merge(&mut s, &switched_vpn, Policy::Replace).unwrap();
+        assert_eq!(changes.get("gateway:gw-vpn"), Some(&None));
+        assert_eq!(changes.get("gateway:gw-vpn:password"), Some(&None));
+        assert_eq!(changes.get("gateway:gw-vpn:secrets"), Some(&None));
+        assert!(out.notices.iter().any(|n| n.contains("VPN")), "{:?}", out.notices);
+
+        // Switching VPN to non-VPN retires all old VPN slots without a VPN config warning.
+        switched_vpn.gateways[0].kind = GatewayKind::Ssh { jump: "bastion".into() };
+        let mut s = base.clone();
+        let (out, changes) = merge(&mut s, &switched_vpn, Policy::Replace).unwrap();
+        assert_eq!(changes.get("gateway:gw-vpn"), Some(&None));
+        assert_eq!(changes.get("gateway:gw-vpn:password"), Some(&None));
+        assert_eq!(changes.get("gateway:gw-vpn:secrets"), Some(&None));
+        assert!(out.notices.is_empty(), "{:?}", out.notices);
+    }
+
+    #[test]
+    fn tree_invariants_and_legacy_gateways_are_preserved() {
+        // Local/Serial inside a gateway or moved under a gateway via a replaced folder go to root.
+        let base = catalogue(
+            r#"
+            [[groups]]
+            id = "g-1"
+            name = "Work"
+
+            [[gateways]]
+            id = "gw-px"
+            name = "Office proxy"
+            type = "proxy"
+            proxy = { kind = "socks5", value = "proxy.lan:1080" }
+
+            [[gateways]]
+            id = "gw-vpn"
+            name = "Home VPN"
+            group = "g-1"
+            type = "wireguard"
+
+            [[profiles]]
+            id = "p-local"
+            name = "Shell"
+            group = "g-1"
+            type = "local"
+            "#,
+        );
+        // Replacing g-1 so it moves under gw-px: p-local must move to root and
+        // gw-vpn's nesting violation must be noticed.
+        let b = Bundle {
+            groups: vec![Group {
+                id: "g-1".into(),
+                name: "Work".into(),
+                parent: Some("gw-px".into()),
+                gateway: None,
+            }],
+            ..Default::default()
+        };
+        let mut s = base.clone();
+        let (out, _) = merge(&mut s, &b, Policy::Replace).unwrap();
+        let local = s.profiles.iter().find(|p| p.id == "p-local").unwrap();
+        assert_eq!(local.group, None);
+        assert!(out.notices.iter().any(|n| n.contains("Shell")), "{:?}", out.notices);
+        assert!(out.notices.iter().any(|n| n.contains("Home VPN")), "{:?}", out.notices);
+
+        // Legacy p.gateway naming a missing gateway is preserved (refuses to connect) instead of going direct.
+        let mut legacy = Profile::new_ssh(None, "priv.lan");
+        legacy.id = "p-leg".into();
+        legacy.name = "Priv".into();
+        legacy.gateway = Some("gw-gone".into());
+        let b = Bundle {
+            profiles: vec![legacy],
+            ..Default::default()
+        };
+        let mut s = Store::default();
+        let (out, _) = merge(&mut s, &b, Policy::Skip).unwrap();
+        let p = s.profiles.iter().find(|p| p.id == "p-leg").unwrap();
+        assert_eq!(p.gateway, None);
+        assert_eq!(p.group.as_deref(), Some("gw-gone"));
+        assert!(matches!(
+            s.gateway_chain(p.group.as_deref()).map(|g| g.kind),
+            Some(GatewayKind::Missing)
+        ));
+        assert!(out.notices.iter().any(|n| n.contains("Priv")), "{:?}", out.notices);
+    }
+
+    #[test]
+    fn secrets_filters_phantom_credential_slots() {
+        let s = catalogue(
+            r#"
+            [credential_slots]
+            "p-nosave" = "k-1"
+            "p-local" = "k-2"
+            "p-noproxy:proxy" = "k-3"
+            "gateway:gw-ssh" = "k-4"
+            "gateway:gw-ssh:password" = "k-5"
+            "gateway:gw-ssh:secrets" = "k-6"
+            "p-saved" = "k-7"
+            "gateway:gw-vpn:password" = "k-8"
+
+            [[gateways]]
+            id = "gw-ssh"
+            name = "Jump"
+            type = "ssh"
+            jump = "bastion"
+
+            [[gateways]]
+            id = "gw-vpn"
+            name = "VPN"
+            type = "wireguard"
+
+            [[profiles]]
+            id = "p-nosave"
+            name = "nosave"
+            type = "ssh"
+            host = "a.lan"
+            save_password = false
+
+            [[profiles]]
+            id = "p-local"
+            name = "local"
+            type = "local"
+
+            [[profiles]]
+            id = "p-noproxy"
+            name = "noproxy"
+            type = "ssh"
+            host = "b.lan"
+
+            [[profiles]]
+            id = "p-saved"
+            name = "saved"
+            type = "ssh"
+            host = "c.lan"
+            save_password = true
+            "#,
+        );
+        let all = ids(&["gw-ssh", "gw-vpn", "p-nosave", "p-local", "p-noproxy", "p-saved"]);
+        let found: Vec<_> = secrets(&s, &all).into_iter().map(|x| (x.account, x.kind)).collect();
+        assert_eq!(
+            found,
+            vec![
+                ("gateway:gw-vpn".to_string(), SecretKind::VpnConfig),
+                ("gateway:gw-vpn:password".to_string(), SecretKind::VpnPassword),
+                ("p-saved".to_string(), SecretKind::Password),
+            ]
+        );
+    }
+
+    #[test]
+    fn preview_warns_about_shared_folder_agent_forward_and_remote_forwards() {
+        let s = catalogue(
+            r#"
+            [[profiles]]
+            id = "p-rdp"
+            name = "WinBox"
+            type = "rdp"
+            host = "win.lan"
+            [profiles.options]
+            shared_folder = "~/Documents"
+
+            [[profiles]]
+            id = "p-ssh"
+            name = "Bastion"
+            type = "ssh"
+            host = "ssh.lan"
+            agent_forward = true
+            forwards = [
+                { kind = "local", spec = "8080:db:5432" },
+                { kind = "remote", spec = "9000:localhost:3000" },
+            ]
+            "#,
+        );
+        let b = Bundle {
+            profiles: s.profiles.clone(),
+            ..Default::default()
+        };
+        let out = preview(&b, &Store::default(), Policy::Skip).unwrap();
+        assert_eq!(out.notices.len(), 3, "{:?}", out.notices);
+        assert!(
+            out.notices
+                .iter()
+                .any(|n| n.contains("WinBox") && n.contains("~/Documents"))
+        );
+        assert!(
+            out.notices
+                .iter()
+                .any(|n| n.contains("Bastion") && n.contains("SSH agent"))
+        );
+        assert!(
+            out.notices
+                .iter()
+                .any(|n| n.contains("Bastion") && n.contains("9000:localhost:3000"))
+        );
+        // Skipped items do not emit security notices.
+        assert!(preview(&b, &s, Policy::Skip).unwrap().notices.is_empty());
+    }
+
+    #[test]
+    fn read_file_reads_utf8_and_rejects_invalid_bytes() {
+        let dir = test_dir::fresh("transfer-read");
+        let ok_path = dir.0.join("ok.cefiro");
+        std::fs::write(&ok_path, "hello\nworld").unwrap();
+        assert_eq!(read_file(&ok_path).unwrap(), "hello\nworld");
+
+        let bad_path = dir.0.join("bad.cefiro");
+        std::fs::write(&bad_path, [0xff, 0xfe, 0x00]).unwrap();
+        assert_eq!(read_file(&bad_path).err(), Some(OpenError::NotExport));
     }
 
     /// The cost of the default key derivation (run with `--release --ignored --nocapture`).

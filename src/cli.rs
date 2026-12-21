@@ -496,7 +496,11 @@ fn parse_ms_rdp(rest: &str) -> Result<Target, String> {
             .split_once('=')
             .ok_or_else(|| tr!("The RDP setting “{}” is not valid.", quote(&pair)).to_string())?;
         let key = key.trim().to_ascii_lowercase();
-        let value = value.split_once(':').map_or(value, |(_, v)| v).to_string();
+        let value = value
+            .strip_prefix("s:")
+            .or_else(|| value.strip_prefix("S:"))
+            .unwrap_or(value)
+            .to_string();
         match key.as_str() {
             "full address" => address = Some(value),
             "username" => user = Some(value),
@@ -987,6 +991,22 @@ mod tests {
         assert!(parse_link("rdp://full%20address=s:win&drivestoredirect=s:*").is_err());
         assert!(parse_link("rdp://username=s:john").is_err());
         assert!(parse_link("rdp://full%20address=s:2001:db8::1").is_err());
+        // Untagged values must not strip up to `:`, which would truncate host:port or hide passwords.
+        let untagged = parse_link("rdp://full%20address=win.corp:3389").unwrap();
+        assert_eq!((untagged.host.as_str(), untagged.port), ("win.corp", Some(3389)));
+        let upper = parse_link("rdp://full%20address=S:win.corp:3389&username=S:alice").unwrap();
+        assert_eq!(
+            (upper.host.as_str(), upper.port, upper.user.as_deref()),
+            ("win.corp", Some(3389), Some("alice"))
+        );
+        assert_eq!(
+            parse_link("rdp://full%20address=s:win.corp&username=alice:secret"),
+            Err(password_error())
+        );
+        assert_eq!(
+            parse_link("rdp://full%20address=s:win.corp&username=s:alice:secret"),
+            Err(password_error())
+        );
     }
 
     #[test]

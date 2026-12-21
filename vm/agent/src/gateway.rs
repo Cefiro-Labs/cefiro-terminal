@@ -29,7 +29,7 @@ use crate::proto::shared::{MAX_NESTING, ovpn};
 use crate::proto::{GatewayInfo, Latency, Vpn};
 use crate::util::{self, run};
 use crate::{clients, dns, wg};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -60,9 +60,63 @@ static GATEWAYS: OnceLock<Mutex<GatewaysState>> = OnceLock::new();
 #[derive(Default)]
 struct GatewaysState {
     map: HashMap<String, Gateway>,
-    /// Indices currently owned by an in-flight `up()` call.
-    reserved: HashSet<u32>,
+    /// Indices currently owned by an in-flight `up()` call (the new gateway
+    /// itself and, when nested, its parent's index so `down(parent)` cannot
+    /// recycle it while the child is mid-setup).
+    reserved: HashMap<u32, usize>,
     next_gen: u64,
+}
+
+impl GatewaysState {
+    fn next_index(&self) -> Option<u32> {
+        (0..MAX_GATEWAYS).find(|i| !self.reserved.contains_key(i) && self.map.values().all(|g| g.index != *i))
+    }
+
+    fn reserve(&mut self, index: u32) {
+        *self.reserved.entry(index).or_insert(0) += 1;
+    }
+
+    fn release(&mut self, index: u32) {
+        if let Some(count) = self.reserved.get_mut(&index) {
+            *count -= 1;
+            if *count == 0 {
+                self.reserved.remove(&index);
+            }
+        }
+    }
+}
+
+/// Keeps gateway indices reserved in [`GatewaysState::reserved`] until
+/// explicitly released under the lock or dropped after cleanup.
+struct ReserveGuard {
+    indices: Vec<u32>,
+}
+
+impl ReserveGuard {
+    fn new(st: &mut GatewaysState, indices: impl IntoIterator<Item = u32>) -> Self {
+        let mut kept = Vec::new();
+        for idx in indices {
+            st.reserve(idx);
+            kept.push(idx);
+        }
+        Self { indices: kept }
+    }
+
+    fn release_locked(&mut self, st: &mut GatewaysState) {
+        for idx in self.indices.drain(..) {
+            st.release(idx);
+        }
+    }
+}
+
+impl Drop for ReserveGuard {
+    fn drop(&mut self) {
+        if self.indices.is_empty() {
+            return;
+        }
+        let mut st = gateways();
+        self.release_locked(&mut st);
+    }
 }
 
 pub fn set_uplink(name: &str) {
@@ -225,18 +279,18 @@ impl Gateway {
         }
         cfg
     }
+}
 
-    /// The server the prober measures: the tunnel's first DNS server, else
-    /// the first one a resolver rule names.
-    fn latency_target(&self) -> Option<IpAddr> {
-        self.dns_config().servers.first().copied().or_else(|| {
-            self.routing
-                .dns
-                .iter()
-                .flat_map(|r| r.servers.iter())
-                .find_map(|s| s.parse().ok())
-        })
-    }
+/// The server the prober measures: the tunnel's first DNS server, else the
+/// first one a resolver rule names.
+fn latency_target(servers: &[IpAddr], routing: &Routing) -> Option<IpAddr> {
+    servers.first().copied().or_else(|| {
+        routing
+            .dns
+            .iter()
+            .flat_map(|r| r.servers.iter())
+            .find_map(|s| s.parse().ok())
+    })
 }
 
 /// Which servers resolve `name` in a gateway, and with which socket mark:
@@ -255,10 +309,24 @@ fn dns_route(name: &str, routing: &Routing, tunnel: &[IpAddr], outside: &[IpAddr
     (tunnel.to_vec(), MARK)
 }
 
-/// The socket mark for a connection to `ip`: [`MARK`] if it belongs to the
+/// DNS servers for resolving `name` through a parent gateway's tunnel: the
+/// servers of the matching resolver rule (if it names any), else the parent
+/// tunnel's DNS servers; always with [`MARK`] (never direct).
+fn parent_dns_route(name: &str, routing: &Routing, tunnel: &[IpAddr]) -> (Vec<IpAddr>, u32) {
+    if let Some(rule) = routing.rule_for(name) {
+        let own: Vec<IpAddr> = rule.servers.iter().filter_map(|s| s.parse().ok()).collect();
+        if !own.is_empty() {
+            return (own, MARK);
+        }
+    }
+    (tunnel.to_vec(), MARK)
+}
+
+/// The socket mark for a connection to `ip`: [`MARK`] if it is loopback
+/// (e.g. openconnect's local SAML callback listener) or belongs to the
 /// tunnel, [`DIRECT_MARK`] if it may go direct, `None` if it may not leave.
 fn connect_mark(ip: IpAddr, routing: &Routing) -> Option<u32> {
-    if routing.in_tunnel(ip) {
+    if ip.is_loopback() || routing.in_tunnel(ip) {
         Some(MARK)
     } else if routing.direct {
         Some(DIRECT_MARK)
@@ -497,36 +565,112 @@ fn direct_route(index: u32) -> Result<(), String> {
     .map(drop)
 }
 
-/// Rules of a gateway that others go out through: it forwards and NATs
-/// them into its tunnel, never out of its own `eth0`, and, if it has
-/// networks of its own (`routes`), only to those (and to `dns`, the servers
-/// its children resolve with). The gateway itself is not reachable from them.
-fn nest_rules(index: u32, routes: &Routing, dns: &[IpAddr]) -> Result<(), String> {
-    let only = if routes.routes.is_empty() {
-        String::new()
+/// Normalizes an IPv4 prefix to an inclusive `[start, end]` interval with host
+/// bits masked.
+fn ipv4_interval(ip: Ipv4Addr, len: u8) -> (u32, u32) {
+    if len == 0 {
+        (0, u32::MAX)
     } else {
-        let mut allowed: Vec<String> = routes
-            .nets()
-            .iter()
-            .filter(|n| n.addr.is_ipv4())
-            .map(|n| format!("{}/{}", n.addr, n.len))
-            .collect();
-        allowed.extend(dns.iter().filter(|d| d.is_ipv4()).map(|d| format!("{d}/32")));
-        if allowed.is_empty() {
-            "    iifname \"rgw*\" drop\n".to_string()
+        let mask = u32::MAX << (32 - len);
+        let start = u32::from(ip) & mask;
+        (start, start | !mask)
+    }
+}
+
+/// Merges overlapping or adjacent inclusive IPv4 intervals into minimal
+/// aligned `(network, prefix_len)` CIDRs. Returns `None` if the merged
+/// intervals cover all of `0.0.0.0/0`.
+fn normalize_ipv4_cidrs(mut intervals: Vec<(u32, u32)>) -> Option<Vec<(Ipv4Addr, u8)>> {
+    intervals.sort_unstable();
+    let mut merged: Vec<(u32, u32)> = Vec::new();
+    for (start, end) in intervals {
+        if let Some(last) = merged.last_mut()
+            && start.saturating_sub(1) <= last.1
+        {
+            last.1 = last.1.max(end);
         } else {
-            format!("    iifname \"rgw*\" ip daddr != {{ {} }} drop\n", allowed.join(", "))
+            merged.push((start, end));
+        }
+    }
+    if merged.as_slice() == [(0, u32::MAX)] {
+        return None;
+    }
+    let mut cidrs = Vec::new();
+    for (mut start, end) in merged {
+        loop {
+            let max_align = start.trailing_zeros();
+            let remaining = (end - start) as u64 + 1;
+            let max_size = 63 - remaining.leading_zeros();
+            let host_bits = max_align.min(max_size);
+            cidrs.push((Ipv4Addr::from(start), (32 - host_bits) as u8));
+            let next = start as u64 + (1u64 << host_bits);
+            if next > end as u64 {
+                break;
+            }
+            start = next as u32;
+        }
+    }
+    Some(cidrs)
+}
+
+/// Builds the nftables script for a gateway that others go out through.
+fn nest_rules_nft(routes: &Routing, dns: &[IpAddr]) -> String {
+    let (allowed_set, only) = if routes.routes.is_empty() {
+        (String::new(), String::new())
+    } else {
+        let mut intervals: Vec<(u32, u32)> = routes
+            .nets()
+            .into_iter()
+            .filter_map(|n| match n.addr {
+                IpAddr::V4(v4) => Some(ipv4_interval(v4, n.len)),
+                IpAddr::V6(_) => None,
+            })
+            .collect();
+        for ip in dns.iter().copied().chain(
+            routes
+                .dns
+                .iter()
+                .flat_map(|r| r.servers.iter())
+                .filter_map(|s| s.parse::<IpAddr>().ok()),
+        ) {
+            if let IpAddr::V4(v4) = ip {
+                intervals.push(ipv4_interval(v4, 32));
+            }
+        }
+        match normalize_ipv4_cidrs(intervals) {
+            None => (String::new(), String::new()),
+            Some(cidrs) if cidrs.is_empty() => (String::new(), "    iifname \"rgw*\" drop\n".to_string()),
+            Some(cidrs) => {
+                let elems: Vec<String> = cidrs
+                    .into_iter()
+                    .map(|(ip, len)| {
+                        if len == 32 {
+                            ip.to_string()
+                        } else {
+                            format!("{ip}/{len}")
+                        }
+                    })
+                    .collect();
+                (
+                    format!(
+                        "  set allowed {{\n    type ipv4_addr\n    flags interval\n    auto-merge\n    elements = {{ {} }}\n  }}\n",
+                        elems.join(", ")
+                    ),
+                    "    iifname \"rgw*\" ip daddr != @allowed drop\n".to_string(),
+                )
+            }
         }
     };
-    let rules = format!(
+    format!(
         "table ip cefiro_terminal_nest
 delete table ip cefiro_terminal_nest
 table ip cefiro_terminal_nest {{
-  chain forward {{ type filter hook forward priority filter; policy drop;
+{allowed_set}  chain forward {{ type filter hook forward priority filter; policy drop;
     iifname \"rgw*\" oifname \"eth0\" drop
     oifname \"rgw*\" iifname \"eth0\" drop
+    iifname \"rgw*\" oifname \"rgw*\" drop
 {only}    ct state established,related accept
-    iifname \"rgw*\" ip saddr 198.18.0.0/15 accept
+    iifname \"rgw*\" oifname != \"rgw*\" ip saddr 198.18.0.0/15 accept
   }}
   chain postrouting {{ type nat hook postrouting priority srcnat; policy accept;
     ip saddr 198.18.0.0/15 oifname != \"eth0\" oifname != \"rgw*\" masquerade
@@ -537,7 +681,16 @@ table ip cefiro_terminal_nest {{
   }}
 }}
 "
-    );
+    )
+}
+
+/// Rules of a gateway that others go out through: it forwards and NATs
+/// them into its tunnel, never out of its own `eth0` or between sibling
+/// children, and, if it has networks of its own (`routes`), only to those
+/// (and to `dns` and its resolver rules' servers). The gateway itself is not
+/// reachable from them.
+fn nest_rules(index: u32, routes: &Routing, dns: &[IpAddr]) -> Result<(), String> {
+    let rules = nest_rules_nft(routes, dns);
     run_in(index, &["sh", "-c", "echo 1 > /proc/sys/net/ipv4/ip_forward"], None)?;
     run_in(index, &["nft", "-f", "-"], Some(&rules)).map(drop)
 }
@@ -854,16 +1007,28 @@ fn openvpn_argv(
 }
 
 /// Resolves a VPN server's `host:port` inside the gateway `parent` goes out
-/// through, with that gateway's DNS and through its tunnel only.
-fn resolve_through(parent: u32, dns: &dns::DnsConfig, hostport: &str) -> Result<SocketAddr, String> {
+/// through, honoring `routing`'s conditional DNS rules and always through its
+/// tunnel ([`MARK`]).
+fn resolve_through(
+    parent: u32,
+    dns: &dns::DnsConfig,
+    routing: &Arc<Routing>,
+    hostport: &str,
+) -> Result<SocketAddr, String> {
     let bad = || msg!("invalid endpoint: {hostport}");
     let (host, port) = hostport.rsplit_once(':').ok_or_else(bad)?;
     let port: u16 = port.parse().map_err(|_| bad())?;
     let host = host.trim_start_matches('[').trim_end_matches(']').to_string();
-    let (path, servers, search) = (ns_path(parent), dns.servers.clone(), dns.search.clone());
+    let (path, servers, search, routing) = (
+        ns_path(parent),
+        dns.servers.clone(),
+        dns.search.clone(),
+        routing.clone(),
+    );
     let ips = std::thread::spawn(move || -> Result<Vec<IpAddr>, String> {
         util::enter_netns(&path)?;
-        dns::resolve_with_search(&host, &servers, &search, MARK)
+        let route = |name: &str| parent_dns_route(name, &routing, &servers);
+        dns::resolve_routed(&host, &search, &route)
     })
     .join()
     .map_err(|_| msg!("internal error while connecting"))??;
@@ -901,7 +1066,7 @@ pub fn up_with(id: &str, vpn: Vpn, parent: Option<&str>, routing: Routing) -> Re
     let stdin: Arc<Mutex<Option<ChildStdin>>> = Default::default();
     let prompt: Arc<Mutex<PromptState>> = Default::default();
     let output_tx: Arc<Mutex<Option<mpsc::Sender<OutputMsg>>>> = Default::default();
-    let (index, seq, parent) = {
+    let (index, seq, parent, mut guard) = {
         let mut st = gateways();
         if st.map.contains_key(id) {
             return Err(msg!("the gateway {id} is already up"));
@@ -931,12 +1096,12 @@ pub fn up_with(id: &str, vpn: Vpn, parent: Option<&str>, routing: Routing) -> Re
                 })
             }
         };
-        let index = (0..MAX_GATEWAYS)
-            .find(|i| !st.reserved.contains(i) && st.map.values().all(|g| g.index != *i))
+        let index = st
+            .next_index()
             .ok_or_else(|| msg!("no addresses left for more gateways"))?;
         st.next_gen = st.next_gen.wrapping_add(1);
         let seq = st.next_gen;
-        st.reserved.insert(index);
+        let guard = ReserveGuard::new(&mut st, std::iter::once(index).chain(parent.as_ref().map(|p| p.index)));
         let inherited_dns = parent.as_ref().map(|p| p.dns.servers.clone()).unwrap_or_default();
         let placeholder = Gateway {
             seq,
@@ -965,7 +1130,7 @@ pub fn up_with(id: &str, vpn: Vpn, parent: Option<&str>, routing: Routing) -> Re
             output_tx: output_tx.clone(),
         };
         st.map.insert(id.to_string(), placeholder);
-        (index, seq, parent)
+        (index, seq, parent, guard)
     };
     let parent_index = parent.as_ref().map(|p| p.index);
     let inherited = parent.as_ref().map(|p| p.dns.servers.as_slice());
@@ -1006,7 +1171,9 @@ pub fn up_with(id: &str, vpn: Vpn, parent: Option<&str>, routing: Routing) -> Re
         match &vpn {
             Vpn::Wireguard { config } => {
                 let wg = match &parent {
-                    Some(p) => wireguard_up(index, config, &log, &|hp| resolve_through(p.index, &p.dns, hp))?,
+                    Some(p) => wireguard_up(index, config, &log, &|hp| {
+                        resolve_through(p.index, &p.dns, &p.routing, hp)
+                    })?,
                     None => wireguard_up(index, config, &log, &wg::resolve_endpoint)?,
                 };
                 Ok(UpOutcome {
@@ -1110,7 +1277,11 @@ pub fn up_with(id: &str, vpn: Vpn, parent: Option<&str>, routing: Routing) -> Re
     let mut st = gateways();
     match result {
         Ok(out) => {
-            if let Some(g) = st.map.get_mut(id)
+            let parent_ok = parent
+                .as_ref()
+                .is_none_or(|p| st.map.get(&p.id).is_some_and(|pg| pg.index == p.index && pg.up));
+            if parent_ok
+                && let Some(g) = st.map.get_mut(id)
                 && g.seq == seq
             {
                 g.dns = out.dns;
@@ -1118,19 +1289,22 @@ pub fn up_with(id: &str, vpn: Vpn, parent: Option<&str>, routing: Routing) -> Re
                 g.wg_endpoints = out.wg_endpoints;
                 g.client = out.client;
                 g.up = true;
-                st.reserved.remove(&index);
+                guard.release_locked(&mut st);
                 drop(st);
                 start_prober();
                 Ok(())
             } else {
-                // `down()` removed this gateway while `up()` was still running.
+                // `down()` removed this gateway (or its parent) while `up()` was still running.
+                if st.map.get(id).is_some_and(|g| g.seq == seq) {
+                    st.map.remove(id);
+                }
                 drop(st);
                 if let Some(c) = out.client {
                     stop_client(&c, &running);
                 }
                 delete_ns(index, parent_index);
                 remove_client_dir(index, seq);
-                gateways().reserved.remove(&index);
+                drop(guard);
                 Err(msg!("the gateway {id} was cancelled while starting"))
             }
         }
@@ -1141,7 +1315,7 @@ pub fn up_with(id: &str, vpn: Vpn, parent: Option<&str>, routing: Routing) -> Re
             drop(st);
             delete_ns(index, parent_index);
             remove_client_dir(index, seq);
-            gateways().reserved.remove(&index);
+            drop(guard);
             println!("[{id}] {e}");
             Err(e)
         }
@@ -1150,19 +1324,25 @@ pub fn up_with(id: &str, vpn: Vpn, parent: Option<&str>, routing: Routing) -> Re
 
 /// Takes gateway `id` down, and first every gateway that goes out through it.
 pub fn down(id: &str) -> Result<(), String> {
-    let children: Vec<String> = gateways()
-        .map
-        .iter()
-        .filter(|(_, g)| g.parent.as_deref() == Some(id))
-        .map(|(child, _)| child.clone())
-        .collect();
-    for child in children {
-        let _ = down(&child);
-    }
-    let gw = gateways()
-        .map
-        .remove(id)
-        .ok_or_else(|| msg!("the gateway {id} doesn't exist"))?;
+    let gw = loop {
+        let mut st = gateways();
+        let children: Vec<String> = st
+            .map
+            .iter()
+            .filter(|(_, g)| g.parent.as_deref() == Some(id))
+            .map(|(child, _)| child.clone())
+            .collect();
+        if children.is_empty() {
+            break st
+                .map
+                .remove(id)
+                .ok_or_else(|| msg!("the gateway {id} doesn't exist"))?;
+        }
+        drop(st);
+        for child in children {
+            let _ = down(&child);
+        }
+    };
     if !gw.up {
         // `up()` still owns `index` in `reserved` and will clean it up when it finishes.
         println!("[{id}] {}", msg!("gateway cancelled while starting"));
@@ -1345,6 +1525,16 @@ pub fn list() -> Vec<GatewayInfo> {
     v
 }
 
+/// Snapshot of a gateway for one latency probe (no `/proc` reads under the lock).
+struct ProbeTarget {
+    index: u32,
+    client_pid: Option<u32>,
+    static_dns: Vec<IpAddr>,
+    inherited_dns: Vec<IpAddr>,
+    routing: Arc<Routing>,
+    probe: Arc<Mutex<Probe>>,
+}
+
 /// Starts, once, the thread that measures the round trip through every
 /// tunnel that is up, each one on its own thread so a dead one does not
 /// delay the others.
@@ -1353,14 +1543,21 @@ fn start_prober() {
     STARTED.get_or_init(|| {
         let _ = std::thread::Builder::new().name("latency".into()).spawn(|| {
             loop {
-                let targets: Vec<(u32, Option<IpAddr>, Arc<Mutex<Probe>>)> = gateways()
+                let targets: Vec<ProbeTarget> = gateways()
                     .map
                     .values()
                     .filter(|g| g.up && g.vpn != "none")
-                    .map(|g| (g.index, g.latency_target(), g.latency.clone()))
+                    .map(|g| ProbeTarget {
+                        index: g.index,
+                        client_pid: g.client.as_ref().map(|c| c.pid),
+                        static_dns: g.dns.clone(),
+                        inherited_dns: g.inherited_dns.clone(),
+                        routing: g.routing.clone(),
+                        probe: g.latency.clone(),
+                    })
                     .collect();
-                for (index, target, probe) in targets {
-                    std::thread::spawn(move || measure(index, target, &probe));
+                for target in targets {
+                    std::thread::spawn(move || measure(target));
                 }
                 std::thread::sleep(LATENCY_EVERY);
             }
@@ -1368,22 +1565,20 @@ fn start_prober() {
     });
 }
 
-/// One measurement of gateway `index`'s tunnel.
-fn measure(index: u32, target: Option<IpAddr>, probe: &Mutex<Probe>) {
-    let Some(server) = target else {
-        let mut p = probe.lock().unwrap();
+/// One measurement of a gateway's tunnel, running on its own disposable thread.
+fn measure(t: ProbeTarget) {
+    let servers = match t.client_pid {
+        Some(pid) => read_client_dns(pid, &t.inherited_dns).servers,
+        None => t.static_dns,
+    };
+    let Some(server) = latency_target(&servers, &t.routing) else {
+        let mut p = t.probe.lock().unwrap();
         p.target = None;
         p.error = Some(msg!("no DNS server in the tunnel to measure"));
         return;
     };
-    let path = ns_path(index);
-    let rtt = std::thread::spawn(move || -> Result<Duration, String> {
-        util::enter_netns(&path)?;
-        dns::round_trip(server, MARK, LATENCY_TIMEOUT)
-    })
-    .join()
-    .unwrap_or_else(|_| Err(msg!("internal error while connecting")));
-    let mut p = probe.lock().unwrap();
+    let rtt = util::enter_netns(&ns_path(t.index)).and_then(|()| dns::round_trip(server, MARK, LATENCY_TIMEOUT));
+    let mut p = t.probe.lock().unwrap();
     if p.target != Some(server) {
         // Another server: an older sample would name the wrong one.
         p.last = None;
@@ -1416,13 +1611,14 @@ pub fn kick() -> Vec<String> {
     struct KickTarget {
         id: String,
         index: u32,
+        depth: usize,
         vpn: &'static str,
         client: Option<Arc<ClientHandle>>,
         wg_eps: Vec<(String, String)>,
-        /// The gateway it goes through and its DNS, to resolve endpoints there.
-        through: Option<(u32, dns::DnsConfig)>,
+        /// The gateway it goes through, its DNS and routing rules, to resolve endpoints there.
+        through: Option<(u32, dns::DnsConfig, Arc<Routing>)>,
     }
-    let gws: Vec<KickTarget> = {
+    let mut gws: Vec<KickTarget> = {
         let st = gateways();
         st.map
             .iter()
@@ -1430,6 +1626,7 @@ pub fn kick() -> Vec<String> {
             .map(|(id, g)| KickTarget {
                 id: id.clone(),
                 index: g.index,
+                depth: g.depth,
                 vpn: g.vpn,
                 client: g.client.clone(),
                 wg_eps: g.wg_endpoints.clone(),
@@ -1437,15 +1634,18 @@ pub fn kick() -> Vec<String> {
                     .parent
                     .as_ref()
                     .and_then(|p| st.map.get(p))
-                    .map(|p| (p.index, p.dns_config())),
+                    .map(|p| (p.index, p.dns_config(), p.routing.clone())),
             })
             .collect()
     };
+    // Renew parent tunnels before nested children that depend on them.
+    gws.sort_by_key(|t| (t.depth, t.index));
     let mut done = vec![];
     for t in gws {
         let KickTarget {
             id,
             index,
+            depth: _,
             vpn,
             client,
             wg_eps,
@@ -1457,7 +1657,7 @@ pub fn kick() -> Vec<String> {
                 let a1 = link_addr(index, 1).to_string();
                 for (pk, hostport) in &wg_eps {
                     let resolved = match &through {
-                        Some((p, dns)) => resolve_through(*p, dns, hostport),
+                        Some((p, dns, routing)) => resolve_through(*p, dns, routing, hostport),
                         None => wg::resolve_endpoint(hostport),
                     };
                     if let Ok(addr) = resolved
@@ -1699,20 +1899,91 @@ mod tests {
         );
         assert_eq!(connect_mark(ip("10.20.3.4"), &r), Some(MARK));
         assert_eq!(connect_mark(ip("93.184.216.34"), &r), Some(DIRECT_MARK));
-        // Without `direct`, what is outside the networks never leaves.
+        // Without `direct`, what is outside the networks never leaves — except loopback
+        // (e.g. Cisco AnyConnect's local SAML callback listener on 127.0.0.1:29786).
         let closed = Routing {
             direct: false,
             ..r.clone()
         };
         assert_eq!(connect_mark(ip("93.184.216.34"), &closed), None);
+        assert_eq!(connect_mark(ip("127.0.0.1"), &closed), Some(MARK));
+        assert_eq!(connect_mark(ip("::1"), &closed), Some(MARK));
+        assert_eq!(connect_mark(ip("127.0.0.1"), &r), Some(MARK));
         assert_eq!(
             dns_route("example.com", &closed, &tunnel, &outside),
             (tunnel.clone(), MARK)
         );
+        // Nested resolution through a parent honors conditional DNS rules and always uses `MARK`.
+        assert_eq!(
+            parent_dns_route("db.corp.test", &r, &tunnel),
+            (vec![ip("10.20.0.53")], MARK)
+        );
+        assert_eq!(parent_dns_route("example.com", &r, &tunnel), (tunnel.clone(), MARK));
         // No rules: everything through the tunnel, as before.
         let all = Routing::default();
         assert_eq!(connect_mark(ip("93.184.216.34"), &all), Some(MARK));
         assert_eq!(dns_route("example.com", &all, &tunnel, &outside), (tunnel, MARK));
+    }
+
+    #[test]
+    fn nest_rules_isolate_siblings_and_normalize_allowed_set() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+
+        // Overlapping route + DNS IP, unmasked host bits, and conditional DNS server IPs.
+        let r = Routing::parse(
+            "10.66.0.5/24, 10.66.0.0/24",
+            false,
+            "corp.test = 172.16.0.53, fd00::53",
+            "",
+        )
+        .unwrap();
+        let nft = nest_rules_nft(&r, &[ip("10.66.0.1"), ip("10.66.0.1")]);
+        assert!(nft.contains("iifname \"rgw*\" oifname \"rgw*\" drop"), "{nft}");
+        assert!(
+            nft.contains("iifname \"rgw*\" oifname != \"rgw*\" ip saddr 198.18.0.0/15 accept"),
+            "{nft}"
+        );
+        assert!(nft.contains("flags interval"), "{nft}");
+        assert!(nft.contains("auto-merge"), "{nft}");
+        assert!(nft.contains("elements = { 10.66.0.0/24, 172.16.0.53 }"), "{nft}");
+        assert!(nft.contains("iifname \"rgw*\" ip daddr != @allowed drop"), "{nft}");
+        assert!(!nft.contains("10.66.0.5"), "host bits must be masked: {nft}");
+        assert!(!nft.contains("10.66.0.1"), "overlapping DNS IP must merge: {nft}");
+
+        // `0.0.0.0/0` allows all IPv4, omitting the allowed set entirely.
+        let full = Routing::parse("0.0.0.0/0, 10.0.0.0/8", false, "", "").unwrap();
+        let nft_full = nest_rules_nft(&full, &[ip("10.0.0.1")]);
+        assert!(
+            nft_full.contains("iifname \"rgw*\" oifname \"rgw*\" drop"),
+            "{nft_full}"
+        );
+        assert!(!nft_full.contains("@allowed"), "{nft_full}");
+        assert!(!nft_full.contains("set allowed"), "{nft_full}");
+
+        // IPv6-only routes with no IPv4 DNS drop IPv4 forwarding from children.
+        let v6_only = Routing::parse("fd00::/8", false, "", "").unwrap();
+        let nft_v6 = nest_rules_nft(&v6_only, &[]);
+        assert!(nft_v6.contains("    iifname \"rgw*\" drop\n"), "{nft_v6}");
+        assert!(!nft_v6.contains("set allowed"), "{nft_v6}");
+    }
+
+    #[test]
+    fn reserved_parent_index_is_refcounted_until_released() {
+        let mut st = GatewaysState::default();
+        let mut g1 = ReserveGuard::new(&mut st, [1, 0]);
+        let mut g2 = ReserveGuard::new(&mut st, [2, 0]);
+        assert_eq!(st.reserved.get(&0), Some(&2));
+        assert_eq!(st.next_index(), Some(3));
+        g1.release_locked(&mut st);
+        assert_eq!(
+            st.reserved.get(&0),
+            Some(&1),
+            "parent stays pinned while second child is in flight"
+        );
+        assert_eq!(st.next_index(), Some(1));
+        g2.release_locked(&mut st);
+        assert!(!st.reserved.contains_key(&0));
+        assert_eq!(st.next_index(), Some(0));
     }
 
     #[test]

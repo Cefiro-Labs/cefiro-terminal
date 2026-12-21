@@ -243,18 +243,20 @@ impl SnippetsDialog {
         if self.busy || (self.editing.is_some() && !self.dirty(cx)) {
             return;
         }
-        let (name, text) = self.draft(cx);
+        let (draft_name, text) = self.draft(cx);
         let id = self.editing.clone();
-        if let Err(e) = self.library.validate(id.as_deref(), &name, &text) {
+        if let Err(e) = self.library.validate(id.as_deref(), &draft_name, &text) {
             self.fail(e, window, cx);
             return;
         }
         self.busy = true;
         self.error = None;
         cx.notify();
+        let saved_name = draft_name.trim().to_string();
+        let saved_text = text.clone();
         let snippet = Snippet {
             id: id.clone().unwrap_or_else(crate::snippets::new_id),
-            name: name.trim().to_string(),
+            name: saved_name.clone(),
             text,
         };
         cx.spawn_in(window, async move |this, cx| {
@@ -278,7 +280,16 @@ impl SnippetsDialog {
                     Ok(Ok(lib)) => {
                         d.library = lib;
                         d.editing = Some(saved_id);
-                        d.baseline = d.draft(cx);
+                        let (trim_field, baseline) =
+                            saved_baseline(d.name.read(cx).text(), &draft_name, saved_name, saved_text);
+                        if trim_field {
+                            let name = baseline.0.clone();
+                            d.name.update(cx, |i, cx| {
+                                i.set_text(name);
+                                cx.notify();
+                            });
+                        }
+                        d.baseline = baseline;
                         d.flash(tr!("Snippet saved").into(), cx);
                     }
                     Ok(Err(invalid)) => d.fail(invalid, window, cx),
@@ -346,6 +357,10 @@ impl SnippetsDialog {
                     Err(e) => {
                         if let Ok(lib) = crate::snippets::load() {
                             d.library = lib;
+                            if !d.dirty(cx) {
+                                let target = reload_target(&d.library, d.editing.as_deref());
+                                d.show(target, window, cx);
+                            }
                         }
                         d.error = Some((None, e));
                     }
@@ -569,5 +584,74 @@ impl Render for SnippetsDialog {
                             .on_click(cx.listener(|d, _, window, cx| d.save(window, cx))),
                     ),
             )
+    }
+}
+
+/// Which snippet to show after reloading `library`: the one already open if it
+/// still exists, otherwise the first one in the library.
+fn reload_target(library: &Library, editing: Option<&str>) -> Option<String> {
+    editing
+        .filter(|id| library.find(id).is_some())
+        .map(str::to_owned)
+        .or_else(|| library.snippets.first().map(|s| s.id.clone()))
+}
+
+/// After saving `(saved_name, saved_text)` from `draft_name`: whether the name
+/// field should be updated to the trimmed `saved_name` (only when the user did
+/// not edit it while saving), and the baseline to compare against future drafts.
+fn saved_baseline(
+    current_name: &str,
+    draft_name: &str,
+    saved_name: String,
+    saved_text: String,
+) -> (bool, (String, String)) {
+    let trim_field = draft_name != saved_name && current_name == draft_name;
+    (trim_field, (saved_name, saved_text))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Library, Snippet, reload_target, saved_baseline};
+
+    fn snip(id: &str, name: &str, text: &str) -> Snippet {
+        Snippet {
+            id: id.into(),
+            name: name.into(),
+            text: text.into(),
+        }
+    }
+
+    #[test]
+    fn reload_target_keeps_current_or_falls_back_to_first() {
+        let lib = Library {
+            snippets: vec![snip("a", "First", "echo 1"), snip("b", "Second", "echo 2")],
+        };
+        assert_eq!(reload_target(&lib, Some("b")).as_deref(), Some("b"));
+        assert_eq!(reload_target(&lib, Some("gone")).as_deref(), Some("a"));
+        assert_eq!(reload_target(&lib, None).as_deref(), Some("a"));
+        assert_eq!(reload_target(&Library::default(), Some("gone")), None);
+    }
+
+    #[test]
+    fn saved_baseline_keeps_in_flight_edits_dirty() {
+        // No edits during save, already trimmed.
+        let (trim, base) = saved_baseline("Deploy", "Deploy", "Deploy".into(), "make deploy".into());
+        assert!(!trim);
+        assert_eq!(base, ("Deploy".into(), "make deploy".into()));
+
+        // Leading/trailing spaces trimmed on save, untouched during save: field is updated and clean.
+        let (trim, base) = saved_baseline("  Deploy  ", "  Deploy  ", "Deploy".into(), "make deploy".into());
+        assert!(trim);
+        assert_eq!(base, ("Deploy".into(), "make deploy".into()));
+
+        // User typed more text while fsync was in flight: baseline reflects what was saved, so draft stays dirty.
+        let (trim, base) = saved_baseline("Deploy", "Deploy", "Deploy".into(), "make deploy".into());
+        assert!(!trim);
+        assert_ne!(("Deploy".to_string(), "make deploy --prod".to_string()), base);
+
+        // User edited the name while fsync was in flight: don't clobber their edit, and draft stays dirty.
+        let (trim, base) = saved_baseline("  Deploy 2", "  Deploy  ", "Deploy".into(), "make deploy".into());
+        assert!(!trim);
+        assert_ne!(("  Deploy 2".to_string(), "make deploy".to_string()), base);
     }
 }

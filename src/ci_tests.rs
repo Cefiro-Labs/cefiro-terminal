@@ -101,34 +101,65 @@ fn no_expressions_inside_run_scripts() {
     assert!(scripts >= 10, "only {scripts} run scripts found");
 }
 
+fn check_permissions(name: &str, text: &str) -> Result<Vec<String>, String> {
+    let lines: Vec<&str> = text.lines().collect();
+    if !lines.iter().any(|l| l.starts_with("permissions:")) {
+        return Err(format!("{name}: needs top-level permissions"));
+    }
+    let mut writes = Vec::new();
+    for (i, l) in lines.iter().enumerate() {
+        let Some(rest) = l.trim_start().strip_prefix("permissions:") else {
+            continue;
+        };
+        let inline = rest.split('#').next().unwrap_or("").trim();
+        if !inline.is_empty() {
+            if inline == "{}" {
+                continue;
+            }
+            return Err(format!("{name}:{}: unexpected inline permissions `{inline}`", i + 1));
+        }
+        let base = indent(l);
+        for (j, scope) in lines[i + 1..]
+            .iter()
+            .enumerate()
+            .take_while(|(_, s)| indent(s) > base && !s.trim().is_empty())
+        {
+            match scope.trim() {
+                "contents: read" => {}
+                "contents: write" => writes.push(name.to_string()),
+                other => return Err(format!("{name}:{}: unexpected permission `{other}`", i + j + 2)),
+            }
+        }
+    }
+    Ok(writes)
+}
+
 #[test]
 fn token_permissions_stay_narrow() {
     let mut writes = Vec::new();
     for (name, text) in workflows() {
-        let lines: Vec<&str> = text.lines().collect();
-        assert!(
-            lines.iter().any(|l| l.starts_with("permissions:")),
-            "{name}: needs top-level permissions"
-        );
-        for (i, l) in lines.iter().enumerate() {
-            if l.trim_start() != "permissions:" {
-                continue;
-            }
-            let base = indent(l);
-            for scope in lines[i + 1..]
-                .iter()
-                .take_while(|s| indent(s) > base && !s.trim().is_empty())
-            {
-                match scope.trim() {
-                    "contents: read" => {}
-                    "contents: write" => writes.push(name.clone()),
-                    other => panic!("{name}:{}: unexpected permission `{other}`", i + 2),
-                }
-            }
+        match check_permissions(&name, &text) {
+            Ok(w) => writes.extend(w),
+            Err(e) => panic!("{e}"),
         }
     }
     // Only the release job publishes (creates the GitHub Release).
     assert_eq!(writes, ["release.yml"]);
+}
+
+#[test]
+fn inline_permissions_are_caught() {
+    assert!(check_permissions("ok.yml", "permissions: {}\n").is_ok());
+    assert!(check_permissions("ok.yml", "permissions:\n  contents: read\n").is_ok());
+    assert!(check_permissions("bad.yml", "permissions: write-all\n").is_err());
+    assert!(check_permissions("bad.yml", "permissions: { contents: write }\n").is_err());
+    assert!(
+        check_permissions(
+            "bad.yml",
+            "permissions:\n  contents: read\njobs:\n  a:\n    permissions: read-all\n",
+        )
+        .is_err()
+    );
 }
 
 #[test]

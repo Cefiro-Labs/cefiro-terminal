@@ -1886,12 +1886,11 @@ impl Conn {
             }
         }
         // A newer connection of the group restarted the forwards: they are its own now.
-        let current = std::ptr::eq(
-            group.live.lock().unwrap_or_else(|e| e.into_inner()).as_ptr(),
-            self as *const Conn,
-        );
-        if current {
-            group.forwards.stop_all();
+        {
+            let live = group.live.lock().unwrap_or_else(|e| e.into_inner());
+            if std::ptr::eq(live.as_ptr(), self as *const Conn) {
+                group.forwards.stop_all();
+            }
         }
         self.extras.agent.store(false, std::sync::atomic::Ordering::Release);
         *self.extras.x11.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -2081,8 +2080,11 @@ async fn connection(target: &SshTarget, group: &Group, tty: &Tty) -> Result<(Arc
         extras,
         shells: std::sync::Mutex::new(1),
     });
-    *group.live.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&conn);
-    group.forwards.start_all(&handle);
+    {
+        let mut live = group.live.lock().unwrap_or_else(|e| e.into_inner());
+        *live = Arc::downgrade(&conn);
+        group.forwards.start_all(&handle);
+    }
     for f in group.forwards.specs() {
         tty.info(&tr!("Forwarding: {}", f.describe()));
     }

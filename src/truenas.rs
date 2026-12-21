@@ -876,7 +876,11 @@ impl Event {
                 return Some(Event::Ended {
                     collection: p.get("collection").and_then(Value::as_str).map(String::from),
                     sub: None,
-                    reason: p.get("error").map(|e| rpc_error(e).reason).unwrap_or_default(),
+                    reason: p
+                        .get("error")
+                        .filter(|e| !e.is_null())
+                        .map(|e| rpc_error(e).reason)
+                        .unwrap_or_default(),
                 });
             }
             Some(_) => return None,
@@ -890,7 +894,11 @@ impl Event {
                 return Some(Event::Ended {
                     collection: None,
                     sub: v.get("id").and_then(Value::as_str).map(String::from),
-                    reason: v.get("error").map(|e| rpc_error(e).reason).unwrap_or_default(),
+                    reason: v
+                        .get("error")
+                        .filter(|e| !e.is_null())
+                        .map(|e| rpc_error(e).reason)
+                        .unwrap_or_default(),
                 });
             }
             _ => return None,
@@ -1503,7 +1511,10 @@ fn vm_display(devices: &[Value]) -> Option<Display> {
             .map(str::trim)
             .filter(|b| !b.is_empty() && !matches!(*b, "0.0.0.0" | "::" | "[::]"))
             .map(String::from);
-        let (password, password_set) = clear_password(a.get("password").or_else(|| a.get("vnc_password")));
+        let (password, mut password_set) = clear_password(a.get("password").or_else(|| a.get("vnc_password")));
+        if a.get("password_configured").and_then(Value::as_bool) == Some(true) {
+            password_set = true;
+        }
         let web = a
             .get("web")
             .or_else(|| a.get("vnc_web"))
@@ -2119,19 +2130,21 @@ async fn display_ws(api: &mut ApiConn, target: &TrueNasTarget, res: &TrueNasReso
         .call("vm.get_display_web_uri", json!([id, hh, {"protocol": "HTTPS"}]))
         .await?;
     let uri = web_uri_from(&v, &hh).map_err(list_err)?;
+    let display_port = display_uri_port(&uri, target.port);
+    let display_hh = host_header(&target.host, display_port);
     let path =
         display_ws_path(&uri).ok_or_else(|| anyhow!("{}", tr!("TrueNAS returned an untrusted display address.")))?;
     let stream = open_checked(
         &SERVICE,
         target.gateway.as_ref(),
         &target.host,
-        target.port,
+        display_port,
         &target.user,
         Some(tty),
     )
     .await
     .map_err(list_err)?;
-    let ws = WsConn::connect(stream, &path, &hh, &[], Some("binary")).await?;
+    let ws = WsConn::connect(stream, &path, &display_hh, &[], Some("binary")).await?;
     Ok(Box::new(crate::web::ws_into_byte_stream(ws)))
 }
 
@@ -2245,48 +2258,54 @@ async fn run_machine(
         else {
             bail!("{}", tr!("“{}” has no VNC display.", r.name));
         };
-        let opened = match bind.as_deref().filter(|b| is_loopback(b)) {
-            Some(b) if !web => Err(anyhow!(
+        let loopback = bind.as_deref().filter(|b| is_loopback(b));
+        let opened = if let Some(b) = loopback.filter(|_| !web) {
+            Err(anyhow!(
                 "{}",
                 tr!(
                     "The VNC display of “{}” only listens on {bind}; in TrueNAS, turn on its web display, or set its bind address to one this Mac can reach (or 0.0.0.0).",
                     r.name,
                     bind = b
                 )
-            )),
-            Some(b) => {
-                tty.info(&tr!(
-                    "The VNC display of “{}” only listens on {bind}: opening it through TrueNAS's web display…",
-                    r.name,
-                    bind = b
-                ));
-                tokio::select! {
-                    s = display_ws(&mut api, target, &r, tty) => s,
-                    _ = crate::remote::until_closed(input) => return Ok(()),
+            ))
+        } else {
+            // Ask for the password before opening the stream so no TCP/WebSocket
+            // sits idle pre-handshake waiting for input.
+            let password = match password {
+                Some(p) => Some(p),
+                None if password_set => {
+                    let prompt = tr!("VNC password of “{}”: ", r.name);
+                    let p = tokio::select! {
+                        p = tty.read_line(&prompt, false) => p?,
+                        _ = crate::remote::until_closed(input) => return Ok(()),
+                    };
+                    Some(p)
                 }
-            }
-            None => tokio::select! {
-                s = open_vnc_direct(target, &r, bind.as_deref(), port, tty) => s,
-                _ = crate::remote::until_closed(input) => return Ok(()),
-            },
+                None => None,
+            };
+            let stream = match loopback {
+                Some(b) => {
+                    tty.info(&tr!(
+                        "The VNC display of “{}” only listens on {bind}: opening it through TrueNAS's web display…",
+                        r.name,
+                        bind = b
+                    ));
+                    tokio::select! {
+                        s = display_ws(&mut api, target, &r, tty) => s,
+                        _ = crate::remote::until_closed(input) => return Ok(()),
+                    }
+                }
+                None => tokio::select! {
+                    s = open_vnc_direct(target, &r, bind.as_deref(), port, tty) => s,
+                    _ = crate::remote::until_closed(input) => return Ok(()),
+                },
+            };
+            stream.map(|s| (s, password))
         };
         match opened {
-            Ok(stream) => {
+            Ok((stream, password)) => {
                 // The API is not needed while the display is shown.
                 drop(api);
-                // Users who may not see the password type it.
-                let password = match password {
-                    Some(p) => Some(p),
-                    None if password_set || r.api == Api::Vm => {
-                        let prompt = tr!("VNC password of “{}”: ", r.name);
-                        let p = tokio::select! {
-                            p = tty.read_line(&prompt, false) => p?,
-                            _ = crate::remote::until_closed(input) => return Ok(()),
-                        };
-                        Some(p)
-                    }
-                    None => None,
-                };
                 return crate::vnc_client::run_rfb_stream(stream, password, &target.vnc_options, tty, remote, input)
                     .await;
             }
@@ -2917,6 +2936,7 @@ async fn follow(
                     let Ok((snapshot, _)) = load(api).await else {
                         return Followed::Lost;
                     };
+                    heard = tokio::time::Instant::now();
                     // Events that arrived meanwhile are still read: their
                     // list may have been answered before the change.
                     dirty.clear();
@@ -2940,6 +2960,7 @@ async fn follow(
                     }
                     match read_changed(api, list, ids).await {
                         Ok(evs) => {
+                            heard = tokio::time::Instant::now();
                             for ev in evs {
                                 if events.send(ev).is_err() {
                                     return Followed::Closed;
@@ -3290,6 +3311,33 @@ fn web_uri_from(v: &Value, host_header: &str) -> std::result::Result<String, Lis
     ))
 }
 
+/// The TCP port of a display URI: its explicit `:port`, `443` when an explicit
+/// `https://` URI omits `:port`, or `default_port` for a relative URI before
+/// normalization.
+pub(crate) fn display_uri_port(uri: &str, default_port: u16) -> u16 {
+    let Some(rest) = uri.strip_prefix("https://") else {
+        return default_port;
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let auth = &rest[..end];
+    if let Some(after_bracket) = auth.strip_prefix('[') {
+        match after_bracket.split_once(']') {
+            Some((_, "")) => 443,
+            Some((_, tail)) => tail
+                .strip_prefix(':')
+                .and_then(|p| p.parse::<u16>().ok())
+                .filter(|&p| p > 0)
+                .unwrap_or(default_port),
+            None => default_port,
+        }
+    } else {
+        match auth.split_once(':') {
+            Some((_, p)) => p.parse::<u16>().ok().filter(|&p| p > 0).unwrap_or(default_port),
+            None => 443,
+        }
+    }
+}
+
 /// `uri` (on the server) as the browser reaches it through a loopback
 /// tunnel on `port`: same path, on `https://127.0.0.1:{port}`.
 pub fn via_local_port(uri: &str, port: u16) -> Option<String> {
@@ -3408,6 +3456,37 @@ mod tests {
         assert_eq!(
             (bind.as_deref(), password, password_set),
             (Some("127.0.0.1"), None, true)
+        );
+        // Redacted password indicated via `password_configured: true`, and passwordless VM.
+        let redacted = parse_vm(&json!({
+            "id": 8, "name": "redacted", "status": {"state": "RUNNING"},
+            "devices": [{"attributes": {"dtype": "DISPLAY", "type": "VNC", "port": 5900, "password": "", "password_configured": true}}]
+        }))
+        .unwrap();
+        assert_eq!(
+            redacted.display,
+            Some(Display::Vnc {
+                port: 5900,
+                bind: None,
+                password: None,
+                password_set: true,
+                web: false,
+            })
+        );
+        let passwordless = parse_vm(&json!({
+            "id": 9, "name": "open", "status": {"state": "RUNNING"},
+            "devices": [{"attributes": {"dtype": "DISPLAY", "type": "VNC", "port": 5900, "password": "", "password_configured": false}}]
+        }))
+        .unwrap();
+        assert_eq!(
+            passwordless.display,
+            Some(Display::Vnc {
+                port: 5900,
+                bind: None,
+                password: None,
+                password_set: false,
+                web: false,
+            })
         );
         // Unreachable from the Mac: the serial console instead…
         assert_eq!(local.probe().primary, Some(ResolvedConsole::Text));
@@ -3565,6 +3644,36 @@ mod tests {
             "https://nas:443/vm/display/7/spice_auto.html"
         );
         assert!(web_uri_from(&json!({"error": "no display", "uri": null}), "nas:443").is_err());
+
+        // Subscription-ended events treat JSON `error: null` as an empty reason.
+        assert_eq!(
+            Event::of(&json!({
+                "jsonrpc": "2.0",
+                "method": "notify_unsubscribed",
+                "params": {"collection": "vm.query", "error": null}
+            })),
+            Some(Event::Ended {
+                collection: Some("vm.query".into()),
+                sub: None,
+                reason: String::new(),
+            })
+        );
+        assert_eq!(
+            Event::of(&json!({"msg": "nosub", "id": "s1", "error": null})),
+            Some(Event::Ended {
+                collection: None,
+                sub: Some("s1".into()),
+                reason: String::new(),
+            })
+        );
+        assert_eq!(
+            Event::of(&json!({"msg": "nosub", "id": "s2", "error": {"reason": "denied"}})),
+            Some(Event::Ended {
+                collection: None,
+                sub: Some("s2".into()),
+                reason: "denied".into(),
+            })
+        );
     }
 
     /// A fake middleware (JSON-RPC, or the older protocol) answering with
@@ -4523,11 +4632,49 @@ mod tests {
         );
         assert_eq!(via_local_port("http://nas/x", 1), None);
 
-        // The web display: TrueNAS's WebSocket, on the API's address.
+        // Display URI port extraction: IPv4, IPv6, explicit port, omitted port (443), relative.
+        assert_eq!(
+            display_uri_port("https://192.168.1.10:5901/vm/display/7/vnc.html", 8443),
+            5901
+        );
+        assert_eq!(
+            display_uri_port("https://192.168.1.10/vm/display/7/vnc.html", 8443),
+            443
+        );
+        assert_eq!(
+            display_uri_port("https://[fd00::1]:5901/vm/display/7/vnc.html", 8443),
+            5901
+        );
+        assert_eq!(display_uri_port("https://[fd00::1]/vm/display/7/vnc.html", 8443), 443);
+        assert_eq!(display_uri_port("/vm/display/7/vnc.html", 8443), 8443);
+        assert_eq!(
+            display_uri_port("https://nas.lan:8443/vm/display/7/vnc.html", 443),
+            8443
+        );
+
+        // The web display: TrueNAS's WebSocket, on the port returned by vm.get_display_web_uri.
         let host = "127.0.0.1";
         let (port, nas) = fake_nas(host, Nas::new(false));
+        let display_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        display_listener.set_nonblocking(true).unwrap();
+        let display_port = display_listener.local_addr().unwrap().port();
+        crate::web::fake::register(host, display_port);
+        nas.lock().unwrap().display_uri = format!(
+            "https://{host}:{display_port}/vm/display/7/vnc.html?autoconnect=1&path=vm%2Fdisplay%2F7%2Fwebsockify"
+        );
         runtime().block_on(async {
             use tokio::io::AsyncReadExt;
+            let disp_server = tokio::spawn(async move {
+                let listener = tokio::net::TcpListener::from_std(display_listener).unwrap();
+                let (sock, _) = listener.accept().await.unwrap();
+                let (_, headers, mut ws) = crate::web::tests::accept_ws_at(sock, &["/vm/display/7/websockify"])
+                    .await
+                    .unwrap();
+                let expected_host = format!("{host}:{display_port}");
+                assert_eq!(headers.get("host").map(String::as_str), Some(expected_host.as_str()));
+                server_send_ws_bin(&mut ws.stream, b"RFB 003.008\n").await;
+                let _ = ws.read_msg().await;
+            });
             let mut api = open_quiet(host, port, TrueNasAuth::ApiKey, "admin", "1-key", None)
                 .await
                 .unwrap();
@@ -4540,6 +4687,55 @@ mod tests {
             let mut banner = [0u8; 12];
             stream.read_exact(&mut banner).await.unwrap();
             assert_eq!(&banner, b"RFB 003.008\n");
+            drop(stream);
+            disp_server.await.unwrap();
+        });
+
+        // Loopback VNC with web=false fails before prompting for VNC password.
+        nas.lock().unwrap().vms = vec![json!({"id": 7, "name": "lab", "status": {"state": "RUNNING"},
+            "devices": [{"attributes": {"dtype": "DISPLAY", "type": "VNC", "port": 5900, "bind": "127.0.0.1", "web": false, "password_configured": true}}]})];
+        runtime().block_on(async {
+            let target = TrueNasTarget {
+                mode: TrueNasMode::Machine,
+                resource: ResourceKind::Vm,
+                machine: "lab".into(),
+                console: ConsoleKind::Vnc,
+                ..nas_target(host, port)
+            };
+            let (screen_tx, screen_rx) = flume::bounded(256);
+            let (keys_tx, keys_rx) = flume::unbounded();
+            let (resize_tx, resize_rx) = flume::unbounded();
+            keys_tx.send(b"1-key\r".to_vec()).unwrap();
+            let session = Session::from_streams(
+                GridSize { cols: 80, rows: 24 },
+                Box::new(ChanReader {
+                    rx: flume::unbounded().1,
+                    pending: Vec::new(),
+                }),
+                Box::new(ChanWriter(flume::unbounded().0)),
+                Box::new(TermResizer(resize_tx)),
+            );
+            let (remote, input) = Remote::new(session.waker());
+            let tty = Tty::new(screen_tx.clone(), keys_rx.clone());
+            let mut size = GridSize { cols: 80, rows: 24 };
+            let err = tokio::time::timeout(
+                Duration::from_secs(5),
+                run_machine(
+                    &target, &tty, &remote, &input, &screen_tx, &keys_rx, &resize_rx, &mut size,
+                ),
+            )
+            .await
+            .expect("must not block prompting for VNC password")
+            .unwrap_err();
+            assert!(format!("{err:#}").contains("only listens on 127.0.0.1"), "{err:#}");
+            let output: String = screen_rx
+                .drain()
+                .map(|c| String::from_utf8_lossy(&c).into_owned())
+                .collect();
+            assert!(
+                !output.contains("VNC password"),
+                "must not prompt before loopback check: {output}"
+            );
         });
 
         // VNC that can't be reached, in Auto: the serial console instead.

@@ -631,7 +631,7 @@ impl ProxmoxView {
         self.dashboard.error = None;
         cx.notify();
 
-        let target = self.target.clone();
+        let target = self.active_target();
         let cached_secret = self.dashboard.session_secret.clone();
         let node = res.node.clone();
         let kind = res.resource;

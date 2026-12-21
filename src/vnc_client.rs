@@ -9,7 +9,7 @@ mod vencrypt;
 use std::collections::VecDeque;
 #[cfg(not(test))]
 use std::sync::OnceLock;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -171,7 +171,7 @@ pub fn connect_session(target: VncTarget) -> Session {
         remote.offer_clipboard.store(o.clipboard.to_remote(), Relaxed);
         remote.cmd_as_ctrl.store(o.cmd_as_ctrl, Relaxed);
         remote.actual_size.store(o.actual_size, Relaxed);
-        remote.view_only.store(o.view_only, Relaxed);
+        remote.view_only.store(o.view_only, Ordering::Release);
     }
     session.remote = Some(remote.clone());
     session.link = remote.link.clone();
@@ -244,11 +244,51 @@ pub fn set_clipboard(text: &str) {
     pbcopy(text);
 }
 
-/// The change the Mac's clipboard is at since this app last wrote a remote's
-/// text to it; held while writing, so that write is never taken for a copy
-/// the user made.
+/// Tracks our own background `pbcopy` writes so [`copied_on_mac_since`] never
+/// mistakes them for a user copy, and never blocks callers across `/usr/bin/pbcopy`
+/// spawn, stdin I/O, or `wait()`.
+struct OwnClipboard {
+    in_flight: AtomicUsize,
+    last_change: Mutex<Option<isize>>,
+}
+
+impl OwnClipboard {
+    const fn new() -> Self {
+        Self {
+            in_flight: AtomicUsize::new(0),
+            last_change: Mutex::new(None),
+        }
+    }
+
+    fn begin_write(&self) {
+        self.in_flight.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn finish_write(&self, count: usize, change: Option<isize>) {
+        if let Some(change) = change {
+            *self.last_change.lock().unwrap_or_else(|e| e.into_inner()) = Some(change);
+        }
+        self.in_flight.fetch_sub(count, Ordering::Release);
+    }
+
+    fn copied_since(&self, mark: isize, read_now: impl FnOnce() -> isize) -> bool {
+        if self.in_flight.load(Ordering::Acquire) > 0 {
+            return false;
+        }
+        let now = read_now();
+        if now == mark {
+            return false;
+        }
+        if self.in_flight.load(Ordering::Acquire) > 0 {
+            return false;
+        }
+        let own = *self.last_change.lock().unwrap_or_else(|e| e.into_inner());
+        own != Some(now)
+    }
+}
+
 #[cfg(not(test))]
-static OWN_CHANGE: Mutex<isize> = Mutex::new(-1);
+static OWN_CLIPBOARD: OwnClipboard = OwnClipboard::new();
 
 /// Where the Mac's clipboard is now, for [`copied_on_mac_since`].
 pub(crate) fn clipboard_mark() -> isize {
@@ -264,11 +304,7 @@ pub(crate) fn copied_on_mac_since(mark: isize) -> bool {
     #[cfg(test)]
     return clipboard_mark() != mark;
     #[cfg(not(test))]
-    {
-        let own = OWN_CHANGE.lock().unwrap_or_else(|e| e.into_inner());
-        let now = clipboard_mark();
-        now != mark && now != *own
-    }
+    OWN_CLIPBOARD.copied_since(mark, clipboard_mark)
 }
 
 #[cfg(test)]
@@ -285,11 +321,12 @@ fn pbcopy(text: &str) {
         std::thread::spawn(move || {
             use std::io::Write;
             while let Ok(mut latest) = rx.recv() {
+                let mut count = 1usize;
                 while let Ok(newer) = rx.try_recv() {
                     latest = newer;
+                    count += 1;
                 }
-                let mut own = OWN_CHANGE.lock().unwrap_or_else(|e| e.into_inner());
-                if let Ok(mut p) = std::process::Command::new("/usr/bin/pbcopy")
+                let changed = if let Ok(mut p) = std::process::Command::new("/usr/bin/pbcopy")
                     .env("LC_CTYPE", "UTF-8")
                     .stdin(std::process::Stdio::piped())
                     .spawn()
@@ -298,13 +335,19 @@ fn pbcopy(text: &str) {
                         let _ = i.write_all(latest.as_bytes());
                     }
                     let _ = p.wait();
-                    *own = clipboard_mark();
-                }
+                    Some(clipboard_mark())
+                } else {
+                    None
+                };
+                OWN_CLIPBOARD.finish_write(count, changed);
             }
         });
         tx
     });
-    let _ = tx.send(text.to_owned());
+    OWN_CLIPBOARD.begin_write();
+    if tx.send(text.to_owned()).is_err() {
+        OWN_CLIPBOARD.finish_write(1, None);
+    }
 }
 
 fn is_loopback_host(host: &str) -> bool {
@@ -523,6 +566,7 @@ async fn run(target: &VncTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
             anyhow!("VNC: {e}")
         })?
         .finish()?;
+    install_clipboard_policy(&vnc, o, remote).await;
     if let (Some(id), Some(p)) = (
         &target.keychain_id,
         typed.lock().unwrap_or_else(|e| e.into_inner()).take(),
@@ -565,8 +609,23 @@ where
         _ = crate::remote::until_closed(input) => return Ok(()),
     };
     let vnc = started.map_err(|e| anyhow!("VNC: {e}"))?.finish()?;
+    install_clipboard_policy(&vnc, o, remote).await;
     tty.info(tr!("Connected."));
     run_vnc_loop(vnc, o, reduced, remote, input).await
+}
+
+/// Gate `vnc-rs` Extended Clipboard protocol replies against the session's
+/// live clipboard mode, view-only state and activity window.
+async fn install_clipboard_policy(vnc: &vnc::VncClient, o: &VncOptions, remote: &Arc<Remote>) {
+    let to_remote = o.clipboard.to_remote();
+    let to_local = o.clipboard.to_local();
+    let r_out = Arc::clone(remote);
+    let r_in = Arc::clone(remote);
+    vnc.set_clipboard_policy(
+        Arc::new(move || to_remote && !r_out.view_only.load(Ordering::Acquire) && r_out.clipboard_open()),
+        Arc::new(move || to_local && !r_in.view_only.load(Ordering::Acquire) && r_in.clipboard_open()),
+    )
+    .await;
 }
 
 /// The encodings asked of the server, best first.
@@ -674,7 +733,7 @@ async fn run_vnc_loop(
                     match handle_event(ev, remote, clipboard_ok(), pf) {
                         Ok(resized) => need_full_refresh |= resized,
                         Err(e) => {
-                            remote.typing_paste.store(false, Ordering::Relaxed);
+                            remote.typing_paste.store(false, Ordering::Release);
                             return Err(e);
                         }
                     }
@@ -694,7 +753,7 @@ async fn run_vnc_loop(
             // Keep consuming framebuffer events during negotiation, including
             // the acknowledgement. Stop trying after a refusal or timeout.
             _ = resize_tick.tick(), if resize_enabled && resizing.is_none() => {
-                let target = resize_target(remote.pane(), remote.view_only.load(Ordering::Relaxed));
+                let target = resize_target(remote.pane(), remote.view_only.load(Ordering::Acquire));
                 if target != candidate {
                     candidate = target;
                     continue;
@@ -718,17 +777,22 @@ async fn run_vnc_loop(
                     tokio::time::sleep_until(deadline).await;
                 }
             }, if type_next.is_some() => {
-                if let Some(c) = type_queue.pop_front() {
+                if remote.view_only.load(Ordering::Acquire) {
+                    type_queue.clear();
+                    type_next = None;
+                    remote.typing_paste.store(false, Ordering::Release);
+                    remote.wake_view();
+                } else if let Some(c) = type_queue.pop_front() {
                     let k = char_to_keysym(c);
                     for down in [true, false] {
                         if let Err(e) = vnc.input(X11Event::KeyEvent((k, down).into())).await {
-                            remote.typing_paste.store(false, Ordering::Relaxed);
+                            remote.typing_paste.store(false, Ordering::Release);
                             return Err(anyhow!("VNC: {e}"));
                         }
                     }
                     if type_queue.is_empty() {
                         type_next = None;
-                        remote.typing_paste.store(false, Ordering::Relaxed);
+                        remote.typing_paste.store(false, Ordering::Release);
                         remote.wake_view();
                     } else {
                         let gap = if c == '\n' {
@@ -740,7 +804,7 @@ async fn run_vnc_loop(
                     }
                 } else {
                     type_next = None;
-                    remote.typing_paste.store(false, Ordering::Relaxed);
+                    remote.typing_paste.store(false, Ordering::Release);
                     remote.wake_view();
                 }
             }
@@ -748,7 +812,7 @@ async fn run_vnc_loop(
                 let Ok(i) = i else { break Ok(()) };
                 // Watching only (switchable while connected): nothing that
                 // acts on the desktop goes out, only letting go and closing.
-                if remote.view_only.load(Ordering::Relaxed) && !i.passes_view_only() {
+                if remote.view_only.load(Ordering::Acquire) && !i.passes_view_only() {
                     continue;
                 }
                 remote.note_input(&i);
@@ -773,7 +837,7 @@ async fn run_vnc_loop(
                         if down && key == "escape" && !type_queue.is_empty() {
                             type_queue.clear();
                             type_next = None;
-                            remote.typing_paste.store(false, Ordering::Relaxed);
+                            remote.typing_paste.store(false, Ordering::Release);
                             remote.wake_view();
                             Vec::new()
                         } else {
@@ -788,7 +852,7 @@ async fn run_vnc_loop(
                             type_queue.extend(norm.chars().take(10_000));
                             if !type_queue.is_empty() {
                                 type_next = Some(tokio::time::Instant::now() + Duration::from_millis(15));
-                                remote.typing_paste.store(true, Ordering::Relaxed);
+                                remote.typing_paste.store(true, Ordering::Release);
                                 remote.wake_view();
                             }
                             vec![
@@ -811,7 +875,7 @@ async fn run_vnc_loop(
                         type_queue.extend(norm.chars().take(10_000));
                         if !type_queue.is_empty() {
                             type_next = Some(tokio::time::Instant::now() + Duration::from_millis(15));
-                            remote.typing_paste.store(true, Ordering::Relaxed);
+                            remote.typing_paste.store(true, Ordering::Release);
                             remote.wake_view();
                             // Ensure no held Shift/Ctrl/Alt corrupts the typed text.
                             vec![
@@ -824,10 +888,10 @@ async fn run_vnc_loop(
                         }
                     }
                     Input::CancelType => {
-                        if !type_queue.is_empty() || remote.typing_paste.load(Ordering::Relaxed) {
+                        if !type_queue.is_empty() || remote.typing_paste.load(Ordering::Acquire) {
                             type_queue.clear();
                             type_next = None;
-                            remote.typing_paste.store(false, Ordering::Relaxed);
+                            remote.typing_paste.store(false, Ordering::Release);
                             remote.wake_view();
                         }
                         Vec::new()
@@ -857,7 +921,7 @@ async fn run_vnc_loop(
                 };
                 for e in events {
                     if let Err(e) = vnc.input(e).await {
-                        remote.typing_paste.store(false, Ordering::Relaxed);
+                        remote.typing_paste.store(false, Ordering::Release);
                         return Err(anyhow!("VNC: {e}"));
                     }
                 }
@@ -873,7 +937,7 @@ async fn run_vnc_loop(
             }
         }
     };
-    remote.typing_paste.store(false, Ordering::Relaxed);
+    remote.typing_paste.store(false, Ordering::Release);
     res
 }
 
@@ -1601,6 +1665,129 @@ mod tests {
             .await
             .expect("VNC extended clipboard exchange timed out");
         });
+    }
+
+    #[test]
+    fn extended_clipboard_respects_live_view_only_policy() {
+        use tokio::io::AsyncWriteExt;
+        const CAPS: u32 = 1 << 24;
+        const REQUEST: u32 = 1 << 25;
+        const PEEK: u32 = 1 << 26;
+        const NOTIFY: u32 = 1 << 27;
+        const PROVIDE: u32 = 1 << 28;
+        const TEXT: u32 = 1;
+        runtime().block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let session = connect_session(VncTarget {
+                host: "127.0.0.1".into(),
+                port: listener.local_addr().unwrap().port(),
+                ..Default::default()
+            });
+            let remote = session.remote.clone().unwrap();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                let (mut peer, _) = listener.accept().await.unwrap();
+                rfb_handshake(&mut peer, 320, 200).await;
+                let ours = CAPS | REQUEST | PEEK | NOTIFY | PROVIDE | TEXT;
+                peer.write_all(&server_extended(ours, &(1u32 << 20).to_be_bytes()))
+                    .await
+                    .unwrap();
+                let _ = next_extended(&mut peer).await;
+
+                // Offer clipboard text while in control, then switch to view-only.
+                remote.input.send(Input::Clipboard("private".into())).unwrap();
+                assert_eq!(next_extended(&mut peer).await.0, NOTIFY | TEXT);
+                remote.set_view_only(true);
+
+                // Request gets an empty PROVIDE, Peek gets NOTIFY(0), and Notify
+                // does not send REQUEST (the following Peek proves Notify produced nothing).
+                peer.write_all(&server_extended(REQUEST | TEXT, &[])).await.unwrap();
+                assert_eq!(next_extended(&mut peer).await.0, PROVIDE);
+                peer.write_all(&server_extended(NOTIFY | TEXT, &[])).await.unwrap();
+                peer.write_all(&server_extended(PEEK, &[])).await.unwrap();
+                assert_eq!(next_extended(&mut peer).await.0, NOTIFY);
+            })
+            .await
+            .expect("VNC extended clipboard policy check timed out");
+        });
+    }
+
+    #[test]
+    fn view_only_stops_in_progress_typed_paste() {
+        runtime().block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let session = connect_session(VncTarget {
+                host: "127.0.0.1".into(),
+                port: listener.local_addr().unwrap().port(),
+                ..Default::default()
+            });
+            let remote = session.remote.clone().unwrap();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                let (mut peer, _) = listener.accept().await.unwrap();
+                rfb_handshake(&mut peer, 320, 200).await;
+                remote
+                    .input
+                    .send(Input::TypeText("abcdefghijklmnopqrst".into()))
+                    .unwrap();
+                let start = Instant::now();
+                while !remote.typing_paste.load(std::sync::atomic::Ordering::Acquire) {
+                    assert!(start.elapsed() < Duration::from_secs(5), "typing_paste never started");
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                remote.set_view_only(true);
+                let start = Instant::now();
+                while remote.typing_paste.load(std::sync::atomic::Ordering::Acquire) {
+                    assert!(start.elapsed() < Duration::from_secs(5), "typing_paste never cleared");
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                // Count KeyEvent messages (type 4) for 150 ms; there must be far
+                // fewer than the 40 down/up events for 20 chars (+ 3 modifier releases).
+                let mut key_msgs = 0usize;
+                let drain = tokio::time::sleep(Duration::from_millis(150));
+                tokio::pin!(drain);
+                loop {
+                    tokio::select! {
+                        _ = &mut drain => break,
+                        tag = tokio::io::AsyncReadExt::read_u8(&mut peer) => {
+                            let tag = tag.unwrap();
+                            match tag {
+                                0 => { tokio::io::AsyncReadExt::read_exact(&mut peer, &mut [0; 19]).await.unwrap(); }
+                                3 => { tokio::io::AsyncReadExt::read_exact(&mut peer, &mut [0; 9]).await.unwrap(); }
+                                4 => {
+                                    tokio::io::AsyncReadExt::read_exact(&mut peer, &mut [0; 7]).await.unwrap();
+                                    key_msgs += 1;
+                                }
+                                5 => { tokio::io::AsyncReadExt::read_exact(&mut peer, &mut [0; 5]).await.unwrap(); }
+                                other => panic!("unexpected RFB msg {other}"),
+                            }
+                        }
+                    }
+                }
+                assert!(
+                    key_msgs < 20,
+                    "typed paste kept sending keys after view_only: {key_msgs}"
+                );
+            })
+            .await
+            .expect("view_only paste stop timed out");
+        });
+    }
+
+    #[test]
+    fn own_clipboard_ignores_in_flight_and_own_writes_without_blocking() {
+        let own = super::OwnClipboard::new();
+        assert!(!own.copied_since(10, || 10));
+        assert!(own.copied_since(10, || 11));
+
+        // While a write is in flight, copied_since returns false without locking.
+        own.begin_write();
+        own.begin_write();
+        assert!(!own.copied_since(10, || 11));
+
+        // Coalesced finish records our changeCount and clears in_flight.
+        own.finish_write(2, Some(11));
+        assert!(!own.copied_since(10, || 11));
+        // A later user copy (changeCount = 12) is detected.
+        assert!(own.copied_since(10, || 12));
     }
 
     #[test]

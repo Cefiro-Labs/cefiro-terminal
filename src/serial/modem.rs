@@ -146,6 +146,9 @@ pub struct LineState {
 pub struct SerialLines {
     state: Mutex<LineState>,
     generation: AtomicU64,
+    /// Odd while `apply()` is in progress; bumped on entry and exit so
+    /// `sample()` never overwrites a freshly applied output with a stale read.
+    apply_seq: AtomicU64,
     /// What DTR and RTS should be when the port (re)opens: the profile's
     /// setting until the user changes them in this tab.
     wanted: Mutex<(bool, bool)>,
@@ -163,6 +166,7 @@ impl SerialLines {
                 ..Default::default()
             }),
             generation: AtomicU64::new(0),
+            apply_seq: AtomicU64::new(0),
             wanted: Mutex::new((dtr, rts)),
             commands: tx,
             waker: Mutex::new(None),
@@ -237,15 +241,17 @@ impl SerialLines {
     /// Read the lines again; drop a refusal notice that has been shown long
     /// enough.
     pub(super) fn sample(&self, modem: &dyn Modem) {
-        let lines = modem.get().ok().map(Lines::from_bits);
+        let seq = self.apply_seq.load(Ordering::Acquire);
+        let lines = (seq & 1 == 0).then(|| modem.get().ok().map(Lines::from_bits));
         self.update(|s| {
             let expired = s.refused.as_ref().is_some_and(|(at, _)| at.elapsed() >= REFUSED_FOR);
             if expired {
                 s.refused = None;
             }
-            let changed = s.open && s.lines != lines;
-            if changed {
-                s.lines = lines;
+            let fresh = seq & 1 == 0 && self.apply_seq.load(Ordering::Acquire) == seq;
+            let changed = fresh && s.open && lines.is_some_and(|l| s.lines != l);
+            if changed && let Some(l) = lines {
+                s.lines = l;
             }
             changed || expired
         });
@@ -253,6 +259,15 @@ impl SerialLines {
 
     /// Apply a change the user asked for, on the backend's descriptor.
     pub(super) fn apply(&self, out: Output, modem: &dyn Modem) {
+        struct ApplyGuard<'a>(&'a AtomicU64);
+        impl Drop for ApplyGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::Release);
+            }
+        }
+        self.apply_seq.fetch_add(1, Ordering::AcqRel);
+        let _applying = ApplyGuard(&self.apply_seq);
+
         let st = self.snapshot();
         let Some(lines) = st.lines.filter(|_| st.open) else {
             return;
@@ -285,6 +300,9 @@ impl SerialLines {
             }
         }
         self.update(|s| {
+            if !s.open {
+                return false;
+            }
             s.lines = now.or(s.lines);
             s.refused = refusal.map(|r| (Instant::now(), r));
             true
@@ -441,5 +459,64 @@ mod tests {
         assert!(cmds.try_recv().is_err());
         l.apply(Output::Dtr, &m);
         assert!(l.snapshot().refused.is_none(), "nothing to apply");
+    }
+
+    #[test]
+    fn apply_after_close_does_not_repopulate_lines() {
+        struct CloseDuringApply<'a> {
+            lines: &'a SerialLines,
+            inner: FakeModem,
+        }
+        impl Modem for CloseDuringApply<'_> {
+            fn get(&self) -> std::io::Result<libc::c_int> {
+                self.lines.closed();
+                self.inner.get()
+            }
+            fn set(&self, bit: libc::c_int, on: bool) -> std::io::Result<()> {
+                self.inner.set(bit, on)
+            }
+        }
+        let (l, _, _) = lines(false);
+        let init = FakeModem::default();
+        init.bits.set(TIOCM_DTR | TIOCM_RTS);
+        l.opened("/dev/cu.x", None, &init);
+        let m = CloseDuringApply {
+            lines: &l,
+            inner: FakeModem::default(),
+        };
+        m.inner.bits.set(TIOCM_DTR | TIOCM_RTS);
+        l.apply(Output::Dtr, &m);
+        let s = l.snapshot();
+        assert!(!s.open && s.lines.is_none() && s.refused.is_none());
+    }
+
+    #[test]
+    fn stale_sample_does_not_overwrite_concurrent_apply() {
+        struct ApplyDuringSample<'a> {
+            lines: &'a SerialLines,
+            inner: &'a FakeModem,
+        }
+        impl Modem for ApplyDuringSample<'_> {
+            fn get(&self) -> std::io::Result<libc::c_int> {
+                let stale = self.inner.get()?;
+                // A concurrent apply() finishes before sample() commits its reading.
+                self.lines.apply(Output::Dtr, self.inner);
+                Ok(stale)
+            }
+            fn set(&self, bit: libc::c_int, on: bool) -> std::io::Result<()> {
+                self.inner.set(bit, on)
+            }
+        }
+        let (l, _, _) = lines(false);
+        let inner = FakeModem::default();
+        inner.bits.set(TIOCM_DTR | TIOCM_RTS);
+        l.opened("/dev/cu.x", None, &inner);
+        let race = ApplyDuringSample {
+            lines: &l,
+            inner: &inner,
+        };
+        l.sample(&race);
+        let s = l.snapshot();
+        assert!(!s.lines.unwrap().dtr, "stale sample must not overwrite apply()");
     }
 }

@@ -28,9 +28,13 @@ pub(crate) const PROVIDE: u32 = 1 << 28;
 /// One Extended Clipboard message, as far as text is concerned.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Message {
-    /// The sender's actions and, when it takes text, the largest text it
-    /// accepts without asking for it first (0: none).
-    Caps { actions: u32, text_max: u32 },
+    /// The sender's actions, advertised formats and, when it takes text,
+    /// the largest text it accepts without asking for it first (0: none).
+    Caps {
+        actions: u32,
+        formats: u32,
+        text_max: u32,
+    },
     Request(u32),
     Peek,
     Notify(u32),
@@ -79,6 +83,7 @@ pub(crate) fn parse(payload: &[u8], max_text: usize) -> Message {
         };
         return Message::Caps {
             actions: flags & !FORMATS,
+            formats,
             text_max,
         };
     }
@@ -140,6 +145,18 @@ pub(crate) fn notify(has_text: bool) -> Vec<u8> {
         .to_vec()
 }
 
+/// Byte length of `text` once encoded for an Extended Clipboard `PROVIDE`
+/// message (CRLF line endings plus the terminating NUL byte).
+pub(crate) fn encoded_text_len(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    let lone_lfs = bytes
+        .iter()
+        .enumerate()
+        .filter(|&(i, &b)| b == b'\n' && (i == 0 || bytes[i - 1] != b'\r'))
+        .count();
+    bytes.len() + lone_lfs + 1
+}
+
 /// A "provide" with the text, or with no format when there is none.
 pub(crate) fn provide(text: Option<&str>) -> Result<Vec<u8>, VncError> {
     let flags = PROVIDE | if text.is_some() { FORMAT_TEXT } else { 0 };
@@ -189,12 +206,37 @@ mod tests {
             parse(&c, 64),
             Message::Caps {
                 actions: CAPS | REQUEST | PEEK | NOTIFY | PROVIDE,
+                formats: FORMAT_TEXT,
                 text_max: 1024
+            }
+        );
+        // Caps without FORMAT_TEXT keeps formats = 0 and text_max = 0.
+        let no_text = (CAPS | REQUEST | NOTIFY | PROVIDE).to_be_bytes();
+        assert_eq!(
+            parse(&no_text, 64),
+            Message::Caps {
+                actions: CAPS | REQUEST | NOTIFY | PROVIDE,
+                formats: 0,
+                text_max: 0,
             }
         );
         assert_eq!(parse(&request_text(), 64), Message::Request(FORMAT_TEXT));
         assert_eq!(parse(&notify(true), 64), Message::Notify(FORMAT_TEXT));
         assert_eq!(parse(&notify(false), 64), Message::Notify(0));
         assert_eq!(parse(&[0, 0], 64), Message::Unknown);
+    }
+
+    #[test]
+    fn encoded_text_len_matches_provide_payload() {
+        for sample in ["", "abc", "\n", "\r\n", "\r\r\n", "a\nb\r\nc\n", "año\ncafé\n"] {
+            let msg = provide(Some(sample)).unwrap();
+            let mut raw = Vec::new();
+            flate2::read::ZlibDecoder::new(&msg[4..])
+                .read_to_end(&mut raw)
+                .unwrap();
+            let wire_len = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
+            assert_eq!(encoded_text_len(sample), wire_len, "for {sample:?}");
+            assert_eq!(encoded_text_len(sample), raw.len() - 4, "for {sample:?}");
+        }
     }
 }

@@ -1711,16 +1711,13 @@ impl GatewayDialog {
                         }
                         if kind.is_vpn() {
                             let config = crate::vmd::config_account(&gw.id);
-                            if let Some(c) = &imported {
-                                changes.insert(config.clone(), Some(c.clone()));
-                            }
-                            if kind == Kind::Ipsec {
-                                let data = if ipsec_files.ca.is_empty() && ipsec_files.p12.is_empty() {
-                                    None
-                                } else {
-                                    Some(serde_json::to_string(&ipsec_files).map_err(|e| e.to_string())?)
-                                };
-                                changes.insert(config, data);
+                            if let Some(change) = vpn_config_change(
+                                kind,
+                                imported.as_deref(),
+                                &ipsec_files,
+                                s.credential_slots.contains_key(&config),
+                            )? {
+                                changes.insert(config, change);
                             }
                             if !password.is_empty() || clear_password {
                                 changes.insert(
@@ -4579,11 +4576,38 @@ impl Render for GatewayDialog {
     }
 }
 
+/// The Keychain change to make to a VPN gateway's `config_account`:
+/// `Some(Some(v))` writes `v`, `Some(None)` deletes a stale slot (e.g. when
+/// switching from WireGuard/OpenVPN/IPsec to OpenConnect/FortiGate), and
+/// `None` leaves any existing slot untouched.
+fn vpn_config_change(
+    kind: Kind,
+    imported: Option<&str>,
+    ipsec_files: &crate::vmd::IpsecFiles,
+    has_config_slot: bool,
+) -> Result<Option<Option<String>>, String> {
+    if !kind.is_vpn() {
+        return Ok(None);
+    }
+    if kind == Kind::Ipsec {
+        let data = if ipsec_files.ca.is_empty() && ipsec_files.p12.is_empty() {
+            None
+        } else {
+            Some(serde_json::to_string(ipsec_files).map_err(|e| e.to_string())?)
+        };
+        return Ok(Some(data));
+    }
+    if kind.has_config() {
+        return Ok(imported.map(|c| Some(c.to_string())));
+    }
+    Ok(has_config_slot.then_some(None))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         Config, Kind, Page, Problem, Routing, VpnFields, check_vpn, conf_file_name, inherited_by, qr_code, read_config,
-        route_line, routing_text, sentence,
+        route_line, routing_text, sentence, vpn_config_change,
     };
     use crate::profiles::Store;
     use cefiro_terminal_vmm::vpn::{self, VpnField};
@@ -4888,5 +4912,37 @@ host = "printer"
                 assert!(!k.page_icon(p).is_empty());
             }
         }
+    }
+
+    #[test]
+    fn vpn_config_change_clears_stale_config_slot() {
+        let empty = crate::vmd::IpsecFiles::default();
+        // Switching from WireGuard/OpenVPN/IPsec to OpenConnect/FortiGate deletes a stale slot.
+        assert_eq!(
+            vpn_config_change(Kind::Openconnect, None, &empty, true).unwrap(),
+            Some(None)
+        );
+        assert_eq!(vpn_config_change(Kind::Openconnect, None, &empty, false).unwrap(), None);
+        assert_eq!(
+            vpn_config_change(Kind::Fortivpn, None, &empty, true).unwrap(),
+            Some(None)
+        );
+        assert_eq!(vpn_config_change(Kind::Fortivpn, None, &empty, false).unwrap(), None);
+        // WireGuard/OpenVPN write an imported config or leave the saved slot untouched.
+        assert_eq!(
+            vpn_config_change(Kind::Wireguard, Some("[Interface]"), &empty, true).unwrap(),
+            Some(Some("[Interface]".into()))
+        );
+        assert_eq!(vpn_config_change(Kind::Openvpn, None, &empty, true).unwrap(), None);
+        // IPsec clears when both files are empty and serializes otherwise.
+        assert_eq!(vpn_config_change(Kind::Ipsec, None, &empty, true).unwrap(), Some(None));
+        let with_ca = crate::vmd::IpsecFiles {
+            ca: "PEM".into(),
+            p12: String::new(),
+        };
+        assert!(matches!(
+            vpn_config_change(Kind::Ipsec, None, &with_ca, false).unwrap(),
+            Some(Some(s)) if s.contains("\"PEM\"")
+        ));
     }
 }

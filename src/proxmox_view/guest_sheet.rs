@@ -282,7 +282,7 @@ impl GuestSheet {
     }
 
     fn take_snapshot(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.running.is_some() || self.details.is_none() {
+        if self.running.is_some() || !self.details.as_ref().is_some_and(|d| d.perms.snapshot()) {
             return;
         }
         let name = self.name.read(cx).text().trim().to_string();
@@ -320,7 +320,7 @@ impl GuestSheet {
     }
 
     fn insert_iso(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.running.is_some() {
+        if self.running.is_some() || !self.details.as_ref().is_some_and(|d| d.perms.cdrom()) {
             return;
         }
         match (self.drive.clone(), self.iso.clone()) {
@@ -654,9 +654,7 @@ impl GuestSheet {
                     .items_center()
                     .gap(px(10.))
                     .py(px(4.))
-                    .when(i + 1 < snaps.len(), |d| {
-                        d.border_b_1().border_color(hairline(t)).pb(px(10.))
-                    })
+                    .when(i > 0, |d| d.border_b_1().border_color(hairline(t)).pb(px(10.)))
                     .child(
                         div()
                             .flex_1()

@@ -600,13 +600,30 @@ pub struct Tunnel {
     state: Arc<TunnelState>,
 }
 
-#[derive(Default)]
+struct TunnelActivity {
+    active: usize,
+    /// When the last connection ended (or the tunnel opened); `None` while any
+    /// connection is active.
+    quiet_since: Option<std::time::Instant>,
+}
+
 struct TunnelState {
-    active: std::sync::atomic::AtomicUsize,
+    activity: Mutex<TunnelActivity>,
     served: std::sync::atomic::AtomicUsize,
     closed: std::sync::atomic::AtomicBool,
-    /// When the last connection ended (or the tunnel opened).
-    quiet_since: Mutex<Option<std::time::Instant>>,
+}
+
+impl TunnelState {
+    fn new() -> Self {
+        Self {
+            activity: Mutex::new(TunnelActivity {
+                active: 0,
+                quiet_since: Some(std::time::Instant::now()),
+            }),
+            served: std::sync::atomic::AtomicUsize::new(0),
+            closed: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
 }
 
 impl Tunnel {
@@ -621,8 +638,7 @@ impl Tunnel {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
         let local_port = listener.local_addr()?.port();
         let (stop, mut stopped) = tokio::sync::watch::channel(false);
-        let state = Arc::new(TunnelState::default());
-        *state.quiet_since.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+        let state = Arc::new(TunnelState::new());
         let st = state.clone();
         runtime().spawn(async move {
             use std::sync::atomic::Ordering::SeqCst;
@@ -631,15 +647,24 @@ impl Tunnel {
                 tokio::select! {
                     _ = stopped.changed() => break,
                     _ = tick.tick() => {
-                        let quiet = *st.quiet_since.lock().unwrap_or_else(|e| e.into_inner());
-                        if st.active.load(SeqCst) == 0 && quiet.is_some_and(|q| q.elapsed() >= idle) {
+                        let act = st.activity.lock().unwrap_or_else(|e| e.into_inner());
+                        if act.active == 0 && act.quiet_since.is_some_and(|q| q.elapsed() >= idle) {
                             break;
                         }
                     }
                     conn = listener.accept() => {
-                        let Ok((mut local, _)) = conn else { continue };
+                        let Ok((mut local, _)) = conn else {
+                            tokio::select! {
+                                _ = stopped.changed() => break,
+                                _ = tokio::time::sleep(Duration::from_millis(50)) => continue,
+                            }
+                        };
                         let _ = local.set_nodelay(true);
-                        st.active.fetch_add(1, SeqCst);
+                        {
+                            let mut act = st.activity.lock().unwrap_or_else(|e| e.into_inner());
+                            act.active += 1;
+                            act.quiet_since = None;
+                        }
                         st.served.fetch_add(1, SeqCst);
                         let (gw, host, user, st2, mut stop2) =
                             (gateway.clone(), host.clone(), user.clone(), st.clone(), stopped.clone());
@@ -653,9 +678,10 @@ impl Tunnel {
                                 _ = relay => {}
                                 _ = stop2.changed() => {}
                             }
-                            if st2.active.fetch_sub(1, SeqCst) == 1 {
-                                *st2.quiet_since.lock().unwrap_or_else(|e| e.into_inner()) =
-                                    Some(std::time::Instant::now());
+                            let mut act = st2.activity.lock().unwrap_or_else(|e| e.into_inner());
+                            act.active -= 1;
+                            if act.active == 0 {
+                                act.quiet_since = Some(std::time::Instant::now());
                             }
                         });
                     }
@@ -1854,6 +1880,57 @@ pub(crate) mod tests {
             drop(c);
             tokio::time::sleep(Duration::from_millis(500)).await;
             assert!(!busy.is_open());
+        });
+    }
+
+    #[test]
+    fn tunnel_waits_full_idle_after_long_connection() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        runtime().block_on(async {
+            let echo = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let echo_port = echo.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                while let Ok((mut s, _)) = echo.accept().await {
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 64];
+                        while let Ok(n) = s.read(&mut buf).await {
+                            if n == 0 || s.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+            });
+            let idle = Duration::from_millis(350);
+            let tunnel = Tunnel::open(None, "127.0.0.1".into(), echo_port, String::new(), idle)
+                .await
+                .unwrap();
+            // Hold a connection longer than the idle timeout.
+            let mut c1 = tokio::net::TcpStream::connect(("127.0.0.1", tunnel.local_port))
+                .await
+                .unwrap();
+            c1.write_all(b"a").await.unwrap();
+            let mut b = [0u8; 1];
+            c1.read_exact(&mut b).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert!(tunnel.is_open());
+            drop(c1);
+
+            // Right after the long connection ends, the tunnel must stay open for the
+            // full idle period (and accept a follow-up connection).
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(tunnel.is_open());
+            let mut c2 = tokio::net::TcpStream::connect(("127.0.0.1", tunnel.local_port))
+                .await
+                .unwrap();
+            c2.write_all(b"b").await.unwrap();
+            c2.read_exact(&mut b).await.unwrap();
+            assert_eq!(&b, b"b");
+            drop(c2);
+
+            // Once idle elapses with no active connections, it closes.
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            assert!(!tunnel.is_open());
         });
     }
 }
