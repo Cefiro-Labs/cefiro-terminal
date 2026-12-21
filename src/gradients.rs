@@ -865,6 +865,16 @@ fn adaptive_pitch(base_pitch: f32, scale: f32, vw: f32, vh: f32, max_cells: f32)
     desired.max(min_for_budget)
 }
 
+/// Paint an effect's many quads as one layer. Each quad painted on its own
+/// also gets its own place in GPUI's bounds tree, on every frame, even when
+/// the scene is reused: ten thousand dots took longer than a 120 Hz frame.
+/// Only for quads: they keep their order within a layer, but a path or a
+/// glyph would always end up above them.
+fn in_one_layer(ctx: &PaintCtx, window: &mut Window, paint: impl FnOnce(&mut Window)) {
+    let bounds = Bounds::new(point(px(ctx.vx0), px(ctx.vy0)), size(px(ctx.vw()), px(ctx.vh())));
+    window.paint_layer(bounds, paint);
+}
+
 // ---- 20 Procedural Effects ----------------------------------------------------
 
 fn paint_effect(ctx: &PaintCtx, effect: Effect, window: &mut Window, cx: &mut App) {
@@ -873,12 +883,12 @@ fn paint_effect(ctx: &PaintCtx, effect: Effect, window: &mut Window, cx: &mut Ap
         Effect::FlowLines => paint_flow_lines(ctx, window),
         Effect::FilmGrain => paint_grain_tile(ctx, GrainKind::Film, window, cx),
         Effect::Digits => paint_digits(ctx, window, cx),
-        Effect::RingHalftone => paint_ring_halftone(ctx, window),
+        Effect::RingHalftone => in_one_layer(ctx, window, |window| paint_ring_halftone(ctx, window)),
         Effect::Engraving => paint_engraving(ctx, window),
         Effect::TriangleDots => paint_triangle_dots(ctx, window),
         Effect::LedMatrix => paint_led_matrix(ctx, window),
-        Effect::HexDots => paint_hex_dots(ctx, window),
-        Effect::FlutedGlass => paint_fluted_glass(ctx, window),
+        Effect::HexDots => in_one_layer(ctx, window, |window| paint_hex_dots(ctx, window)),
+        Effect::FlutedGlass => in_one_layer(ctx, window, |window| paint_fluted_glass(ctx, window)),
         Effect::WaveLines => paint_wave_lines(ctx, window),
         Effect::ContourBands => paint_contour_bands(ctx, window),
         Effect::Ascii => paint_ascii(ctx, window, cx),
@@ -888,7 +898,7 @@ fn paint_effect(ctx: &PaintCtx, effect: Effect, window: &mut Window, cx: &mut Ap
         Effect::BayerDither => paint_bayer_dither(ctx, window),
         Effect::PixelDither => paint_pixel_dither(ctx, window),
         Effect::CrtScanlines => paint_crt_scanlines(ctx, window),
-        Effect::Halftone => paint_halftone(ctx, window),
+        Effect::Halftone => in_one_layer(ctx, window, |window| paint_halftone(ctx, window)),
     }
 }
 
@@ -1281,23 +1291,25 @@ fn paint_led_matrix(ctx: &PaintCtx, window: &mut Window) {
 
     // Luminous SDF circular LED emitters inside each cell.
     let dot_alpha = ctx.effect_alpha(0.38);
-    for r in r0..r1 {
-        let cy = ctx.oy + (r as f32 + 0.5) * pitch;
-        for c in c0..c1 {
-            let cx_pos = ctx.ox + (c as f32 + 0.5) * pitch;
-            let lab = ctx.lab_at(cx_pos, cy);
-            let diam = pitch * (0.28 + 0.36 * lab.l.clamp(0.08, 0.95));
-            let rad = diam * 0.5;
-            let glow = lab_to_hsla(shift_lightness(lab, 0.24), dot_alpha * (0.45 + 0.55 * lab.l));
-            window.paint_quad(
-                fill(
-                    Bounds::new(point(px(cx_pos - rad), px(cy - rad)), size(px(diam), px(diam))),
-                    glow,
-                )
-                .corner_radii(Corners::all(px(rad))),
-            );
+    in_one_layer(ctx, window, |window| {
+        for r in r0..r1 {
+            let cy = ctx.oy + (r as f32 + 0.5) * pitch;
+            for c in c0..c1 {
+                let cx_pos = ctx.ox + (c as f32 + 0.5) * pitch;
+                let lab = ctx.lab_at(cx_pos, cy);
+                let diam = pitch * (0.28 + 0.36 * lab.l.clamp(0.08, 0.95));
+                let rad = diam * 0.5;
+                let glow = lab_to_hsla(shift_lightness(lab, 0.24), dot_alpha * (0.45 + 0.55 * lab.l));
+                window.paint_quad(
+                    fill(
+                        Bounds::new(point(px(cx_pos - rad), px(cy - rad)), size(px(diam), px(diam))),
+                        glow,
+                    )
+                    .corner_radii(Corners::all(px(rad))),
+                );
+            }
         }
-    }
+    });
 }
 
 /// 09 Sage horizon — 13 px staggered hexagonal honeycomb SDF dots.
@@ -1853,23 +1865,6 @@ fn paint_crt_scanlines(ctx: &PaintCtx, window: &mut Window) {
     // Full-height vertical R/G/B phosphor strips (~250 GPU quads across a full screen).
     let mut mask = TriBatch::new();
     let sep_hw = (0.55 * ctx.scale).max(0.4);
-    for c in c0..c1 {
-        let x = ctx.ox + c as f32 * triad;
-        window.paint_quad(fill(
-            Bounds::new(point(px(x), px(ctx.vy0)), size(px(sub), px(ctx.vh()))),
-            r_col,
-        ));
-        window.paint_quad(fill(
-            Bounds::new(point(px(x + sub), px(ctx.vy0)), size(px(sub), px(ctx.vh()))),
-            g_col,
-        ));
-        window.paint_quad(fill(
-            Bounds::new(point(px(x + sub * 2.0), px(ctx.vy0)), size(px(sub), px(ctx.vh()))),
-            b_col,
-        ));
-        mask.push_segment((x, ctx.vy0), (x, ctx.vy1), sep_hw);
-    }
-
     // Horizontal dark CRT scanlines every 6 px.
     let scan_pitch = (6.0 * ctx.scale).max(3.5);
     let scan_h = (1.5 * ctx.scale).max(1.0);
@@ -1881,13 +1876,31 @@ fn paint_crt_scanlines(ctx: &PaintCtx, window: &mut Window) {
         b: 0.04,
         a: ctx.effect_alpha(0.32),
     });
-    for r in r0..=r1 {
-        let y = ctx.oy + r as f32 * scan_pitch;
-        window.paint_quad(fill(
-            Bounds::new(point(px(ctx.vx0), px(y)), size(px(ctx.vw()), px(scan_h))),
-            scan_col,
-        ));
-    }
+    in_one_layer(ctx, window, |window| {
+        for c in c0..c1 {
+            let x = ctx.ox + c as f32 * triad;
+            window.paint_quad(fill(
+                Bounds::new(point(px(x), px(ctx.vy0)), size(px(sub), px(ctx.vh()))),
+                r_col,
+            ));
+            window.paint_quad(fill(
+                Bounds::new(point(px(x + sub), px(ctx.vy0)), size(px(sub), px(ctx.vh()))),
+                g_col,
+            ));
+            window.paint_quad(fill(
+                Bounds::new(point(px(x + sub * 2.0), px(ctx.vy0)), size(px(sub), px(ctx.vh()))),
+                b_col,
+            ));
+            mask.push_segment((x, ctx.vy0), (x, ctx.vy1), sep_hw);
+        }
+        for r in r0..=r1 {
+            let y = ctx.oy + r as f32 * scan_pitch;
+            window.paint_quad(fill(
+                Bounds::new(point(px(ctx.vx0), px(y)), size(px(ctx.vw()), px(scan_h))),
+                scan_col,
+            ));
+        }
+    });
 
     mask.paint(
         Hsla::from(Rgba {

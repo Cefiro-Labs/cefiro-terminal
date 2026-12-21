@@ -231,6 +231,10 @@ impl Render for SessionDetails {
         if let Some(input) = input {
             rows.push((tr!("Input"), div().child(input).into_any_element()));
         }
+        // Not in the report: it can name the gateway.
+        if let Some(how) = st.encryption.clone() {
+            rows.push((tr!("Encryption"), div().child(how).into_any_element()));
+        }
         if let Some(cwd) = st.cwd.clone() {
             let cwd = div().truncate().font_family(mono_font()).text_size(px(12.)).child(cwd);
             rows.push((tr!("Directory"), cwd.into_any_element()));
@@ -312,6 +316,15 @@ impl Render for SessionDetails {
             .collect::<Vec<_>>();
         if !history.is_empty() {
             fact_line(tr!("Recent events"), history.join("\n"));
+        }
+        if let Some(lines) = session.serial_lines.as_ref() {
+            let st = lines.snapshot();
+            fact_line(tr!("Modem lines"), crate::serial::lines_summary(&st));
+            let configured = match session.launch.as_ref() {
+                Some(crate::profiles::Launch::Serial { device, .. }) => device.as_str(),
+                _ => "",
+            };
+            rows.extend(crate::serial::private_facts(&st, configured));
         }
         if guest {
             rows.push((

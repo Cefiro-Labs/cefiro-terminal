@@ -145,9 +145,18 @@ fn handle(conn: Box<dyn Conn>) {
 fn dispatch(req: Request) -> String {
     let done = |r: Result<(), String>| r.map_or_else(proto::err, |()| proto::ok(serde_json::json!({})));
     match req {
-        Request::Ping => proto::ok(serde_json::json!({ "version": env!("CARGO_PKG_VERSION") })),
+        Request::Ping => proto::ok(serde_json::json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "protocol": proto::shared::PROTOCOL,
+            "features": proto::shared::features(),
+        })),
         Request::SetTime { unix_ms } => done(set_time(unix_ms)),
-        Request::GwUp { id, vpn } => done(gateway::up(&id, vpn)),
+        Request::GwUp {
+            id,
+            vpn,
+            parent,
+            routing,
+        } => done(gateway::up_with(&id, vpn, parent.as_deref(), routing)),
         Request::GwDown { id } => done(gateway::down(&id)),
         Request::GwList => proto::ok(serde_json::json!({ "gateways": gateway::list() })),
         Request::GwLog { id } => {
@@ -253,7 +262,10 @@ mod tests {
     fn answers_requests() {
         let port = start();
         let mut s = BufReader::new(TcpStream::connect(("127.0.0.1", port)).unwrap());
-        assert_eq!(request(&mut s, r#"{"op":"ping"}"#)["ok"], true);
+        let pong = request(&mut s, r#"{"op":"ping"}"#);
+        assert_eq!(pong["ok"], true);
+        assert_eq!(pong["protocol"], proto::shared::PROTOCOL);
+        assert!(pong["features"].as_array().unwrap().iter().any(|f| f == "nested"));
         set_allow_exec(false);
         assert_eq!(request(&mut s, r#"{"op":"exec","argv":["true"]}"#)["ok"], false);
         set_allow_exec(true);

@@ -39,6 +39,46 @@ dependencies = [
 ]
 
 [[package]]
+name = "cefiro-terminal-vm-agent"
+version = "0.8.0"
+dependencies = [
+ "base64",
+ "cefiro-terminal-vm-proto",
+ "libc",
+ "serde",
+ "serde_json",
+ "socket2",
+ "vsock",
+]
+
+[[package]]
+name = "cefiro-terminal-vm-proto"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "cefiro-terminal-vmm"
+version = "0.2.0"
+dependencies = [
+ "base64",
+ "block2",
+ "cefiro-terminal-vm-proto",
+ "curve25519-dalek",
+ "dispatch2",
+ "libc",
+ "objc2",
+ "objc2-foundation",
+ "objc2-virtualization",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "cfg-if"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -272,35 +312,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cfcb3a22ef46e85b45de6ee7e79d063319ebb6594faafcf1c225ea92ab6e9b92"
 dependencies = [
  "semver",
-]
-
-[[package]]
-name = "cefiro-terminal-vm-agent"
-version = "0.8.0"
-dependencies = [
- "base64",
- "libc",
- "serde",
- "serde_json",
- "socket2",
- "vsock",
-]
-
-[[package]]
-name = "cefiro-terminal-vmm"
-version = "0.2.0"
-dependencies = [
- "base64",
- "block2",
- "curve25519-dalek",
- "dispatch2",
- "libc",
- "objc2",
- "objc2-foundation",
- "objc2-virtualization",
- "serde",
- "serde_json",
- "sha2",
 ]
 
 [[package]]

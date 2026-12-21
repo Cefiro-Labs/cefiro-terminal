@@ -16,6 +16,18 @@ use std::time::Duration;
 
 use cefiro_terminal_vmm::saml::{self, Waiter};
 
+/// Text of the VM's code (its messages are in English) in the interface language.
+fn vm_text(e: String) -> String {
+    crate::vm_text::translate(&e)
+}
+
+/// Listens for the browser's answer on `port`, with the pages it shows to
+/// anything else in the interface language.
+fn listen(port: u16) -> Result<Waiter, String> {
+    let waiter = Waiter::bind(port).map_err(vm_text)?;
+    Ok(waiter.with_pages(vm_text(saml::forbidden_page()), vm_text(saml::not_found_page())))
+}
+
 /// Opens an `https://` URL in the user's default browser.
 fn open_browser(url: &str) -> Result<(), String> {
     if !url.starts_with("https://") || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
@@ -41,15 +53,17 @@ pub fn fortinet_cookie(
     progress: &dyn Fn(&str),
     cancelled: &dyn Fn() -> bool,
 ) -> Result<String, String> {
-    let waiter = Waiter::bind(saml::FORTINET_PORT)?;
-    let url = saml::fortinet_login_url_with_realm(server, realm)?;
+    let waiter = listen(saml::FORTINET_PORT)?;
+    let url = saml::fortinet_login_url_with_realm(server, realm).map_err(vm_text)?;
     progress(&tr!("Sign in in the browser ({url})…", url = url));
     open_browser(&url)?;
-    let mut redirect = waiter.wait(
-        saml::LOGIN_TIMEOUT,
-        &|line| saml::fortinet_session_id(line).is_some(),
-        cancelled,
-    )?;
+    let mut redirect = waiter
+        .wait(
+            saml::LOGIN_TIMEOUT,
+            &|line| saml::fortinet_session_id(line).is_some(),
+            cancelled,
+        )
+        .map_err(vm_text)?;
     let id = saml::fortinet_session_id(&redirect.request_line).unwrap_or_default();
     progress(tr!("Signed in in the browser; validating it with the FortiGate…"));
     let result = fortinet_exchange(server, trusted_cert, &id, client_pem);
@@ -69,10 +83,12 @@ pub fn anyconnect_login(
     progress: &dyn Fn(&str),
     cancelled: &dyn Fn() -> bool,
 ) -> Result<(), String> {
-    let waiter = Waiter::bind(saml::ANYCONNECT_PORT)?;
+    let waiter = listen(saml::ANYCONNECT_PORT)?;
     progress(tr!("Sign in in the browser…"));
     open_browser(url)?;
-    let redirect = waiter.wait(saml::LOGIN_TIMEOUT, &saml::is_anyconnect_redirect, cancelled)?;
+    let redirect = waiter
+        .wait(saml::LOGIN_TIMEOUT, &saml::is_anyconnect_redirect, cancelled)
+        .map_err(vm_text)?;
     progress(tr!("Signed in in the browser; handing it to the VPN…"));
     let upstream = crate::vmd::open_stream(vm_id, "127.0.0.1", saml::ANYCONNECT_PORT)?;
     upstream.set_read_timeout(Some(Duration::from_secs(30))).ok();
@@ -149,7 +165,7 @@ fn fortinet_exchange(
     let tcp = tcp.ok_or_else(|| {
         format!(
             "{server}: {}",
-            last_err.map_or_else(|| "no addresses".into(), |e| e.to_string())
+            last_err.map_or_else(|| tr!("it has no addresses").into(), |e| e.to_string())
         )
     })?;
     tcp.set_read_timeout(Some(Duration::from_secs(20))).ok();

@@ -5,7 +5,13 @@
 //! client and an RFC 6455 WebSocket client.
 //!
 //! The certificate is checked right after the TLS handshake, before any HTTP
-//! request (and so before any credential) is sent.
+//! request (and so before any credential) is sent. [`open_checked`] gives that
+//! stream boxed, so the dashboards can be exercised against local fake servers
+//! in tests (which dial them in the clear and never read a `known_hosts` file).
+//!
+//! Also here: [`AccessError`], what a dashboard request ends in when the
+//! account asks for a one-time code, and [`Tunnel`], a listener on the Mac's
+//! loopback that relays a browser or viewer to a display through the route.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -54,6 +60,46 @@ impl From<anyhow::Error> for ListError {
         ListError::Other(format!("{e:#}"))
     }
 }
+
+/// What a dashboard request ends in besides its answer: a [`ListError`], or
+/// the account asking for a one-time code (2FA) the dashboard can ask for.
+#[derive(Debug, Clone)]
+pub enum AccessError {
+    List(ListError),
+    /// The account wants a one-time code; `rejected` when one was sent and refused.
+    NeedsCode {
+        rejected: bool,
+    },
+}
+
+impl From<ListError> for AccessError {
+    fn from(e: ListError) -> Self {
+        AccessError::List(e)
+    }
+}
+
+impl From<anyhow::Error> for AccessError {
+    fn from(e: anyhow::Error) -> Self {
+        AccessError::List(e.into())
+    }
+}
+
+impl AccessError {
+    /// As a [`ListError`], for callers that can't ask for a code (`message`
+    /// says what to do instead).
+    pub fn into_list(self, message: &str) -> ListError {
+        match self {
+            AccessError::List(e) => e,
+            AccessError::NeedsCode { .. } => ListError::Other(message.to_string()),
+        }
+    }
+}
+
+/// A byte stream to a web service: TLS in the app, plain TCP to the local
+/// fake servers of the tests.
+pub trait WebStream: AsyncRead + AsyncWrite + Unpin + Send + Sync {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send + Sync> WebStream for T {}
+pub type BoxStream = Box<dyn WebStream>;
 
 // ---- TLS TOFU (<service>_known_hosts) ---------------------------------------
 
@@ -447,6 +493,232 @@ pub async fn open_verified_tls(
     let (stream, obs) = connect_tls(service, gateway, host, port, user, Some(tty)).await?;
     verify_tofu_interactive(service, gateway, host, port, &obs, tty).await?;
     Ok(stream)
+}
+
+/// A stream to `host:port` whose certificate passed the pinning check: asked
+/// in `tty` when there is one ([`verify_tofu_interactive`]), else reported as
+/// [`ListError::UntrustedCert`] ([`verify_tofu_non_interactive`]).
+pub async fn open_checked(
+    service: &Service,
+    gateway: Option<&crate::gateway::Gateway>,
+    host: &str,
+    port: u16,
+    user: &str,
+    tty: Option<&Tty>,
+) -> std::result::Result<BoxStream, ListError> {
+    #[cfg(test)]
+    if let Some(s) = fake::dial(host, port).await {
+        return s.map_err(|e| ListError::Other(e.to_string()));
+    }
+    let (stream, obs) = connect_tls(service, gateway, host, port, user, tty)
+        .await
+        .map_err(|e| ListError::Other(format!("{e:#}")))?;
+    match tty {
+        Some(t) => verify_tofu_interactive(service, gateway, host, port, &obs, t).await?,
+        None => verify_tofu_non_interactive(service, gateway, host, port, &obs)?,
+    }
+    Ok(Box::new(stream))
+}
+
+/// Local fake servers for tests: `host:port` registered here is dialed in
+/// the clear on 127.0.0.1, with no certificate and no `known_hosts` file.
+#[cfg(test)]
+pub(crate) mod fake {
+    use super::BoxStream;
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    static PLAIN: Mutex<Option<HashSet<(String, u16)>>> = Mutex::new(None);
+
+    /// Dial `host:port` in the clear from now on (the server listens on 127.0.0.1:`port`).
+    pub fn register(host: &str, port: u16) {
+        PLAIN
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(HashSet::new)
+            .insert((host.to_string(), port));
+    }
+
+    /// `None` for an unregistered server. A registered one that is down is an
+    /// error: a test never goes on to dial the real name.
+    pub(super) async fn dial(host: &str, port: u16) -> Option<std::io::Result<BoxStream>> {
+        let known = PLAIN
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|s| s.contains(&(host.to_string(), port)));
+        if !known {
+            return None;
+        }
+        Some(tokio::net::TcpStream::connect(("127.0.0.1", port)).await.map(|tcp| {
+            let _ = tcp.set_nodelay(true);
+            Box::new(tcp) as BoxStream
+        }))
+    }
+
+    /// A measurement: requests, connections, time to the first usable
+    /// result and to the complete one.
+    pub type Measured = (usize, usize, Duration, Duration);
+
+    /// The cases a measurement runs, `(items, delay in ms, repetitions)`;
+    /// `CEFIRO_TERMINAL_CASE=items,delay` keeps only one, to run them at the same time.
+    pub fn cases(all: &[(usize, u64, usize)]) -> Vec<(usize, u64, usize)> {
+        let only = std::env::var("CEFIRO_TERMINAL_CASE").ok();
+        all.iter()
+            .copied()
+            .filter(|(n, d, _)| only.as_ref().is_none_or(|c| *c == format!("{n},{d}")))
+            .collect()
+    }
+
+    /// Print a table row: median (fastest–slowest) of the repetitions.
+    pub fn report(product: &str, items: usize, delay: u64, scenario: &str, rows: &[Measured]) {
+        let ms = |of: fn(&Measured) -> Duration| {
+            let mut v: Vec<f64> = rows.iter().map(|r| of(r).as_secs_f64() * 1000.).collect();
+            v.sort_by(f64::total_cmp);
+            format!("{:.0} ({:.0}–{:.0})", v[v.len() / 2], v[0], v[v.len() - 1])
+        };
+        let (requests, connections, ..) = rows[rows.len() - 1];
+        println!(
+            "| {product} | {items} | {delay} ms | {scenario} | {requests} | {connections} | {} | {} |",
+            ms(|r| r.2),
+            ms(|r| r.3)
+        );
+    }
+}
+
+// ---- Display tunnels ----------------------------------------------------------
+
+/// A listener on the Mac's loopback that relays every connection to
+/// `host:port` through the route (a gateway, or directly), so a browser or a
+/// SPICE viewer on the Mac reaches what only that route reaches. It stops
+/// when dropped, on [`Tunnel::close`], or after `idle` without connections,
+/// and stopping cuts the connections it relays.
+pub struct Tunnel {
+    pub local_port: u16,
+    stop: tokio::sync::watch::Sender<bool>,
+    state: Arc<TunnelState>,
+}
+
+struct TunnelActivity {
+    active: usize,
+    /// When the last connection ended (or the tunnel opened); `None` while any
+    /// connection is active.
+    quiet_since: Option<std::time::Instant>,
+}
+
+struct TunnelState {
+    activity: Mutex<TunnelActivity>,
+    served: std::sync::atomic::AtomicUsize,
+    closed: std::sync::atomic::AtomicBool,
+}
+
+impl TunnelState {
+    fn new() -> Self {
+        Self {
+            activity: Mutex::new(TunnelActivity {
+                active: 0,
+                quiet_since: Some(std::time::Instant::now()),
+            }),
+            served: std::sync::atomic::AtomicUsize::new(0),
+            closed: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+}
+
+impl Tunnel {
+    /// Listen on 127.0.0.1 (a free port) and relay to `host:port`.
+    pub async fn open(
+        gateway: Option<crate::gateway::Gateway>,
+        host: String,
+        port: u16,
+        user: String,
+        idle: Duration,
+    ) -> Result<Tunnel> {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+        let local_port = listener.local_addr()?.port();
+        let (stop, mut stopped) = tokio::sync::watch::channel(false);
+        let state = Arc::new(TunnelState::new());
+        let st = state.clone();
+        runtime().spawn(async move {
+            use std::sync::atomic::Ordering::SeqCst;
+            let mut tick = tokio::time::interval(Duration::from_millis(250).min(idle).max(Duration::from_millis(10)));
+            loop {
+                tokio::select! {
+                    _ = stopped.changed() => break,
+                    _ = tick.tick() => {
+                        let act = st.activity.lock().unwrap_or_else(|e| e.into_inner());
+                        if act.active == 0 && act.quiet_since.is_some_and(|q| q.elapsed() >= idle) {
+                            break;
+                        }
+                    }
+                    conn = listener.accept() => {
+                        let Ok((mut local, _)) = conn else {
+                            tokio::select! {
+                                _ = stopped.changed() => break,
+                                _ = tokio::time::sleep(Duration::from_millis(50)) => continue,
+                            }
+                        };
+                        let _ = local.set_nodelay(true);
+                        {
+                            let mut act = st.activity.lock().unwrap_or_else(|e| e.into_inner());
+                            act.active += 1;
+                            act.quiet_since = None;
+                        }
+                        st.served.fetch_add(1, SeqCst);
+                        let (gw, host, user, st2, mut stop2) =
+                            (gateway.clone(), host.clone(), user.clone(), st.clone(), stopped.clone());
+                        runtime().spawn(async move {
+                            let relay = async {
+                                if let Ok(mut remote) = connect_tcp(gw.as_ref(), &host, port, &user, None).await {
+                                    let _ = tokio::io::copy_bidirectional(&mut local, &mut remote).await;
+                                }
+                            };
+                            tokio::select! {
+                                _ = relay => {}
+                                _ = stop2.changed() => {}
+                            }
+                            let mut act = st2.activity.lock().unwrap_or_else(|e| e.into_inner());
+                            act.active -= 1;
+                            if act.active == 0 {
+                                act.quiet_since = Some(std::time::Instant::now());
+                            }
+                        });
+                    }
+                }
+            }
+            st.closed.store(true, SeqCst);
+            // Cut whatever is still relayed.
+            drop(stopped);
+        });
+        Ok(Tunnel {
+            local_port,
+            stop,
+            state,
+        })
+    }
+
+    /// Still listening.
+    pub fn is_open(&self) -> bool {
+        !self.state.closed.load(std::sync::atomic::Ordering::SeqCst) && !*self.stop.borrow()
+    }
+
+    /// Connections relayed so far.
+    #[cfg(test)]
+    pub fn served(&self) -> usize {
+        self.state.served.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Stop listening and cut every relayed connection.
+    pub fn close(&self) {
+        let _ = self.stop.send(true);
+    }
+}
+
+impl Drop for Tunnel {
+    fn drop(&mut self) {
+        self.close();
+    }
 }
 
 // ---- Minimal HTTP/1.1 & RFC 6455 WebSocket ----------------------------------
@@ -1344,6 +1616,59 @@ pub(crate) mod tests {
         )
     }
 
+    /// Like [`accept_ws`], only for a request to one of `paths` (without its
+    /// query); any other is answered `404` and closed (`None`).
+    pub(crate) async fn accept_ws_at(
+        mut stream: tokio::net::TcpStream,
+        paths: &[&str],
+    ) -> Option<(String, HashMap<String, String>, WsConn<tokio::net::TcpStream>)> {
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            if stream.read(&mut byte).await.ok()? == 0 {
+                return None;
+            }
+            head.push(byte[0]);
+        }
+        let text = String::from_utf8_lossy(&head).into_owned();
+        let path = text
+            .split(' ')
+            .nth(1)
+            .unwrap_or("")
+            .split('?')
+            .next()
+            .unwrap_or("")
+            .to_string();
+        if !paths.contains(&path.as_str()) {
+            let _ = stream
+                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+            return None;
+        }
+        let mut lines = text.split("\r\n");
+        let req_line = lines.next().unwrap_or("").to_string();
+        let headers: HashMap<String, String> = lines
+            .filter_map(|l| l.split_once(':'))
+            .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
+            .collect();
+        let accept = ws_accept_value(headers.get("sec-websocket-key")?);
+        let resp = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\nSec-WebSocket-Protocol: binary\r\n\r\n"
+        );
+        stream.write_all(resp.as_bytes()).await.ok()?;
+        Some((
+            req_line,
+            headers,
+            WsConn {
+                stream,
+                buf: Vec::new(),
+                frag: None,
+                out: Vec::new(),
+                pending_close: None,
+            },
+        ))
+    }
+
     /// Send an unmasked server WebSocket frame (RFC 6455) with `opcode`.
     pub(crate) async fn server_send_ws(stream: &mut tokio::net::TcpStream, opcode: u8, payload: &[u8]) {
         let mut frame = Vec::with_capacity(payload.len() + 10);
@@ -1465,6 +1790,147 @@ pub(crate) mod tests {
             .expect("full-duplex >128 KiB must not deadlock");
             assert!(server_got.iter().all(|&b| b == 0x55));
             assert!(client_got.iter().all(|&b| b == 0x42));
+        });
+    }
+
+    #[test]
+    fn tunnels_relay_through_the_gateway_and_close() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        runtime().block_on(async {
+            // An echo server only the gateway knows by name.
+            let echo = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let echo_port = echo.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                while let Ok((mut s, _)) = echo.accept().await {
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 64];
+                        while let Ok(n) = s.read(&mut buf).await {
+                            if n == 0 || s.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+            });
+            let (gw_port, seen) = crate::gateway::testing::socks5_server("display.private");
+            let gw = crate::gateway::testing::socks5_gateway(gw_port);
+            let tunnel = Tunnel::open(
+                Some(gw),
+                "display.private".into(),
+                echo_port,
+                "root".into(),
+                Duration::from_secs(30),
+            )
+            .await
+            .unwrap();
+            let mut c = tokio::net::TcpStream::connect(("127.0.0.1", tunnel.local_port))
+                .await
+                .unwrap();
+            c.write_all(b"ping").await.unwrap();
+            let mut got = [0u8; 4];
+            c.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"ping");
+            assert_eq!(
+                seen.lock().unwrap().as_slice(),
+                [format!("display.private:{echo_port}")]
+            );
+            assert_eq!(tunnel.served(), 1);
+            // Closing cuts what it relays and stops listening.
+            tunnel.close();
+            let mut rest = Vec::new();
+            let cut = tokio::time::timeout(Duration::from_secs(2), c.read_to_end(&mut rest)).await;
+            assert!(matches!(cut, Ok(Ok(0)) | Ok(Err(_))));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(!tunnel.is_open());
+            assert!(
+                tokio::net::TcpStream::connect(("127.0.0.1", tunnel.local_port))
+                    .await
+                    .is_err()
+            );
+
+            // Unused, it closes by itself; in use, it waits for the connection to end.
+            let idle = Tunnel::open(
+                None,
+                "127.0.0.1".into(),
+                echo_port,
+                String::new(),
+                Duration::from_millis(150),
+            )
+            .await
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            assert!(!idle.is_open());
+            let busy = Tunnel::open(
+                None,
+                "127.0.0.1".into(),
+                echo_port,
+                String::new(),
+                Duration::from_millis(150),
+            )
+            .await
+            .unwrap();
+            let mut c = tokio::net::TcpStream::connect(("127.0.0.1", busy.local_port))
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            assert!(busy.is_open());
+            c.write_all(b"x").await.unwrap();
+            let mut one = [0u8; 1];
+            c.read_exact(&mut one).await.unwrap();
+            drop(c);
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert!(!busy.is_open());
+        });
+    }
+
+    #[test]
+    fn tunnel_waits_full_idle_after_long_connection() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        runtime().block_on(async {
+            let echo = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let echo_port = echo.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                while let Ok((mut s, _)) = echo.accept().await {
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 64];
+                        while let Ok(n) = s.read(&mut buf).await {
+                            if n == 0 || s.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+            });
+            let idle = Duration::from_millis(350);
+            let tunnel = Tunnel::open(None, "127.0.0.1".into(), echo_port, String::new(), idle)
+                .await
+                .unwrap();
+            // Hold a connection longer than the idle timeout.
+            let mut c1 = tokio::net::TcpStream::connect(("127.0.0.1", tunnel.local_port))
+                .await
+                .unwrap();
+            c1.write_all(b"a").await.unwrap();
+            let mut b = [0u8; 1];
+            c1.read_exact(&mut b).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert!(tunnel.is_open());
+            drop(c1);
+
+            // Right after the long connection ends, the tunnel must stay open for the
+            // full idle period (and accept a follow-up connection).
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(tunnel.is_open());
+            let mut c2 = tokio::net::TcpStream::connect(("127.0.0.1", tunnel.local_port))
+                .await
+                .unwrap();
+            c2.write_all(b"b").await.unwrap();
+            c2.read_exact(&mut b).await.unwrap();
+            assert_eq!(&b, b"b");
+            drop(c2);
+
+            // Once idle elapses with no active connections, it closes.
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            assert!(!tunnel.is_open());
         });
     }
 }

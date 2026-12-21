@@ -3,14 +3,27 @@
 //! Owns the opaque `GhosttyTerminal`, `GhosttyRenderState`, `GhosttySearch`,
 //! `GhosttyKeyEncoder` and `GhosttyMouseEncoder` handles and enforces FFI
 //! lifetime, panic-boundary and struct-sizing invariants.
+//!
+//! Handle lifetime: every `Terminal` has a [`Terminal::generation`] that is
+//! unique per underlying C terminal (a restored snapshot gets a new one) and a
+//! [`Terminal::revision`] bumped by every change to its contents or viewport.
+//! Untracked grid references and selections are only valid under the lock
+//! they were taken with; anything kept across writes is a [`TrackedRef`] or a
+//! [`Search`], which are tied to the generation that created them and resolve
+//! to nothing against any other terminal. Searches advance incrementally
+//! ([`Search::refresh`]) so large histories never block a frame for long.
+//! `html` turns the formatter's HTML into a self-contained fragment for
+//! rich copy, and the OSC 52 clipboard writes go through a [`ClipboardGate`].
 
+pub mod html;
 pub mod sys;
 
 use std::ffi::{CStr, c_char, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Once};
+use std::time::{Duration, Instant};
 
 use crate::theme::{Rgb, Theme};
 
@@ -270,17 +283,190 @@ pub enum SemanticPromptEvent {
     CommandEnd { exit_code: Option<i32> },
 }
 
+/// OSC 133 role of a cell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CellSemantic {
+    Output,
+    Input,
+    Prompt,
+}
+
+/// A viewport row as a shell's line editor sees it (see [`prompt_click_delta`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PromptRow {
+    /// One entry per column: the cell's role, or `None` for the spacer half
+    /// of a wide character.
+    pub cells: Vec<Option<CellSemantic>>,
+    /// The line continues on the next row (soft wrap).
+    pub wraps: bool,
+}
+
+/// Arrow presses (negative: Left, positive: Right) that take a shell's line
+/// editor from the cursor to the clicked cell; both are `(col, row)` in
+/// `rows`. Each character the editor typed is one press (a wide character
+/// too) and a soft wrap is none. `None` when the click is not on the line
+/// being edited: on the prompt, on another line of a multi-line command
+/// (bash and zsh no longer edit those), or on output.
+pub fn prompt_click_delta(rows: &[PromptRow], cursor: (usize, usize), target: (usize, usize)) -> Option<isize> {
+    let (cur_col, cur_row) = cursor;
+    let (tgt_col, tgt_row) = target;
+    if cur_row >= rows.len() || tgt_row >= rows.len() {
+        return None;
+    }
+    // The logical line that holds the cursor: soft-wrapped rows around it.
+    let mut first = cur_row;
+    while first > 0 && rows[first - 1].wraps {
+        first -= 1;
+    }
+    let mut last = cur_row;
+    while last + 1 < rows.len() && rows[last].wraps {
+        last += 1;
+    }
+    if !(first..=last).contains(&tgt_row) {
+        return None;
+    }
+    // Every character typed on that line, in order. A gap (cells erased back
+    // to output) ends it: what follows, like a right prompt, is not text.
+    let mut stops: Vec<(usize, usize)> = Vec::new();
+    let mut ended = false;
+    for (r, row) in rows.iter().enumerate().take(last + 1).skip(first) {
+        for (c, cell) in row.cells.iter().enumerate() {
+            match cell {
+                Some(CellSemantic::Input) if !ended => stops.push((r, c)),
+                Some(CellSemantic::Output | CellSemantic::Prompt) if !stops.is_empty() => ended = true,
+                _ => {}
+            }
+        }
+    }
+    let index_of = |col: usize, row: usize| -> Option<usize> {
+        if let Some(i) = stops.iter().position(|&s| s == (row, col)) {
+            return Some(i);
+        }
+        let cell = rows[row].cells.get(col).copied().flatten();
+        if cell == Some(CellSemantic::Prompt) {
+            return None;
+        }
+        // The right half of a wide character is that character.
+        if cell.is_none()
+            && col > 0
+            && let Some(i) = stops.iter().position(|&s| s == (row, col - 1))
+        {
+            return Some(i);
+        }
+        let after_prompt = rows[first..=row].iter().enumerate().any(|(i, r)| {
+            r.cells
+                .iter()
+                .take(if first + i == row { col } else { usize::MAX })
+                .any(|c| matches!(c, Some(CellSemantic::Prompt | CellSemantic::Input)))
+        });
+        match stops.iter().position(|&s| s > (row, col)) {
+            // Before the first character: on the prompt, or no prompt at all.
+            Some(0) => None,
+            Some(i) => Some(i),
+            None => after_prompt.then_some(stops.len()),
+        }
+    };
+    let from = index_of(cur_col, cur_row)?;
+    let to = index_of(tgt_col, tgt_row)?;
+    Some(to as isize - from as isize)
+}
+
 pub type BytesCallback = Box<dyn Fn(&[u8]) + Send + Sync>;
 pub type NotifyCallback = Box<dyn Fn(String, String) + Send + Sync>;
 pub type ProgressCallback = Box<dyn Fn(ProgressReport) + Send + Sync>;
 pub type SemanticPromptCallback = Box<dyn Fn(SemanticPromptEvent) + Send + Sync>;
+
+/// What a pane lets a program do with the clipboard (OSC 52 and OSC 5522
+/// writes). Ordered from strictest to most permissive, so the decision for a
+/// write is the `min` of its value when the program sent it and when the UI
+/// delivers it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ClipboardPolicy {
+    /// Refuse: the pane is read-only.
+    Deny = 0,
+    /// Hold it for the user to confirm: the pane is not focused.
+    Ask = 1,
+    /// Write it: the pane is focused and writable (or background writes are allowed).
+    Allow = 2,
+}
+
+impl ClipboardPolicy {
+    /// Policy for a pane in this state. `background` is the Settings override
+    /// that lets panes without focus write without asking.
+    pub fn for_pane(focused: bool, read_only: bool, background: bool) -> Self {
+        if read_only {
+            Self::Deny
+        } else if focused || background {
+            Self::Allow
+        } else {
+            Self::Ask
+        }
+    }
+}
+
+/// Settings › Behavior: panes without focus may write without asking.
+static BACKGROUND_CLIPBOARD_WRITES: AtomicBool = AtomicBool::new(false);
+
+/// Follow the Settings override for every pane (see [`ClipboardPolicy::for_pane`]).
+pub fn set_background_clipboard_writes(allow: bool) {
+    BACKGROUND_CLIPBOARD_WRITES.store(allow, Ordering::SeqCst);
+}
+
+#[cfg(test)]
+pub(crate) static CLIPBOARD_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn background_clipboard_writes() -> bool {
+    BACKGROUND_CLIPBOARD_WRITES.load(Ordering::SeqCst)
+}
+
+const GATE_FOCUSED: u8 = 1;
+const GATE_READ_ONLY: u8 = 2;
+
+/// Lock-free state of a pane shared between its view and the terminal's
+/// callbacks: the view updates it on focus and read-only changes, and each
+/// write is stamped with the resulting policy the moment the program sends
+/// it. A pane starts unfocused (so [`ClipboardPolicy::Ask`]) until its view
+/// says otherwise.
+#[derive(Clone, Debug)]
+pub struct ClipboardGate(Arc<AtomicU8>);
+
+impl ClipboardGate {
+    fn new() -> Self {
+        Self(Arc::new(AtomicU8::new(0)))
+    }
+
+    pub fn set_pane(&self, focused: bool, read_only: bool) {
+        let bits = if focused { GATE_FOCUSED } else { 0 } | if read_only { GATE_READ_ONLY } else { 0 };
+        self.0.store(bits, Ordering::SeqCst);
+    }
+
+    /// The policy for a write arriving now.
+    pub fn policy(&self) -> ClipboardPolicy {
+        let bits = self.0.load(Ordering::SeqCst);
+        ClipboardPolicy::for_pane(
+            bits & GATE_FOCUSED != 0,
+            bits & GATE_READ_ONLY != 0,
+            BACKGROUND_CLIPBOARD_WRITES.load(Ordering::SeqCst),
+        )
+    }
+}
+
+/// A clipboard write a program asked for, with the pane's policy when it arrived.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClipboardWrite {
+    pub text: String,
+    pub policy: ClipboardPolicy,
+}
 
 pub struct TerminalCallbacks {
     pub write_pty: BytesCallback,
     pub on_bell: Box<dyn Fn() + Send + Sync>,
     pub on_title: Box<dyn Fn(String) + Send + Sync>,
     pub on_pwd: Box<dyn Fn(String) + Send + Sync>,
-    pub on_clipboard_write: Box<dyn Fn(String) + Send + Sync>,
+    /// A program wrote to the clipboard. Only `Allow` writes are confirmed to
+    /// the program (OSC 5522 gets `EPERM` otherwise); the UI decides the rest.
+    pub on_clipboard_write: Box<dyn Fn(ClipboardWrite) + Send + Sync>,
     pub on_render_hold: Box<dyn Fn(bool) + Send + Sync>,
     pub on_notify: NotifyCallback,
     pub on_progress: ProgressCallback,
@@ -293,6 +479,7 @@ struct CallbackState {
     /// (rows, cols, cell_w_px, cell_h_px) for XTWINOPS / mode 2048 size queries.
     size: Mutex<(u16, u16, u32, u32)>,
     is_dark: AtomicBool,
+    clipboard: ClipboardGate,
 }
 
 unsafe extern "C" fn cb_write_pty(_term: sys::GhosttyTerminal, userdata: *mut c_void, data: *const u8, len: usize) {
@@ -369,6 +556,9 @@ unsafe extern "C" fn cb_clipboard_write(
         }
         let state = unsafe { &*(userdata as *const CallbackState) };
         let w = unsafe { &*write };
+        // Stamp the write with the pane's policy now, not when the UI gets to it.
+        let policy = state.clipboard.policy();
+        let mut delivered = false;
         if !w.contents.is_null() && w.contents_len > 0 {
             let items = unsafe { std::slice::from_raw_parts(w.contents, w.contents_len) };
             for item in items {
@@ -386,16 +576,25 @@ unsafe extern "C" fn cb_clipboard_write(
                     if data.len() <= MAX_CLIPBOARD_WRITE_BYTES
                         && let Ok(text) = std::str::from_utf8(data)
                     {
-                        (state.cb.on_clipboard_write)(text.to_string());
+                        (state.cb.on_clipboard_write)(ClipboardWrite {
+                            text: text.to_string(),
+                            policy,
+                        });
+                        delivered = true;
                     }
                     break;
                 }
             }
         }
         if let Some(reply_fn) = w.reply {
+            let result = if delivered && policy == ClipboardPolicy::Allow {
+                sys::GHOSTTY_CLIPBOARD_WRITE_RESULT_SUCCESS
+            } else {
+                sys::GHOSTTY_CLIPBOARD_WRITE_RESULT_DENIED
+            };
             let reply = sys::GhosttyClipboardWriteReply {
                 size: std::mem::size_of::<sys::GhosttyClipboardWriteReply>(),
-                result: sys::GHOSTTY_CLIPBOARD_WRITE_RESULT_SUCCESS,
+                result,
                 remember: false,
             };
             unsafe { reply_fn(write, &reply) };
@@ -673,9 +872,64 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+fn next_generation() -> u64 {
+    NEXT_GENERATION.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Tracked references dropped while their terminal may still be alive wait
+/// here until the terminal frees them under its lock (freeing one touches the
+/// terminal's page list).
+struct Graveyard(Mutex<Vec<usize>>);
+
+impl Drop for Graveyard {
+    fn drop(&mut self) {
+        // Only reached once the terminal, which holds one of these `Arc`s, is
+        // gone: a tracked reference may be freed after its terminal.
+        let pending = std::mem::take(self.0.get_mut().unwrap_or_else(|e| e.into_inner()));
+        for p in pending {
+            unsafe { sys::ghostty_tracked_grid_ref_free(p as sys::GhosttyTrackedGridRef) };
+        }
+    }
+}
+
+/// A cell reference that follows its cell through scrolling, history eviction
+/// and reflow. It belongs to the terminal generation that created it:
+/// [`Terminal::resolve`] gives nothing for it on any other terminal, after a
+/// snapshot restore, or once its cell has left the history.
+pub struct TrackedRef {
+    raw: sys::GhosttyTrackedGridRef,
+    generation: u64,
+    graveyard: Arc<Graveyard>,
+}
+
+impl std::fmt::Debug for TrackedRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TrackedRef")
+            .field("generation", &self.generation)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for TrackedRef {
+    fn drop(&mut self) {
+        self.graveyard
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(self.raw as usize);
+    }
+}
+
 pub struct Terminal {
     raw: sys::GhosttyTerminal,
     state: Box<CallbackState>,
+    /// Unique per C terminal handle; a restored snapshot gets a new one.
+    generation: u64,
+    /// Bumped by every change to the contents or the viewport.
+    revision: u64,
+    graveyard: Arc<Graveyard>,
 }
 
 // SAFETY: `GhosttyTerminal` has no thread affinity; callers serialize all access
@@ -801,23 +1055,61 @@ impl Terminal {
             cb: callbacks,
             size: Mutex::new((rows, cols, 8, 16)),
             is_dark: AtomicBool::new(true),
+            clipboard: ClipboardGate::new(),
         });
         unsafe {
             Self::attach_callbacks(raw, &state);
             Self::apply_safety_limits(raw);
         }
 
-        Self { raw, state }
+        Self {
+            raw,
+            state,
+            generation: next_generation(),
+            revision: 0,
+            graveyard: Arc::new(Graveyard(Mutex::new(Vec::new()))),
+        }
     }
 
     pub fn raw(&self) -> sys::GhosttyTerminal {
         self.raw
     }
 
+    /// Identity of the underlying C terminal. Different for every terminal and
+    /// for each snapshot restored into one, so anything derived from an older
+    /// handle can tell it is stale.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Changes whenever the contents or the viewport may have changed.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    fn touch(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+        self.reap();
+    }
+
+    /// Free tracked references dropped since the last change (we hold the lock).
+    fn reap(&mut self) {
+        let pending = std::mem::take(&mut *self.graveyard.0.lock().unwrap_or_else(|e| e.into_inner()));
+        for p in pending {
+            unsafe { sys::ghostty_tracked_grid_ref_free(p as sys::GhosttyTrackedGridRef) };
+        }
+    }
+
+    /// The switch that decides what programs may do with the clipboard.
+    pub fn clipboard_gate(&self) -> ClipboardGate {
+        self.state.clipboard.clone()
+    }
+
     pub fn vt_write(&mut self, bytes: &[u8]) {
         if bytes.is_empty() {
             return;
         }
+        self.touch();
         unsafe {
             sys::ghostty_terminal_vt_write(self.raw, bytes.as_ptr(), bytes.len());
         }
@@ -826,6 +1118,9 @@ impl Terminal {
     pub fn resize(&mut self, cols: u16, rows: u16, cell_w_px: u32, cell_h_px: u32) {
         let cols = cols.max(2);
         let rows = rows.max(1);
+        if (cols, rows) != (self.cols(), self.rows()) {
+            self.touch();
+        }
         *self.state.size.lock().unwrap_or_else(|e| e.into_inner()) = (rows, cols, cell_w_px, cell_h_px);
         // With DEC 2048 on, libghostty-vt already sends the in-band size report
         // through `write_pty` on resize; encoding another one here duplicated it.
@@ -871,6 +1166,7 @@ impl Terminal {
         // Use a generous byte ceiling (256 MiB) while letting the configured
         // line count govern scrollback eviction.
         let max_bytes: usize = 256 * 1024 * 1024;
+        self.touch();
         unsafe {
             let _ = sys::ghostty_terminal_set(
                 self.raw,
@@ -1034,6 +1330,7 @@ impl Terminal {
                 value: sys::GhosttyTerminalScrollViewportValue { delta_prompt },
             },
         };
+        self.touch();
         unsafe {
             let _ = sys::ghostty_terminal_scroll_viewport(self.raw, c);
         }
@@ -1052,6 +1349,9 @@ impl Terminal {
 
     /// Untracked reference to the cell at `col`/`row` of the whole screen
     /// (scrollback included), as returned by [`Self::grid_ref_to_screen`].
+    /// Screen rows shift when history is evicted: to find a cell again after
+    /// writes, keep a [`TrackedRef`] instead.
+    #[allow(dead_code)]
     pub fn screen_grid_ref(&self, col: u16, row: u32) -> Option<sys::GhosttyGridRef> {
         self.grid_ref_at(sys::GHOSTTY_POINT_TAG_SCREEN, col, row)
     }
@@ -1073,6 +1373,57 @@ impl Terminal {
         let res = unsafe {
             sys::ghostty_terminal_point_from_grid_ref(self.raw, r, sys::GHOSTTY_POINT_TAG_SCREEN, &mut coord)
         };
+        (res == sys::GHOSTTY_SUCCESS).then_some((coord.x, coord.y))
+    }
+
+    // ---- Tracked references ---------------------------------------------------
+
+    /// Track the cell at `col`/`row` of the viewport so it can be found again
+    /// after later writes, scrolling or a resize.
+    pub fn track_viewport(&mut self, col: u16, row: u16) -> Option<TrackedRef> {
+        self.track_point(sys::GHOSTTY_POINT_TAG_VIEWPORT, col, row as u32)
+    }
+
+    /// Track the cell at `col`/`row` of the whole screen (scrollback included).
+    pub fn track_screen(&mut self, col: u16, row: u32) -> Option<TrackedRef> {
+        self.track_point(sys::GHOSTTY_POINT_TAG_SCREEN, col, row)
+    }
+
+    fn track_point(&mut self, tag: sys::GhosttyPointTag, col: u16, row: u32) -> Option<TrackedRef> {
+        self.reap();
+        let pt = sys::GhosttyPoint {
+            tag,
+            value: sys::GhosttyPointValue {
+                coordinate: sys::GhosttyPointCoordinate { x: col, y: row },
+            },
+        };
+        let mut raw: sys::GhosttyTrackedGridRef = ptr::null_mut();
+        let res = unsafe { sys::ghostty_terminal_grid_ref_track(self.raw, pt, &mut raw) };
+        (res == sys::GHOSTTY_SUCCESS && !raw.is_null()).then(|| TrackedRef {
+            raw,
+            generation: self.generation,
+            graveyard: self.graveyard.clone(),
+        })
+    }
+
+    /// Untracked reference to where `t` points now, valid under this lock only.
+    /// `None` if `t` came from another terminal or generation, or its cell is gone.
+    pub fn resolve(&self, t: &TrackedRef) -> Option<sys::GhosttyGridRef> {
+        if t.generation != self.generation {
+            return None;
+        }
+        let mut out = sys::GhosttyGridRef::default();
+        let res = unsafe { sys::ghostty_tracked_grid_ref_snapshot(t.raw, &mut out) };
+        (res == sys::GHOSTTY_SUCCESS).then_some(out)
+    }
+
+    /// Screen coordinates of `t` now (see [`Self::resolve`]).
+    pub fn tracked_to_screen(&self, t: &TrackedRef) -> Option<(u16, u32)> {
+        if t.generation != self.generation || !unsafe { sys::ghostty_tracked_grid_ref_has_value(t.raw) } {
+            return None;
+        }
+        let mut coord = sys::GhosttyPointCoordinate::default();
+        let res = unsafe { sys::ghostty_tracked_grid_ref_point(t.raw, sys::GHOSTTY_POINT_TAG_SCREEN, &mut coord) };
         (res == sys::GHOSTTY_SUCCESS).then_some((coord.x, coord.y))
     }
 
@@ -1130,14 +1481,34 @@ impl Terminal {
         }
     }
 
+    /// Select the line at `col`/`row`. With shell integration (OSC 133), a
+    /// click on a prompt selects just the prompt and a click on a command just
+    /// the command (all of it when it wraps); past the end of a command it
+    /// still selects that command. Output and screens without marks keep
+    /// whole-line selection.
     pub fn select_line(&mut self, col: u16, row: u16) -> Option<Selection> {
+        let (col, semantic) = match self.cell_semantic(col, row) {
+            Some(CellSemantic::Input | CellSemantic::Prompt) => (col, true),
+            // libghostty would take a blank cell after a command (erased
+            // cells revert to output) as output and select everything up to
+            // the previous prompt: aim at the command instead.
+            _ => match (0..col).rev().find(|&c| {
+                matches!(
+                    self.cell_semantic(c, row),
+                    Some(CellSemantic::Input | CellSemantic::Prompt)
+                )
+            }) {
+                Some(c) => (c, true),
+                None => (col, false),
+            },
+        };
         let r = self.viewport_grid_ref(col, row)?;
         let opts = sys::GhosttyTerminalSelectLineOptions {
             size: std::mem::size_of::<sys::GhosttyTerminalSelectLineOptions>(),
             r#ref: r,
             whitespace: ptr::null(),
             whitespace_len: 0,
-            semantic_prompt_boundary: false,
+            semantic_prompt_boundary: semantic,
         };
         let mut sel = sys::GhosttySelection::default();
         let res = unsafe { sys::ghostty_terminal_select_line(self.raw, &opts, &mut sel) };
@@ -1148,6 +1519,75 @@ impl Terminal {
         } else {
             None
         }
+    }
+
+    fn cell_at_ref(r: &sys::GhosttyGridRef) -> Option<(CellSemantic, CellWide)> {
+        let mut cell: sys::GhosttyCell = 0;
+        if unsafe { sys::ghostty_grid_ref_cell(r, &mut cell) } != sys::GHOSTTY_SUCCESS {
+            return None;
+        }
+        let mut sem: sys::GhosttyCellSemanticContent = sys::GHOSTTY_CELL_SEMANTIC_OUTPUT;
+        let mut wide: sys::GhosttyCellWide = sys::GHOSTTY_CELL_WIDE_NARROW;
+        unsafe {
+            let _ = sys::ghostty_cell_get(
+                cell,
+                sys::GHOSTTY_CELL_DATA_SEMANTIC_CONTENT,
+                ptr::from_mut(&mut sem).cast(),
+            );
+            let _ = sys::ghostty_cell_get(cell, sys::GHOSTTY_CELL_DATA_WIDE, ptr::from_mut(&mut wide).cast());
+        }
+        let sem = match sem {
+            sys::GHOSTTY_CELL_SEMANTIC_INPUT => CellSemantic::Input,
+            sys::GHOSTTY_CELL_SEMANTIC_PROMPT => CellSemantic::Prompt,
+            _ => CellSemantic::Output,
+        };
+        Some((sem, CellWide::from_c(wide)))
+    }
+
+    /// OSC 133 role of the viewport cell at `col`/`row`.
+    pub fn cell_semantic(&self, col: u16, row: u16) -> Option<CellSemantic> {
+        Self::cell_at_ref(&self.viewport_grid_ref(col, row)?).map(|(sem, _)| sem)
+    }
+
+    /// The viewport rows as the shell's line editor sees them, for
+    /// [`prompt_click_delta`]. Rows past the end of the screen are omitted.
+    pub fn viewport_prompt_rows(&self) -> Vec<PromptRow> {
+        let (cols, rows) = (self.cols(), self.rows());
+        (0..rows)
+            .map(|row| {
+                let cells = (0..cols)
+                    .map(|col| {
+                        let (sem, wide) = self.viewport_grid_ref(col, row).and_then(|r| Self::cell_at_ref(&r))?;
+                        (!matches!(wide, CellWide::SpacerTail | CellWide::SpacerHead)).then_some(sem)
+                    })
+                    .collect();
+                let mut wraps = false;
+                if let Some(r) = self.viewport_grid_ref(0, row) {
+                    let mut raw_row: sys::GhosttyRow = 0;
+                    if unsafe { sys::ghostty_grid_ref_row(&r, &mut raw_row) } == sys::GHOSTTY_SUCCESS {
+                        unsafe {
+                            let _ = sys::ghostty_row_get(
+                                raw_row,
+                                sys::GHOSTTY_ROW_DATA_WRAP,
+                                ptr::from_mut(&mut wraps).cast(),
+                            );
+                        }
+                    }
+                }
+                PromptRow { cells, wraps }
+            })
+            .collect()
+    }
+
+    /// Arrow presses that take the shell's cursor to the viewport cell clicked
+    /// (see [`prompt_click_delta`]). `None` too while a full-screen program or
+    /// one that uses the mouse is in charge, or when scrolled into history.
+    pub fn prompt_click(&self, col: usize, row: usize) -> Option<isize> {
+        if self.is_alt_screen() || self.mouse_tracking() || self.scrollbar().is_scrolled_up() {
+            return None;
+        }
+        let (x, y) = self.cursor_pos();
+        prompt_click_delta(&self.viewport_prompt_rows(), (x as usize, y as usize), (col, row))
     }
 
     /// Select the semantic command output (OSC 133) covering `(col, row)`.
@@ -1244,8 +1684,13 @@ impl Terminal {
             Self::apply_safety_limits(new_raw);
         }
 
+        self.reap();
         let old_raw = std::mem::replace(&mut self.raw, new_raw);
         unsafe { sys::ghostty_terminal_free(old_raw) };
+        // Everything taken from the old handle (tracked references, searches,
+        // render state) must now see that it is stale.
+        self.generation = next_generation();
+        self.touch();
 
         let (cols, rows) = (self.cols(), self.rows());
         {
@@ -1276,14 +1721,23 @@ impl Terminal {
     }
 
     pub fn format_selection(&self, sel: &Selection) -> Option<String> {
+        self.format_selection_as(sel, sys::GHOSTTY_FORMATTER_FORMAT_PLAIN)
+    }
+
+    /// The selection as HTML with its colors and styles, for rich copy; see
+    /// [`html::fragment`] to make it something other apps can paste.
+    pub fn format_selection_html(&self, sel: &Selection) -> Option<String> {
+        self.format_selection_as(sel, sys::GHOSTTY_FORMATTER_FORMAT_HTML)
+    }
+
+    fn format_selection_as(&self, sel: &Selection, format: sys::GhosttyFormatterFormat) -> Option<String> {
         let mut fmt: sys::GhosttyFormatter = ptr::null_mut();
         if unsafe { sys::ghostty_formatter_terminal_new(ptr::null(), &mut fmt, self.raw) } != sys::GHOSTTY_SUCCESS {
             return None;
         }
-        let plain = sys::GHOSTTY_FORMATTER_FORMAT_PLAIN;
         let yes = true;
         unsafe {
-            let _ = sys::ghostty_formatter_set(fmt, sys::GHOSTTY_FORMATTER_OPT_EMIT, ptr::from_ref(&plain).cast());
+            let _ = sys::ghostty_formatter_set(fmt, sys::GHOSTTY_FORMATTER_OPT_EMIT, ptr::from_ref(&format).cast());
             let _ = sys::ghostty_formatter_set(fmt, sys::GHOSTTY_FORMATTER_OPT_UNWRAP, ptr::from_ref(&yes).cast());
             let _ = sys::ghostty_formatter_set(fmt, sys::GHOSTTY_FORMATTER_OPT_TRIM, ptr::from_ref(&yes).cast());
             let _ = sys::ghostty_formatter_set(fmt, sys::GHOSTTY_FORMATTER_OPT_SELECTION, ptr::from_ref(&sel.0).cast());
@@ -1406,6 +1860,7 @@ impl Terminal {
     /// Compress one batch of cold scrollback pages incrementally with LZ4 when idle.
     pub fn compress_incremental(&mut self) -> CompressionResult {
         let mut res = sys::GHOSTTY_TERMINAL_COMPRESSION_RESULT_UNSUPPORTED;
+        self.touch();
         unsafe {
             let _ =
                 sys::ghostty_terminal_compress(self.raw, sys::GHOSTTY_TERMINAL_COMPRESSION_MODE_INCREMENTAL, &mut res);
@@ -1545,6 +2000,7 @@ impl Terminal {
 
 impl Drop for Terminal {
     fn drop(&mut self) {
+        self.reap();
         // Free the C terminal before `self.state` is dropped so callbacks can
         // never see a dangling userdata pointer.
         unsafe {
@@ -2173,25 +2629,100 @@ pub struct ViewportSpan {
     pub end_col: usize,
 }
 
+/// What the find bar shows after [`Search::refresh`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SearchFrame {
+    /// Matches in the viewport.
+    pub visible: Vec<ViewportSpan>,
+    /// The selected match, where it is in the viewport.
+    pub current: Vec<ViewportSpan>,
+    pub total: usize,
+    pub index: Option<usize>,
+    /// Still going through the history: `total` can grow.
+    pub searching: bool,
+    /// Call `refresh` again after this long to catch up (`None`: up to date).
+    pub wake_in: Option<Duration>,
+}
+
+/// After catching up with a change in `c`, wait `REFEED_FACTOR × c` before
+/// the next catch-up, so searching never takes more than ~10 % of the time
+/// while output streams in (a catch-up costs more the more matches there are).
+const REFEED_FACTOR: u32 = 9;
+
+/// `(screen_row, start_col, end_col_inclusive)`.
+type ScreenSpan = (u32, u16, u16);
+
+/// Search over a terminal's screen and history. It works in bounded steps:
+/// [`Self::refresh`] advances it a little each frame and [`Self::run`] lets
+/// go of the terminal between steps. It belongs to the terminal generation
+/// it was created for; against any other it finds nothing.
 pub struct Search {
     raw: sys::GhosttySearch,
     term: Arc<Mutex<Terminal>>,
+    generation: u64,
+    /// The terminal was replaced (snapshot restore): results are not shown.
+    stale: bool,
+    has_needle: bool,
+    /// Revision the cached highlights were taken at (right after a feed).
+    cache_revision: Option<u64>,
+    cached: Vec<ScreenSpan>,
+    cached_selected: Vec<ScreenSpan>,
+    /// Throttle for catching up with terminal changes.
+    next_feed: Option<Instant>,
+    /// Catch up on the next refresh whatever the throttle says.
+    force: bool,
 }
 
 impl Search {
     pub fn new(term: Arc<Mutex<Terminal>>) -> Self {
-        let raw = {
+        let (raw, generation) = {
             let t = term.lock().unwrap_or_else(|e| e.into_inner());
             let mut s: sys::GhosttySearch = ptr::null_mut();
             let res = unsafe { sys::ghostty_search_new(ptr::null(), &mut s, t.raw()) };
             assert_eq!(res, sys::GHOSTTY_SUCCESS, "ghostty_search_new failed: {res}");
-            s
+            (s, t.generation())
         };
-        Self { raw, term }
+        Self {
+            raw,
+            term,
+            generation,
+            stale: false,
+            has_needle: false,
+            cache_revision: None,
+            cached: Vec::new(),
+            cached_selected: Vec::new(),
+            next_feed: None,
+            force: true,
+        }
+    }
+
+    /// Whether this search was made for `term` as it is now.
+    fn check(&mut self, term: &Terminal) -> bool {
+        if term.generation() != self.generation && !self.stale {
+            self.stale = true;
+            self.cached.clear();
+            self.cached_selected.clear();
+        }
+        !self.stale
+    }
+
+    /// The terminal it searched was replaced: make a new search.
+    pub fn is_stale(&self) -> bool {
+        self.stale
     }
 
     pub fn set_needle(&mut self, needle: &str) {
-        let _guard = self.term.lock().unwrap_or_else(|e| e.into_inner());
+        let term = self.term.clone();
+        let t = term.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.check(&t) {
+            return;
+        }
+        self.has_needle = !needle.is_empty();
+        self.cache_revision = None;
+        self.cached.clear();
+        self.cached_selected.clear();
+        self.force = true;
+        self.next_feed = None;
         if needle.is_empty() {
             unsafe {
                 let _ = sys::ghostty_search_set(self.raw, sys::GHOSTTY_SEARCH_OPT_NEEDLE, ptr::null());
@@ -2207,11 +2738,194 @@ impl Search {
         }
     }
 
-    pub fn run(&mut self) {
-        let _guard = self.term.lock().unwrap_or_else(|e| e.into_inner());
+    fn status(&self) -> sys::GhosttySearchStatus {
+        let mut st: sys::GhosttySearchStatus = sys::GHOSTTY_SEARCH_STATUS_COMPLETE;
         unsafe {
-            let _ = sys::ghostty_search_run(self.raw);
+            let _ = sys::ghostty_search_get(self.raw, sys::GHOSTTY_SEARCH_DATA_STATUS, ptr::from_mut(&mut st).cast());
         }
+        st
+    }
+
+    /// Bounded progress on data the search already copied; never reads the
+    /// terminal, so it needs no lock.
+    fn tick(&mut self) -> sys::GhosttySearchStatus {
+        let mut st: sys::GhosttySearchStatus = sys::GHOSTTY_SEARCH_STATUS_COMPLETE;
+        if unsafe { sys::ghostty_search_tick(self.raw, &mut st) } != sys::GHOSTTY_SUCCESS {
+            return sys::GHOSTTY_SEARCH_STATUS_COMPLETE;
+        }
+        st
+    }
+
+    /// Catch up with the terminal completely. Unlike `ghostty_search_run`, the
+    /// terminal is locked only for each bounded feed, so its reader thread and
+    /// the UI keep going while a large history is searched.
+    pub fn run(&mut self) {
+        let term = self.term.clone();
+        let feed = |s: &mut Self| {
+            let t = term.lock().unwrap_or_else(|e| e.into_inner());
+            if !s.check(&t) {
+                return false;
+            }
+            unsafe { sys::ghostty_search_feed(s.raw) == sys::GHOSTTY_SUCCESS }
+        };
+        if !feed(self) {
+            return;
+        }
+        loop {
+            match self.tick() {
+                sys::GHOSTTY_SEARCH_STATUS_RUNNING => {}
+                sys::GHOSTTY_SEARCH_STATUS_FEED_REQUIRED => {
+                    if !feed(self) {
+                        return;
+                    }
+                }
+                _ => return,
+            }
+        }
+    }
+
+    /// Advance for about `budget` (`term` is this search's terminal, already
+    /// locked by the caller) and return what to draw. Catching up with new
+    /// output is throttled (see [`REFEED_FACTOR`]); between catch-ups the
+    /// highlights of the last one are shown where they were on the screen.
+    pub fn refresh(&mut self, term: &Terminal, budget: Duration) -> SearchFrame {
+        if !self.check(term) || !self.has_needle {
+            return SearchFrame::default();
+        }
+        let start = Instant::now();
+        let mut fed = false;
+        loop {
+            let status = self.status();
+            if status == sys::GHOSTTY_SEARCH_STATUS_RUNNING {
+                self.tick();
+                if self.status() == sys::GHOSTTY_SEARCH_STATUS_COMPLETE {
+                    self.force = true;
+                }
+            } else {
+                let changed = self.force || self.cache_revision != Some(term.revision());
+                let throttled =
+                    status == sys::GHOSTTY_SEARCH_STATUS_COMPLETE && self.next_feed.is_some_and(|t| Instant::now() < t);
+                if status == sys::GHOSTTY_SEARCH_STATUS_COMPLETE && (!changed || (throttled && !self.force)) {
+                    break;
+                }
+                let t0 = Instant::now();
+                if unsafe { sys::ghostty_search_feed(self.raw) } != sys::GHOSTTY_SUCCESS {
+                    break;
+                }
+                if status == sys::GHOSTTY_SEARCH_STATUS_COMPLETE {
+                    self.next_feed = Some(Instant::now() + t0.elapsed() * REFEED_FACTOR);
+                }
+                self.force = false;
+                self.cache_revision = Some(term.revision());
+                fed = true;
+            }
+            if start.elapsed() >= budget {
+                break;
+            }
+        }
+        if fed {
+            self.cache_highlights(term);
+        }
+        let status = self.status();
+        let wake_in = if status != sys::GHOSTTY_SEARCH_STATUS_COMPLETE || self.force {
+            Some(Duration::ZERO)
+        } else if self.cache_revision != Some(term.revision()) {
+            Some(
+                self.next_feed
+                    .map_or(Duration::ZERO, |t| t.saturating_duration_since(Instant::now())),
+            )
+        } else {
+            None
+        };
+        let (visible, current) = self.viewport_spans(term);
+        SearchFrame {
+            visible,
+            current,
+            total: self.total_matches(),
+            index: self.selected_index(),
+            searching: status != sys::GHOSTTY_SEARCH_STATUS_COMPLETE,
+            wake_in,
+        }
+    }
+
+    /// Catch up completely and return `(viewport matches, selected match)`.
+    /// Blocks for as long as the history takes: the UI uses [`Self::refresh`].
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn collect_viewport_spans(&mut self, term: &Terminal) -> (Vec<ViewportSpan>, Vec<ViewportSpan>) {
+        self.force = true;
+        let f = self.refresh(term, Duration::MAX);
+        (f.visible, f.current)
+    }
+
+    /// Keep the highlights of the feed just done in screen coordinates: the
+    /// grid references behind them are only valid until the next write.
+    fn cache_highlights(&mut self, term: &Terminal) {
+        self.cached.clear();
+        self.cached_selected.clear();
+        let mut needed_buf = sys::GhosttySelectionBuffer {
+            ptr: ptr::null_mut(),
+            cap: 0,
+            len: 0,
+        };
+        let r = unsafe {
+            sys::ghostty_search_get(
+                self.raw,
+                sys::GHOSTTY_SEARCH_DATA_VIEWPORT_MATCHES,
+                ptr::from_mut(&mut needed_buf).cast(),
+            )
+        };
+        let mut raw_matches = Vec::new();
+        if (r == sys::GHOSTTY_OUT_OF_SPACE || r == sys::GHOSTTY_SUCCESS) && needed_buf.len > 0 {
+            raw_matches.resize(needed_buf.len, sys::GhosttySelection::default());
+            let mut fill_buf = sys::GhosttySelectionBuffer {
+                ptr: raw_matches.as_mut_ptr(),
+                cap: raw_matches.len(),
+                len: 0,
+            };
+            if unsafe {
+                sys::ghostty_search_get(
+                    self.raw,
+                    sys::GHOSTTY_SEARCH_DATA_VIEWPORT_MATCHES,
+                    ptr::from_mut(&mut fill_buf).cast(),
+                )
+            } == sys::GHOSTTY_SUCCESS
+            {
+                raw_matches.truncate(fill_buf.len);
+            } else {
+                raw_matches.clear();
+            }
+        }
+        for m in &raw_matches {
+            selection_to_screen_spans(term, m, &mut self.cached);
+        }
+        let mut selected = sys::GhosttySelection::default();
+        if unsafe {
+            sys::ghostty_search_get(
+                self.raw,
+                sys::GHOSTTY_SEARCH_DATA_SELECTED_MATCH,
+                ptr::from_mut(&mut selected).cast(),
+            )
+        } == sys::GHOSTTY_SUCCESS
+        {
+            selection_to_screen_spans(term, &selected, &mut self.cached_selected);
+        }
+    }
+
+    fn viewport_spans(&self, term: &Terminal) -> (Vec<ViewportSpan>, Vec<ViewportSpan>) {
+        let top = term.scrollbar().offset;
+        let rows = term.rows() as u64;
+        let to_viewport = |spans: &[ScreenSpan]| {
+            spans
+                .iter()
+                .filter(|(y, _, _)| (*y as u64) >= top && (*y as u64) < top + rows)
+                .map(|&(y, x0, x1)| ViewportSpan {
+                    row: (y as u64 - top) as usize,
+                    start_col: x0 as usize,
+                    end_col: x1 as usize,
+                })
+                .collect::<Vec<_>>()
+        };
+        (to_viewport(&self.cached), to_viewport(&self.cached_selected))
     }
 
     /// Return the first match index, count and OSC 133 output row of each
@@ -2219,6 +2933,14 @@ impl Search {
     /// group. Larger result sets still have a single, searchable pane entry.
     pub fn output_groups(&self) -> Vec<(usize, usize, Option<u32>)> {
         let term = self.term.lock().unwrap_or_else(|e| e.into_inner());
+        if self.stale || term.generation() != self.generation {
+            return vec![];
+        }
+        // Prune what new output evicted since the last feed: the grid
+        // references read below must be valid under this lock.
+        unsafe {
+            let _ = sys::ghostty_search_feed(self.raw);
+        }
         let n = self.total_matches();
         if !(1..=256).contains(&n) {
             return vec![];
@@ -2261,19 +2983,68 @@ impl Search {
         groups
     }
 
+    fn select(&mut self, older: bool) -> bool {
+        let term = self.term.clone();
+        let mut t = term.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.check(&t) {
+            return false;
+        }
+        let ok = unsafe {
+            if older {
+                sys::ghostty_search_select_next(self.raw) == sys::GHOSTTY_SUCCESS
+            } else {
+                sys::ghostty_search_select_prev(self.raw) == sys::GHOSTTY_SUCCESS
+            }
+        };
+        // It may have scrolled to the match: show it on the next refresh.
+        t.touch();
+        self.force = true;
+        ok
+    }
+
     /// Move to older match (upwards).
     pub fn select_next(&mut self) -> bool {
-        let _guard = self.term.lock().unwrap_or_else(|e| e.into_inner());
-        unsafe { sys::ghostty_search_select_next(self.raw) == sys::GHOSTTY_SUCCESS }
+        self.select(true)
     }
 
     /// Move to newer match (downwards).
     pub fn select_prev(&mut self) -> bool {
-        let _guard = self.term.lock().unwrap_or_else(|e| e.into_inner());
-        unsafe { sys::ghostty_search_select_prev(self.raw) == sys::GHOSTTY_SUCCESS }
+        self.select(false)
+    }
+
+    /// Select match `n`, counting from the newest, by stepping to it from the
+    /// selected one. The numbers are final only once the search is complete.
+    pub fn select_index(&mut self, n: usize) -> bool {
+        let mut at = self.selected_index();
+        while at.is_none_or(|i| i < n) {
+            if !self.select_next() {
+                return false;
+            }
+            let next = self.selected_index();
+            // Past the oldest match it wraps around to the newest one.
+            if next.is_none() || (at.is_some() && next <= at) {
+                return false;
+            }
+            at = next;
+        }
+        while at.is_some_and(|i| i > n) {
+            if !self.select_prev() {
+                return false;
+            }
+            let next = self.selected_index();
+            // Past the newest match it wraps around to the oldest one.
+            if next.is_none() || next >= at {
+                return false;
+            }
+            at = next;
+        }
+        at == Some(n)
     }
 
     pub fn total_matches(&self) -> usize {
+        if self.stale {
+            return 0;
+        }
         let mut total: usize = 0;
         unsafe {
             let _ = sys::ghostty_search_get(
@@ -2286,6 +3057,9 @@ impl Search {
     }
 
     pub fn selected_index(&self) -> Option<usize> {
+        if self.stale {
+            return None;
+        }
         let mut idx: usize = 0;
         let res = unsafe {
             sys::ghostty_search_get(
@@ -2296,101 +3070,27 @@ impl Search {
         };
         (res == sys::GHOSTTY_SUCCESS).then_some(idx)
     }
-
-    /// Run search update and collect `(all_viewport_spans, selected_spans)` under a single terminal lock.
-    pub fn collect_viewport_spans(&mut self, term: &Terminal) -> (Vec<ViewportSpan>, Vec<ViewportSpan>) {
-        unsafe {
-            let _ = sys::ghostty_search_run(self.raw);
-        }
-        let mut needed_buf = sys::GhosttySelectionBuffer {
-            ptr: ptr::null_mut(),
-            cap: 0,
-            len: 0,
-        };
-        let r = unsafe {
-            sys::ghostty_search_get(
-                self.raw,
-                sys::GHOSTTY_SEARCH_DATA_VIEWPORT_MATCHES,
-                ptr::from_mut(&mut needed_buf).cast(),
-            )
-        };
-        let mut raw_matches = Vec::new();
-        if (r == sys::GHOSTTY_OUT_OF_SPACE || r == sys::GHOSTTY_SUCCESS) && needed_buf.len > 0 {
-            raw_matches.resize(needed_buf.len, sys::GhosttySelection::default());
-            let mut fill_buf = sys::GhosttySelectionBuffer {
-                ptr: raw_matches.as_mut_ptr(),
-                cap: raw_matches.len(),
-                len: 0,
-            };
-            if unsafe {
-                sys::ghostty_search_get(
-                    self.raw,
-                    sys::GHOSTTY_SEARCH_DATA_VIEWPORT_MATCHES,
-                    ptr::from_mut(&mut fill_buf).cast(),
-                )
-            } == sys::GHOSTTY_SUCCESS
-            {
-                raw_matches.truncate(fill_buf.len);
-            } else {
-                raw_matches.clear();
-            }
-        }
-
-        let mut selected = sys::GhosttySelection::default();
-        let has_selected = unsafe {
-            sys::ghostty_search_get(
-                self.raw,
-                sys::GHOSTTY_SEARCH_DATA_SELECTED_MATCH,
-                ptr::from_mut(&mut selected).cast(),
-            )
-        } == sys::GHOSTTY_SUCCESS;
-
-        let mut all_spans = Vec::new();
-        for m in &raw_matches {
-            selection_to_viewport_spans(term, m, &mut all_spans);
-        }
-        let mut sel_spans = Vec::new();
-        if has_selected {
-            selection_to_viewport_spans(term, &selected, &mut sel_spans);
-        }
-        (all_spans, sel_spans)
-    }
 }
 
-fn selection_to_viewport_spans(term: &Terminal, sel: &sys::GhosttySelection, out: &mut Vec<ViewportSpan>) {
-    let cols = term.cols() as usize;
-    let rows = term.rows() as usize;
-    if cols == 0 || rows == 0 {
+fn selection_to_screen_spans(term: &Terminal, sel: &sys::GhosttySelection, out: &mut Vec<ScreenSpan>) {
+    let cols = term.cols();
+    if cols == 0 {
         return;
     }
-    let sb = term.scrollbar();
-    let vp_top = sb.offset as usize;
-    let vp_bot = vp_top + rows;
-
     let (Some((sx, sy)), Some((ex, ey))) = (term.grid_ref_to_screen(&sel.start), term.grid_ref_to_screen(&sel.end))
     else {
         return;
     };
-    let (mut start_y, mut start_x) = (sy as usize, sx as usize);
-    let (mut end_y, mut end_x) = (ey as usize, ex as usize);
-    if (start_y, start_x) > (end_y, end_x) {
-        std::mem::swap(&mut start_y, &mut end_y);
-        std::mem::swap(&mut start_x, &mut end_x);
-    }
-    if end_y < vp_top || start_y >= vp_bot {
-        return;
-    }
-    let y0 = start_y.max(vp_top);
-    let y1 = end_y.min(vp_bot - 1);
-    for y in y0..=y1 {
-        let c0 = if y == start_y { start_x } else { 0 };
-        let c1 = if y == end_y { end_x.min(cols - 1) } else { cols - 1 };
+    let ((sy, sx), (ey, ex)) = if (sy, sx) > (ey, ex) {
+        ((ey, ex), (sy, sx))
+    } else {
+        ((sy, sx), (ey, ex))
+    };
+    for y in sy..=ey {
+        let c0 = if y == sy { sx } else { 0 };
+        let c1 = if y == ey { ex.min(cols - 1) } else { cols - 1 };
         if c0 <= c1 {
-            out.push(ViewportSpan {
-                row: y - vp_top,
-                start_col: c0,
-                end_col: c1,
-            });
+            out.push((y, c0, c1));
         }
     }
 }
@@ -2860,7 +3560,7 @@ mod tests {
             TerminalCallbacks {
                 on_title: Box::new(move |s| *t_c.lock().unwrap() = s),
                 on_pwd: Box::new(move |s| *p_c.lock().unwrap() = s),
-                on_clipboard_write: Box::new(move |s| *c_c.lock().unwrap() = s),
+                on_clipboard_write: Box::new(move |w| *c_c.lock().unwrap() = w.text),
                 ..dummy_callbacks()
             },
         );
@@ -3277,5 +3977,628 @@ mod tests {
         );
         assert!(groups.iter().all(|(_, _, row)| row.is_some()));
         assert!(term.lock().unwrap().selection().is_none());
+    }
+
+    // ---- Handle lifetime (E05) ----------------------------------------------
+
+    fn cell_text(term: &Terminal, r: &sys::GhosttyGridRef) -> char {
+        let mut cell: sys::GhosttyCell = 0;
+        let mut cp: u32 = 0;
+        unsafe {
+            assert_eq!(sys::ghostty_grid_ref_cell(r, &mut cell), sys::GHOSTTY_SUCCESS);
+            let _ = sys::ghostty_cell_get(cell, sys::GHOSTTY_CELL_DATA_CODEPOINT, ptr::from_mut(&mut cp).cast());
+        }
+        assert!(term.grid_ref_to_screen(r).is_some());
+        char::from_u32(cp).unwrap_or(' ')
+    }
+
+    #[test]
+    fn tracked_refs_follow_their_cell_through_output_and_reflow() {
+        let mut term = Terminal::new(20, 4, dummy_callbacks());
+        term.set_scrollback_lines(1000);
+        term.vt_write(b"aaaaaaaaaaaaaaaZbb\r\nnext\r\n");
+        let t = term.track_viewport(15, 0).unwrap();
+        assert_eq!(term.tracked_to_screen(&t), Some((15, 0)));
+        for i in 0..50 {
+            term.vt_write(format!("line {i}\r\n").as_bytes());
+        }
+        assert_eq!(cell_text(&term, &term.resolve(&t).unwrap()), 'Z');
+        // Narrower: the line wraps, so the cell moves to another row.
+        term.resize(10, 4, 8, 16);
+        assert_eq!(term.tracked_to_screen(&t), Some((5, 1)));
+        assert_eq!(cell_text(&term, &term.resolve(&t).unwrap()), 'Z');
+        term.resize(40, 6, 8, 16);
+        assert_eq!(cell_text(&term, &term.resolve(&t).unwrap()), 'Z');
+    }
+
+    #[test]
+    fn tracked_refs_end_when_their_cell_is_evicted() {
+        let mut term = Terminal::new(80, 4, dummy_callbacks());
+        term.set_scrollback_lines(100);
+        term.vt_write(b"first line\r\n");
+        let t = term.track_viewport(0, 0).unwrap();
+        for i in 0..20_000 {
+            term.vt_write(format!("line {i}\r\n").as_bytes());
+        }
+        assert!(term.scrollbar().total < 20_000, "history was not evicted");
+        assert!(term.resolve(&t).is_none());
+        assert!(term.tracked_to_screen(&t).is_none());
+        term.vt_write(b"\x1b[2J\x1b[H");
+        let again = term.track_viewport(0, 0).unwrap();
+        assert!(term.resolve(&again).is_some());
+    }
+
+    #[test]
+    fn tracked_refs_only_resolve_on_the_terminal_that_made_them() {
+        let mut a = Terminal::new(20, 4, dummy_callbacks());
+        let mut b = Terminal::new(20, 4, dummy_callbacks());
+        a.vt_write(b"in a");
+        b.vt_write(b"in b");
+        assert_ne!(a.generation(), b.generation());
+        let t = a.track_viewport(0, 0).unwrap();
+        assert!(a.resolve(&t).is_some());
+        assert!(b.resolve(&t).is_none() && b.tracked_to_screen(&t).is_none());
+
+        // A restored snapshot is another terminal, even with the same contents.
+        let snap = a.encode_snapshot().unwrap();
+        let before = a.generation();
+        assert!(a.restore_snapshot(&snap));
+        assert_ne!(a.generation(), before);
+        assert!(a.resolve(&t).is_none() && a.tracked_to_screen(&t).is_none());
+        let fresh = a.track_viewport(0, 0).unwrap();
+        assert!(a.resolve(&fresh).is_some());
+
+        // Outliving the terminal is fine; so is dropping before the next write.
+        drop(a);
+        drop(t);
+        drop(fresh);
+        let short = b.track_viewport(1, 0).unwrap();
+        drop(short);
+        assert_eq!(b.graveyard.0.lock().unwrap().len(), 1);
+        b.vt_write(b"x");
+        assert!(b.graveyard.0.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn selection_survives_output_and_reflow_and_ends_with_a_restore() {
+        let mut term = Terminal::new(30, 4, dummy_callbacks());
+        term.set_scrollback_lines(1000);
+        term.vt_write(b"alpha bravo charlie\r\n");
+        term.select_word(7, 0).unwrap();
+        for i in 0..100 {
+            term.vt_write(format!("line {i}\r\n").as_bytes());
+        }
+        assert_eq!(term.selection_to_string().as_deref(), Some("bravo"));
+        term.resize(9, 4, 8, 16);
+        assert_eq!(term.selection_to_string().as_deref(), Some("bravo"));
+        let snap = term.encode_snapshot().unwrap();
+        assert!(term.restore_snapshot(&snap));
+        assert!(term.selection().is_none());
+    }
+
+    // ---- Search lifetime and increments (E05, E18) -----------------------------
+
+    fn lock(t: &Arc<Mutex<Terminal>>) -> std::sync::MutexGuard<'_, Terminal> {
+        t.lock().unwrap()
+    }
+
+    fn search_all(search: &mut Search, term: &Arc<Mutex<Terminal>>) -> SearchFrame {
+        for _ in 0..100_000 {
+            let f = search.refresh(&lock(term), Duration::ZERO);
+            match f.wake_in {
+                None => return f,
+                Some(d) => std::thread::sleep(d),
+            }
+        }
+        panic!("the search never caught up");
+    }
+
+    #[test]
+    fn search_drops_its_results_when_the_terminal_is_replaced() {
+        let mut t = Terminal::new(40, 6, dummy_callbacks());
+        t.vt_write(b"needle one\r\nneedle two\r\n");
+        let snap = t.encode_snapshot().unwrap();
+        let term = Arc::new(Mutex::new(t));
+        let mut search = Search::new(term.clone());
+        search.set_needle("needle");
+        assert_eq!(search_all(&mut search, &term).total, 2);
+        assert!(search.select_next());
+
+        assert!(lock(&term).restore_snapshot(&snap));
+        assert_eq!(search.refresh(&lock(&term), Duration::MAX), SearchFrame::default());
+        assert!(search.is_stale());
+        assert_eq!((search.total_matches(), search.selected_index()), (0, None));
+        assert!(!search.select_next() && !search.select_prev());
+        assert!(search.output_groups().is_empty());
+        search.run();
+        search.set_needle("one");
+        assert_eq!(search.total_matches(), 0);
+
+        // A new search sees the restored contents.
+        let mut again = Search::new(term.clone());
+        again.set_needle("needle");
+        assert_eq!(search_all(&mut again, &term).total, 2);
+    }
+
+    #[test]
+    fn search_finds_nothing_in_another_terminal() {
+        let make = |text: &[u8]| {
+            let mut t = Terminal::new(40, 6, dummy_callbacks());
+            t.vt_write(text);
+            Arc::new(Mutex::new(t))
+        };
+        let (a, b) = (make(b"needle in a\r\n"), make(b"needle in b\r\n"));
+        let mut search = Search::new(a.clone());
+        search.set_needle("needle");
+        assert_eq!(search_all(&mut search, &a).total, 1);
+        assert_eq!(search.refresh(&lock(&b), Duration::MAX), SearchFrame::default());
+    }
+
+    #[test]
+    fn search_in_small_steps_matches_a_full_run() {
+        let mut t = Terminal::new(60, 10, dummy_callbacks());
+        t.set_scrollback_lines(20_000);
+        for i in 0..5_000 {
+            let text = if i % 50 == 0 { "needle" } else { "other" };
+            t.vt_write(format!("{text} {i}\r\n").as_bytes());
+        }
+        let term = Arc::new(Mutex::new(t));
+        let mut search = Search::new(term.clone());
+        search.set_needle("needle");
+        // The first step does not reach the whole history, and says so.
+        let first = search.refresh(&lock(&term), Duration::ZERO);
+        assert!(first.searching && first.wake_in == Some(Duration::ZERO));
+        assert_eq!(search_all(&mut search, &term).total, 100);
+        let mut whole = Search::new(term.clone());
+        whole.set_needle("needle");
+        whole.run();
+        assert_eq!(whole.total_matches(), 100);
+
+        // Nothing changed: no work and nothing to come back for.
+        assert_eq!(search.refresh(&lock(&term), Duration::MAX).wake_in, None);
+        // New output is picked up, now or when the throttle allows.
+        lock(&term).vt_write(b"needle again\r\n");
+        let f = search_all(&mut search, &term);
+        assert_eq!(f.total, 101);
+        assert_eq!(f.visible.len(), 1);
+
+        // Another needle halfway through abandons the first one.
+        search.set_needle("other");
+        let _ = search.refresh(&lock(&term), Duration::ZERO);
+        search.set_needle("needle 4950");
+        assert_eq!(search_all(&mut search, &term).total, 1);
+        search.set_needle("");
+        assert_eq!(search.refresh(&lock(&term), Duration::MAX), SearchFrame::default());
+    }
+
+    #[test]
+    fn search_selects_a_match_that_is_only_in_old_history() {
+        let mut t = Terminal::new(80, 6, dummy_callbacks());
+        t.set_scrollback_lines(50_000);
+        for i in 0..4 {
+            t.vt_write(format!("needle {i}\r\n").as_bytes());
+        }
+        for i in 0..20_000 {
+            t.vt_write(format!("line {i}\r\n").as_bytes());
+        }
+        let term = Arc::new(Mutex::new(t));
+        let mut search = Search::new(term.clone());
+        search.set_needle("needle");
+        let _ = search.select_next();
+        assert_eq!(search_all(&mut search, &term).total, 4);
+        assert!(search.select_index(0));
+        let f = search_all(&mut search, &term);
+        assert_eq!((f.index, f.current.len()), (Some(0), 1));
+        assert!(lock(&term).scrollbar().is_scrolled_up());
+        assert!(search.select_index(2));
+        assert_eq!(search.selected_index(), Some(2));
+        assert!(search.select_index(2), "already there");
+        assert!(!search.select_index(9), "there are only four");
+    }
+
+    #[test]
+    fn search_refresh_caches_viewport_highlights_when_tick_finishes() {
+        let mut t = Terminal::new(60, 10, dummy_callbacks());
+        t.set_scrollback_lines(20_000);
+        t.vt_write(b"topneedle\r\n");
+        for i in 0..5_000 {
+            t.vt_write(format!("other {i}\r\n").as_bytes());
+        }
+        t.vt_write(b"botneedle\r\n");
+        let term = Arc::new(Mutex::new(t));
+
+        // Scrolled to the very top: the match is in the viewport, at the far end of scrollback.
+        lock(&term).scroll_viewport(ScrollViewport::Top);
+        let mut search = Search::new(term.clone());
+        search.set_needle("topneedle");
+        let f = search_all(&mut search, &term);
+        assert_eq!(f.total, 1);
+        assert_eq!(f.visible.len(), 1);
+        assert_eq!(f.visible[0].row, 0);
+
+        // Same with an unbounded budget so completion happens inside a single refresh() loop.
+        let mut whole = Search::new(term.clone());
+        whole.set_needle("topneedle");
+        let f = whole.refresh(&lock(&term), Duration::MAX);
+        assert_eq!(f.wake_in, None);
+        assert_eq!(f.total, 1);
+        assert_eq!(f.visible.len(), 1);
+        assert_eq!(f.visible[0].row, 0);
+
+        // Scrolled to the bottom: verify the opposite end of history too.
+        lock(&term).scroll_viewport(ScrollViewport::Bottom);
+        let mut bottom = Search::new(term.clone());
+        bottom.set_needle("botneedle");
+        let f = search_all(&mut bottom, &term);
+        assert_eq!(f.total, 1);
+        assert_eq!(f.visible.len(), 1);
+    }
+
+    #[test]
+    fn search_select_index_steps_backwards_to_newer_matches() {
+        let mut t = Terminal::new(60, 10, dummy_callbacks());
+        for i in 0..4 {
+            t.vt_write(format!("needle {i}\r\n").as_bytes());
+        }
+        let term = Arc::new(Mutex::new(t));
+        let mut search = Search::new(term.clone());
+        search.set_needle("needle");
+        assert_eq!(search_all(&mut search, &term).total, 4);
+
+        assert!(search.select_index(3));
+        assert_eq!(search.selected_index(), Some(3));
+        assert!(search.select_index(1));
+        assert_eq!(search.selected_index(), Some(1));
+        assert!(search.select_index(0));
+        assert_eq!(search.selected_index(), Some(0));
+        assert!(search.select_index(2));
+        assert_eq!(search.selected_index(), Some(2));
+        assert!(!search.select_index(4));
+    }
+
+    #[test]
+    fn search_forgets_matches_that_left_the_history() {
+        let mut t = Terminal::new(80, 6, dummy_callbacks());
+        t.set_scrollback_lines(100);
+        t.vt_write(b"needle\r\n");
+        let term = Arc::new(Mutex::new(t));
+        let mut search = Search::new(term.clone());
+        search.set_needle("needle");
+        assert!(search.select_next());
+        assert_eq!(search_all(&mut search, &term).current.len(), 1);
+        for i in 0..20_000 {
+            lock(&term).vt_write(format!("line {i}\r\n").as_bytes());
+        }
+        let f = search_all(&mut search, &term);
+        assert_eq!((f.total, f.index), (0, None));
+        assert!(f.visible.is_empty() && f.current.is_empty());
+    }
+
+    /// Time a find bar takes from the UI thread on large histories. Run with
+    /// `cargo test --locked --release search_large_history_probe -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "performance probe"]
+    fn search_large_history_probe() {
+        let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+        for lines in [10_000usize, 100_000] {
+            let mut t = Terminal::new(120, 40, dummy_callbacks());
+            t.set_scrollback_lines(lines);
+            for i in 0..lines {
+                let rare = if i % 1000 == 0 { "needle" } else { "" };
+                t.vt_write(format!("{i:>7} lorem ipsum dolor sit amet {rare} consectetur\r\n").as_bytes());
+            }
+            let term = Arc::new(Mutex::new(t));
+            for needle in ["absent", "needle", "ipsum"] {
+                for run in 0..3 {
+                    let mut old = Search::new(term.clone());
+                    old.set_needle(needle);
+                    let t0 = Instant::now();
+                    let g = lock(&term);
+                    unsafe { sys::ghostty_search_run(old.raw) };
+                    drop(g);
+                    let blocking = t0.elapsed();
+
+                    let mut search = Search::new(term.clone());
+                    search.set_needle(needle);
+                    let (mut frames, mut worst, mut total) = (0, Duration::ZERO, Duration::ZERO);
+                    loop {
+                        let t0 = Instant::now();
+                        let f = search.refresh(&lock(&term), Duration::from_millis(4));
+                        let d = t0.elapsed();
+                        (frames, worst, total) = (frames + 1, worst.max(d), total + d);
+                        if f.wake_in.is_none() {
+                            break;
+                        }
+                    }
+                    let t0 = Instant::now();
+                    let g = lock(&term);
+                    unsafe { sys::ghostty_search_run(old.raw) };
+                    drop(g);
+                    let idle_before = t0.elapsed();
+                    let t0 = Instant::now();
+                    let _ = search.refresh(&lock(&term), Duration::from_millis(4));
+                    let idle_after = t0.elapsed();
+                    // 60 frames of streaming output, 16 ms apart in spirit.
+                    let mut busy = Duration::ZERO;
+                    for i in 0..60 {
+                        lock(&term).vt_write(format!("streaming {i}\r\n").as_bytes());
+                        let t0 = Instant::now();
+                        let _ = search.refresh(&lock(&term), Duration::from_millis(4));
+                        busy += t0.elapsed();
+                    }
+                    println!(
+                        "lines={lines} needle={needle} run={run} matches={} | blocking first={:.2} ms | \
+                         stepped: frames={frames} worst={:.2} ms total={:.2} ms | idle frame before={:.3} after={:.4} ms | \
+                         60 streaming frames={:.2} ms",
+                        search.total_matches(),
+                        ms(blocking),
+                        ms(worst),
+                        ms(total),
+                        ms(idle_before),
+                        ms(idle_after),
+                        ms(busy),
+                    );
+                }
+            }
+        }
+    }
+
+    // ---- Rich copy (W5.8) -------------------------------------------------------
+
+    fn copy_html(term: &mut Terminal) -> (String, String) {
+        assert!(term.select_all());
+        let sel = term.selection().unwrap();
+        let style = html::FragmentStyle {
+            foreground: Rgb { r: 1, g: 2, b: 3 },
+            background: Rgb { r: 250, g: 250, b: 250 },
+            font_family: "Menlo",
+            font_size_px: 13.0,
+        };
+        let raw = term.format_selection_html(&sel).unwrap();
+        let rich = html::fragment(&raw, &style, &|u| u.starts_with("https://"));
+        (term.format_selection(&sel).unwrap(), rich)
+    }
+
+    #[test]
+    fn rich_copy_keeps_colors_and_escapes_markup() {
+        let mut term = Terminal::new(60, 6, dummy_callbacks());
+        term.vt_write(b"\x1b]4;1;rgb:aa/11/22\x07\x1b[31m<b>&amp;\x1b[0m plain \x1b[38;2;1;200;3mtrue\x1b[0m\r\n");
+        term.vt_write(b"\x1b[7mrev\x1b[0m \x1b[1;4mbold\x1b[0m\r\n");
+        term.vt_write(
+            b"\x1b]8;;javascript:alert(1)\x07bad\x1b]8;;\x07 \x1b]8;;https://example.com/a\x07good\x1b]8;;\x07",
+        );
+        let (text, rich) = copy_html(&mut term);
+        assert_eq!(text, "<b>&amp; plain true\nrev bold\nbad good");
+        for part in [
+            "<span style=\"color: #aa1122\">&lt;b&gt;&amp;amp;</span> plain ",
+            "color: #01c803",
+            "<span style=\"color: #fafafa; background-color: #010203\">rev</span>",
+            "font-weight: bold",
+            "underline",
+            "<a href=\"https://example.com/a\">",
+            "bad",
+        ] {
+            assert!(rich.contains(part), "missing {part:?} in {rich}");
+        }
+        for part in ["<b>", "javascript", "var(", "<style", "<div", "invert"] {
+            assert!(!rich.contains(part), "unexpected {part:?} in {rich}");
+        }
+    }
+
+    /// Paste it the way macOS rich-text apps do: through Cocoa's HTML reader.
+    #[test]
+    fn rich_copy_reads_back_in_cocoa() {
+        use std::io::Write;
+        let mut term = Terminal::new(12, 8, dummy_callbacks());
+        term.vt_write("\x1b[38;2;170;17;34m<i>rojo</i>\x1b[0m\r\n  café 日本 & long line\r\n👩‍👩‍👧 fin".as_bytes());
+        let (text, rich) = copy_html(&mut term);
+        let convert = |to: &str| {
+            let mut child = std::process::Command::new("/usr/bin/textutil")
+                .args([
+                    "-stdin",
+                    "-stdout",
+                    "-format",
+                    "html",
+                    "-encoding",
+                    "UTF-8",
+                    "-convert",
+                    to,
+                ])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(rich.as_bytes()).unwrap();
+            String::from_utf8_lossy(&child.wait_with_output().unwrap().stdout).into_owned()
+        };
+        assert_eq!(convert("txt").trim_end(), text);
+        let rtf = convert("rtf");
+        // The three colors, in sRGB percentages: the run's, the block's and its background.
+        for color in [
+            "\\c66667\\c6667\\c13333",
+            "\\c392\\c784\\c1176",
+            "\\c98039\\c98039\\c98039",
+        ] {
+            assert!(rtf.contains(color), "missing {color} in {rtf}");
+        }
+        assert!(rtf.contains("Menlo"), "{rtf}");
+    }
+
+    #[test]
+    fn rich_copy_joins_wrapped_lines_and_keeps_unicode() {
+        let mut term = Terminal::new(10, 6, dummy_callbacks());
+        term.vt_write("0123456789abcde\r\ncafé 日本 👩‍👩‍👧\r\n".as_bytes());
+        let (text, rich) = copy_html(&mut term);
+        assert!(text.starts_with("0123456789abcde\ncafé"), "{text:?}");
+        assert!(rich.contains("0123456789abcde\n"), "{rich}");
+        // Non-ASCII arrives as numeric entities, whatever charset the reader assumes.
+        for c in "é日本👩👧".chars() {
+            assert!(
+                rich.contains(&format!("&#{};", c as u32)) || rich.contains(c),
+                "missing {c} in {rich}"
+            );
+        }
+    }
+
+    // ---- Prompt-aware lines and clicks (W6.14) ---------------------------------
+
+    const A: &str = "\x1b]133;A\x07";
+    const B: &str = "\x1b]133;B\x07";
+    const C: &str = "\x1b]133;C\x07";
+    const A2: &str = "\x1b]133;A;k=s\x07";
+
+    fn line_at(term: &mut Terminal, col: u16, row: u16) -> String {
+        term.select_line(col, row).unwrap();
+        term.selection_to_string().unwrap()
+    }
+
+    fn click(term: &Terminal, col: usize, row: usize) -> Option<isize> {
+        term.prompt_click(col, row)
+    }
+
+    #[test]
+    fn line_selection_stops_at_the_prompt() {
+        let mut term = Terminal::new(20, 10, dummy_callbacks());
+        term.vt_write(format!("{A}me@host:~$ {B}echo one two\r\n{C}one two\r\nmore out\r\n").as_bytes());
+        // 0-1: the command wraps; 2-3: its output; 4..: next prompt.
+        term.vt_write(format!("\x1b]133;D;0\x07{A}dir\r\n$ {B}日本 x").as_bytes());
+        assert_eq!(line_at(&mut term, 2, 0), "me@host:~$");
+        assert_eq!(line_at(&mut term, 12, 0), "echo one two");
+        assert_eq!(line_at(&mut term, 1, 1), "echo one two");
+        assert_eq!(line_at(&mut term, 15, 1), "echo one two", "past the end of the command");
+        assert_eq!(line_at(&mut term, 1, 2), "one two");
+        assert_eq!(line_at(&mut term, 15, 2), "one two", "past the end of output");
+        assert_eq!(line_at(&mut term, 3, 3), "more out");
+        assert_eq!(line_at(&mut term, 3, 5), "日本 x", "right half of a wide character");
+        assert_eq!(line_at(&mut term, 15, 5), "日本 x");
+        assert!(!line_at(&mut term, 0, 5).contains('日'));
+    }
+
+    #[test]
+    fn line_selection_without_marks_takes_the_whole_line() {
+        let mut term = Terminal::new(20, 6, dummy_callbacks());
+        term.vt_write(b"$ echo one\r\none\r\n$ ");
+        assert_eq!(line_at(&mut term, 4, 0), "$ echo one");
+        assert_eq!(line_at(&mut term, 15, 0), "$ echo one");
+        assert_eq!(click(&term, 0, 2), None);
+        assert_eq!(click(&term, 4, 0), None);
+    }
+
+    #[test]
+    fn clicks_move_within_the_line_being_edited() {
+        let mut term = Terminal::new(10, 8, dummy_callbacks());
+        term.vt_write(format!("old out\r\n{A}$ {B}ls 日本 abcdefg").as_bytes());
+        // Row 1 "$ ls 日本 " and row 2 "abcdefg": 13 characters, cursor after them.
+        assert_eq!(term.cursor_pos(), (7, 2));
+        assert_eq!(click(&term, 7, 2), Some(0));
+        assert_eq!(click(&term, 3, 2), Some(-4));
+        assert_eq!(click(&term, 9, 2), Some(0), "past the end is the end");
+        assert_eq!(click(&term, 7, 1), Some(-9), "本: one press per wide character");
+        assert_eq!(click(&term, 8, 1), Some(-9), "its right half too");
+        assert_eq!(click(&term, 5, 1), Some(-10));
+        assert_eq!(click(&term, 2, 1), Some(-13));
+        assert_eq!(click(&term, 0, 1), None, "the prompt");
+        assert_eq!(click(&term, 1, 0), None, "output above");
+        assert_eq!(click(&term, 1, 5), None, "blank screen below");
+        // From the middle, rightwards.
+        term.vt_write(b"\x1b[2;4H");
+        assert_eq!(click(&term, 5, 1), Some(2));
+        assert_eq!(click(&term, 9, 2), Some(12));
+        // An empty command has nowhere to go.
+        term.vt_write(format!("\x1b[2J\x1b[H{A}$ {B}").as_bytes());
+        assert_eq!(click(&term, 6, 0), Some(0));
+        assert_eq!(click(&term, 1, 0), None);
+    }
+
+    #[test]
+    fn clicks_stay_out_of_other_lines_and_right_prompts() {
+        let mut term = Terminal::new(30, 8, dummy_callbacks());
+        // A continuation line: the shell only edits the last one.
+        term.vt_write(format!("{A}$ {B}for x in 1\r\n{A2}> {B}do ls").as_bytes());
+        assert_eq!(click(&term, 5, 0), None);
+        assert_eq!(click(&term, 2, 1), Some(-5));
+        // A right prompt after a gap is not text.
+        term.vt_write(format!("\x1b[2J\x1b[H{A}$ {B}ls\x1b[1;25H12:34\x1b[1;5H").as_bytes());
+        assert_eq!(click(&term, 26, 0), Some(0));
+        assert_eq!(click(&term, 3, 0), Some(-1));
+        // Off-screen coordinates are refused.
+        assert_eq!(click(&term, 0, 99), None);
+    }
+
+    #[test]
+    fn clicks_are_left_alone_by_full_screen_programs_and_history() {
+        let mut term = Terminal::new(30, 4, dummy_callbacks());
+        term.set_scrollback_lines(100);
+        for i in 0..20 {
+            term.vt_write(format!("line {i}\r\n").as_bytes());
+        }
+        term.vt_write(format!("{A}$ {B}ls -la").as_bytes());
+        let row = term.cursor_pos().1 as usize;
+        assert_eq!(click(&term, 2, row), Some(-6));
+        term.scroll_viewport(ScrollViewport::Delta(-3));
+        assert_eq!(click(&term, 2, row), None, "scrolled into history");
+        term.scroll_viewport(ScrollViewport::Bottom);
+        term.vt_write(b"\x1b[?1000h");
+        assert_eq!(click(&term, 2, row), None, "the program uses the mouse");
+        term.vt_write(b"\x1b[?1000l\x1b[?1049h\x1b[Hls -la");
+        assert_eq!(click(&term, 2, 0), None, "alternate screen");
+        term.vt_write(b"\x1b[?1049l");
+        assert_eq!(click(&term, 2, row), Some(-6));
+    }
+
+    // ---- Clipboard policy (E01) --------------------------------------------------
+
+    #[test]
+    fn clipboard_policy_follows_the_pane() {
+        use ClipboardPolicy::{Allow, Ask, Deny};
+        for (focused, read_only, background, want) in [
+            (true, false, false, Allow),
+            (false, false, false, Ask),
+            (false, false, true, Allow),
+            (true, true, false, Deny),
+            (false, true, true, Deny),
+        ] {
+            assert_eq!(ClipboardPolicy::for_pane(focused, read_only, background), want);
+        }
+        // Both moments must agree: the stricter one wins.
+        assert_eq!((Allow.min(Ask), Allow.min(Deny), Ask.min(Allow)), (Ask, Deny, Ask));
+    }
+
+    #[test]
+    fn clipboard_writes_carry_the_policy_of_when_they_were_sent() {
+        let _lock = CLIPBOARD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_bg = background_clipboard_writes();
+        set_background_clipboard_writes(false);
+        let got = Arc::new(Mutex::new(Vec::<ClipboardWrite>::new()));
+        let g = got.clone();
+        let mut term = Terminal::new(
+            40,
+            5,
+            TerminalCallbacks {
+                on_clipboard_write: Box::new(move |w| g.lock().unwrap().push(w)),
+                ..dummy_callbacks()
+            },
+        );
+        let gate = term.clipboard_gate();
+        let osc = b"\x1b]52;c;aG9sYQ==\x07";
+        term.vt_write(osc);
+        gate.set_pane(true, false);
+        term.vt_write(osc);
+        gate.set_pane(false, false);
+        term.vt_write(osc);
+        gate.set_pane(true, true);
+        term.vt_write(osc);
+        set_background_clipboard_writes(prev_bg);
+        let got = got.lock().unwrap();
+        assert!(got.iter().all(|w| w.text == "hola"));
+        assert_eq!(
+            got.iter().map(|w| w.policy).collect::<Vec<_>>(),
+            [
+                ClipboardPolicy::Ask,
+                ClipboardPolicy::Allow,
+                ClipboardPolicy::Ask,
+                ClipboardPolicy::Deny
+            ]
+        );
     }
 }

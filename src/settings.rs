@@ -131,6 +131,10 @@ pub struct Settings {
     /// Hide the mouse pointer over the terminal while typing until the mouse moves.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mouse_hide_while_typing: bool,
+    /// Let programs in panes without focus write to the clipboard (OSC 52)
+    /// without asking first. Read-only panes never can.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clipboard_write_background: bool,
     #[serde(default, skip_serializing_if = "RightClick::is_default")]
     pub right_click: RightClick,
     pub restore_session: bool,
@@ -210,6 +214,7 @@ impl Default for Settings {
             opacity: 1.0,
             copy_on_select: false,
             mouse_hide_while_typing: false,
+            clipboard_write_background: false,
             right_click: RightClick::CopyPaste,
             restore_session: true,
             disable_history: false,
@@ -301,7 +306,7 @@ pub fn set_system_dark(dark: bool) -> bool {
 static SETTINGS: LazyLock<RwLock<Settings>> = LazyLock::new(|| RwLock::new(Settings::default()));
 
 pub fn path() -> Option<PathBuf> {
-    dirs::home_dir().map(|h| h.join(".config/cefiro-terminal/settings.toml"))
+    Some(crate::profiles::config_dir().join("settings.toml"))
 }
 
 /// Current settings (cheap clone).
@@ -417,6 +422,7 @@ fn apply(s: Settings) {
     let s = sanitize(s);
     crate::theme::set_theme(effective_theme_name(&s));
     crate::i18n::set(crate::i18n::Lang::from_code(&s.language));
+    crate::vt::set_background_clipboard_writes(s.clipboard_write_background);
     *SETTINGS.write().unwrap_or_else(|e| e.into_inner()) = s;
     GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
@@ -431,17 +437,65 @@ pub fn update(f: impl FnOnce(&mut Settings)) -> Settings {
         let next = sanitize(next);
         crate::theme::set_theme(effective_theme_name(&next));
         crate::i18n::set(crate::i18n::Lang::from_code(&next.language));
+        crate::vt::set_background_clipboard_writes(next.clipboard_write_background);
         *guard = next.clone();
         GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         next
     };
-    if !READ_FAILED.load(std::sync::atomic::Ordering::Relaxed)
-        && let (Some(p), Ok(text)) = (path(), toml::to_string_pretty(&snapshot))
-        && crate::profiles::atomic_write_private(&p, &text).is_err()
-    {
-        eprintln!("cefiro-terminal: could not save settings to {}", p.display());
+    if !READ_FAILED.load(std::sync::atomic::Ordering::Relaxed) {
+        // Sent under the lock, so the writer sees the changes in order.
+        let _ = PERSIST.send(Persist::Save(Box::new(snapshot.clone())));
     }
     snapshot
+}
+
+/// What the settings writer thread does next.
+enum Persist {
+    Save(Box<Settings>),
+    /// Answer once everything sent before is on disk.
+    Flush(flume::Sender<()>),
+}
+
+/// `settings.toml` is written on its own thread: a durable write
+/// (`F_FULLFSYNC`) can take tens of milliseconds, too long for the interface
+/// thread, which changes settings while dragging, collapsing folders… Only
+/// the latest of several pending versions is written.
+static PERSIST: LazyLock<flume::Sender<Persist>> = LazyLock::new(|| {
+    let (tx, rx) = flume::unbounded::<Persist>();
+    std::thread::Builder::new()
+        .name("settings-writer".into())
+        .spawn(move || {
+            while let Ok(first) = rx.recv() {
+                let mut latest = None;
+                let mut acks = Vec::new();
+                for msg in std::iter::once(first).chain(rx.try_iter()) {
+                    match msg {
+                        Persist::Save(s) => latest = Some(s),
+                        Persist::Flush(ack) => acks.push(ack),
+                    }
+                }
+                if let (Some(s), Some(p)) = (latest, path())
+                    && let Ok(text) = toml::to_string_pretty(&s)
+                    && crate::profiles::atomic_write_private(&p, &text).is_err()
+                {
+                    eprintln!("cefiro-terminal: could not save settings to {}", p.display());
+                }
+                for ack in acks {
+                    let _ = ack.send(());
+                }
+            }
+        })
+        .expect("settings writer thread");
+    tx
+});
+
+/// Wait (up to two seconds) until the settings changed so far are on disk:
+/// on quit, before the process ends.
+pub fn flush() {
+    let (tx, rx) = flume::bounded(1);
+    if PERSIST.send(Persist::Flush(tx)).is_ok() {
+        let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
+    }
 }
 
 #[cfg(test)]
@@ -529,5 +583,47 @@ mod tests {
             assert!(text.contains(line), "{text}");
         }
         assert_eq!(toml::from_str::<Settings>(&text).unwrap(), changed);
+    }
+
+    /// Serialize tests that mutate the global `SETTINGS` state.
+    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// E16: settings reach the disk from the writer thread, in order, and
+    /// `flush` waits for them.
+    #[test]
+    fn settings_are_written_off_the_caller_in_order() {
+        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let p = path().unwrap();
+        for size in [11.0, 12.0, 13.0] {
+            update(|s| s.font_size = size);
+        }
+        flush();
+        let saved: Settings = toml::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        assert_eq!(saved.font_size, get().font_size);
+        assert_eq!(saved.font_size, 13.0);
+    }
+
+    #[test]
+    fn background_clipboard_writes_syncs_vt() {
+        let _settings_lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _clip_lock = crate::vt::CLIPBOARD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = get();
+        apply(Settings {
+            clipboard_write_background: true,
+            ..prev.clone()
+        });
+        assert!(crate::vt::background_clipboard_writes());
+        apply(Settings {
+            clipboard_write_background: false,
+            ..prev.clone()
+        });
+        assert!(!crate::vt::background_clipboard_writes());
+        update(|s| s.clipboard_write_background = true);
+        assert!(crate::vt::background_clipboard_writes());
+        update(|s| s.clipboard_write_background = prev.clipboard_write_background);
+        assert_eq!(
+            crate::vt::background_clipboard_writes(),
+            prev.clipboard_write_background
+        );
     }
 }

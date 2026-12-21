@@ -54,7 +54,7 @@ jobs:
         working-directory: vm
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
       - name: Install VM dependencies
         run: |
@@ -76,11 +76,11 @@ jobs:
       - name: Test image (ocserv) and e2e test on QEMU
         run: |
           AGENT=target/aarch64-unknown-linux-musl/release/cefiro-terminal-vm-agent OUT=out NAME=rootfs-test.erofs \
-            EXTRA_PACKAGES=ocserv image/build-rootfs.sh
+            EXTRA_PACKAGES="ocserv dnsmasq-base" image/build-rootfs.sh
           OUT=out image/test-e2e.py
 
       - name: Upload the VM image to bundle on macOS
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
         with:
           name: cefiro-terminal-vm-image
           retention-days: 1
@@ -98,7 +98,7 @@ jobs:
         run: tar -cf out/cefiro-terminal-vm-sources.tar -C out sources
 
       - name: Upload the VM sources
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
         with:
           name: cefiro-terminal-vm-sources
           retention-days: 1
@@ -114,7 +114,7 @@ jobs:
       contents: write
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           fetch-depth: 0
 
@@ -171,13 +171,17 @@ jobs:
           echo "Release: $TAG (v$VERSION, $ARCH)"
 
       - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
+        # A master commit with an explicit toolchain: the `stable` branch is rebuilt
+        # on top of master and only adds `toolchain: stable` as the default.
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master 2026-12-10
+        with:
+          toolchain: stable
 
       - name: Cargo cache
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: libghostty-vt cache
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/Library/Caches/Cefiro Terminal
           key: libghostty-vt-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build.rs') }}
@@ -224,13 +228,13 @@ jobs:
           chmod +x vm/image/fetch-gvproxy.sh
 
       - name: Download the VM artifact
-        uses: actions/download-artifact@v5
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
         with:
           name: cefiro-terminal-vm-image
           path: vm/out
 
       - name: Download the VM sources
-        uses: actions/download-artifact@v5
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
         with:
           name: cefiro-terminal-vm-sources
           path: dist
@@ -333,7 +337,7 @@ jobs:
           cat dist/RELEASE_NOTES.md
 
       - name: Upload workflow artifacts
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
         with:
           name: cefiro-terminal-macos-${{ steps.meta.outputs.version }}-${{ steps.meta.outputs.arch }}
           path: |

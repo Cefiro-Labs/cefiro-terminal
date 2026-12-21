@@ -905,12 +905,15 @@ dependencies = [
 name = "cefiro-terminal"
 version = "0.4.1"
 dependencies = [
+ "aes-gcm",
  "anyhow",
+ "argon2",
  "base64 0.22.1",
  "cc",
  "cefiro-terminal-vmm",
  "core-foundation 0.10.0",
  "dirs 7.0.0",
+ "flate2",
  "flume 0.12.0",
  "gpui",
  "image",
@@ -932,6 +935,7 @@ dependencies = [
  "ironrdp-tokio",
  "libc",
  "portable-pty",
+ "qrcodegen",
  "regex",
  "russh",
  "russh-sftp",
@@ -948,7 +952,16 @@ dependencies = [
  "tokio-rustls",
  "toml 1.2.3+spec-1.1.0",
  "vnc-rs",
+ "zeroize",
  "zmodem2",
+]
+
+[[package]]
+name = "cefiro-terminal-vm-proto"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "serde",
 ]
 
 [[package]]
@@ -957,6 +970,7 @@ version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "block2",
+ "cefiro-terminal-vm-proto",
  "curve25519-dalek",
  "dispatch2",
  "libc",
@@ -5436,6 +5450,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "qrcodegen"
+version = "1.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4339fc7a1021c9c1621d87f5e3505f2805c8c105420ba2f2a4df86814590c142"
+
+[[package]]
 name = "quick-error"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7765,8 +7785,6 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 [[package]]
 name = "vnc-rs"
 version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0a6306bed7ebbdcc80c44c838a1c0496b589e496bb3b3750a1ed97d4eb26f4cf"
 dependencies = [
  "aes 0.8.4",
  "async_io_stream",

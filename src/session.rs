@@ -17,6 +17,18 @@ use crate::vt::{CursorShape, ProgressReport, SemanticPromptEvent, Terminal, Term
 /// Safety ceiling for synchronized output (DEC 2026): past this, frames render anyway.
 const RENDER_HOLD_CEILING: Duration = Duration::from_millis(150);
 
+/// Events the UI may leave waiting before the reader stops taking output.
+/// A program flooding titles, bells or progress reports while the window is
+/// busy then waits on its own output (a full PTY, the SSH window) instead of
+/// growing the queue; nothing is dropped and the order stays.
+pub(crate) const UI_QUEUE_LIMIT: usize = 4096;
+
+/// Messages waiting for the backend beyond which the terminal's own replies
+/// (to DA, DSR, color queries…) are dropped: a remote flooding queries over a
+/// stalled link would otherwise grow the queue without end. What the user
+/// types is never dropped.
+pub(crate) const REPLY_QUEUE_LIMIT: usize = 1024;
+
 /// True while a DEC 2026 hold is active and still under [`RENDER_HOLD_CEILING`].
 fn render_hold_active(hold: &AtomicBool, since: &Mutex<Option<Instant>>) -> bool {
     hold.load(Ordering::Acquire)
@@ -89,8 +101,9 @@ pub enum SessionEvent {
     Wakeup,
     Title(String),
     Bell,
-    /// Remote/local program wrote text to the clipboard via OSC 52.
-    SetClipboard(String),
+    /// Remote/local program wrote text to the clipboard via OSC 52, with the
+    /// pane's clipboard policy at that moment.
+    SetClipboard(crate::vt::ClipboardWrite),
     /// Desktop notification (OSC 9 / OSC 777).
     Notify {
         title: String,
@@ -108,6 +121,18 @@ pub enum SessionEvent {
     ZmodemPick,
 }
 
+/// The sessions with a log open.
+static LOGGING: Mutex<Vec<std::sync::Weak<Shared>>> = Mutex::new(Vec::new());
+
+/// Write what is left of every session log (its last line, without a line
+/// break yet) and close it: quitting the app doesn't drop the sessions.
+pub fn close_logs() {
+    let open = std::mem::take(&mut *LOGGING.lock().unwrap_or_else(|e| e.into_inner()));
+    for shared in open.iter().filter_map(std::sync::Weak::upgrade) {
+        shared.log.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
+}
+
 /// State shared between the UI and the reader thread.
 #[derive(Default)]
 struct Shared {
@@ -123,6 +148,8 @@ struct Shared {
     log: std::sync::Mutex<Option<crate::term_options::SessionLog>>,
     /// Where file transfers write (see [`Session::set_binary_out`]).
     binary_out: std::sync::OnceLock<flume::Sender<Vec<u8>>>,
+    /// The backend's own queue of typed bytes (see [`Session::watch_backlog`]).
+    backlog: Arc<std::sync::OnceLock<flume::WeakSender<Vec<u8>>>>,
 }
 
 impl Shared {
@@ -410,6 +437,8 @@ pub struct Session {
     pub forwards: Option<Arc<crate::forward::Forwards>>,
     /// Sends a BREAK on a serial line.
     pub serial_break: Option<flume::Sender<()>>,
+    /// Modem lines of a serial port (live CTS/DSR/DCD/RI, DTR/RTS changes).
+    pub serial_lines: Option<Arc<crate::serial::SerialLines>>,
     /// Remote desktop (VNC / RDP) shown instead of the text grid once connected.
     pub remote: Option<Arc<crate::remote::Remote>>,
     /// Connection state of a remote backend (`LINK_*`), shown on the tab.
@@ -464,6 +493,8 @@ impl Session {
         let render_hold_since: Arc<Mutex<Option<Instant>>> = Arc::default();
 
         let cb_backend = backend_tx.clone();
+        let shared: Arc<Shared> = Arc::default();
+        let cb_backlog = shared.backlog.clone();
         let cb_ui_bell = ui_tx.clone();
         let cb_ui_title = ui_tx.clone();
         let cb_ui_clip = ui_tx.clone();
@@ -482,7 +513,13 @@ impl Session {
             size.rows,
             TerminalCallbacks {
                 write_pty: Box::new(move |bytes| {
-                    let _ = cb_backend.send(BackendMsg::Data(bytes.to_vec()));
+                    // This queue first: a reply the writer moves to the
+                    // backend's between both reads counts twice, not zero times.
+                    let waiting = cb_backend.len();
+                    let passed_on = cb_backlog.get().and_then(|tx| tx.upgrade()).map_or(0, |tx| tx.len());
+                    if waiting + passed_on < REPLY_QUEUE_LIMIT {
+                        let _ = cb_backend.send(BackendMsg::Data(bytes.to_vec()));
+                    }
                 }),
                 on_bell: Box::new(move || {
                     let _ = cb_ui_bell.send(SessionEvent::Bell);
@@ -541,7 +578,6 @@ impl Session {
         apply_term_settings(&mut raw_term, &Default::default());
         let term = Arc::new(Mutex::new(raw_term));
 
-        let shared: Arc<Shared> = Arc::default();
         let shared_r = shared.clone();
         let to_backend_r = backend_tx.clone();
         let (pick_tx, pick_rx) = flume::unbounded::<Option<Vec<std::path::PathBuf>>>();
@@ -556,6 +592,8 @@ impl Session {
             .spawn(move || {
                 let mut buf = vec![0u8; 64 * 1024];
                 let mut zmodem_tail: Vec<u8> = Vec::new();
+                // When the last incoming transfer was refused.
+                let mut refused: Option<Instant> = None;
                 let show = |bytes: &[u8]| {
                     if bytes.is_empty() {
                         return;
@@ -564,6 +602,10 @@ impl Session {
                     t.vt_write(bytes);
                 };
                 loop {
+                    // The UI has fallen far behind: let it catch up first.
+                    while ui_r.len() >= UI_QUEUE_LIMIT && !ui_r.is_disconnected() {
+                        thread::sleep(Duration::from_millis(5));
+                    }
                     match reader.read(&mut buf) {
                         Ok(0) => break,
                         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -619,6 +661,15 @@ impl Session {
                                     // already-shown `zmodem_tail` bytes out of the terminal.
                                     show(raw);
                                 }
+                                // `sz` repeats its request while the prompt waits; those
+                                // still queued after a refusal are not asked about again.
+                                crate::zmodem::Detect::Receive(at)
+                                    if refused.is_some_and(|r| r.elapsed() < Duration::from_secs(1)) =>
+                                {
+                                    zmodem_tail.clear();
+                                    let old_len = chunk.len() - raw.len();
+                                    show(&crate::zmodem::without_requests(&chunk[at.min(old_len)..]));
+                                }
                                 d => {
                                     zmodem_tail.clear();
                                     let at = match d {
@@ -630,7 +681,7 @@ impl Session {
                                         show(&raw[..at - old_len]);
                                     }
                                     let _ = ui_r.send(SessionEvent::Wakeup);
-                                    let rest = run_zmodem(
+                                    let (rest, declined) = run_zmodem(
                                         d,
                                         &chunk[at..],
                                         &mut reader,
@@ -645,6 +696,7 @@ impl Session {
                                             let _ = ui_r.send(SessionEvent::Wakeup);
                                         },
                                     );
+                                    refused = declined.then(Instant::now);
                                     show(&rest);
                                 }
                             }
@@ -688,6 +740,7 @@ impl Session {
             pid: None,
             forwards: None,
             serial_break: None,
+            serial_lines: None,
             remote: None,
             link: Link::default(),
             down: DownSlot::default(),
@@ -767,6 +820,9 @@ impl Session {
                             self.write_to_screen(format!("{}\r\n", tr!("Log stopped: {}", e)));
                         } else {
                             *slot = Some(log);
+                            let mut open = LOGGING.lock().unwrap_or_else(|e| e.into_inner());
+                            open.retain(|s| s.strong_count() > 0);
+                            open.push(Arc::downgrade(&self.shared));
                         }
                     }
                     self.write_to_screen(format!("\x1b[2m{}\x1b[0m\r\n", tr!("Log: {}", path.display())));
@@ -953,6 +1009,13 @@ impl Session {
     /// Telnet) takes the bytes of file transfers here instead, untouched.
     pub fn set_binary_out(&self, tx: flume::Sender<Vec<u8>>) {
         let _ = self.shared.binary_out.set(tx);
+    }
+
+    /// A backend that takes what is typed through a channel of its own: what
+    /// waits there counts for [`REPLY_QUEUE_LIMIT`] too. Weak, so that closing
+    /// the tab still closes the channel.
+    pub fn watch_backlog(&self, tx: flume::WeakSender<Vec<u8>>) {
+        let _ = self.shared.backlog.set(tx);
     }
 
     pub fn transferring(&self) -> bool {
@@ -1279,7 +1342,8 @@ fn confirm_receive(
     matches!(answer, Ok(Some(_))) && !shared.zmodem_cancel.load(Relaxed)
 }
 
-/// Run a Zmodem transfer that started in this chunk; returns the bytes after it.
+/// Run a Zmodem transfer that started in this chunk; returns the bytes after
+/// it, and whether the user (or the lack of an answer) refused it.
 #[allow(clippy::too_many_arguments)]
 fn run_zmodem(
     kind: crate::zmodem::Detect,
@@ -1290,10 +1354,13 @@ fn run_zmodem(
     ui: &flume::Sender<SessionEvent>,
     pick: &flume::Receiver<Option<Vec<std::path::PathBuf>>>,
     show: &mut dyn FnMut(&str),
-) -> Vec<u8> {
+) -> (Vec<u8>, bool) {
     use std::sync::atomic::Ordering::Relaxed;
+    let mut refused = false;
     shared.zmodem_cancel.store(false, Relaxed);
     shared.zmodem_active.store(true, Relaxed);
+    // Channel-backed reads time out during the transfer so ⌃C is seen.
+    let _poll = crate::ssh::PollReads::start();
     let mut read = |b: &mut [u8]| reader.read(b);
     let mut write = |b: &[u8]| shared.send_binary(to_backend, b);
     let cancelled = || shared.zmodem_cancel.load(Relaxed);
@@ -1301,6 +1368,7 @@ fn run_zmodem(
         crate::zmodem::Detect::Receive(_) if !confirm_receive(shared, pick, show) => {
             // Tell sz to stop.
             write(&crate::zmodem::CANCEL);
+            refused = true;
             Err(tr!("receive refused").into())
         }
         crate::zmodem::Detect::Receive(_) => {
@@ -1348,11 +1416,11 @@ fn run_zmodem(
     match result {
         Ok((msg, rest)) => {
             show(&format!("\r\n\x1b[32mZmodem: {msg}\x1b[0m\r\n"));
-            rest
+            (rest, refused)
         }
         Err(e) => {
             show(&format!("\r\n\x1b[31mZmodem: {e}\x1b[0m\r\n"));
-            Vec::new()
+            (Vec::new(), refused)
         }
     }
 }

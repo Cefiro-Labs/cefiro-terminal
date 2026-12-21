@@ -1,0 +1,19 @@
+[package]
+name = "rdp-test-server"
+version = "0.0.0"
+edition = "2024"
+
+[workspace]
+
+[dependencies]
+anyhow = "1"
+async-trait = "0.1"
+bytes = "1"
+ironrdp-cliprdr = "0.7"
+ironrdp-core = "0.2"
+ironrdp-server = { path = "ironrdp-server", default-features = false, features = ["helper"] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+
+[patch.crates-io]
+ironrdp-acceptor = { path = "ironrdp-acceptor" }

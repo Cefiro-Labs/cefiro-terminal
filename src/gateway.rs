@@ -15,7 +15,14 @@
 //!
 //! A profile that names a gateway never falls back to a direct connection: a
 //! gateway that no longer exists refuses to connect.
+//!
+//! Gateways nest as they hang from one another in the sidebar: a proxy or an
+//! SSH jump host goes out through the gateway above it, and a VPN of the VM
+//! through the VPN of the VM above it (only those: the VPNs run in the VM,
+//! the rest on the Mac). VM VPNs may also split the traffic and the names
+//! they resolve ([`Gateway::routing`]).
 
+use cefiro_terminal_vmm::vpn::proto::routing::Routing;
 use cefiro_terminal_vmm::vpn::{FortivpnOptions, IpsecOptions, OpenconnectOptions, OpenvpnOptions};
 use serde::{Deserialize, Serialize};
 
@@ -48,6 +55,11 @@ pub struct Gateway {
     pub idle_minutes: u32,
     #[serde(flatten)]
     pub kind: GatewayKind,
+    /// VM gateways: which networks go through the tunnel, which domains its
+    /// DNS servers resolve, and search domains (see `vm/proto`'s `routing`).
+    /// Empty: everything goes through the tunnel.
+    #[serde(default, skip_serializing_if = "Routing::is_default")]
+    pub routing: Routing,
     /// The gateway this one is reached through, when it hangs from another
     /// in the sidebar. Filled in when a connection resolves its gateways
     /// (see `Store::gateway_chain`); never set in `profiles.toml`.
@@ -153,6 +165,94 @@ impl GatewayKind {
         )
     }
 
+    /// Whether a password saved for the VPN `other` may go to this one: the
+    /// same server, protocol and user. The server inside an OpenVPN or
+    /// WireGuard configuration isn't here: whoever changes it checks that.
+    pub fn same_vpn_server(&self, other: &GatewayKind) -> bool {
+        use GatewayKind::{Fortivpn, Ipsec, Openconnect, Openvpn, Wireguard};
+        match (self, other) {
+            (Wireguard {}, Wireguard {}) => true,
+            (Openvpn { user: u1, options: o1 }, Openvpn { user: u2, options: o2 }) => {
+                u1 == u2 && o1.server == o2.server && o1.proto == o2.proto
+            }
+            (
+                Openconnect {
+                    protocol: p1,
+                    server: s1,
+                    user: u1,
+                    ..
+                },
+                Openconnect {
+                    protocol: p2,
+                    server: s2,
+                    user: u2,
+                    ..
+                },
+            ) => (p1, s1, u1) == (p2, s2, u2),
+            (
+                Fortivpn {
+                    server: s1, user: u1, ..
+                },
+                Fortivpn {
+                    server: s2, user: u2, ..
+                },
+            )
+            | (
+                Ipsec {
+                    server: s1, user: u1, ..
+                },
+                Ipsec {
+                    server: s2, user: u2, ..
+                },
+            ) => (s1, u1) == (s2, u2),
+            _ => false,
+        }
+    }
+
+    /// Whether this VPN also recognizes its server the same way as `other`:
+    /// a pinned certificate, an identity, a shared key or weaker TLS brought
+    /// by someone else's file could send a saved password to an impostor.
+    pub fn same_vpn_trust(&self, other: &GatewayKind) -> bool {
+        use GatewayKind::{Fortivpn, Ipsec, Openconnect, Openvpn};
+        match (self, other) {
+            (Openvpn { options: a, .. }, Openvpn { options: b, .. }) => a.legacy == b.legacy && a.tls_min == b.tls_min,
+            (Openconnect { options: a, .. }, Openconnect { options: b, .. }) => {
+                a.servercert == b.servercert && a.insecure_crypto == b.insecure_crypto
+            }
+            (
+                Fortivpn {
+                    trusted_cert: t1,
+                    options: a,
+                    ..
+                },
+                Fortivpn {
+                    trusted_cert: t2,
+                    options: b,
+                    ..
+                },
+            ) => t1 == t2 && a.min_tls == b.min_tls && a.seclevel1 == b.seclevel1 && a.insecure_ssl == b.insecure_ssl,
+            (
+                Ipsec {
+                    remote_id: r1,
+                    cert: c1,
+                    options: a,
+                    ..
+                },
+                Ipsec {
+                    remote_id: r2,
+                    cert: c2,
+                    options: b,
+                    ..
+                },
+            ) => {
+                (r1, c1) == (r2, c2)
+                    && (a.ikev1, a.psk, a.cert_eap) == (b.ikev1, b.psk, b.cert_eap)
+                    && (&a.ike, &a.esp) == (&b.ike, &b.esp)
+            }
+            _ => true,
+        }
+    }
+
     pub fn label(&self) -> &'static str {
         match self {
             GatewayKind::Proxy { proxy } => match proxy.kind {
@@ -190,8 +290,10 @@ impl Gateway {
                 proxy: Proxy {
                     kind: ProxyKind::Socks5,
                     value: String::new(),
+                    ..Default::default()
                 },
             },
+            routing: Routing::default(),
         }
     }
 
@@ -205,6 +307,7 @@ impl Gateway {
             via: None,
             idle_minutes: 0,
             kind: GatewayKind::Missing,
+            routing: Routing::default(),
         }
     }
 
@@ -413,13 +516,18 @@ pub async fn connect_with_policy(
             .await
             .map_err(|e| tr!("gateway “{}”: {e}", gw.name, e = format!("{:#}", e))),
         (GatewayKind::Missing, _) => Err(gw.problem().unwrap_or_default()),
-        // The VPNs of the micro-VM
-        (_, None) => crate::vmd::connect(gw, host, port, tty).await,
-        (_, Some(outer)) => Err(tr!(
-            "the VPN “{}” is inside the gateway “{}”: a VPN can't go through another gateway yet",
-            gw.name,
-            outer.name
-        )),
+        // The VPNs of the micro-VM, alone or inside other VPNs of the VM,
+        // which `vmd` brings up first. Never through what runs on the Mac.
+        (_, outer) => {
+            if let Some(mac) = outer.and_then(|o| o.hops().into_iter().find(|g| !g.kind.in_vm())) {
+                return Err(tr!(
+                    "the VPN “{}” is inside the gateway “{}”: a VPN can only go inside other VPNs of the gateway VM",
+                    gw.name,
+                    mac.name
+                ));
+            }
+            crate::vmd::connect(gw, host, port, tty).await
+        }
     }
 }
 
@@ -586,8 +694,10 @@ pub(crate) mod testing {
                 proxy: crate::proxy::Proxy {
                     kind: crate::proxy::ProxyKind::Socks5,
                     value: format!("127.0.0.1:{port}"),
+                    ..Default::default()
                 },
             },
+            routing: Default::default(),
         }
     }
 }
@@ -630,10 +740,12 @@ mod tests {
                 group: None,
                 via: None,
                 idle_minutes: 0,
+                routing: Default::default(),
                 kind: GatewayKind::Proxy {
                     proxy: Proxy {
                         kind: ProxyKind::Socks5,
                         value: "ana:x@127.0.0.1:1080".into(),
+                        ..Default::default()
                     },
                 },
             },
@@ -644,6 +756,7 @@ mod tests {
                 group: None,
                 via: None,
                 idle_minutes: 0,
+                routing: Default::default(),
                 kind: GatewayKind::Ssh {
                     jump: "ana@bastion:2222".into(),
                 },
@@ -655,6 +768,7 @@ mod tests {
                 group: None,
                 via: None,
                 idle_minutes: 30,
+                routing: Default::default(),
                 kind: GatewayKind::Openconnect {
                     protocol: "gp".into(),
                     server: "vpn.cliente.com".into(),
@@ -675,6 +789,7 @@ mod tests {
                 group: None,
                 via: None,
                 idle_minutes: 0,
+                routing: Default::default(),
                 kind: GatewayKind::Ipsec {
                     server: "1.2.3.4".into(),
                     remote_id: String::new(),
@@ -690,6 +805,7 @@ mod tests {
                 group: None,
                 via: None,
                 idle_minutes: 0,
+                routing: Default::default(),
                 kind: GatewayKind::Fortivpn {
                     server: "fw:10443".into(),
                     user: "ana".into(),
@@ -885,14 +1001,32 @@ mod tests {
             [format!("destino.invalid:{eport}")]
         );
 
-        // A VPN cannot go out through another gateway (yet): it refuses
-        // instead of connecting some other way.
+        // A VPN only goes out through VPNs of the VM: through a proxy it
+        // refuses instead of connecting some other way (and before the VM
+        // is ever started).
         let vpn = Gateway {
             kind: GatewayKind::Wireguard {},
             via: Some(Box::new(outer)),
             ..testing::socks5_gateway(0)
         };
         let r = crate::ssh::runtime().block_on(connect(&vpn, "destino.invalid", eport, "u", &tty));
-        assert!(r.is_err());
+        assert!(r.err().is_some_and(|e| e.contains("Prueba")));
+    }
+
+    #[test]
+    fn routing_is_saved_only_when_set() {
+        let mut gw = Gateway {
+            id: "gwvpn".into(),
+            name: "VPN".into(),
+            kind: GatewayKind::Wireguard {},
+            ..testing::socks5_gateway(0)
+        };
+        let plain = toml::to_string(&gw).unwrap();
+        assert!(!plain.contains("routing"), "{plain}");
+        gw.routing = Routing::parse("10.0.0.0/8", true, "corp.example = 10.0.0.53", "corp.example").unwrap();
+        let text = toml::to_string(&gw).unwrap();
+        assert!(text.contains("routing"), "{text}");
+        assert_eq!(toml::from_str::<Gateway>(&text).unwrap(), gw);
+        assert_eq!(toml::from_str::<Gateway>(&plain).unwrap().routing, Routing::default());
     }
 }

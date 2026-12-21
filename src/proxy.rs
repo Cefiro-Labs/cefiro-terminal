@@ -1,5 +1,11 @@
 //! Reaching the SSH server through a proxy: SOCKS5, HTTP CONNECT or a
 //! ProxyCommand (`nc -X connect -x proxy:3128 %h %p`, `cloudflared ...`).
+//!
+//! A SOCKS5 or HTTP proxy is `[user@]host:port`; its password is kept in the
+//! macOS Keychain under `<owner>:proxy` (the profile or gateway id, see
+//! [`keychain_account`]) and read when connecting. Older versions wrote it
+//! in the address as `user:password@host:port`: that form still connects,
+//! and is moved to the Keychain at startup (`profiles::migrate_proxy_secrets`).
 
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -26,9 +32,14 @@ impl ProxyKind {
             ProxyKind::Command => tr!("Command"),
         }
     }
+
+    /// SOCKS5 or HTTP: an address that can name a user and take a password.
+    pub fn has_address(self) -> bool {
+        matches!(self, ProxyKind::Socks5 | ProxyKind::Http)
+    }
 }
 
-/// `value` is `[user:pass@]host:port` for SOCKS5/HTTP, or a shell command
+/// `value` is `[user@]host:port` for SOCKS5/HTTP, or a shell command
 /// (with %h, %p, %r) for Command.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct Proxy {
@@ -36,6 +47,143 @@ pub struct Proxy {
     pub kind: ProxyKind,
     #[serde(default)]
     pub value: String,
+    /// Keychain account of the password for the user in `value`
+    /// (`<owner>:proxy`). Never the password itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keychain_id: Option<String>,
+}
+
+/// Keychain account of the proxy password of a profile or gateway.
+pub fn keychain_account(owner: &str) -> String {
+    format!("{owner}:proxy")
+}
+
+/// `[user[:password]@]host:port` -> (`[user@]host:port`, password). The
+/// address is what follows the last `@`, and the user what comes before the
+/// first `:`, so a password may hold both.
+pub fn split_password(value: &str) -> (String, Option<String>) {
+    match value.rsplit_once('@') {
+        Some((cred, addr)) => match cred.split_once(':') {
+            Some((user, pass)) => (format!("{user}@{addr}"), Some(pass.to_string())),
+            None => (value.to_string(), None),
+        },
+        None => (value.to_string(), None),
+    }
+}
+
+impl Proxy {
+    /// A password written in the address by older versions (`user:pass@…`).
+    pub fn inline_password(&self) -> Option<String> {
+        if !self.kind.has_address() {
+            return None;
+        }
+        split_password(&self.value).1
+    }
+
+    /// Direct connections have no proxy fields. Earlier editors could leave a
+    /// hidden address (including a password) behind when switching to Direct.
+    pub fn needs_scrub(&self) -> bool {
+        (self.kind == ProxyKind::None && (!self.value.is_empty() || self.keychain_id.is_some()))
+            || self.inline_password().is_some()
+    }
+
+    /// The same proxy without a password in its address.
+    pub fn without_password(&self) -> Proxy {
+        if self.kind == ProxyKind::None {
+            return Self::default();
+        }
+        let mut p = self.clone();
+        if p.kind.has_address() {
+            p.value = split_password(&p.value).0;
+        }
+        p
+    }
+
+    /// Compare routes without treating a password change as a new proxy.
+    pub fn same_target(&self, other: &Self) -> bool {
+        self.kind == other.kind && self.without_password().value == other.without_password().value
+    }
+
+    /// Bind an editor draft before it can be tested, duplicated or saved.
+    /// Only a new password may follow a change of user, endpoint or route.
+    pub fn bind_password(&mut self, owner: &str, typed: bool, saved: Option<&Self>, same_route: bool) {
+        let keep = same_route && saved.is_some_and(|p| p.keychain_id.is_some() && self.same_target(p));
+        self.keychain_id = (self.user().is_some() && (typed || keep)).then(|| keychain_account(owner));
+    }
+
+    /// The user named in a SOCKS5/HTTP address.
+    pub fn user(&self) -> Option<String> {
+        if !self.kind.has_address() {
+            return None;
+        }
+        let (addr, _) = split_password(&self.value);
+        addr.rsplit_once('@')
+            .map(|(u, _)| u.to_string())
+            .filter(|u| !u.is_empty())
+    }
+}
+
+/// Whether `s` is an IPv6 address, with the network interface a link-local
+/// one needs if it has it (`fe80::1%en0`).
+pub fn is_ipv6(s: &str) -> bool {
+    let (addr, zone) = s.split_once('%').map_or((s, None), |(a, z)| (a, Some(z)));
+    addr.parse::<std::net::Ipv6Addr>().is_ok()
+        && zone.is_none_or(|z| {
+            !z.is_empty()
+                && z.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        })
+}
+
+/// Check a SOCKS5/HTTP address as typed in an editor: `[user@]host:port`,
+/// with IPv6 addresses in brackets (`[2001:db8::1]:1080`).
+pub fn validate_address(value: &str) -> Result<(), String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Err(tr!("The proxy address is missing.").into());
+    }
+    let (addr, user) = match value.rsplit_once('@') {
+        Some((cred, addr)) => (addr, Some(cred.split_once(':').map_or(cred, |(u, _)| u))),
+        None => (value, None),
+    };
+    if let Some(user) = user
+        && (user.is_empty() || user.len() > 255 || user.chars().any(|c| c.is_whitespace() || c.is_control()))
+    {
+        return Err(tr!("Invalid proxy user: “{user}”", user = user));
+    }
+    let (host, port) = if let Some(rest) = addr.strip_prefix('[') {
+        let Some((v6, tail)) = rest.split_once(']') else {
+            return Err(tr!("Close the IPv6 address with “]”: [2001:db8::1]:1080").into());
+        };
+        if !is_ipv6(v6) {
+            return Err(tr!("Invalid IPv6 address: “{v6}”", v6 = v6));
+        }
+        let Some(port) = tail.strip_prefix(':') else {
+            return Err(tr!("The proxy port is missing (host:port).").into());
+        };
+        (v6, port)
+    } else {
+        let Some((host, port)) = addr.rsplit_once(':') else {
+            return Err(tr!("The proxy port is missing (host:port).").into());
+        };
+        if host.contains(':') {
+            return Err(tr!("Put an IPv6 address in brackets: [2001:db8::1]:1080").into());
+        }
+        if host.is_empty()
+            || host.starts_with(['-', '.'])
+            || !host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        {
+            return Err(tr!("Invalid proxy host: “{host}”", host = host));
+        }
+        (host, port)
+    };
+    let _ = host;
+    match port.parse::<u16>() {
+        Ok(p) if p > 0 => Ok(()),
+        _ => Err(tr!("invalid proxy port: “{p}”", p = port)),
+    }
 }
 
 pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -46,6 +194,7 @@ type ProxyAddr = (String, u16, Option<(String, String)>);
 
 /// "[user:pass@]host:port" -> (host, port, credentials).
 fn split_addr(v: &str) -> Result<ProxyAddr, String> {
+    let v = v.trim();
     let (cred, addr) = match v.rsplit_once('@') {
         Some((c, a)) => (Some(c), a),
         None => (None, v),
@@ -187,10 +336,12 @@ pub async fn connect_logged(
         ProxyKind::Socks5 | ProxyKind::Http => {
             validate_host(host)?;
             let (ph, pp, _) = split_addr(&proxy.value)?;
+            // Before connecting: a Keychain prompt must not keep the proxy waiting.
+            let cred = credentials(proxy, crate::keychain::try_get_async).await?;
             let s = TcpStream::connect((ph.as_str(), pp))
                 .await
                 .map_err(|e| format!("proxy: {e}"))?;
-            connect_over(proxy, Box::new(s), host, port).await
+            request(proxy, Box::new(s), host, port, cred).await
         }
     }
 }
@@ -202,15 +353,22 @@ pub fn proxy_addr(proxy: &Proxy) -> Result<(String, u16), String> {
 
 /// Ask a SOCKS5 or HTTP CONNECT proxy, already reached over `s`, for a
 /// stream to `host:port`.
-pub async fn connect_over(
+pub async fn connect_over(proxy: &Proxy, s: Box<dyn Stream>, host: &str, port: u16) -> Result<Box<dyn Stream>, String> {
+    validate_host(host)?;
+    let cred = credentials(proxy, crate::keychain::try_get_async).await?;
+    request(proxy, s, host, port, cred).await
+}
+
+/// The SOCKS5 or HTTP CONNECT exchange over `s`, with these credentials.
+async fn request(
     proxy: &Proxy,
     mut s: Box<dyn Stream>,
     host: &str,
     port: u16,
+    cred: Option<(String, String)>,
 ) -> Result<Box<dyn Stream>, String> {
     let io = |e: std::io::Error| e.to_string();
     validate_host(host)?;
-    let (_, _, cred) = split_addr(&proxy.value)?;
     match proxy.kind {
         ProxyKind::Socks5 => {
             socks5_connect(&mut s, host, port, cred).await?;
@@ -254,6 +412,27 @@ pub async fn connect_over(
         ProxyKind::None | ProxyKind::Command => {
             Err(tr!("only a SOCKS5 or HTTP proxy can go inside another gateway").into())
         }
+    }
+}
+
+/// The user and password to give the proxy: the address's, with the
+/// password from the Keychain account `keychain_id` unless an older
+/// version wrote it in the address. A locked Keychain or a denied prompt
+/// stops the connection with that reason, instead of a rejected login.
+async fn credentials<F, Fut>(proxy: &Proxy, read: F) -> Result<Option<(String, String)>, String>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = Result<Option<String>, String>>,
+{
+    let (_, _, cred) = split_addr(&proxy.value)?;
+    match (cred, &proxy.keychain_id) {
+        (Some((user, _)), Some(account)) if split_password(&proxy.value).1.is_none() => {
+            let saved = read(account.clone())
+                .await
+                .map_err(|e| tr!("couldn't read the proxy password: {e}", e = e))?;
+            Ok(Some((user, saved.unwrap_or_default())))
+        }
+        (cred, _) => Ok(cred),
     }
 }
 
@@ -442,6 +621,7 @@ mod tests {
             let p = Proxy {
                 kind: ProxyKind::Socks5,
                 value: format!("127.0.0.1:{sport}"),
+                ..Default::default()
             };
             roundtrip(connect(&p, "127.0.0.1", tport, "u").await.unwrap()).await;
 
@@ -465,6 +645,7 @@ mod tests {
             let p = Proxy {
                 kind: ProxyKind::Http,
                 value: format!("ana:x@127.0.0.1:{hport}"),
+                ..Default::default()
             };
             roundtrip(connect(&p, "127.0.0.1", tport, "u").await.unwrap()).await;
 
@@ -472,8 +653,175 @@ mod tests {
             let p = Proxy {
                 kind: ProxyKind::Command,
                 value: "nc %h %p".into(),
+                ..Default::default()
             };
             roundtrip(connect(&p, "127.0.0.1", tport, "u").await.unwrap()).await;
         });
+    }
+
+    #[test]
+    fn passwords_split_out_of_the_address() {
+        assert_eq!(
+            split_password("ana:se:cr@t@proxy.lan:1080"),
+            ("ana@proxy.lan:1080".to_string(), Some("se:cr@t".to_string()))
+        );
+        assert_eq!(split_password("ana@proxy:1"), ("ana@proxy:1".to_string(), None));
+        assert_eq!(split_password("proxy:1"), ("proxy:1".to_string(), None));
+        assert_eq!(split_password("ana:@proxy:1").1.as_deref(), Some(""));
+        let p = Proxy {
+            kind: ProxyKind::Socks5,
+            value: "ana:synthetic-pw@[::1]:1080".into(),
+            keychain_id: None,
+        };
+        assert_eq!(p.inline_password().as_deref(), Some("synthetic-pw"));
+        assert_eq!(p.without_password().value, "ana@[::1]:1080");
+        assert_eq!(p.user().as_deref(), Some("ana"));
+        // A command is never parsed for credentials.
+        let c = Proxy {
+            kind: ProxyKind::Command,
+            value: "ssh -W %h:%p ana:x@bastion".into(),
+            keychain_id: None,
+        };
+        assert_eq!(c.inline_password(), None);
+        assert_eq!(c.without_password(), c);
+    }
+
+    #[test]
+    fn editor_addresses_are_validated() {
+        for ok in [
+            "proxy.lan:1080",
+            "ana@proxy.lan:3128",
+            "ana:pw@10.0.0.1:1",
+            "[2001:db8::1]:1080",
+            "ana@[::1]:65535",
+        ] {
+            assert_eq!(validate_address(ok), Ok(()), "{ok}");
+        }
+        for bad in [
+            "",
+            "proxy.lan",
+            "proxy.lan:0",
+            "proxy.lan:65536",
+            "proxy.lan:port",
+            "2001:db8::1:1080",
+            "[2001:db8::1:1080",
+            "[not-v6]:1080",
+            "[::1]",
+            "@proxy:1080",
+            "an a@proxy:1080",
+            "-oProxy:1080",
+            "host;id:1080",
+        ] {
+            assert!(validate_address(bad).is_err(), "{bad}");
+        }
+    }
+
+    /// The password comes from the Keychain account named by the proxy,
+    /// unless the address still carries one; a Keychain error stops it.
+    #[test]
+    fn credentials_come_from_the_keychain() {
+        crate::ssh::runtime().block_on(async {
+            let mut p = Proxy {
+                kind: ProxyKind::Socks5,
+                value: "ana@proxy:1080".into(),
+                keychain_id: Some("p-x:proxy".into()),
+            };
+            let saved = |_: String| async { Ok(Some("synthetic-kc".to_string())) };
+            assert_eq!(
+                credentials(&p, saved).await.unwrap(),
+                Some(("ana".into(), "synthetic-kc".into()))
+            );
+            let missing = |_: String| async { Ok(None) };
+            assert_eq!(
+                credentials(&p, missing).await.unwrap(),
+                Some(("ana".into(), String::new()))
+            );
+            let locked = |_: String| async { Err("locked".to_string()) };
+            assert!(credentials(&p, locked).await.unwrap_err().contains("locked"));
+            p.value = "ana:inline@proxy:1080".into();
+            assert_eq!(
+                credentials(&p, locked).await.unwrap(),
+                Some(("ana".into(), "inline".into()))
+            );
+            p.value = "proxy:1080".into();
+            assert_eq!(credentials(&p, locked).await.unwrap(), None);
+        });
+    }
+
+    /// End to end over HTTP CONNECT: the Basic credentials carry the
+    /// password kept in the (test) Keychain, not anything in the address.
+    #[test]
+    fn http_proxy_logs_in_with_the_saved_password() {
+        let account = keychain_account(&crate::profiles::new_id("p-proxytest"));
+        crate::keychain::mock::put(&account, "synthetic-saved");
+        crate::ssh::runtime().block_on(async {
+            let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let tport = target.local_addr().unwrap().port();
+            let http = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let hport = http.local_addr().unwrap().port();
+            let seen = tokio::spawn(async move {
+                let (mut s, _) = http.accept().await.unwrap();
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(s.read_u8().await.unwrap());
+                }
+                s.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+                String::from_utf8(head).unwrap()
+            });
+            let p = Proxy {
+                kind: ProxyKind::Http,
+                value: format!("ana@127.0.0.1:{hport}"),
+                keychain_id: Some(account.clone()),
+            };
+            let _s = connect(&p, "127.0.0.1", tport, "u").await.unwrap();
+            let req = seen.await.unwrap();
+            assert!(
+                req.contains(&format!(
+                    "Proxy-Authorization: Basic {}",
+                    base64(b"ana:synthetic-saved")
+                )),
+                "{req}"
+            );
+        });
+        crate::keychain::remove_slot(&account);
+    }
+    #[test]
+    fn editor_drafts_bind_a_saved_password_only_to_the_original_proxy_and_route() {
+        let saved = Proxy {
+            kind: ProxyKind::Http,
+            value: "ana@proxy.lan:3128".into(),
+            keychain_id: Some(keychain_account("owner")),
+        };
+        for (kind, address, same_route, keep) in [
+            (ProxyKind::Http, "ana@proxy.lan:3128", true, true),
+            (ProxyKind::Http, "ana@proxy.lan:3128", false, false),
+            (ProxyKind::Http, "ana@other.lan:3128", true, false),
+            (ProxyKind::Http, "bob@proxy.lan:3128", true, false),
+            (ProxyKind::Http, "ana@proxy.lan:8080", true, false),
+            (ProxyKind::Socks5, "ana@proxy.lan:3128", true, false),
+        ] {
+            let mut draft = Proxy {
+                kind,
+                value: address.into(),
+                keychain_id: None,
+            };
+            draft.bind_password("owner", false, Some(&saved), same_route);
+            assert_eq!(draft.keychain_id.is_some(), keep, "{kind:?} {address}");
+            if !keep {
+                crate::ssh::runtime().block_on(async {
+                    let (_, password) = credentials(&draft, |_| async {
+                        panic!("a changed proxy must not read the previous Keychain item")
+                    })
+                    .await
+                    .unwrap()
+                    .unwrap();
+                    assert!(password.is_empty());
+                });
+            }
+            draft.bind_password("owner", true, Some(&saved), same_route);
+            assert_eq!(draft.keychain_id, saved.keychain_id);
+            draft.bind_password("owner", false, None, same_route);
+            assert!(draft.keychain_id.is_none());
+        }
     }
 }

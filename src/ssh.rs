@@ -213,6 +213,7 @@ impl SshTarget {
                 Some(c) => crate::proxy::Proxy {
                     kind: crate::proxy::ProxyKind::Command,
                     value: c,
+                    ..Default::default()
                 },
                 None => Default::default(),
             },
@@ -236,13 +237,48 @@ impl SshTarget {
         }
         let path = if spec == "SSH_AUTH_SOCK" {
             PathBuf::from(std::env::var_os(spec)?)
-        } else if let Some(name) = spec.strip_prefix('$') {
-            let name = name.strip_prefix('{').and_then(|n| n.strip_suffix('}')).unwrap_or(name);
+        } else if let Some(name) = spec.strip_prefix('$').filter(|n| !n.starts_with('{')) {
             PathBuf::from(std::env::var_os(name)?)
         } else {
-            expand_tilde(spec)
+            expand_tilde(&self.expand_agent(spec)?)
         };
         path.is_absolute().then_some(path)
+    }
+
+    /// The `${VAR}` and `%` tokens OpenSSH takes in `IdentityAgent`; `None`
+    /// if a variable isn't set or a token isn't one it knows.
+    fn expand_agent(&self, spec: &str) -> Option<String> {
+        let mut out = String::new();
+        let mut rest = spec;
+        while let Some(i) = rest.find(['$', '%']) {
+            out.push_str(&rest[..i]);
+            if let Some(tail) = rest[i..].strip_prefix("${") {
+                let (name, after) = tail.split_once('}')?;
+                out.push_str(&std::env::var(name).ok()?);
+                rest = after;
+                continue;
+            }
+            let mut chars = rest[i..].chars();
+            if chars.next() == Some('$') {
+                out.push('$');
+                rest = chars.as_str();
+                continue;
+            }
+            match chars.next()? {
+                '%' => out.push('%'),
+                'd' => out.push_str(dirs::home_dir()?.to_str()?),
+                'h' => out.push_str(&self.host),
+                'i' => out.push_str(&unsafe { libc::getuid() }.to_string()),
+                'n' => out.push_str(self.alias.as_deref().unwrap_or(&self.host)),
+                'p' => out.push_str(&self.port.to_string()),
+                'r' => out.push_str(&self.user),
+                'u' => out.push_str(&std::env::var("USER").ok()?),
+                _ => return None,
+            }
+            rest = chars.as_str();
+        }
+        out.push_str(rest);
+        Some(out)
     }
 
     pub fn label(&self) -> String {
@@ -521,6 +557,8 @@ pub struct Extras {
     pub agent: std::sync::atomic::AtomicBool,
     agent_socket: Option<PathBuf>,
     pub x11: std::sync::Mutex<Option<crate::x11::Display>>,
+    /// SHA-256 fingerprint of the key the server presented.
+    host_key: std::sync::Mutex<Option<String>>,
 }
 
 /// Strip control/escape characters from untrusted server banners and prompts.
@@ -590,7 +628,12 @@ impl Client {
         cert.validate(fps.iter())
             .map_err(|e| CertError::Other(tr!("invalid certificate: {e}", e = e)))?;
         let principals = cert.valid_principals();
-        if !principals.is_empty() && !principals.iter().any(|p| p == &self.host) {
+        // Patterns too (`*.example.com`), as OpenSSH takes them.
+        if !principals.is_empty()
+            && !principals
+                .iter()
+                .any(|p| crate::known_hosts::glob_match_ci(p, &self.host))
+        {
             return Err(CertError::Other(tr!("the certificate isn't for “{}”", self.host)));
         }
         Ok(())
@@ -601,6 +644,15 @@ impl client::Handler for Client {
     type Error = anyhow::Error;
 
     async fn check_server_key(&mut self, key: &PublicKeyOrCertificate) -> Result<bool, Self::Error> {
+        if let Some(e) = &self.extras {
+            let fp = match key {
+                PublicKeyOrCertificate::PublicKey { key, .. } => key.fingerprint(HashAlg::Sha256),
+                PublicKeyOrCertificate::Certificate(cert) => {
+                    russh::keys::PublicKey::from(cert.public_key().clone()).fingerprint(HashAlg::Sha256)
+                }
+            };
+            *e.host_key.lock().unwrap_or_else(|e| e.into_inner()) = Some(fp.to_string());
+        }
         let plain;
         let key = match key {
             PublicKeyOrCertificate::PublicKey { key, .. } => key,
@@ -1663,10 +1715,37 @@ pub(crate) struct ChanReader {
     pub(crate) pending: Vec<u8>,
 }
 
+thread_local! {
+    /// Set on a session's reader thread while it runs a Zmodem transfer.
+    static POLL_READS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While alive, [`ChanReader`] reads on this thread give up every 100 ms
+/// (`Interrupted`), so a Zmodem transfer notices ⌃C even when no data comes.
+/// Otherwise they block until data or the end, without waking an idle tab.
+pub(crate) struct PollReads(bool);
+
+impl PollReads {
+    pub(crate) fn start() -> Self {
+        Self(POLL_READS.replace(true))
+    }
+}
+
+impl Drop for PollReads {
+    fn drop(&mut self) {
+        POLL_READS.set(self.0);
+    }
+}
+
 impl Read for ChanReader {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         if self.pending.is_empty() {
-            match self.rx.recv_timeout(std::time::Duration::from_millis(100)) {
+            let next = if POLL_READS.get() {
+                self.rx.recv_timeout(std::time::Duration::from_millis(100))
+            } else {
+                self.rx.recv().map_err(|_| flume::RecvTimeoutError::Disconnected)
+            };
+            match next {
                 Ok(v) => self.pending = v,
                 Err(flume::RecvTimeoutError::Timeout) => {
                     return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "poll"));
@@ -1713,8 +1792,34 @@ pub fn connect_session(target: SshTarget) -> Session {
 /// Opens the connection, restoring a saved screen and scrollback first,
 /// before anything the connection prints.
 pub fn connect_session_with_snapshot(target: SshTarget, snapshot: Option<&[u8]>) -> Session {
+    let forwards = crate::forward::Forwards::new(&target.forwards);
+    start_session(target, snapshot, Group::new(forwards))
+}
+
+/// A new tab with its own shell, PTY, size and history on the live
+/// connection of `source` ("Duplicate over this connection"): no new sign-in,
+/// and the forwards, agent and X11 forwarding are those of that connection.
+/// When the connection is down there is nothing to share, and the error says
+/// that a new connection (Duplicate) is needed.
+pub fn duplicate_session(source: &Session) -> Result<Session, String> {
+    let Some(Launch::Ssh(target)) = &source.launch else {
+        return Err(tr!("Only SSH tabs can share their connection.").into());
+    };
+    let group =
+        group_of(&source.ssh_handle).ok_or_else(|| tr!("This tab has no SSH connection to share.").to_string())?;
+    if group.live().is_none() {
+        return Err(tr!(
+            "This tab isn't connected. Reconnect it first, or use Duplicate to open a new connection with its own sign-in."
+        )
+        .into());
+    }
+    Ok(start_session(target.clone(), None, group))
+}
+
+fn start_session(target: SshTarget, snapshot: Option<&[u8]>, group: Arc<Group>) -> Session {
     let (screen_tx, screen_rx) = flume::unbounded::<Vec<u8>>();
     let (keys_tx, keys_rx) = flume::unbounded::<Vec<u8>>();
+    let backlog = keys_tx.downgrade();
     let (resize_tx, resize_rx) = flume::unbounded();
     let initial = GridSize { cols: 80, rows: 24 };
     let mut session = Session::from_streams_with_snapshot(
@@ -1728,9 +1833,10 @@ pub fn connect_session_with_snapshot(target: SshTarget, snapshot: Option<&[u8]>)
         snapshot,
     );
     session.launch = Some(Launch::Ssh(target.clone()));
-    let forwards = crate::forward::Forwards::new(&target.forwards);
-    session.forwards = Some(forwards.clone());
+    session.watch_backlog(backlog);
+    session.forwards = Some(group.forwards.clone());
     let handle_slot = session.ssh_handle.clone();
+    register_group(&handle_slot, &group);
     let link = session.link.clone();
     let down = session.down.clone();
     let tty = Tty::new(screen_tx, keys_rx);
@@ -1742,13 +1848,7 @@ pub fn connect_session_with_snapshot(target: SshTarget, snapshot: Option<&[u8]>)
         loop {
             set_link(&link, LINK_CONNECTING);
             set_down(&down, None);
-            tty.info(&tr!("Connecting to {}@{}:{}…", target.user, target.host, target.port));
-            let result = run_shell(&target, &tty, &resize_rx, &mut size, &handle_slot, &forwards, &link).await;
-            if result.is_err() {
-                // Failed after connecting: don't leave listeners or the
-                // shared handle behind.
-                forwards.stop_all();
-            }
+            let result = run_shell(&target, &group, &tty, &resize_rx, &mut size, &handle_slot, &link).await;
             *handle_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
             let was_up = link.load(std::sync::atomic::Ordering::Relaxed) == crate::session::LINK_UP;
             let why = match result {
@@ -1782,27 +1882,207 @@ pub fn connect_session_with_snapshot(target: SshTarget, snapshot: Option<&[u8]>)
     session
 }
 
-/// How a shell session ended.
-#[derive(Debug, PartialEq)]
-enum End {
-    /// The remote shell exited (e.g. `exit`).
-    Exited,
-    /// The connection dropped.
-    Lost,
-    /// The user closed the tab.
-    TabClosed,
+// ---- connections shared by several tabs ---------------------------------------
+
+/// One authenticated connection and what it carries besides shells: the jump
+/// hosts under it, the agent and X11 settings of its handler and the
+/// server's key. Each shell on it counts; the last one to end tears it down
+/// (forwards stopped, then disconnected once SFTP lets go too).
+struct Conn {
+    /// Taken when the connection is torn down.
+    handle: std::sync::Mutex<Option<SshHandle>>,
+    jumps: std::sync::Mutex<Vec<Handle<Client>>>,
+    extras: Arc<Extras>,
+    /// Shells using it; 0 once it is being torn down (nobody may join then).
+    shells: std::sync::Mutex<usize>,
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_shell(
-    target: &SshTarget,
-    tty: &Tty,
-    resize_rx: &flume::Receiver<(GridSize, u16, u16)>,
-    size: &mut (GridSize, u16, u16),
-    handle_slot: &HandleSlot,
-    forwards: &Arc<crate::forward::Forwards>,
-    link: &crate::session::Link,
-) -> Result<End> {
+impl Conn {
+    /// One more shell on it, while it is up and not closing.
+    fn join(&self) -> Option<SshHandle> {
+        let mut n = self.shells.lock().unwrap_or_else(|e| e.into_inner());
+        let h = self
+            .handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .filter(|h| !h.is_closed())?;
+        if *n == 0 {
+            return None;
+        }
+        *n += 1;
+        Some(h)
+    }
+
+    /// A shell is done with it: the last one stops the forwards and the
+    /// agent/X11 forwarding, and disconnects it (and the jump hosts under it)
+    /// unless an SFTP panel still uses it.
+    async fn leave(&self, group: &Group) {
+        {
+            let mut n = self.shells.lock().unwrap_or_else(|e| e.into_inner());
+            *n = n.saturating_sub(1);
+            if *n > 0 {
+                return;
+            }
+        }
+        // A newer connection of the group restarted the forwards: they are its own now.
+        {
+            let live = group.live.lock().unwrap_or_else(|e| e.into_inner());
+            if std::ptr::eq(live.as_ptr(), self as *const Conn) {
+                group.forwards.stop_all();
+            }
+        }
+        self.extras.agent.store(false, std::sync::atomic::Ordering::Release);
+        *self.extras.x11.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let handle = self.handle.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let jumps = std::mem::take(&mut *self.jumps.lock().unwrap_or_else(|e| e.into_inner()));
+        let Some(handle) = handle else { return };
+        // The forward tasks just aborted still hold the connection until they are
+        // dropped: give them a moment before counting who else uses it.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        // Only disconnect if no SFTP panel still holds the connection.
+        if Arc::strong_count(&handle) <= 1 {
+            let _ = handle.disconnect(Disconnect::ByApplication, "", "es").await;
+            for jh in jumps {
+                let _ = jh.disconnect(Disconnect::ByApplication, "", "es").await;
+            }
+        } else if !jumps.is_empty() {
+            // Still in use (SFTP): the jump hosts carry it, so they stay up
+            // until the last user lets go.
+            let in_use = Arc::downgrade(&handle);
+            drop(handle);
+            tokio::spawn(async move {
+                while in_use.strong_count() > 0 {
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                }
+                for jh in jumps {
+                    let _ = jh.disconnect(Disconnect::ByApplication, "", "es").await;
+                }
+            });
+        }
+    }
+}
+
+/// The tabs that can share a connection: the one opened from the profile and
+/// its "Duplicate over this connection" copies. The forwards belong to the
+/// group, so they keep running while any of its tabs is connected. Whichever
+/// tab (re)connects first signs in; the others join that connection.
+struct Group {
+    forwards: Arc<crate::forward::Forwards>,
+    live: std::sync::Mutex<std::sync::Weak<Conn>>,
+    /// Held while a tab of the group signs in, so a second tab reconnecting
+    /// at the same time waits and joins instead of signing in again.
+    connecting: tokio::sync::Mutex<()>,
+}
+
+impl Group {
+    fn new(forwards: Arc<crate::forward::Forwards>) -> Arc<Group> {
+        Arc::new(Group {
+            forwards,
+            live: std::sync::Mutex::new(std::sync::Weak::new()),
+            connecting: tokio::sync::Mutex::new(()),
+        })
+    }
+
+    /// The group's connection, while it is up and accepting shells.
+    fn live(&self) -> Option<Arc<Conn>> {
+        let conn = self.live.lock().unwrap_or_else(|e| e.into_inner()).upgrade()?;
+        let up = conn
+            .handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|h| !h.is_closed());
+        let open = *conn.shells.lock().unwrap_or_else(|e| e.into_inner()) > 0;
+        (up && open).then_some(conn)
+    }
+}
+
+type GroupIndex = Vec<(
+    std::sync::Weak<std::sync::Mutex<Option<SshHandle>>>,
+    std::sync::Weak<Group>,
+)>;
+
+/// Which group each tab's connection slot belongs to.
+fn groups() -> &'static std::sync::Mutex<GroupIndex> {
+    static GROUPS: OnceLock<std::sync::Mutex<GroupIndex>> = OnceLock::new();
+    GROUPS.get_or_init(Default::default)
+}
+
+fn register_group(slot: &HandleSlot, group: &Arc<Group>) {
+    let mut all = groups().lock().unwrap_or_else(|e| e.into_inner());
+    all.retain(|(s, g)| s.strong_count() > 0 && g.strong_count() > 0);
+    all.push((Arc::downgrade(slot), Arc::downgrade(group)));
+}
+
+fn group_of(slot: &HandleSlot) -> Option<Arc<Group>> {
+    let all = groups().lock().unwrap_or_else(|e| e.into_inner());
+    all.iter()
+        .find(|(s, _)| std::ptr::eq(s.as_ptr(), Arc::as_ptr(slot)))
+        .and_then(|(_, g)| g.upgrade())
+}
+
+/// The SHA-256 fingerprint of the server key of the connection `handle`
+/// belongs to (to recheck the host before resuming a transfer).
+pub fn host_key_of(handle: &SshHandle) -> Option<String> {
+    let all = groups().lock().unwrap_or_else(|e| e.into_inner());
+    all.iter().filter_map(|(_, g)| g.upgrade()).find_map(|g| {
+        let conn = g.live.lock().unwrap_or_else(|e| e.into_inner()).upgrade()?;
+        let same = conn
+            .handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|h| Arc::ptr_eq(h, handle));
+        if !same {
+            return None;
+        }
+        conn.extras.host_key.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    })
+}
+
+/// The group's live connection to join, or a new one signed in from this
+/// tab. `true` when it is new.
+async fn connection(target: &SshTarget, group: &Group, tty: &Tty) -> Result<(Arc<Conn>, SshHandle, bool)> {
+    if let Some(conn) = group.live()
+        && let Some(h) = conn.join()
+    {
+        tty.info(&tr!(
+            "New shell on the existing connection to {}@{}:{} (no new sign-in).",
+            target.user,
+            target.host,
+            target.port
+        ));
+        return Ok((conn, h, false));
+    }
+    // Another tab of the group may be signing in: wait for it, then join.
+    let _turn = match group.connecting.try_lock() {
+        Ok(turn) => turn,
+        Err(_) => {
+            tty.info(tr!("Another tab of this connection is signing in; waiting for it…"));
+            let closed = async {
+                while !tty.is_closed() {
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                }
+            };
+            tokio::select! {
+                turn = group.connecting.lock() => turn,
+                _ = closed => bail!("{}", tr!("Cancelled")),
+            }
+        }
+    };
+    if let Some(conn) = group.live()
+        && let Some(h) = conn.join()
+    {
+        tty.info(&tr!(
+            "New shell on the existing connection to {}@{}:{} (no new sign-in).",
+            target.user,
+            target.host,
+            target.port
+        ));
+        return Ok((conn, h, false));
+    }
+    tty.info(&tr!("Connecting to {}@{}:{}…", target.user, target.host, target.port));
     let x11 = if target.x11 {
         // Runs `xauth`: keep it off the async threads.
         let found = tokio::task::spawn_blocking(crate::x11::local_display)
@@ -1819,33 +2099,87 @@ async fn run_shell(
         None
     };
     let extras = Arc::new(Extras {
-        forwards: forwards.clone(),
+        forwards: group.forwards.clone(),
         agent: std::sync::atomic::AtomicBool::new(target.agent_forward),
         agent_socket: target.agent_socket(),
-        x11: std::sync::Mutex::new(x11.clone()),
+        x11: std::sync::Mutex::new(x11),
+        host_key: std::sync::Mutex::new(None),
     });
-    struct ExtrasGuard(Arc<Extras>);
-    impl Drop for ExtrasGuard {
-        fn drop(&mut self) {
-            self.0.agent.store(false, std::sync::atomic::Ordering::Release);
-            *self.0.x11.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    let (handle, jumps) = match connect_and_auth(target, tty, 0, Some(extras.clone())).await {
+        Ok(c) => c,
+        Err(e) => {
+            extras.agent.store(false, std::sync::atomic::Ordering::Release);
+            *extras.x11.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            return Err(e);
         }
-    }
-    let _extras_guard = ExtrasGuard(extras.clone());
-    let (handle, jumps) = connect_and_auth(target, tty, 0, Some(extras)).await?;
+    };
     let handle = Arc::new(handle);
-    *handle_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle.clone());
-    crate::session::set_link(link, crate::session::LINK_UP);
-    forwards.start_all(&handle);
-    for f in forwards.specs() {
+    let conn = Arc::new(Conn {
+        handle: std::sync::Mutex::new(Some(handle.clone())),
+        jumps: std::sync::Mutex::new(jumps),
+        extras,
+        shells: std::sync::Mutex::new(1),
+    });
+    {
+        let mut live = group.live.lock().unwrap_or_else(|e| e.into_inner());
+        *live = Arc::downgrade(&conn);
+        group.forwards.start_all(&handle);
+    }
+    for f in group.forwards.specs() {
         tty.info(&tr!("Forwarding: {}", f.describe()));
     }
+    Ok((conn, handle, true))
+}
+
+/// How a shell session ended.
+#[derive(Debug, PartialEq)]
+enum End {
+    /// The remote shell exited (e.g. `exit`).
+    Exited,
+    /// The connection dropped.
+    Lost,
+    /// The user closed the tab.
+    TabClosed,
+}
+
+async fn run_shell(
+    target: &SshTarget,
+    group: &Group,
+    tty: &Tty,
+    resize_rx: &flume::Receiver<(GridSize, u16, u16)>,
+    size: &mut (GridSize, u16, u16),
+    handle_slot: &HandleSlot,
+    link: &crate::session::Link,
+) -> Result<End> {
+    let (conn, handle, _fresh) = connection(target, group, tty).await?;
+    let res = shell_on(target, &conn, &handle, tty, resize_rx, size, handle_slot, link).await;
+    *handle_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    drop(handle);
+    conn.leave(group).await;
+    res
+}
+
+/// A shell channel with its own PTY on `handle`, until it ends.
+#[allow(clippy::too_many_arguments)]
+async fn shell_on(
+    target: &SshTarget,
+    conn: &Conn,
+    handle: &SshHandle,
+    tty: &Tty,
+    resize_rx: &flume::Receiver<(GridSize, u16, u16)>,
+    size: &mut (GridSize, u16, u16),
+    handle_slot: &HandleSlot,
+    link: &crate::session::Link,
+) -> Result<End> {
+    *handle_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle.clone());
 
     // Use the latest known size for the PTY request.
     while let Ok(s) = resize_rx.try_recv() {
         *size = s;
     }
     let mut channel = handle.channel_open_session().await?;
+    // Only now: a shared connection may be up and take no more shells.
+    crate::session::set_link(link, crate::session::LINK_UP);
     channel
         .request_pty(
             false,
@@ -1857,9 +2191,10 @@ async fn run_shell(
             &[],
         )
         .await?;
-    if target.agent_forward && target.agent_socket().is_some() {
+    if target.agent_forward && conn.extras.agent_socket.is_some() {
         let _ = channel.agent_forward(false).await;
     }
+    let x11 = conn.extras.x11.lock().unwrap_or_else(|e| e.into_inner()).clone();
     if let Some(d) = &x11 {
         let _ = channel
             .request_x11(false, false, crate::x11::AUTH_PROTOCOL, d.fake_cookie.clone(), d.screen)
@@ -1898,7 +2233,7 @@ async fn run_shell(
                 }
                 Some(ChannelMsg::ExitStatus { .. }) | Some(ChannelMsg::ExitSignal { .. }) => exited = true,
                 Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => {
-                    break if exited || handle_alive(&handle) { End::Exited } else { End::Lost };
+                    break if exited || handle_alive(handle) { End::Exited } else { End::Lost };
                 }
                 _ => {}
             },
@@ -1923,30 +2258,6 @@ async fn run_shell(
         }
     };
     let _ = channel.close().await;
-    forwards.stop_all();
-    *handle_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    // The forward tasks just aborted still hold the connection until they are
-    // dropped: give them a moment before counting who else uses it.
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    // Only disconnect if no SFTP panel still holds the connection.
-    if Arc::strong_count(&handle) <= 1 {
-        let _ = handle.disconnect(Disconnect::ByApplication, "", "es").await;
-        for jh in jumps {
-            let _ = jh.disconnect(Disconnect::ByApplication, "", "es").await;
-        }
-    } else if !jumps.is_empty() {
-        // Still in use (SFTP): the jump hosts carry it, so they stay up
-        // until the last user lets go.
-        let in_use = Arc::downgrade(&handle);
-        tokio::spawn(async move {
-            while in_use.strong_count() > 0 {
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-            }
-            for jh in jumps {
-                let _ = jh.disconnect(Disconnect::ByApplication, "", "es").await;
-            }
-        });
-    }
     Ok(end)
 }
 
@@ -1972,6 +2283,29 @@ mod options_tests {
         let restored: SshTarget = toml::from_str(&text).unwrap();
         assert_eq!(restored, target);
         assert_eq!(restored.agent_socket(), dirs::home_dir());
+        let home = std::env::var("HOME").unwrap();
+        let agent = |spec: &str| {
+            let t = SshTarget {
+                alias: Some("web".into()),
+                host: "10.0.0.1".into(),
+                port: 2222,
+                user: "ana".into(),
+                identity: Some(Box::new(super::IdentityOptions {
+                    agent: Some(spec.into()),
+                    certificates: vec![],
+                })),
+                ..Default::default()
+            };
+            t.agent_socket().map(|p| p.display().to_string())
+        };
+        assert_eq!(
+            agent("${HOME}/a/%n-%r@%h:%p%%"),
+            Some(format!("{home}/a/web-ana@10.0.0.1:2222%"))
+        );
+        assert_eq!(agent("$HOME"), Some(home.clone()));
+        assert_eq!(agent("~/a"), Some(format!("{home}/a")));
+        assert_eq!(agent("/run/${CEFIRO_NOT_SET}/a"), None);
+        assert_eq!(agent("/run/%z/a"), None);
         let plain = SshTarget::resolve("plain", &config);
         assert!(!toml::to_string(&plain).unwrap().contains("[identity]"));
     }
@@ -2042,6 +2376,7 @@ mod options_tests {
         t.proxy = Proxy {
             kind: ProxyKind::Socks5,
             value: "me:secret@10.0.0.1:1080".into(),
+            ..Default::default()
         };
         assert_eq!(t.own_hops(), ["SOCKS5 10.0.0.1:1080"]);
         // A gateway replaces the proxy.

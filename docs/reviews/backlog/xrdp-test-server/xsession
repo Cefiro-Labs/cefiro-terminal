@@ -1,0 +1,4 @@
+#!/bin/sh
+# Always different: xrdp only sends the tiles that change.
+xterm -geometry 200x60+0+0 -e "sh -c 'while :; do head -c 3000 /dev/urandom | od -An -tx1 -w48; sleep 0.02; done'" &
+exec xclock -update 1 -geometry 400x400+900+500

@@ -16,7 +16,14 @@ a WireGuard server and two web servers, then checks:
   NAT traversal) against a second charon, both handing out the same subnet;
 - after a (simulated) wake-up, gw_kick renews the tunnels and they work;
 - openfortivpn starts and fails with a clear log against a server that is
-  not a FortiGate.
+  not a FortiGate;
+- a VPN inside another: it comes up through it, a second one can go inside
+  it, and with the outer tunnel down nothing of the inner one leaves another
+  way, even when its server is reachable from the internet;
+- split tunnelling and DNS rules in two tunnels that share the same subnet
+  and DNS suffix, and what is assigned to a failed tunnel stays blocked;
+- the round trip of a tunnel, up to date and with no DNS server to measure;
+- IPsec from typed settings (protocol 2) as well as from a swanctl.conf.
 
 The ocserv server is not part of the shipped image: the test boots a variant
 built with EXTRA_PACKAGES=ocserv (ROOTFS, default $OUT/rootfs-test.erofs, or
@@ -278,6 +285,182 @@ nft add rule ip cefiro_terminal postrouting ip saddr 198.18.0.0/15 oifname tnet0
 cat s.pub; cat c.key
 """
 
+# For `nested` and `split`: a second and a third WireGuard server in "inet",
+# reachable from the internet at 203.0.113.2 and .3 (a VPN never carries what
+# goes to its own server's address, so one inside it needs the other one), and a
+# namespace "inet2" with a server that hands out the same private subnet as the
+# first one. Prints their keys.
+SETUP_MORE = r"""
+set -e
+cd /tmp
+umask 077
+ip -n inet addr add 203.0.113.3/24 dev eth0
+for k in s2 c2 s3 c3 s4 c4; do wg genkey > $k.key; wg pubkey < $k.key > $k.pub; done
+ip -n inet link add wgn type wireguard
+ip netns exec inet wg set wgn private-key s2.key listen-port 51821 peer $(cat c2.pub) allowed-ips 10.88.0.2/32
+ip -n inet addr add 10.88.0.1/24 dev wgn; ip -n inet link set wgn up
+ip -n inet link add wgm type wireguard
+ip netns exec inet wg set wgm private-key s3.key listen-port 51822 peer $(cat c3.pub) allowed-ips 10.99.0.2/32
+ip -n inet addr add 10.99.0.1/24 dev wgm; ip -n inet link set wgm up
+mkdir -p www-in www-in2 www-other
+echo por-el-interior > www-in/index.html
+echo por-el-tercero > www-in2/index.html
+echo otra-red > www-other/index.html
+ip netns exec inet httpd -p 10.88.0.1:80 -h /tmp/www-in
+ip netns exec inet httpd -p 10.99.0.1:80 -h /tmp/www-in2
+# another company: same 10.66.0.0/24 and web.corp, another network
+ip netns add inet2
+ip link add tnet1 type veth peer name eth0 netns inet2
+ip addr add 203.0.114.1/24 dev tnet1; ip link set tnet1 up
+ip -n inet2 addr add 203.0.114.2/24 dev eth0
+ip -n inet2 link set eth0 up; ip -n inet2 link set lo up
+ip -n inet2 route add default via 203.0.114.1
+ip -n inet2 link add wgs type wireguard
+ip netns exec inet2 wg set wgs private-key s4.key listen-port 51820 peer $(cat c4.pub) allowed-ips 10.66.0.2/32
+ip -n inet2 addr add 10.66.0.1/24 dev wgs; ip -n inet2 link set wgs up
+ip netns exec inet2 httpd -p 10.66.0.1:80 -h /tmp/www-other
+nft insert rule ip cefiro_terminal forward iifname "rgw*" oifname tnet1 accept
+nft add rule ip cefiro_terminal postrouting ip saddr 198.18.0.0/15 oifname tnet1 masquerade
+# what must never leave a gateway outside its tunnel
+nft add table ip leaks
+nft add chain ip leaks forward '{ type filter hook forward priority -10; }'
+nft add rule ip leaks forward ip daddr { 10.66.0.0/24, 10.88.0.0/24, 10.99.0.0/24 } counter comment private
+nft add rule ip leaks forward udp dport { 51821, 51822 } counter comment inner
+cat s2.pub c2.key s3.pub c3.key s4.pub c4.key
+"""
+
+
+def start_dns(agent, netns):
+    """A DNS server at 10.66.0.1 in `netns` that knows web.corp. False without
+    dnsmasq in the image (the test one has it: EXTRA_PACKAGES)."""
+    if "yes" not in agent.sh("[ -x /usr/sbin/dnsmasq ] && echo yes || true"):
+        return False
+    agent.sh(f"ip netns exec {netns} dnsmasq -C /dev/null --no-resolv --no-hosts --address=/web.corp/10.66.0.1 "
+             f"--listen-address=10.66.0.1 --bind-interfaces --user=root --group=root --pid-file=/tmp/dns-{netns}.pid")
+    return True
+
+
+def wg_config(server_pub, key, address, endpoint, dns="10.66.0.1"):
+    return f"""[Interface]
+PrivateKey = {key}
+Address = {address}
+{f"DNS = {dns}" if dns else ""}
+
+[Peer]
+PublicKey = {server_pub}
+AllowedIPs = 0.0.0.0/0
+Endpoint = {endpoint}
+PersistentKeepalive = 5
+"""
+
+
+def leaked(agent):
+    """Packets that left a gateway outside its tunnel: (private networks, inner VPNs)."""
+    chain = json.loads(agent.sh("nft -j list chain ip leaks forward"))
+    return tuple(e["counter"]["packets"] for r in chain["nftables"] if "rule" in r
+                 for e in r["rule"]["expr"] if "counter" in e)
+
+
+def nested_and_split(agent, check, spub, ckey, has_dns):
+    """VPNs inside one another, split tunnelling, DNS rules and latency."""
+    s2, c2, s3, c3, s4, c4 = agent.sh(SETUP_MORE).split()
+    states = lambda: {g["id"]: g for g in agent.ok("gw_list")["gateways"]}
+    ping = agent.ok("ping")
+    check("protocolo 2 con sus funciones", ping.get("protocol") == 2
+          and {"nested", "routing", "ipsec_spec", "latency"} <= set(ping.get("features", [])), ping)
+
+    # -- the round trip of a tunnel ("wg" is up, with a DNS server in it)
+    if has_dns:
+        g = wait_gateway(agent, "wg", lambda g: "rtt_us" in g.get("latency", {}), 30)
+        lat = (g or {}).get("latency", {})
+        check("latencia: medida con el DNS del túnel",
+              lat.get("target") == "dns 10.66.0.1" and lat.get("rtt_us", 0) > 0 and lat.get("age_secs", 99) < 30, lat)
+
+    # -- a VPN inside another. Its server also answers from the internet, so
+    # a fallback outside the outer tunnel would work and show.
+    agent.ok("gw_up", id="fuera", vpn={"type": "wireguard", "config": wg_config(
+        s4, c4, "10.66.0.2/32", "203.0.114.2:51820", dns=None)})
+    r = agent.call("gw_up", id="huerfana", parent="nadie",
+                   vpn={"type": "wireguard", "config": wg_config(s2, c2, "10.88.0.2/32", "203.0.113.3:51821")})
+    check("anidado: sin el gateway exterior no se crea", not r.get("ok") and "huerfana" not in states(), r)
+    agent.ok("gw_up", id="dentro", parent="wg", vpn={"type": "wireguard", "config": wg_config(
+        s2, c2, "10.88.0.2/32", "203.0.113.3:51821", dns=None)})
+    g = wait_gateway(agent, "dentro", lambda g: g["state"] == "up", 20)
+    check("anidado: la VPN interior conecta", bool(g) and g["state"] == "up" and g.get("parent") == "wg", g)
+    ok, body = http_get("dentro", "10.88.0.1")
+    check("anidado: web por la VPN interior", ok and "por-el-interior" in body, body)
+    agent.ok("gw_up", id="mas-dentro", parent="dentro", vpn={"type": "wireguard", "config": wg_config(
+        s3, c3, "10.99.0.2/32", "203.0.113.2:51822", dns=None)})
+    ok, body = http_get("mas-dentro", "10.99.0.1")
+    check("anidado: una tercera dentro de la segunda", ok and "por-el-tercero" in body, body)
+    check("anidado: nada sale por fuera del túnel exterior", leaked(agent) == (0, 0), leaked(agent))
+    ok, body = http_get("wg", "10.66.0.1")
+    check("anidado: el exterior sigue sirviendo a lo suyo", ok and "por-el-tunel" in body, body)
+    g = states()["dentro"]
+    lat = g.get("latency", {})
+    check("latencia: sin DNS en el túnel no hay medida", "rtt_us" not in lat, lat)
+
+    # Parent failure, and back.
+    idx = states()["wg"]["index"]
+    agent.sh(f"ip -n rgw{idx} link set wg0 down")
+    ok, err = http_get("dentro", "10.88.0.1")
+    check("anidado: con el exterior caído, el interior no sale", not ok, err)
+    time.sleep(6)  # longer than the keepalive: the inner one keeps trying
+    check("anidado: ni sus paquetes por otro camino", leaked(agent) == (0, 0), leaked(agent))
+    agent.ok("gw_down", id="mas-dentro")
+    agent.ok("gw_down", id="dentro")
+    check("anidado: el exterior sigue al quitar los interiores", "wg" in states(), states())
+    agent.ok("gw_down", id="wg")
+    agent.ok("gw_up", id="wg", vpn={"type": "wireguard", "config": wg_config(
+        spub, ckey, "10.66.0.2/32", "203.0.113.2:51820")})
+    agent.ok("gw_up", id="dentro", parent="wg", vpn={"type": "wireguard", "config": wg_config(
+        s2, c2, "10.88.0.2/32", "203.0.113.3:51821", dns=None)})
+    ok, body = http_get("dentro", "10.88.0.1")
+    check("anidado: vuelve a conectar", ok and "por-el-interior" in body, body)
+    kicked = agent.ok("gw_kick")["kicked"]
+    ok, body = http_get("dentro", "10.88.0.1")
+    check("anidado: sigue tras el reposo", ok and "por-el-interior" in body, f"{body} {kicked}")
+
+    # -- split tunnelling with the same subnet and suffix in two tunnels
+    split = {"routes": ["10.66.0.0/24"], "direct": True, "dns": [{"domain": "corp", "servers": ["10.66.0.1"]}]}
+    start_dns(agent, "inet2")
+    agent.ok("gw_down", id="fuera")
+    agent.ok("gw_down", id="wg")  # and "dentro" with it
+    check("anidado: al quitar el exterior se va el interior", "dentro" not in states(), states())
+    agent.ok("gw_up", id="corp-a", routing=split, vpn={"type": "wireguard", "config": wg_config(
+        spub, ckey, "10.66.0.2/32", "203.0.113.2:51820")})
+    agent.ok("gw_up", id="corp-b", routing=split, vpn={"type": "wireguard", "config": wg_config(
+        s4, c4, "10.66.0.2/32", "203.0.114.2:51820")})
+    for gw, text in (("corp-a", "por-el-tunel"), ("corp-b", "otra-red")):
+        ok, body = http_get(gw, "10.66.0.1")
+        check(f"túnel dividido: {gw} llega a su red", ok and text in body, body)
+        if has_dns:
+            ok, body = http_get(gw, "web.corp")
+            check(f"túnel dividido: web.corp es la de {gw}", ok and text in body, body)
+    ok, body = http_get("corp-a", "203.0.113.2")
+    check("túnel dividido: lo demás sale directo", ok and "internet-directo" in body, body)
+    agent.ok("gw_up", id="solo", routing={"routes": ["10.66.0.0/24"]}, vpn={"type": "wireguard", "config": wg_config(
+        s3, c3, "10.99.0.2/32", "203.0.113.3:51822", dns=None)})
+    ok, err = http_get("solo", "203.0.113.2")
+    check("túnel dividido: sin «directo», lo demás se rechaza", not ok and "outside the networks" in err, err)
+    agent.ok("gw_down", id="solo")
+    before = leaked(agent)
+    idx = states()["corp-a"]["index"]
+    agent.sh(f"ip -n rgw{idx} link del wg0")
+    ok, err = http_get("corp-a", "10.66.0.1")
+    check("túnel dividido: caído, su red queda bloqueada", not ok, err)
+    ok, err = http_get("corp-a", "web.corp")
+    check("túnel dividido: caído, sus nombres también", not ok, err)
+    check("túnel dividido: nada de su red sale directo", leaked(agent)[0] == before[0], leaked(agent))
+    ok, body = http_get("corp-b", "10.66.0.1")
+    check("túnel dividido: el otro túnel no se entera", ok and "otra-red" in body, body)
+    agent.ok("gw_down", id="corp-a")
+    agent.ok("gw_down", id="corp-b")
+    # As it was, for the checks that follow.
+    agent.ok("gw_up", id="wg", vpn={"type": "wireguard", "config": wg_config(
+        spub, ckey, "10.66.0.2/32", "203.0.113.2:51820")})
+    http_get("wg", "10.66.0.1")
+
 
 def main():
     env = dict(os.environ, PORT=str(PORT))
@@ -312,9 +495,7 @@ def main():
 
         spub, ckey = agent.sh(SETUP).split()
         # DNS for the gateway: a resolver inside the tunnel answering web.corp
-        agent.sh("printf 'web.corp 10.66.0.1\\n' > /tmp/dnsd.conf; "
-                 "ip netns exec inet busybox start-stop-daemon -S -b -x /usr/bin/busybox -- dnsd -c /tmp/dnsd.conf -i 10.66.0.1 -v -s; "
-                 "sleep 1; ip netns exec inet busybox netstat -lun || true")
+        has_dns = start_dns(agent, "inet")
         wg_conf = f"""[Interface]
 PrivateKey = {ckey}
 Address = 10.66.0.2/32
@@ -329,12 +510,11 @@ PersistentKeepalive = 5
         agent.ok("gw_up", id="wg", vpn={"type": "wireguard", "config": wg_conf})
         ok, body = http_get("wg", "10.66.0.1")
         check("WireGuard: web privada por el túnel", ok and "por-el-tunel" in body, body)
-        has_dnsd = "dnsd" in agent.sh("busybox --list").split()
-        if has_dnsd:
+        if has_dns:
             ok, body = http_get("wg", "web.corp")
             check("WireGuard: nombre resuelto con el DNS de la VPN", ok and "por-el-tunel" in body, body)
         else:
-            print("SKIP DNS de la VPN (este busybox no trae dnsd)")
+            print("SKIP DNS de la VPN (la imagen no trae dnsmasq)")
         state = {g["id"]: g["state"] for g in agent.ok("gw_list")["gateways"]}["wg"]
         check("estado del túnel: up tras el handshake", state == "up", state)
         ok, err = http_get("wg", "203.0.113.2")
@@ -355,7 +535,10 @@ PersistentKeepalive = 5
         check("estado del túnel: sin handshake no está up", state.startswith("connecting"), state)
         agent.ok("gw_down", id="roto")
 
-        agent.sh("ip -n rgw0 link del wg0")
+        nested_and_split(agent, check, spub, ckey, has_dns)
+
+        idx = {g["id"]: g["index"] for g in agent.ok("gw_list")["gateways"]}["wg"]
+        agent.sh(f"ip -n rgw{idx} link del wg0")
         state = {g["id"]: g["state"] for g in agent.ok("gw_list")["gateways"]}["wg"]
         check("estado del túnel: down sin wg0", state.startswith("down"), state)
         ok, err = http_get("wg", "203.0.113.2")
@@ -420,6 +603,17 @@ PersistentKeepalive = 5
         check("IPsec: DNS de la VPN", bool(g) and g["dns"] == ["10.66.0.1"], g)
         ok, err = http_get("ipsec", "203.0.113.2")
         check("IPsec: kill switch, el servidor VPN no es accesible directo", not ok, err)
+        # The same gateway from typed settings: the VM writes the swanctl.conf.
+        agent.ok("gw_down", id="ipsec")
+        spec = {"server": "203.0.113.2", "remote_id": "vpn.test", "ca": [certs["ca.pem"]],
+                "auth": {"method": "eap", "user": "bob", "password": "clave-ipsec"}}
+        agent.ok("gw_up", id="ipsec", vpn={"type": "ipsec", "spec": spec})
+        g = wait_gateway(agent, "ipsec", lambda g: g["state"] != "starting")
+        ok, body = http_get("ipsec", "10.66.0.1")
+        check("IPsec: igual con los ajustes por campos", ok and "por-el-tunel" in body,
+              f"{g} {body}\n{gw_log(agent, 'ipsec')}")
+        bad = agent.call("gw_up", id="malo", vpn={"type": "ipsec", "spec": {**spec, "routes": ["10.0.0.0/99"]}})
+        check("IPsec: la VM revisa los ajustes por campos", not bad.get("ok") and "prefix" in bad["error"], bad)
         if with_ocserv:
             idx = {x["id"]: x["index"] for x in agent.ok("gw_list")["gateways"]}
             oc_addr = agent.sh(f"ip -n rgw{idx['oc']} -4 -br addr show dev tun0")

@@ -11,7 +11,7 @@ use gpui::*;
 
 use crate::forward::{Forward, ForwardKind};
 use crate::profiles::{
-    COLORS, Group, KindTag, Profile, ProfileKind, Store, available_shells, new_id, serial_devices, shell_chip_label,
+    AuthTarget, COLORS, Group, KindTag, Profile, ProfileKind, Store, available_shells, new_id, shell_chip_label,
     shell_short_name,
 };
 use crate::proxy::{Proxy, ProxyKind};
@@ -118,7 +118,7 @@ impl EditorTab {
             KindTag::Ssh => &[General, Network, Security, Forwards, Session, Terminal, Files, Login],
             KindTag::Rdp => &[General, Display, Devices, Experience, Input],
             // The login script answers terminal output; VNC has none.
-            KindTag::Vnc => &[General, Display, Control],
+            KindTag::Vnc => &[General, Security, Display, Control],
             // A dashboard opens desktops (VNC) itself, with the profile's options.
             KindTag::Proxmox | KindTag::TrueNas => match opens {
                 Opens::Dashboard | Opens::Desktop => &[General, Display, Control],
@@ -754,7 +754,8 @@ pub struct ProfileEditor {
     auth: AuthMethod,
     save_password: bool,
     groups: Vec<Group>,
-    devices: Vec<String>,
+    /// Serial ports present when the editor opened (or was refreshed).
+    devices: Vec<crate::serial::SerialDevice>,
     shells: Vec<String>,
     /// `~/.ssh/config`, read when the editor opens: a host there may bring its
     /// own ProxyJump or ProxyCommand.
@@ -786,9 +787,7 @@ pub struct ProfileEditor {
     proxmox_resource: crate::proxmox::ResourceKind,
     proxmox_console: crate::proxmox::ConsoleKind,
     proxmox_auth: crate::proxmox::ProxmoxAuth,
-    orig_kind: KindTag,
     orig_has_saved_secret: bool,
-    api_has_saved_secret: bool,
     proxmox_auto_name: Option<String>,
     proxmox_detected_probe: Option<crate::proxmox::ConsoleProbe>,
     proxmox_test: Option<ApiTestState>,
@@ -816,6 +815,20 @@ pub struct ProfileEditor {
     x11: bool,
     proxy_kind: ProxyKind,
     proxy: Entity<TextInput>,
+    /// What was typed for the other group of proxy types, a command or an
+    /// address, while the field has this one's.
+    proxy_other: String,
+    /// The proxy's password, typed now; empty keeps the one saved in the
+    /// Keychain for the original destination unless `proxy_clear`.
+    proxy_password: Entity<TextInput>,
+    original: Profile,
+    proxy_clear: bool,
+    /// A save, duplicate or delete is running off the interface thread:
+    /// the buttons wait, and a second click does nothing.
+    saving: bool,
+    /// «Test connection»: the probe running, or what it found.
+    conn_test: Option<crate::conn_test::Run>,
+    test_seq: u64,
     /// Login script rows: (expect, send).
     script: Vec<(Entity<TextInput>, Entity<TextInput>)>,
     tab: EditorTab,
@@ -825,6 +838,9 @@ pub struct ProfileEditor {
     rdp_custom: bool,
     /// Serial port and text options.
     serial: crate::serial::SerialOptions,
+    /// The device path `serial.usb` belongs to: the saved one, or the port
+    /// last picked from the list.
+    serial_usb_path: String,
     ssh: crate::ssh::SshOptions,
     telnet: crate::telnet::TelnetOptions,
     vnc: crate::vnc_client::VncOptions,
@@ -842,6 +858,7 @@ pub struct ProfileEditor {
     rdp_w: Entity<TextInput>,
     rdp_h: Entity<TextInput>,
     rdp_folder: Entity<TextInput>,
+    vnc_ssh_user: Entity<TextInput>,
     folder_picker: Option<FolderPicker>,
     /// Where the protocol pop-up menu is open (window coordinates).
     kind_menu: Option<Point<Pixels>>,
@@ -890,7 +907,7 @@ fn small_x(id: impl Into<ElementId>) -> Stateful<Div> {
 fn proxy_placeholder(k: ProxyKind) -> &'static str {
     match k {
         ProxyKind::Command => "nc -X connect -x proxy:3128 %h %p",
-        _ => tr!("[user:password@]proxy.lan:1080"),
+        _ => tr!("[user@]proxy.lan:1080"),
     }
 }
 
@@ -1147,7 +1164,8 @@ impl ProfileEditor {
             auth,
             save_password,
             groups,
-            devices: serial_devices(),
+            devices: crate::serial::devices(),
+            serial_usb_path: device.clone(),
             shells: available_shells(),
             ssh_config: crate::ssh_config::SshConfig::load_default(),
             error: None,
@@ -1181,9 +1199,7 @@ impl ProfileEditor {
             proxmox_resource: pve_resource,
             proxmox_console: pve_console,
             proxmox_auth: pve_auth,
-            orig_kind: profile.kind.tag(),
             orig_has_saved_secret: false,
-            api_has_saved_secret: false,
             proxmox_auto_name: None,
             proxmox_detected_probe: None,
             proxmox_test: None,
@@ -1210,7 +1226,23 @@ impl ProfileEditor {
             agent_forward,
             x11,
             proxy_kind: proxy.kind,
-            proxy: mk(proxy_placeholder(proxy.kind), proxy.value.clone(), cx),
+            proxy_other: String::new(),
+            proxy: mk(proxy_placeholder(proxy.kind), proxy.without_password().value, cx),
+            proxy_password: cx.new(|cx| {
+                let placeholder = if proxy.keychain_id.is_some() {
+                    tr!("•••••• (saved)")
+                } else {
+                    tr!("Password (optional)")
+                };
+                TextInput::new(placeholder, cx)
+                    .masked()
+                    .revealable()
+                    .with_text(proxy.inline_password().unwrap_or_default())
+            }),
+            proxy_clear: false,
+            saving: false,
+            conn_test: None,
+            test_seq: 0,
             script: profile
                 .login_script
                 .iter()
@@ -1242,6 +1274,7 @@ impl ProfileEditor {
                 cx,
             ),
             rdp_folder: mk(tr!("None (e.g. ~/Shared)"), rdp.shared_folder.clone(), cx),
+            vnc_ssh_user: mk(tr!("As in ~/.ssh/config, or your Mac user"), vnc.ssh_user.clone(), cx),
             rdp,
             serial,
             ssh,
@@ -1270,6 +1303,7 @@ impl ProfileEditor {
                 cx,
             ),
             term_opts: profile.terminal.clone(),
+            original: profile,
             sftp_remote: mk(tr!("The terminal's (e.g. /var/www or ~/project)"), sftp_remote, cx),
             sftp_local: mk("~/Downloads", sftp_local, cx),
             folder_picker: None,
@@ -1293,7 +1327,6 @@ impl ProfileEditor {
                     .await;
                 let _ = ed.update(cx, |ed, cx| {
                     ed.orig_has_saved_secret = has;
-                    ed.api_has_saved_secret = has && ed.kind == ed.orig_kind;
                     ed.update_port_placeholder(cx);
                     cx.notify();
                 });
@@ -1306,7 +1339,7 @@ impl ProfileEditor {
 
     /// Enter saves, Esc closes, typing clears the error.
     fn watch(&mut self, input: &Entity<TextInput>, window: &mut Window, cx: &mut Context<Self>) {
-        let sub = cx.subscribe_in(input, window, |ed, _, ev: &InputEvent, window, cx| match ev {
+        let sub = cx.subscribe_in(input, window, |ed, field, ev: &InputEvent, window, cx| match ev {
             InputEvent::Submit => {
                 if ed.proxmox_picker.is_some() {
                     ed.confirm_proxmox_picker(cx);
@@ -1329,7 +1362,15 @@ impl ProfileEditor {
                     ed.request_close(window, cx);
                 }
             }
-            InputEvent::Changed if ed.error.take().is_some() => cx.notify(),
+            InputEvent::Changed => {
+                // A test of the old draft says nothing about this one.
+                if ed.orig_has_saved_secret && [&ed.host, &ed.user, &ed.port].contains(&field) {
+                    ed.update_port_placeholder(cx);
+                }
+                if ed.error.take().is_some() | ed.conn_test.take().is_some() | (field == &ed.proxy) {
+                    cx.notify();
+                }
+            }
             _ => {}
         });
         self._subs.push(sub);
@@ -1357,6 +1398,7 @@ impl ProfileEditor {
     fn inputs(&self) -> Vec<Entity<TextInput>> {
         let mut v = vec![
             self.proxy.clone(),
+            self.proxy_password.clone(),
             self.name.clone(),
             self.shell.clone(),
             self.ssh_shell.clone(),
@@ -1386,6 +1428,7 @@ impl ProfileEditor {
             self.rdp_w.clone(),
             self.rdp_h.clone(),
             self.rdp_folder.clone(),
+            self.vnc_ssh_user.clone(),
         ];
         v.extend(self.forwards.iter().map(|(_, i)| i.clone()));
         for (e, s) in &self.script {
@@ -1429,7 +1472,7 @@ impl ProfileEditor {
     /// Compare the profile options and every text field with the opening draft.
     fn fingerprint(&self, cx: &App) -> crate::draft::Baseline {
         let mut out = format!(
-            "{:?}|{:?}|{:?}|{:?}|{}|{}|{}|{:?}|",
+            "{:?}|{:?}|{:?}|{:?}|{}|{}|{}|{:?}|{}|",
             self.kind,
             self.group,
             self.color,
@@ -1438,6 +1481,7 @@ impl ProfileEditor {
             self.agent_forward,
             self.x11,
             self.proxy_kind,
+            self.proxy_clear,
         );
         for (k, _) in &self.forwards {
             out.push_str(&format!("{k:?},"));
@@ -1481,6 +1525,11 @@ impl ProfileEditor {
 
     /// Cancel / Esc: asks before throwing away unsaved edits.
     pub(crate) fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A save in flight finishes first: it can't be taken back halfway.
+        if self.saving {
+            return;
+        }
+        self.cancel_test();
         if self.fingerprint(cx) == self.initial {
             close_modal(&self.workspace, window, cx);
             return;
@@ -1513,7 +1562,6 @@ impl ProfileEditor {
             self.truenas_test = None;
             self.truenas_detected_probe = None;
             self.truenas_picker = None;
-            self.api_has_saved_secret = self.orig_has_saved_secret && self.kind == self.orig_kind;
             if !self.existing && matches!(k, KindTag::Proxmox | KindTag::TrueNas) {
                 self.save_password = true;
             }
@@ -1576,7 +1624,7 @@ impl ProfileEditor {
             i.set_placeholder(user_ph);
             cx.notify();
         });
-        let secret_ph = if self.api_has_saved_secret && self.save_password {
+        let secret_ph = if self.api_has_saved_secret(cx) && self.save_password {
             tr!("Saved in Keychain (leave blank to keep)")
         } else if self.kind == KindTag::TrueNas {
             match self.truenas_auth {
@@ -1597,6 +1645,101 @@ impl ProfileEditor {
 
     fn text(&self, e: &Entity<TextInput>, cx: &App) -> String {
         e.read(cx).text().trim().to_string()
+    }
+
+    /// The proxy password to save: the one typed, or one still written in
+    /// the address the old way (`user:password@host:port`).
+    fn proxy_typed_password(&self, cx: &App) -> String {
+        let typed = self.proxy_password.read(cx).text().to_string();
+        if !typed.is_empty() {
+            return typed;
+        }
+        crate::proxy::split_password(&self.text(&self.proxy, cx))
+            .1
+            .unwrap_or_default()
+    }
+
+    /// Tests and resource pickers run before Save, so they must check the
+    /// draft's endpoint themselves before looking up the original secret.
+    fn api_has_saved_secret(&self, cx: &App) -> bool {
+        if !self.orig_has_saved_secret || !self.same_original_route() {
+            return false;
+        }
+        let host = self.text(&self.host, cx);
+        let user = self.text(&self.user, cx);
+        let port = self.text(&self.port, cx);
+        let target = match self.kind {
+            KindTag::Proxmox => parse_port(&port, crate::proxmox::DEFAULT_PORT)
+                .map(|p| AuthTarget::Proxmox(&host, p, &user, self.proxmox_auth, None)),
+            KindTag::TrueNas => parse_port(&port, crate::truenas::DEFAULT_PORT)
+                .map(|p| AuthTarget::TrueNas(&host, p, &user, self.truenas_auth, None)),
+            _ => return false,
+        };
+        target.is_ok_and(|t| self.original.kind.auth_target() == Some(t))
+    }
+
+    fn same_original_route(&self) -> bool {
+        self.original.group == self.group
+            || self.gateway_for(self.original.group.as_deref()) == self.gateway_for(self.group.as_deref())
+    }
+
+    fn saved_proxy(&self) -> Option<&Proxy> {
+        match &self.original.kind {
+            ProfileKind::Ssh { proxy, .. } if self.existing && proxy.keychain_id.is_some() => Some(proxy),
+            _ => None,
+        }
+    }
+
+    /// The SSH proxy of the form: its address without a password, pointing
+    /// at the profile's Keychain account when it keeps one.
+    fn draft_proxy(&self, cx: &App) -> Result<Proxy, Invalid> {
+        if self.proxy_kind == ProxyKind::None {
+            return Ok(Proxy::default());
+        }
+        let value = self.text(&self.proxy, cx);
+        if value.is_empty() {
+            return Err(Invalid::new(
+                EditorTab::Network,
+                Some(&self.proxy),
+                tr!("The proxy address or command is missing."),
+            ));
+        }
+        if !self.proxy_kind.has_address() {
+            return Ok(Proxy {
+                kind: self.proxy_kind,
+                value,
+                keychain_id: None,
+            });
+        }
+        crate::proxy::validate_address(&value).map_err(Invalid::at(EditorTab::Network, &self.proxy))?;
+        let mut proxy = Proxy {
+            kind: self.proxy_kind,
+            value: crate::proxy::split_password(&value).0,
+            keychain_id: None,
+        };
+        let typed = self.proxy_typed_password(cx);
+        if proxy.user().is_none() && !typed.is_empty() {
+            return Err(Invalid::new(
+                EditorTab::Network,
+                Some(&self.proxy),
+                tr!("A proxy password needs a user in the address: user@host:port."),
+            ));
+        }
+        let saved = self.saved_proxy().filter(|_| !self.proxy_clear);
+        proxy.bind_password(&self.id, !typed.is_empty(), saved, self.same_original_route());
+        Ok(proxy)
+    }
+
+    /// What a save does to the proxy password of `profile`: `None` keeps
+    /// the saved one, `Some(None)` removes it.
+    fn proxy_change(&self, profile: &Profile, cx: &App) -> Option<Option<String>> {
+        match &profile.kind {
+            ProfileKind::Ssh { proxy, .. } if proxy.keychain_id.is_some() => {
+                let typed = self.proxy_typed_password(cx);
+                (!typed.is_empty()).then_some(Some(typed))
+            }
+            _ => Some(None),
+        }
     }
 
     /// The profile the form describes, or why it can't be saved.
@@ -1644,17 +1787,9 @@ impl ProfileEditor {
                         .map_err(Invalid::at(Tab::Forwards, input))?;
                     forwards.push(f);
                 }
-                let proxy = Proxy {
-                    kind: self.proxy_kind,
-                    value: self.text(&self.proxy, cx),
-                };
-                if proxy.kind != ProxyKind::None && proxy.value.is_empty() {
-                    return Err(Invalid::new(
-                        Tab::Network,
-                        Some(&self.proxy),
-                        tr!("The proxy address or command is missing."),
-                    ));
-                }
+                let proxy = self.draft_proxy(cx)?;
+                check_jump(&self.text(&self.jump, cx)).map_err(Invalid::at(Tab::Network, &self.jump))?;
+                check_host(&host, true).map_err(Invalid::at(Tab::General, &self.host))?;
                 ProfileKind::Ssh {
                     host,
                     port: port(22)?,
@@ -1686,6 +1821,7 @@ impl ProfileEditor {
                 if host.is_empty() {
                     return Err(missing_host());
                 }
+                let host = check_host(&host, false).map_err(Invalid::at(Tab::General, &self.host))?;
                 ProfileKind::Telnet {
                     host,
                     port: port(23)?,
@@ -1708,14 +1844,25 @@ impl ProfileEditor {
                 let baud = if b.is_empty() {
                     115_200
                 } else {
-                    b.parse()
-                        .map_err(|_| tr!("Invalid baud rate: “{b}”", b = b))
+                    b.parse::<u32>()
+                        .ok()
+                        .filter(|&b| b > 0)
+                        .ok_or_else(|| tr!("Invalid baud rate: “{b}”", b = b))
                         .map_err(Invalid::at(Tab::General, &self.baud))?
                 };
+                let usb = crate::serial::identity_to_save(
+                    &device,
+                    &self.devices,
+                    self.serial.usb.as_ref(),
+                    &self.serial_usb_path,
+                );
                 ProfileKind::Serial {
                     device,
                     baud,
-                    options: self.serial.clone(),
+                    options: crate::serial::SerialOptions {
+                        usb,
+                        ..self.serial.clone()
+                    },
                 }
             }
             KindTag::Vnc => {
@@ -1723,12 +1870,15 @@ impl ProfileEditor {
                 if host.is_empty() {
                     return Err(missing_host());
                 }
+                let host = check_host(&host, false).map_err(Invalid::at(Tab::General, &self.host))?;
+                let mut options = self.vnc.clone();
+                options.ssh_user = self.text(&self.vnc_ssh_user, cx);
                 ProfileKind::Vnc {
                     host,
                     port: port(5900)?,
                     user: self.text(&self.user, cx),
                     save_password: self.save_password,
-                    options: self.vnc.clone(),
+                    options,
                 }
             }
             KindTag::Rdp => {
@@ -1736,6 +1886,7 @@ impl ProfileEditor {
                 if host.is_empty() {
                     return Err(missing_host());
                 }
+                let host = check_host(&host, false).map_err(Invalid::at(Tab::General, &self.host))?;
                 let mut options = self.rdp.clone();
                 options.shared_folder = self.text(&self.rdp_folder, cx);
                 if self.rdp_custom {
@@ -1772,6 +1923,7 @@ impl ProfileEditor {
                     if host.is_empty() {
                         return Err(missing_host());
                     }
+                    let host = check_host(&host, false).map_err(Invalid::at(Tab::General, &self.host))?;
                     let port = port(crate::proxmox::DEFAULT_PORT)?;
                     let user = self.text(&self.user, cx);
                     if user.is_empty() {
@@ -1806,6 +1958,7 @@ impl ProfileEditor {
                         if host.is_empty() {
                             return Err(missing_host());
                         }
+                        let host = check_host(&host, false).map_err(Invalid::at(Tab::General, &self.host))?;
                         let port = port(crate::proxmox::DEFAULT_PORT)?;
                         let user = self.text(&self.user, cx);
                         if user.is_empty() {
@@ -1872,6 +2025,7 @@ impl ProfileEditor {
                     if host.is_empty() {
                         return Err(missing_host());
                     }
+                    let host = check_host(&host, false).map_err(Invalid::at(Tab::General, &self.host))?;
                     let port = port(crate::truenas::DEFAULT_PORT)?;
                     let user = self.text(&self.user, cx);
                     if user.is_empty() && self.truenas_auth == TrueNasAuth::Password {
@@ -2058,36 +2212,14 @@ impl ProfileEditor {
     }
 
     fn save(&mut self, connect: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.saving {
+            return;
+        }
         let profile = match self.build(cx) {
             Ok(p) => p,
             Err(e) => return self.invalid(e, window, cx),
         };
-        fn auth_target(k: &ProfileKind) -> (&'static str, &str, &str) {
-            match k {
-                ProfileKind::Ssh { host, user, .. } => ("ssh", host.as_str(), user.as_str()),
-                ProfileKind::Rdp { host, user, .. } => ("rdp", host.as_str(), user.as_str()),
-                ProfileKind::Vnc { host, user, .. } => ("vnc", host.as_str(), user.as_str()),
-                ProfileKind::Proxmox { host, user, auth, .. } => (
-                    match auth {
-                        crate::proxmox::ProxmoxAuth::ApiToken => "proxmox-token",
-                        crate::proxmox::ProxmoxAuth::Password => "proxmox-pw",
-                    },
-                    host.as_str(),
-                    user.as_str(),
-                ),
-                ProfileKind::TrueNas { host, user, auth, .. } => (
-                    match auth {
-                        crate::truenas::TrueNasAuth::ApiKey => "truenas-key",
-                        crate::truenas::TrueNasAuth::Password => "truenas-pw",
-                    },
-                    host.as_str(),
-                    user.as_str(),
-                ),
-                ProfileKind::Telnet { host, .. } => ("telnet", host.as_str(), ""),
-                ProfileKind::Serial { device, .. } => ("serial", device.as_str(), ""),
-                ProfileKind::Local { .. } => ("local", "", ""),
-            }
-        }
+        let proxy_change = self.proxy_change(&profile, cx);
         let own_api = match self.kind {
             KindTag::Proxmox => {
                 self.proxmox_mode == crate::proxmox::ProxmoxMode::Server || self.proxmox_server_id.is_none()
@@ -2101,41 +2233,260 @@ impl ProfileEditor {
             String::new()
         };
         let keep_password = profile.kind.keeps_password();
-        let res = Store::edit_credentials(|s, changes| {
-            let mut target_changed = false;
-            if let Some(prev) = s.profiles.iter().find(|p| p.id == profile.id) {
-                let exit = |group: &Option<String>| s.gateway_chain(group.as_deref()).map(|g| g.id);
-                target_changed =
-                    auth_target(&prev.kind) != auth_target(&profile.kind) || exit(&prev.group) != exit(&profile.group);
-            }
-            if keep_password && !api_secret.is_empty() {
-                changes.insert(profile.id.clone(), Some(api_secret.clone()));
-            } else if (!keep_password || target_changed)
-                && s.profiles.iter().any(|x| x.id == profile.id && x.kind.keeps_password())
-            {
-                changes.insert(profile.id.clone(), None);
-            }
-            s.upsert(profile.clone());
-            Ok(())
-        });
-        if let Err(e) = res {
-            self.error = Some(tr!("Couldn't save: {e}", e = e));
-            cx.notify();
-            return;
-        }
-        let ws = self.workspace.clone();
-        if let Some(ws) = ws.upgrade() {
-            ws.update(cx, |ws, cx| {
-                ws.profiles_changed(cx);
+        let saved = profile.clone();
+        let job = move || {
+            let mut profile = profile;
+            Store::edit_credentials(|s, changes| {
+                let mut target_changed = false;
+                if let Some(prev) = s.profiles.iter().find(|p| p.id == profile.id) {
+                    let exit = |group: &Option<String>| s.gateway_chain(group.as_deref()).map(|g| g.id);
+                    target_changed = prev.kind.auth_target() != profile.kind.auth_target()
+                        || exit(&prev.group) != exit(&profile.group);
+                }
+                if keep_password && !api_secret.is_empty() {
+                    changes.insert(profile.id.clone(), Some(api_secret.clone()));
+                } else if (!keep_password || target_changed)
+                    && s.profiles.iter().any(|x| x.id == profile.id && x.kind.keeps_password())
+                {
+                    changes.insert(profile.id.clone(), None);
+                }
+                apply_proxy_change(s, &mut profile, proxy_change, changes);
+                s.upsert(profile);
+                Ok(())
+            })
+        };
+        self.run_save(
+            job,
+            move |ws, window, cx| {
                 ws.close_modal(window, cx);
                 if connect {
-                    ws.open_profile(&profile, window, cx);
+                    ws.open_profile(&saved, window, cx);
                 }
-            });
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// «Test connection»: check the draft and the route it inherits,
+    /// without saving (see `conn_test`). Proxmox and TrueNAS use the API
+    /// test of their General section.
+    fn test_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.saving {
+            return;
         }
+        if self.conn_test.as_ref().is_some_and(|r| r.running()) {
+            return self.cancel_test_and_notify(cx);
+        }
+        match self.kind {
+            KindTag::Proxmox => {
+                self.tab = EditorTab::General;
+                return self.test_proxmox_connection(window, cx);
+            }
+            KindTag::TrueNas => {
+                self.tab = EditorTab::General;
+                return self.test_truenas_connection(window, cx);
+            }
+            _ => {}
+        }
+        let profile = match self.build(cx) {
+            Ok(p) => p,
+            Err(e) => return self.invalid(e, window, cx),
+        };
+        let store = Store {
+            groups: self.groups.clone(),
+            gateways: self.gateways.clone(),
+            profiles: self
+                .proxmox_servers
+                .iter()
+                .chain(&self.truenas_servers)
+                .cloned()
+                .collect(),
+            ..Default::default()
+        };
+        let mut launch = store.launch(&profile, &self.ssh_config);
+        // A password typed in the form is tested as typed; a saved one is
+        // read from the Keychain when connecting, as a tab would.
+        if let crate::profiles::Launch::Ssh(t) = &mut launch
+            && self.proxy_kind.has_address()
+            && t.proxy.kind.has_address()
+        {
+            let typed = self.proxy_typed_password(cx);
+            if !typed.is_empty()
+                && let Some((user, addr)) = t.proxy.value.rsplit_once('@')
+            {
+                t.proxy.value = format!("{user}:{typed}@{addr}");
+                t.proxy.keychain_id = None;
+            } else if t.proxy.keychain_id.is_some() && !self.existing {
+                t.proxy.keychain_id = None;
+            }
+        }
+        self.error = None;
+        self.test_seq = self.test_seq.wrapping_add(1);
+        let id = self.test_seq;
+        let (task, rx) = crate::conn_test::start(launch);
+        self.conn_test = Some(crate::conn_test::Run::new(id, self.fingerprint(cx), task));
+        cx.notify();
+        cx.spawn_in(window, async move |ed, cx| {
+            let Ok(report) = rx.recv_async().await else { return };
+            let _ = ed.update(cx, |ed, cx| {
+                let current = ed.fingerprint(cx);
+                let Some(run) = ed.conn_test.as_mut().filter(|r| r.id == id) else {
+                    return;
+                };
+                if run.draft == current {
+                    run.finish(report);
+                } else {
+                    ed.conn_test = None;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn cancel_test(&mut self) {
+        self.conn_test = None;
+    }
+
+    fn cancel_test_and_notify(&mut self, cx: &mut Context<Self>) {
+        self.cancel_test();
+        cx.notify();
+    }
+
+    /// The test's progress or report, pinned above the footer like the error bar.
+    fn render_test(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        let run = self.conn_test.as_ref()?;
+        let t = theme();
+        let (ok, warn, bad) = (to_hsla(t.ansi[2]), to_hsla(t.ansi[3]), to_hsla(t.ansi[1]));
+        let muted = to_hsla(t.muted);
+        let line = |mark: &'static str, color: Hsla, text: String, detail: Option<String>| {
+            div()
+                .flex()
+                .gap(px(6.))
+                .text_size(px(12.))
+                .child(div().flex_none().w(px(12.)).text_color(color).child(mark))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_color(to_hsla(t.foreground))
+                        .child(text)
+                        .when_some(detail, |d, x| d.child(div().text_color(muted).child(x))),
+                )
+        };
+        let close = crate::ui::btn(
+            "test-close",
+            if run.running() { tr!("Cancel") } else { tr!("Close") },
+            crate::ui::ButtonKind::Ghost,
+        )
+        .on_click(cx.listener(|ed, _, _, cx| ed.cancel_test_and_notify(cx)));
+        let mut body = div().flex_1().min_w_0().flex().flex_col().gap(px(3.));
+        let accent = match &run.report {
+            None => {
+                body = body.child(line("…", muted, tr!("Testing the connection…").into(), None));
+                muted
+            }
+            Some(r) => {
+                let passed = r.passed();
+                body = body.child(
+                    div()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(if passed { ok } else { bad })
+                        .child(if passed {
+                            tr!("Connection test passed")
+                        } else {
+                            tr!("Connection test failed")
+                        }),
+                );
+                for c in &r.checks {
+                    body = body.child(line(
+                        if c.ok { "✓" } else { "✕" },
+                        if c.ok { ok } else { bad },
+                        c.what.clone(),
+                        c.detail.clone(),
+                    ));
+                }
+                for u in &r.untested {
+                    body = body.child(line("–", warn, u.clone(), None));
+                }
+                if passed { ok } else { bad }
+            }
+        };
+        Some(
+            div()
+                .id("conn-test")
+                .flex_none()
+                .max_h(px(180.))
+                .overflow_y_scroll()
+                .flex()
+                .items_start()
+                .gap(px(10.))
+                .px(px(18.))
+                .py(px(8.))
+                .border_t_1()
+                .border_color(accent.opacity(0.3))
+                .bg(accent.opacity(0.06))
+                .child(body)
+                .child(close),
+        )
+    }
+
+    /// Run a catalogue change off the interface thread (it may wait on a
+    /// Keychain prompt), then `done` in the workspace. On failure the
+    /// editor stays open with its edits and says why. If the editor is gone
+    /// by then, only the sidebar refreshes.
+    fn run_save(
+        &mut self,
+        job: impl FnOnce() -> Result<(), String> + Send + 'static,
+        done: impl FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.saving = true;
+        self.error = None;
+        self.cancel_test();
+        cx.notify();
+        let ws = self.workspace.clone();
+        let task = cx.background_executor().spawn(async move { job() });
+        cx.spawn_in(window, async move |ed, cx| {
+            let res = task.await;
+            let ok = res.is_ok();
+            let alive = ed
+                .update_in(cx, |ed, window, cx| {
+                    ed.saving = false;
+                    match res {
+                        Ok(()) => {
+                            if let Some(ws) = ed.workspace.upgrade() {
+                                ws.update(cx, |ws, cx| {
+                                    ws.profiles_changed(cx);
+                                    done(ws, window, cx);
+                                });
+                            }
+                        }
+                        Err(e) => {
+                            ed.error = Some(tr!("Couldn't save: {e}", e = e));
+                            cx.notify();
+                        }
+                    }
+                })
+                .is_ok();
+            if !alive && ok {
+                let _ = cx.update(|_, cx| {
+                    if let Some(ws) = ws.upgrade() {
+                        ws.update(cx, |ws, cx| ws.profiles_changed(cx));
+                    }
+                });
+            }
+        })
+        .detach();
     }
 
     fn duplicate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.saving {
+            return;
+        }
         let mut p = match self.build(cx) {
             Ok(p) => p,
             Err(e) => return self.invalid(e, window, cx),
@@ -2143,6 +2494,15 @@ impl ProfileEditor {
         let orig_id = self.id.clone();
         p.id = new_id("p");
         p.name = tr!("{} (copy)", p.name);
+        // The copy keeps its own proxy password: the one typed, or a copy of the saved one.
+        let proxy_typed = self.proxy_typed_password(cx);
+        let copy_proxy = match &mut p.kind {
+            ProfileKind::Ssh { proxy, .. } if proxy.keychain_id.is_some() => {
+                proxy.keychain_id = Some(crate::proxy::keychain_account(&p.id));
+                true
+            }
+            _ => false,
+        };
         let own_api = match self.kind {
             KindTag::Proxmox => {
                 self.proxmox_mode == crate::proxmox::ProxmoxMode::Server || self.proxmox_server_id.is_none()
@@ -2155,39 +2515,67 @@ impl ProfileEditor {
         } else {
             String::new()
         };
-        let copy_secret = if p.kind.keeps_password() && own_api {
-            if !typed_secret.is_empty() {
+        let keeps = p.kind.keeps_password() && own_api;
+        let read_saved = keeps
+            && typed_secret.is_empty()
+            && self.orig_has_saved_secret
+            && self.original.kind.auth_target() == p.kind.auth_target()
+            && self.same_original_route();
+        let mut copy = p.clone();
+        let job = move || {
+            // Read the saved secrets here, off the interface thread: the
+            // Keychain may ask. A denied read stops the copy.
+            let api = if !keeps {
+                None
+            } else if !typed_secret.is_empty() {
                 Some(typed_secret)
-            } else if self.api_has_saved_secret {
-                crate::keychain::get(&orig_id)
+            } else if read_saved {
+                crate::keychain::try_get(&orig_id)?
             } else {
                 None
+            };
+            let proxy = if !copy_proxy {
+                None
+            } else if !proxy_typed.is_empty() {
+                Some(proxy_typed)
+            } else {
+                crate::keychain::try_get(&crate::proxy::keychain_account(&orig_id))?
+            };
+            if copy_proxy
+                && proxy.is_none()
+                && let ProfileKind::Ssh { proxy: px, .. } = &mut copy.kind
+            {
+                px.keychain_id = None;
             }
-        } else {
-            None
+            Store::edit_credentials(|s, changes| {
+                if let Some(secret) = api {
+                    changes.insert(copy.id.clone(), Some(secret));
+                }
+                if let Some(secret) = proxy {
+                    changes.insert(crate::proxy::keychain_account(&copy.id), Some(secret));
+                }
+                s.upsert(copy.clone());
+                Ok(())
+            })
         };
-        let ws = self.workspace.clone();
-        let res = Store::edit_credentials(|s, changes| {
-            if let Some(secret) = copy_secret {
-                changes.insert(p.id.clone(), Some(secret));
-            }
-            s.upsert(p.clone());
-            Ok(())
-        });
-        if let Err(e) = res {
-            self.error = Some(tr!("Couldn't save: {e}", e = e));
-            cx.notify();
-            return;
-        }
-        if let Some(ws) = ws.upgrade() {
-            ws.update(cx, |ws, cx| {
-                ws.profiles_changed(cx);
-                ws.edit_profile(p, true, window, cx);
-            });
-        }
+        self.run_save(
+            job,
+            move |ws, window, cx| {
+                let saved = Store::load()
+                    .ok()
+                    .and_then(|s| s.profiles.into_iter().find(|x| x.id == p.id))
+                    .unwrap_or(p);
+                ws.edit_profile(saved, true, window, cx);
+            },
+            window,
+            cx,
+        );
     }
 
     fn delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.saving {
+            return;
+        }
         let name = self.text(&self.name, cx);
         let answer = window.prompt(
             PromptLevel::Warning,
@@ -2197,26 +2585,19 @@ impl ProfileEditor {
             cx,
         );
         let id = self.id.clone();
-        let ws = self.workspace.clone();
         cx.spawn_in(window, async move |ed, cx| {
             if answer.await != Ok(0) {
                 return;
             }
-            let res = Store::delete_profile(&id);
-            if let Err(e) = res {
-                // Still in the file: keep the editor open and say why.
-                let _ = ed.update(cx, |ed, cx| {
-                    ed.error = Some(tr!("Couldn't save: {e}", e = e));
-                    cx.notify();
-                });
-                return;
-            }
-            let _ = cx.update(|window, cx| {
-                if let Some(ws) = ws.upgrade() {
-                    ws.update(cx, |ws, cx| {
-                        ws.profiles_changed(cx);
-                        ws.close_modal(window, cx);
-                    });
+            // Still in the file on failure: the editor stays open and says why.
+            let _ = ed.update_in(cx, |ed, window, cx| {
+                if !ed.saving {
+                    ed.run_save(
+                        move || Store::delete_profile(&id),
+                        |ws, window, cx| ws.close_modal(window, cx),
+                        window,
+                        cx,
+                    );
                 }
             });
         })
@@ -2350,21 +2731,91 @@ impl ProfileEditor {
                     self.proxy_kind == k,
                 )
                 .on_click(cx.listener(move |ed, _, _, cx| {
+                    let switch_command = (ed.proxy_kind == ProxyKind::Command) != (k == ProxyKind::Command);
                     ed.proxy_kind = k;
+                    let mut other = std::mem::take(&mut ed.proxy_other);
                     ed.proxy.update(cx, |i, cx| {
+                        if switch_command {
+                            let typed = i.text().to_string();
+                            i.set_text(std::mem::replace(&mut other, typed));
+                        }
                         i.set_placeholder(proxy_placeholder(k));
                         cx.notify();
                     });
+                    ed.proxy_other = other;
                     cx.notify();
                 })),
             )
         });
+        let has_saved = self.saved_proxy().is_some_and(|p| {
+            p.kind == self.proxy_kind
+                && self.same_original_route()
+                && p.without_password().value == crate::proxy::split_password(&self.text(&self.proxy, cx)).0
+        });
+        let saved = has_saved && !self.proxy_clear;
+        self.proxy_password.update(cx, |i, _| {
+            i.set_placeholder(if saved {
+                tr!("•••••• (saved)")
+            } else {
+                tr!("Password (optional)")
+            });
+        });
+        let password = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child(div().flex_1().min_w_0().child(self.proxy_password.clone()))
+            .when(saved, |d| {
+                d.child(
+                    crate::ui::btn("proxy-pw-clear", tr!("Clear"), crate::ui::ButtonKind::Secondary)
+                        .tooltip(crate::ui::tooltip(tr!("Delete the password saved in the Keychain")))
+                        .on_click(cx.listener(|ed, _, _, cx| {
+                            ed.proxy_clear = true;
+                            ed.proxy_password.update(cx, |i, cx| {
+                                i.set_text("");
+                                i.set_placeholder(tr!("Password (optional)"));
+                                cx.notify();
+                            });
+                            cx.notify();
+                        })),
+                )
+            })
+            .when(!saved && has_saved, |d| {
+                d.child(
+                    crate::ui::btn("proxy-pw-keep", tr!("Keep saved"), crate::ui::ButtonKind::Ghost)
+                        .tooltip(crate::ui::tooltip(tr!("Keep the password saved in the Keychain")))
+                        .on_click(cx.listener(|ed, _, _, cx| {
+                            ed.proxy_clear = false;
+                            ed.proxy_password.update(cx, |i, cx| {
+                                i.set_text("");
+                                i.set_placeholder(tr!("•••••• (saved)"));
+                                cx.notify();
+                            });
+                            cx.notify();
+                        })),
+                )
+            });
         div()
             .flex()
             .flex_col()
             .gap(px(6.))
             .child(chips)
             .when(self.proxy_kind != ProxyKind::None, |d| d.child(self.proxy.clone()))
+            .when(self.proxy_kind.has_address(), |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(to_hsla(theme().muted))
+                                .child(tr!("Proxy password (kept in the macOS Keychain)")),
+                        )
+                        .child(password),
+                )
+            })
     }
 
     fn render_script(&self, cx: &mut Context<Self>) -> Div {
@@ -3092,7 +3543,7 @@ impl ProfileEditor {
 
     fn render_vnc_page(&self, tab: EditorTab, col: Div, cx: &mut Context<Self>) -> Div {
         use crate::rdp_client::ClipboardMode;
-        use crate::vnc_client::{VncOptions, VncQuality};
+        use crate::vnc_client::{VncEncryption, VncOptions, VncQuality};
         let t = theme();
         let o = &self.vnc;
         let row = || div().flex().flex_wrap().gap(px(6.));
@@ -3120,6 +3571,31 @@ impl ProfileEditor {
                 f(&mut ed.vnc);
                 cx.notify();
             }))
+        }
+        if tab == EditorTab::Security {
+            let tls = VncEncryption::ALL.iter().copied().enumerate().fold(row(), |d, (i, e)| {
+                d.child(pick(("vnc-tls", i), e.label(), o.encryption == e, cx, move |o| {
+                    o.encryption = e
+                }))
+            });
+            return col
+                .child(field(tr!("Encryption (TLS)"), tls))
+                .child(hint(tr!(
+                    "VeNCrypt with the server's certificate, remembered the first time and refused if it changes. TLS without a certificate (TigerVNC's default) can't prove who the server is and isn't used."
+                )))
+                .child(check(
+                    "vnc-ssh",
+                    o.ssh_tunnel,
+                    tr!("SSH tunnel to the server's host"),
+                    cx,
+                    |o| o.ssh_tunnel = !o.ssh_tunnel,
+                ))
+                .child(hint(tr!(
+                    "Signs in with SSH to the same host and goes on to its VNC port on localhost: encrypted all the way, also with servers that only listen there."
+                )))
+                .when(o.ssh_tunnel, |d| {
+                    d.child(field(tr!("SSH user"), div().child(self.vnc_ssh_user.clone())))
+                });
         }
         if tab == EditorTab::Display {
             let scale = row()
@@ -3188,7 +3664,7 @@ impl ProfileEditor {
         ))
         .child(field(tr!("Clipboard"), clip))
         .child(hint(tr!(
-            "Latin-1 text only, as VNC allows. What you copy on the Mac is sent when you click the desktop."
+            "Any text with servers that have the extended clipboard; with the others, Latin-1, as classic VNC allows. What you copy on the Mac is sent when you click the desktop."
         )))
         .child(check(
             "vnc-cmd",
@@ -3474,6 +3950,7 @@ impl ProfileEditor {
                     .child(crate::ui::divider()),
                 cx,
             ),
+            EditorTab::Security if self.kind == KindTag::Vnc => self.render_vnc_page(tab, col, cx),
             EditorTab::Security | EditorTab::Session | EditorTab::Files => self.render_ssh_page(tab, col, cx),
             EditorTab::Text if self.kind == KindTag::Telnet => self.render_telnet_page(col, cx),
             EditorTab::Forwards => col
@@ -3548,6 +4025,13 @@ impl ProfileEditor {
                         + n(o.shared != d.shared)
                         + n(o.auto_reconnect != d.auto_reconnect)
                 }
+            }
+            EditorTab::Security if self.kind == KindTag::Vnc => {
+                let d = crate::vnc_client::VncOptions::default();
+                let o = &self.vnc;
+                n(o.encryption != d.encryption)
+                    + n(o.ssh_tunnel != d.ssh_tunnel)
+                    + n(o.ssh_tunnel && !self.vnc_ssh_user.read(cx).text().trim().is_empty())
             }
             EditorTab::Security => {
                 let d = crate::ssh::SshOptions::default();
@@ -3852,7 +4336,7 @@ impl ProfileEditor {
         if !self.kind.uses_gateway() {
             return None;
         }
-        let (gw, detail) = match self.proxmox_gateway_for(self.group.as_deref()) {
+        let (gw, detail) = match self.gateway_for(self.group.as_deref()) {
             Some(gw) => (gw, tr!("Inherited from its location. Choose another one to change it.")),
             None => match self.exit_gateway() {
                 Some(gw) if self.kind == KindTag::TrueNas => (gw, tr!("Inherited from the linked TrueNAS server.")),
@@ -4468,23 +4952,36 @@ impl ProfileEditor {
             }
             KindTag::TrueNas => self.render_truenas_fields(col, cx),
             KindTag::Serial => {
-                let devs =
-                    self.devices
-                        .iter()
-                        .enumerate()
-                        .fold(div().flex().flex_wrap().gap(px(6.)), |d, (i, dev)| {
-                            let dev = dev.clone();
-                            let input = self.device.clone();
-                            d.child(
-                                crate::ui::chip(("dev", i), dev.trim_start_matches("/dev/").to_string(), false)
-                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                        input.update(cx, |i, cx| {
-                                            i.set_text(dev.clone());
-                                            cx.notify();
-                                        })
-                                    })),
-                            )
-                        });
+                let typed = self.device.read(cx).text();
+                let devs = self
+                    .devices
+                    .iter()
+                    .enumerate()
+                    .fold(div().flex().flex_wrap().gap(px(6.)), |d, (i, dev)| {
+                        let dev = dev.clone();
+                        let input = self.device.clone();
+                        let tip = format!("{}\n{}", dev.path, dev.description());
+                        d.child(
+                            crate::ui::chip(("dev", i), dev.label(), dev.path == typed)
+                                .tooltip(crate::ui::tooltip(tip))
+                                .on_click(cx.listener(move |ed, _, _, cx| {
+                                    ed.serial.usb = dev.identity();
+                                    ed.serial_usb_path = dev.path.clone();
+                                    input.update(cx, |i, cx| {
+                                        i.set_text(dev.path.clone());
+                                        cx.notify();
+                                    })
+                                })),
+                        )
+                    })
+                    .child(
+                        crate::ui::chip("dev-refresh", "↻", false)
+                            .tooltip(crate::ui::tooltip(tr!("Look for serial ports again")))
+                            .on_click(cx.listener(|ed, _, _, cx| {
+                                ed.devices = crate::serial::devices();
+                                cx.notify();
+                            })),
+                    );
                 let bauds = BAUDS.iter().fold(div().flex().flex_wrap().gap(px(6.)), |d, &b| {
                     let input = self.baud.clone();
                     let current = self.baud.read(cx).text() == b.to_string()
@@ -4500,23 +4997,23 @@ impl ProfileEditor {
                         )),
                     )
                 });
+                let none_found = self.devices.is_empty();
                 col.child(field(tr!("Device"), self.device.clone()))
-                    .when(!self.devices.is_empty(), |d| d.child(devs))
-                    .when(self.devices.is_empty(), |d| {
+                    .child(devs.when(none_found, |d| {
                         d.child(
                             div()
                                 .text_size(px(11.5))
                                 .text_color(to_hsla(t.muted))
                                 .child(tr!("No serial port found.")),
                         )
-                    })
+                    }))
                     .child(field(tr!("Baud rate"), self.baud.clone()))
                     .child(bauds)
             }
         }
     }
 
-    fn proxmox_gateway_for(&self, group: Option<&str>) -> Option<crate::gateway::Gateway> {
+    fn gateway_for(&self, group: Option<&str>) -> Option<crate::gateway::Gateway> {
         Store {
             groups: self.groups.clone(),
             gateways: self.gateways.clone(),
@@ -4539,10 +5036,10 @@ impl ProfileEditor {
     /// one above its location or, for a machine linked to a Proxmox server,
     /// the one above the server.
     fn exit_gateway(&self) -> Option<crate::gateway::Gateway> {
-        self.proxmox_gateway_for(self.group.as_deref()).or_else(|| {
+        self.gateway_for(self.group.as_deref()).or_else(|| {
             self.linked_proxmox_server()
                 .or_else(|| self.linked_truenas_server())
-                .and_then(|srv| self.proxmox_gateway_for(srv.group.as_deref()))
+                .and_then(|srv| self.gateway_for(srv.group.as_deref()))
         })
     }
 
@@ -4599,11 +5096,11 @@ impl ProfileEditor {
             return None;
         }
         let typed_secret = self.text(&self.api_secret, cx);
-        if typed_secret.is_empty() && !self.api_has_saved_secret {
+        if typed_secret.is_empty() && !self.api_has_saved_secret(cx) {
             self.api_secret.read(cx).focus(window);
             return None;
         }
-        let keychain_id = self.api_has_saved_secret.then(|| self.id.clone());
+        let keychain_id = self.api_has_saved_secret(cx).then(|| self.id.clone());
         Some((
             host,
             port,
@@ -4641,7 +5138,7 @@ impl ProfileEditor {
             cx.notify();
             return false;
         }
-        if self.text(&self.api_secret, cx).is_empty() && !self.api_has_saved_secret {
+        if self.text(&self.api_secret, cx).is_empty() && !self.api_has_saved_secret(cx) {
             self.error = Some(tr!("Enter the API token secret or password to load VMs.").into());
             self.api_secret.read(cx).focus(window);
             cx.notify();
@@ -4790,7 +5287,7 @@ impl ProfileEditor {
     }
 
     fn trust_proxmox_test_cert_and_retry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let gw = self.proxmox_gateway_for(self.group.as_deref());
+        let gw = self.gateway_for(self.group.as_deref());
         let port = self
             .text(&self.port, cx)
             .parse::<u16>()
@@ -5499,7 +5996,7 @@ impl ProfileEditor {
             return None;
         }
         let typed_secret = self.text(&self.api_secret, cx);
-        if typed_secret.is_empty() && !self.api_has_saved_secret {
+        if typed_secret.is_empty() && !self.api_has_saved_secret(cx) {
             let f = self.api_secret.clone();
             let msg = match self.truenas_auth {
                 crate::truenas::TrueNasAuth::ApiKey => tr!("Enter the API key to list what the server runs."),
@@ -5514,7 +6011,7 @@ impl ProfileEditor {
             auth: self.truenas_auth,
             user,
             typed_secret,
-            keychain_id: self.api_has_saved_secret.then(|| self.id.clone()),
+            keychain_id: self.api_has_saved_secret(cx).then(|| self.id.clone()),
             gateway: self.exit_gateway(),
         })
     }
@@ -6197,10 +6694,10 @@ impl ProfileEditor {
                             .into()
                     }
                     (ConsoleKind::Vnc, _) => tr!(
-                        "Connects to the VM's VNC display on the port TrueNAS gives it; its bind address must be reachable from this Mac."
+                        "Connects to the VM's VNC display. If it only listens on the server itself, it goes through TrueNAS's web display."
                     )
                     .into(),
-                    (ConsoleKind::Serial, _) => {
+                    (ConsoleKind::Serial | ConsoleKind::Logs, _) => {
                         tr!("Text console of the VM (needs a getty on its serial port, ttyS0).").into()
                     }
                 };
@@ -6482,6 +6979,14 @@ impl Focusable for ProfileEditor {
 impl Render for ProfileEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme();
+        // A report for a draft that has changed since (a chip, a checkbox…) is stale.
+        if self.conn_test.as_ref().is_some_and(|r| !r.running()) {
+            let current = self.fingerprint(cx);
+            if self.conn_test.as_ref().is_some_and(|r| r.draft != current) {
+                self.conn_test = None;
+            }
+        }
+        let test_bar = self.render_test(cx);
         // The sections this protocol needs; a counter shows on those with changes.
         let tabs = EditorTab::for_kind(self.kind, self.opens());
         let tab = if tabs.contains(&self.tab) {
@@ -6533,6 +7038,9 @@ impl Render for ProfileEditor {
             .child(self.render_tab_page(tab, cx));
 
         let group = || div().flex_none().flex().items_center().gap(px(8.));
+        let busy = self.saving;
+        let wait = |b: Stateful<Div>| b.when(busy, |b| b.opacity(0.5).cursor_default());
+        let testing = self.conn_test.as_ref().is_some_and(|r| r.running());
         // In a narrow window Cancel / Save / Save and connect wrap to a row of
         // their own (on the right) instead of being cut off by the sheet.
         let footer = crate::ui::sheet_footer()
@@ -6542,29 +7050,48 @@ impl Render for ProfileEditor {
                 d.child(
                     group()
                         .child(
-                            crate::ui::btn("delete", tr!("Delete…"), crate::ui::ButtonKind::Danger)
+                            wait(crate::ui::btn("delete", tr!("Delete…"), crate::ui::ButtonKind::Danger))
                                 .on_click(cx.listener(|ed, _, window, cx| ed.delete(window, cx))),
                         )
-                        .child(
+                        .child(wait(
                             crate::ui::btn("duplicate", tr!("Duplicate"), crate::ui::ButtonKind::Ghost)
                                 .on_click(cx.listener(|ed, _, window, cx| ed.duplicate(window, cx))),
-                        ),
+                        )),
                 )
             })
+            .child(wait(
+                crate::ui::btn(
+                    "test-connection",
+                    if testing {
+                        tr!("Stop test")
+                    } else {
+                        tr!("Test connection")
+                    },
+                    crate::ui::ButtonKind::Ghost,
+                )
+                .tooltip(crate::ui::tooltip(tr!(
+                    "Check the route, the connection and what the server answers, without saving or signing in"
+                )))
+                .on_click(cx.listener(|ed, _, window, cx| ed.test_connection(window, cx))),
+            ))
             .child(div().flex_1())
             .child(
                 group()
-                    .child(
+                    .child(wait(
                         crate::ui::btn("cancel", tr!("Cancel"), crate::ui::ButtonKind::Ghost)
                             .min_w(px(78.))
                             .on_click(cx.listener(|ed, _, window, cx| ed.request_close(window, cx))),
-                    )
-                    .child(
-                        crate::ui::btn("save", tr!("Save"), crate::ui::ButtonKind::Secondary)
-                            .min_w(px(78.))
-                            .on_click(cx.listener(|ed, _, window, cx| ed.save(false, window, cx))),
-                    )
-                    .child(
+                    ))
+                    .child(wait(
+                        crate::ui::btn(
+                            "save",
+                            if busy { tr!("Saving…") } else { tr!("Save") },
+                            crate::ui::ButtonKind::Secondary,
+                        )
+                        .min_w(px(78.))
+                        .on_click(cx.listener(|ed, _, window, cx| ed.save(false, window, cx))),
+                    ))
+                    .child(wait(
                         crate::ui::btn(
                             "save-connect",
                             if self.kind == KindTag::Local {
@@ -6575,7 +7102,7 @@ impl Render for ProfileEditor {
                             crate::ui::ButtonKind::Primary,
                         )
                         .on_click(cx.listener(|ed, _, window, cx| ed.save(true, window, cx))),
-                    ),
+                    )),
             );
 
         let picker_overlay = self.folder_picker.as_ref().map(|picker| {
@@ -6659,6 +7186,7 @@ impl Render for ProfileEditor {
                     .on_click(cx.listener(|ed, _, window, cx| ed.request_close(window, cx))),
             ))
             .child(div().flex_1().min_h_0().flex().flex_row().child(nav).child(body))
+            .children(test_bar)
             .when_some(self.error.clone(), |d, e| d.child(crate::ui::error_bar(e)))
             .child(footer);
 
@@ -6701,6 +7229,8 @@ pub struct GroupDialog {
     folder_picker: Option<FolderPicker>,
     name: Entity<TextInput>,
     error: Option<String>,
+    /// The folder is being saved (off the interface thread).
+    saving: bool,
     focus: FocusHandle,
     _sub: Subscription,
 }
@@ -6746,12 +7276,16 @@ impl GroupDialog {
             folder_picker: None,
             name,
             error: None,
+            saving: false,
             focus: cx.focus_handle(),
             _sub: sub,
         }
     }
 
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.saving {
+            return;
+        }
         let name = self.name.read(cx).text().trim().to_string();
         if name.is_empty() {
             self.error = Some(tr!("Enter a name for the folder.").into());
@@ -6760,42 +7294,55 @@ impl GroupDialog {
         }
         let id = self.id.clone();
         let parent = self.parent.clone();
-        let res = Store::edit(|s| {
-            let valid_parent = parent.filter(|pid| s.container_exists(pid));
-            if s.groups
-                .iter()
-                .any(|g| g.name == name && g.parent == valid_parent && Some(&g.id) != id.as_ref())
-            {
-                return Err(tr!("There is already a folder “{name}” here.", name = name));
-            }
-            match &id {
-                Some(id) => {
-                    if let Some(g) = s.groups.iter_mut().find(|g| &g.id == id) {
-                        g.name = name.clone();
+        let job = move || {
+            Store::edit(|s| {
+                let valid_parent = parent.filter(|pid| s.container_exists(pid));
+                if s.groups
+                    .iter()
+                    .any(|g| g.name == name && g.parent == valid_parent && Some(&g.id) != id.as_ref())
+                {
+                    return Err(tr!("There is already a folder “{name}” here.", name = name));
+                }
+                match &id {
+                    Some(id) => {
+                        if let Some(g) = s.groups.iter_mut().find(|g| &g.id == id) {
+                            g.name = name.clone();
+                        }
+                        // Guards against cycles and local shells behind a gateway.
+                        s.move_folder(id, valid_parent)?;
                     }
-                    // Guards against cycles and local shells behind a gateway.
-                    s.move_folder(id, valid_parent)?;
+                    None => {
+                        s.create_folder(&name, valid_parent);
+                    }
                 }
-                None => {
-                    s.create_folder(&name, valid_parent);
+                Ok(())
+            })
+        };
+        self.saving = true;
+        self.error = None;
+        cx.notify();
+        let task = cx.background_executor().spawn(async move { job() });
+        cx.spawn_in(window, async move |dlg, cx| {
+            let res = task.await;
+            let _ = dlg.update_in(cx, |dlg, window, cx| {
+                dlg.saving = false;
+                match res {
+                    Ok(()) => {
+                        if let Some(ws) = dlg.workspace.upgrade() {
+                            ws.update(cx, |ws, cx| {
+                                ws.profiles_changed(cx);
+                                ws.close_modal(window, cx);
+                            });
+                        }
+                    }
+                    Err(e) => {
+                        dlg.error = Some(e);
+                        cx.notify();
+                    }
                 }
-            }
-            Ok(())
-        });
-        match res {
-            Ok(()) => {
-                if let Some(ws) = self.workspace.upgrade() {
-                    ws.update(cx, |ws, cx| {
-                        ws.profiles_changed(cx);
-                        ws.close_modal(window, cx);
-                    });
-                }
-            }
-            Err(e) => {
-                self.error = Some(e);
-                cx.notify();
-            }
-        }
+            });
+        })
+        .detach();
     }
 }
 
@@ -6922,15 +7469,135 @@ fn parse_port(s: &str, default: u16) -> Result<u16, String> {
     }
 }
 
+/// Apply the form's proxy password change when saving `profile`: if an
+/// existing SSH profile's proxy or gateway route changed and the user didn't
+/// type a new proxy password, retire the saved password and clear
+/// `proxy.keychain_id`.
+fn apply_proxy_change(
+    s: &Store,
+    profile: &mut Profile,
+    proxy_change: Option<Option<String>>,
+    changes: &mut crate::profiles::SecretChanges,
+) {
+    let account = crate::proxy::keychain_account(&profile.id);
+    let mut change = proxy_change;
+    if change.is_none()
+        && let Some(prev) = s.profiles.iter().find(|p| p.id == profile.id)
+    {
+        let route_changed = s.gateway_chain(prev.group.as_deref()) != s.gateway_chain(profile.group.as_deref());
+        let proxy_changed = !matches!((&prev.kind, &profile.kind),
+            (ProfileKind::Ssh { proxy: a, .. }, ProfileKind::Ssh { proxy: b, .. }) if a.same_target(b));
+        if proxy_changed || route_changed {
+            if let ProfileKind::Ssh { proxy, .. } = &mut profile.kind {
+                proxy.keychain_id = None;
+            }
+            change = Some(None);
+        }
+    }
+    let had_saved = s.credential_slots.contains_key(&account)
+        || s.profiles.iter().any(|p| {
+            p.id == profile.id && matches!(&p.kind, ProfileKind::Ssh { proxy, .. } if proxy.keychain_id.is_some())
+        });
+    match change {
+        Some(None) if !had_saved => {}
+        Some(secret) => {
+            changes.insert(account, secret);
+        }
+        None => {}
+    }
+}
+
+/// A host name, IPv4 address, IPv6 address (bare or in brackets) or, for
+/// SSH, what `SshTarget::resolve` takes (`alias`, `user@host`, `host:port`,
+/// `[v6]:port`). Other protocols take the port in its own field: their
+/// bracketed IPv6 address comes back without the brackets.
+fn check_host(host: &str, ssh: bool) -> Result<String, String> {
+    if host.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(tr!("Invalid host: “{host}”", host = host));
+    }
+    let rest = if ssh {
+        match host.rsplit_once('@') {
+            Some(("", _)) => return Err(tr!("Invalid host: “{host}”", host = host)),
+            Some((_, rest)) => rest,
+            None => host,
+        }
+    } else {
+        host
+    };
+    if rest.is_empty() {
+        return Err(tr!("Invalid host: “{host}”", host = host));
+    }
+    if let Some(inner) = rest.strip_prefix('[') {
+        let Some((v6, tail)) = inner.split_once(']') else {
+            return Err(tr!("Close the IPv6 address with “]”: [2001:db8::1]").into());
+        };
+        if !crate::proxy::is_ipv6(v6) {
+            return Err(tr!("Invalid IPv6 address: “{v6}”", v6 = v6));
+        }
+        return match (tail, ssh) {
+            ("", false) => Ok(v6.to_string()),
+            ("", true) => Ok(host.to_string()),
+            (t, true)
+                if t.strip_prefix(':')
+                    .is_some_and(|p| parse_port(p, 0).is_ok() && !p.is_empty()) =>
+            {
+                Ok(host.to_string())
+            }
+            (_, true) => Err(tr!("Invalid host: “{host}”", host = host)),
+            (_, false) => Err(tr!("Put the port in the Port field.").into()),
+        };
+    }
+    if rest.contains(']') {
+        return Err(tr!("Invalid host: “{host}”", host = host));
+    }
+    if rest.matches(':').count() > 1 {
+        // A bare IPv6 address never carries a port.
+        return if crate::proxy::is_ipv6(rest) {
+            Ok(host.to_string())
+        } else {
+            Err(tr!("Put an IPv6 address in brackets: [2001:db8::1]").into())
+        };
+    }
+    match rest.split_once(':') {
+        Some((h, p)) if ssh && !h.is_empty() && !p.is_empty() && parse_port(p, 0).is_ok() => Ok(host.to_string()),
+        Some(_) if ssh => Err(tr!("Invalid host: “{host}”", host = host)),
+        Some(_) => Err(tr!("Put the port in the Port field.").into()),
+        None => Ok(host.to_string()),
+    }
+}
+
+/// A ProxyJump as OpenSSH takes it: hops separated by commas, each
+/// `[user@]host[:port]`, `[user@][v6]:port` or `ssh://…`.
+fn check_jump(jump: &str) -> Result<(), String> {
+    if jump.trim().is_empty() {
+        return Ok(());
+    }
+    for hop in jump.split(',').map(str::trim) {
+        if hop.is_empty() {
+            return Err(tr!("The jump hosts have an empty entry: “{jump}”", jump = jump));
+        }
+        let hop = hop.strip_prefix("ssh://").unwrap_or(hop);
+        check_host(hop, true).map_err(|_| tr!("Invalid jump host: “{hop}”", hop = hop))?;
+    }
+    Ok(())
+}
+
 /// Split a line into words like a shell would: whitespace separates, single
 /// and double quotes group, and a backslash takes the next character as is.
-/// "A=1 B='dos tres'" into a map.
+/// "A=1 B='dos tres'" into a map. A variable needs a name, without spaces or
+/// control characters.
 fn parse_env(line: &str) -> Result<BTreeMap<String, String>, String> {
     let mut env = BTreeMap::new();
     for pair in split_words(line)? {
         let (k, v) = pair
             .split_once('=')
             .ok_or_else(|| tr!("Variable without “=”: “{pair}”", pair = pair))?;
+        if k.is_empty() {
+            return Err(tr!("A variable has no name: “{pair}”", pair = pair));
+        }
+        if k.chars().any(|c| c.is_whitespace() || c.is_control()) || v.contains('\0') {
+            return Err(tr!("Invalid variable name: “{k}”", k = k));
+        }
         env.insert(k.to_string(), v.to_string());
     }
     Ok(env)
@@ -7002,9 +7669,102 @@ fn quote_word(word: &str) -> String {
 mod tests {
     use gpui::AssetSource;
 
-    use super::{EditorTab, Opens, own_route, parse_port, quote_word, split_words};
-    use crate::profiles::KindTag;
-    use crate::proxy::ProxyKind;
+    use super::{
+        EditorTab, Opens, apply_proxy_change, check_host, check_jump, own_route, parse_port, quote_word, split_words,
+    };
+    use crate::gateway::Gateway;
+    use crate::profiles::{KindTag, Profile, ProfileKind, SecretChanges, Store};
+    use crate::proxy::{Proxy, ProxyKind};
+
+    #[test]
+    fn host_and_jump_reject_empty_hosts() {
+        for bad in ["", "user@", ":2222", "user@:2222", "@host"] {
+            assert!(check_host(bad, true).is_err(), "{bad:?}");
+        }
+        for bad in ["", ":2222"] {
+            assert!(check_host(bad, false).is_err(), "{bad:?}");
+        }
+        for bad in ["ssh://", "ssh://user@", "ssh://:2222", "ssh://user@:2222", "a, user@"] {
+            assert!(check_jump(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(check_host("user@host:2222", true).as_deref(), Ok("user@host:2222"));
+        assert_eq!(check_host("[2001:db8::1]", false).as_deref(), Ok("2001:db8::1"));
+        assert_eq!(check_host("fe80::1%en0", false).as_deref(), Ok("fe80::1%en0"));
+        assert_eq!(check_host("[fe80::1%en0]", false).as_deref(), Ok("fe80::1%en0"));
+        assert_eq!(
+            check_host("u@[fe80::1%en0]:22", true).as_deref(),
+            Ok("u@[fe80::1%en0]:22")
+        );
+        assert!(check_host("fe80::1%", false).is_err());
+        assert!(check_host("fe80::1%en0;x", false).is_err());
+        assert!(check_jump("bastion, ssh://user@jump.lan:2222, [2001:db8::1]:22").is_ok());
+    }
+
+    #[test]
+    fn saving_changed_proxy_or_route_retires_saved_proxy_password() {
+        let mut store = Store::default();
+        store.credential_slots.insert("p-1:proxy".into(), "k-1".into());
+        let mut gw = Gateway::new_socks5();
+        gw.id = "gw-1".into();
+        gw.name = "Office".into();
+        store.gateways.push(gw);
+
+        let mut base = Profile::new_ssh(None, "srv.lan");
+        base.id = "p-1".into();
+        if let ProfileKind::Ssh { proxy, .. } = &mut base.kind {
+            *proxy = Proxy {
+                kind: ProxyKind::Socks5,
+                value: "bob@proxy.lan:1080".into(),
+                keychain_id: Some("p-1:proxy".into()),
+            };
+        }
+        store.profiles.push(base.clone());
+
+        // Unchanged proxy and route keeps the saved password.
+        let mut edited = base.clone();
+        let mut changes = SecretChanges::new();
+        apply_proxy_change(&store, &mut edited, None, &mut changes);
+        assert!(changes.is_empty());
+        assert!(matches!(&edited.kind, ProfileKind::Ssh { proxy, .. } if proxy.keychain_id.is_some()));
+
+        // Changed proxy address without a new password clears keychain_id and retires the slot.
+        let mut edited = base.clone();
+        if let ProfileKind::Ssh { proxy, .. } = &mut edited.kind {
+            proxy.value = "bob@other.lan:1080".into();
+        }
+        let mut changes = SecretChanges::new();
+        apply_proxy_change(&store, &mut edited, None, &mut changes);
+        assert_eq!(changes.get("p-1:proxy"), Some(&None));
+        assert!(matches!(&edited.kind, ProfileKind::Ssh { proxy, .. } if proxy.keychain_id.is_none()));
+
+        // Changed proxy kind without a new password also retires the slot.
+        let mut edited = base.clone();
+        if let ProfileKind::Ssh { proxy, .. } = &mut edited.kind {
+            proxy.kind = ProxyKind::Http;
+        }
+        let mut changes = SecretChanges::new();
+        apply_proxy_change(&store, &mut edited, None, &mut changes);
+        assert_eq!(changes.get("p-1:proxy"), Some(&None));
+        assert!(matches!(&edited.kind, ProfileKind::Ssh { proxy, .. } if proxy.keychain_id.is_none()));
+
+        // Changed gateway route without a new password retires the slot.
+        let mut edited = base.clone();
+        edited.group = Some("gw-1".into());
+        let mut changes = SecretChanges::new();
+        apply_proxy_change(&store, &mut edited, None, &mut changes);
+        assert_eq!(changes.get("p-1:proxy"), Some(&None));
+        assert!(matches!(&edited.kind, ProfileKind::Ssh { proxy, .. } if proxy.keychain_id.is_none()));
+
+        // Changed proxy address WITH a newly typed password writes the new secret.
+        let mut edited = base.clone();
+        if let ProfileKind::Ssh { proxy, .. } = &mut edited.kind {
+            proxy.value = "bob@other.lan:1080".into();
+        }
+        let mut changes = SecretChanges::new();
+        apply_proxy_change(&store, &mut edited, Some(Some("new-secret".into())), &mut changes);
+        assert_eq!(changes.get("p-1:proxy"), Some(&Some("new-secret".into())));
+        assert!(matches!(&edited.kind, ProfileKind::Ssh { proxy, .. } if proxy.keychain_id.is_some()));
+    }
 
     #[test]
     fn quoting_round_trips() {

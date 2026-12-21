@@ -259,7 +259,7 @@ mod tests {
         }
     }
 
-    /// Every `msg!("…")` text of the gateway VM (`vm/agent`, `vm/vmm`) has
+    /// Every `msg!("…")` text of the gateway VM (`vm/agent`, `vm/vmm`, `vm/proto`) has
     /// its line in each language's `locales/vm/` file, and only those, with
     /// the same placeholders; each has words besides them, and plain
     /// placeholders, so `vm_text` can find it in a log line.
@@ -267,7 +267,7 @@ mod tests {
     fn every_vm_message_is_translated() {
         let vm = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("vm");
         let mut texts = std::collections::BTreeSet::new();
-        for dir in ["agent/src", "vmm/src"] {
+        for dir in ["agent/src", "vmm/src", "proto/src"] {
             for entry in std::fs::read_dir(vm.join(dir)).unwrap() {
                 let path = entry.unwrap().path();
                 if path.extension().is_some_and(|e| e == "rs") {

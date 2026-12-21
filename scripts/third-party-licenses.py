@@ -34,13 +34,21 @@ def _detect_target() -> str:
 TARGET = _detect_target()
 LICENSE_PREFIXES = ("license", "licence", "copying", "notice", "copyright", "unlicense")
 
-# Statically linked, but not a crate (downloaded by build.rs).
+# Statically linked, but not a crate (downloaded by build.rs), or a crate that
+# keeps its copyright notice in its source.
 EXTRA = """\
 ================================================================================
 libghostty-vt 1.0.2 — MIT
 https://github.com/ghostty-org/ghostty
 
 Copyright (c) 2024 Mitchell Hashimoto, Ghostty contributors
+(MIT license text below)
+
+================================================================================
+qrcodegen — MIT (its notice is in its source code, not in a file)
+https://www.nayuki.io/page/qr-code-generator-library
+
+Copyright (c) Project Nayuki
 (MIT license text below)
 """
 
@@ -69,7 +77,7 @@ def main() -> None:
     out.write("The cefiro-terminal binary statically links the following open source components.\n\n")
     for pid in sorted(seen, key=lambda i: (packages[i]["name"], packages[i]["version"])):
         p = packages[pid]
-        if p["name"] in ("cefiro-terminal", "cefiro-terminal-vmm"):
+        if p["name"] in ("cefiro-terminal", "cefiro-terminal-vmm", "cefiro-terminal-vm-proto"):
             continue
         out.write("=" * 80 + "\n")
         out.write(f"{p['name']} {p['version']} — {p.get('license') or 'see files below'}\n")

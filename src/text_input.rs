@@ -1,6 +1,11 @@
 //! Single-line text field with full macOS text input (dead keys, accents
 //! popup, IME), clipboard, selection (keyboard and mouse), undo, password
 //! masking, an optional leading icon and room for controls drawn over its end.
+//!
+//! A masked field holds macOS Secure Keyboard Input (see `secure_input`)
+//! while it has the focus in the active window, shown or not: it lets go
+//! when the focus moves to another field, the window deactivates, or the
+//! field goes away with its dialog.
 
 use std::ops::Range;
 
@@ -45,6 +50,22 @@ pub struct TextInput {
     scroll_x: Pixels,
     /// Last painted layout, for mouse hit-testing.
     layout: Option<(ShapedLine, Point<Pixels>)>,
+    /// Owner token of this field's Secure Keyboard Input claim.
+    secure_id: u64,
+    /// The claim is held now.
+    secure_on: bool,
+    /// Focus and window activation watchers of a masked field (bound on first render).
+    secure_subs: Vec<Subscription>,
+    /// Window those watchers belong to: a tab can move to another one.
+    secure_window: Option<WindowId>,
+}
+
+impl Drop for TextInput {
+    fn drop(&mut self) {
+        if self.secure_on {
+            crate::secure_input::release(self.secure_id);
+        }
+    }
 }
 
 fn byte_at(s: &str, char_idx: usize) -> usize {
@@ -86,7 +107,40 @@ impl TextInput {
             trailing_room: 0.,
             scroll_x: px(0.),
             layout: None,
+            secure_id: cx.entity_id().as_u64(),
+            secure_on: false,
+            secure_subs: Vec::new(),
+            secure_window: None,
         }
+    }
+
+    /// Hold Secure Keyboard Input only while focused in the active window.
+    fn sync_secure(&mut self, focused_and_active: bool) {
+        let want = self.masked && focused_and_active;
+        if want != self.secure_on {
+            crate::secure_input::set_active(self.secure_id, want);
+            self.secure_on = want;
+        }
+    }
+
+    /// Watch focus and window activation once the field is in a window.
+    fn bind_secure(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let id = window.window_handle().window_id();
+        if !self.masked || self.secure_window == Some(id) {
+            return;
+        }
+        self.secure_window = Some(id);
+        let focus = self.focus.clone();
+        self.secure_subs = vec![
+            cx.on_focus(&focus, window, |this, window, _| {
+                this.sync_secure(window.is_window_active());
+            }),
+            cx.on_blur(&focus, window, |this, _, _| this.sync_secure(false)),
+            cx.observe_window_activation(window, |this, window, _| {
+                let on = window.is_window_active() && this.focus.is_focused(window);
+                this.sync_secure(on);
+            }),
+        ];
     }
 
     pub fn with_text(mut self, text: impl Into<String>) -> Self {
@@ -573,6 +627,12 @@ impl Render for TextInput {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme();
         let focused = self.focus.is_focused(window);
+        self.bind_secure(window, cx);
+        self.sync_secure(focused && window.is_window_active());
+        if !focused {
+            // A dead key left halfway doesn't wait for the focus to come back.
+            self.marked = None;
+        }
         let entity = cx.entity();
         let focus = self.focus.clone();
         let display = self.display_text();

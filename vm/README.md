@@ -20,6 +20,7 @@ loading user settings or starting the VM. The QEMU job boots the Linux image.
 ```
 vm/
 ├── agent/   cefiro-terminal-vm-agent: PID 1 of the VM (Linux, static musl binary)
+├── proto/   cefiro-terminal-vm-proto: what both sides share (protocol version, IPsec, OpenVPN rules, routing)
 ├── vmm/     cefiro-terminal-vmm: launches the VM on macOS and exposes the agent (vsock → Unix/SOCKS5)
 └── image/   kernel, rootfs, QEMU and e2e test
 ```
@@ -50,6 +51,22 @@ vm/
 - **DNS**: the agent resolves names with the VPN's servers
   (`DNS =` in WireGuard, `dhcp-option DNS` in OpenVPN, those the server provides
   in openconnect, openfortivpn and IPsec), through the tunnel.
+- **Routing** (`routing` in `gw_up`): `routes` are the networks assigned to the tunnel. A
+  connection to any other address is refused or, with `direct`, gets mark `0x2`, which a policy
+  route sends out through `eth0` (inside another VPN, that is the outer tunnel). The kill switch
+  keeps the marks apart: `0x1` never leaves through `eth0` and `0x2` never enters the tunnel, so
+  what is assigned to a failed tunnel stays blocked. `dns` picks the servers by domain (the most specific rule), always through the tunnel;
+  with `direct`, the other names go to the DNS outside it. All of it happens in the gateway's
+  namespace, so two gateways can claim the same networks and names.
+- **A VPN inside another** (`parent` in `gw_up`): the outer end of its veth is in the parent's
+  namespace instead of the VM's. The parent forwards it only into its own tunnel, never to its
+  `eth0`, and never lets it reach the parent itself; its client resolves the VPN server with the
+  parent's DNS. When the parent goes down, `gw_list` shows the inner one as down too; `gw_down`
+  on the parent removes what is inside it first. At most 4 deep, and only other gateways of the
+  VM can be parents: a proxy or an SSH jump host runs on the Mac. A VPN never carries what goes
+  to its own server's address, so an inner VPN whose server has the same one doesn't connect.
+- **Latency**: every 10 s the agent sends a DNS query for the root through each tunnel to its first
+  DNS server and keeps the round trip (`latency` in `gw_list`).
 - **WireGuard** is configured by the agent itself (wg-quick-style config). The
   other clients run with `cefiro-terminal-vm-agent nsrun`, in their own network,
   mount and PID namespaces, with private `/etc` and `/run`:
@@ -65,6 +82,25 @@ vm/
   as `prompt` and `gw_input` sends it the answer.
 - The root is a read-only EROFS image; nothing persists between boots.
 
+## Who can talk to the daemon
+
+`control.sock` is in a directory only its user can enter (0700). Besides that, the daemon checks
+each connection before reading from it (`vmm/src/bridge.rs`, `vmm/src/identity.rs`):
+
+- the peer has the same user id, from the kernel;
+- on macOS, its code signature: the audit token of the socket gives the running process, whose
+  signature must be valid and meet the daemon's own designated requirement. For a release this is
+  the Developer ID team and the bundle identifier, so an updated app keeps access to a daemon that
+  is already running and a program signed by anyone else has none. An ad hoc build has no team and
+  its requirement is its exact code hash;
+- a development daemon is a re-signed copy of `cargo run`'s binary, with another hash, so it also
+  accepts the executable whose SHA-256 it stamped when it was copied (never in a signed release).
+
+A per-session token was considered and rejected: a process of the same user could read it wherever
+the app keeps it, so it would add nothing to the signature. The check doesn't stop someone who
+can already run code inside the app itself (a debugger, for example, which the hardened runtime of
+releases refuses).
+
 ## Control protocol
 
 Line-delimited JSON on vsock port 1024 (TCP with QEMU). Each request gets
@@ -72,18 +108,77 @@ a response `{"ok":true,…}` or `{"ok":false,"error":"…"}`:
 
 | Request | What it does |
 |---|---|
-| `{"op":"ping"}` | Agent version |
+| `{"op":"ping"}` | Agent `version`, `protocol` and `features` (see below) |
 | `{"op":"set_time","unix_ms":…}` | Sets the VM's time (it has no clock of its own) |
-| `{"op":"gw_up","id":"a","vpn":{"type":"wireguard","config":"…"}}` | Creates a gateway. Types: `wireguard`, `openvpn` (`config`, `files`), `openconnect` (`protocol`, `server`, `user`, `password`, `authgroup`, `usergroup`, `servercert`, `cookie`), `openfortivpn` (`server`, `user`, `password`, `trusted_cert`), `ipsec` (swanctl `config`, `files` in base64), `command` (`argv`), `none` (no VPN, tests only) |
+| `{"op":"gw_up","id":"a","vpn":{"type":"wireguard","config":"…"}}` | Creates a gateway. Types: `wireguard`, `openvpn` (`config`, `files`), `openconnect` (`protocol`, `server`, `user`, `password`, `authgroup`, `usergroup`, `servercert`, `cookie`), `openfortivpn` (`server`, `user`, `password`, `trusted_cert`), `ipsec` (typed `spec`, or swanctl `config` and `files` in base64), `command` (`argv`, tests only), `none` (no VPN, tests only). Optional `parent` (the gateway it goes out through) and `routing` (`routes`, `direct`, `dns`, `search`) |
 | `{"op":"gw_input","id":"a","text":"123456"}` | Answers the VPN client's pending prompt |
 | `{"op":"gw_down","id":"a"}` | Removes it |
 | `{"op":"gw_kick"}` | After the Mac sleeps or changes network: WireGuard changes its source port, openconnect and OpenVPN reconnect |
-| `{"op":"gw_list"}` | Gateway state. Optional `rx_bytes` and `tx_bytes` count traffic at the gateway end of the veth pair, including encapsulation. WireGuard reports `handshake_age_secs` for the oldest peer once all peers have a handshake. |
+| `{"op":"gw_list"}` | Gateway state. Optional `rx_bytes` and `tx_bytes` count traffic at the gateway end of the veth pair, including encapsulation. WireGuard reports `handshake_age_secs` for the oldest peer once all peers have a handshake. `parent` names the gateway it goes out through. `latency` has the round trip: `target` (`dns 10.0.0.53`), `rtt_us` and `age_secs` of the last answer and `error` if the last attempt had none. |
 | `{"op":"gw_log","id":"a"}` | Gateway log |
 | `{"op":"stats"}` | VM load for the Settings charts: accumulated CPU time (`cpu_total`, `cpu_idle`, in *ticks*) and memory (`mem_total_kib`, `mem_available_kib`) |
 | `{"op":"connect","gw":"a","host":"srv","port":22}` | Opens a TCP connection from the gateway; after the `ok` the connection becomes a byte pipe |
-| `{"op":"exec","argv":[…]}` | Diagnostics |
+| `{"op":"exec","argv":[…]}` | Diagnostics, tests only (see below) |
 | `{"op":"poweroff"}` | Shuts down the VM |
+
+### Test-only commands and modes
+
+Three parts of the protocol exist only for the QEMU tests and are refused
+unless exec is enabled:
+
+- `{"op":"exec","argv":[…]}` runs a command in the VM's root namespace and
+  returns its output. Without exec it answers `exec is disabled`.
+- `gw_up` with `"vpn":{"type":"none"}` creates a gateway with no tunnel and no
+  kill switch: its traffic leaves through the VM's uplink.
+- `gw_up` with `"vpn":{"type":"command","argv":[…]}` runs any program as the
+  gateway's VPN client.
+
+Without exec, `gw_up` answers `unsupported VPN mode` for `none` and `command`,
+before creating anything.
+
+Exec is enabled in two ways, both outside the Mac app:
+
+- `cefiro-terminal.allow_exec=1` on the kernel command line, which
+  `image/run-qemu.sh` passes together with
+  `cefiro-terminal.listen=tcp:0.0.0.0:1024`. QEMU forwards that port to
+  `127.0.0.1:$PORT` on the test machine.
+- `cefiro-terminal-vm-agent serve --listen tcp:ADDR|vsock:PORT --allow-exec`,
+  the control server on its own without the PID 1 duties.
+
+The app's VM (`vm/vmm/src/vm.rs`) boots with a fixed command line,
+`console=hvc0 root=/dev/vda rootfstype=erofs ro init=/sbin/cefiro-terminal-vm-agent panic=-1 quiet`,
+so exec stays off and the agent listens only on vsock port 1024. The guest
+cannot change that command line. The app never sends `exec`, `none` or
+`command`, since `vm/vmm/src/vpn.rs` only builds `wireguard`, `openvpn`,
+`openconnect`, `openfortivpn` and `ipsec` gateways. The daemon forwards other
+requests unchanged, so the agent enforces the refusal.
+
+The test image `rootfs-test.erofs` (`EXTRA_PACKAGES="ocserv dnsmasq-base"`) adds the
+`ocserv` VPN server and a DNS server for the end-to-end test. Releases bundle only
+`rootfs.erofs`, without them.
+
+### Versions
+
+`ping` reports the protocol version and its features. An agent without `protocol` is version 1.
+The app asks before it brings a gateway up and adapts to the VM that is running, since one started
+by an earlier version can still be there:
+
+| Feature | In `gw_up` / `gw_list` | With an older VM |
+|---|---|---|
+| `nested` | `parent` | Refused, asking to restart the VM: the agent would ignore the field and connect the inner VPN directly |
+| `routing` | `routing` | Refused, for the same reason |
+| `ipsec_spec` | `vpn.spec` | The app sends the `swanctl.conf` and files instead, made by the same code |
+| `latency` | `latency` in `gw_list` | Shown as not measured |
+
+A newer VM still takes everything version 1 sends, and an earlier app ignores the new fields of
+its answers. Unknown fields are ignored on both sides, so a new field that changes where traffic
+goes always needs its own feature.
+
+The IPsec `spec` (`proto/src/ipsec.rs`) has the server, identities, one of five authentication
+methods, proposals, DPD, MOBIKE, networks and CA certificates. The agent writes the
+`swanctl.conf` from it and then runs the same check it applies to one received as text. The rules
+for `.ovpn` profiles (`proto/src/ovpn.rs`) are also one list for both sides: the import on the Mac
+removes or refuses what the agent refuses, and both run the same table of cases in their tests.
 
 ## Building the image (Linux)
 
@@ -96,7 +191,7 @@ sudo apt-get install gcc-aarch64-linux-gnu make flex bison bc libssl-dev \
 rustup target add aarch64-unknown-linux-musl
 vm/image/build-all.sh          # → vm/out/Image, vm/out/rootfs.erofs
 AGENT=vm/target/aarch64-unknown-linux-musl/release/cefiro-terminal-vm-agent NAME=rootfs-test.erofs \
-    EXTRA_PACKAGES=ocserv vm/image/build-rootfs.sh   # variant with ocserv for the test
+    EXTRA_PACKAGES="ocserv dnsmasq-base" vm/image/build-rootfs.sh   # variant with the test's VPN and DNS servers
 vm/image/test-e2e.py           # boots the VM in QEMU and tests the tunnels, the kill switch and the isolation
 vm/image/run-qemu.sh           # VM console; the agent stays on 127.0.0.1:10240
 ```

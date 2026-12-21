@@ -1,10 +1,23 @@
-//! Serial port sessions (raw termios: data bits, parity, stop bits, flow control).
+//! Serial port sessions (raw termios: data bits, parity, stop bits, flow
+//! control, custom rates with `IOSSIOSPEED`), with the port's USB identity
+//! from IOKit (`usb`: follow an adapter that moved to another port, refuse
+//! to reopen onto a different one) and its live modem lines (`modem`:
+//! CTS/DSR/DCD/RI, and DTR/RTS where the driver allows them).
+
+mod modem;
+mod usb;
+mod view;
 
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+
+pub use modem::{Output, SerialLines};
+pub use usb::{SerialDevice, UsbIdentity, devices, identity_to_save};
+pub use view::{lines_summary, private_facts, status_segment};
 
 use crate::profiles::Launch;
 
@@ -107,6 +120,10 @@ pub struct SerialOptions {
     pub hex_view: bool,
     /// Put the time at the start of each received line.
     pub timestamps: bool,
+    /// The USB adapter the device was picked as, to find it at another path
+    /// after it is plugged into another port.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usb: Option<UsbIdentity>,
 }
 
 impl Default for SerialOptions {
@@ -126,6 +143,7 @@ impl Default for SerialOptions {
             auto_reopen: false,
             hex_view: false,
             timestamps: false,
+            usb: None,
         }
     }
 }
@@ -252,35 +270,75 @@ fn local_time() -> String {
 /// Raise or lower DTR (and RTS when hardware flow control is off) in a single
 /// `TIOCMSET` ioctl to avoid transient glitches that reset MCU boards.
 fn set_modem_lines(fd: libc::c_int, dtr: bool, rts: bool, hw_flow: bool) {
-    #[cfg(target_os = "macos")]
-    {
-        const TIOCMGET: libc::c_ulong = 0x4004_746a;
-        const TIOCMSET: libc::c_ulong = 0x8004_746d;
-        const TIOCM_DTR: libc::c_int = 0x2;
-        const TIOCM_RTS: libc::c_int = 0x4;
-        let mut bits: libc::c_int = 0;
-        // SAFETY: plain ioctl on a descriptor we own, with an int pointer.
-        unsafe {
-            if libc::ioctl(fd, TIOCMGET, &mut bits) == 0 {
-                if dtr {
-                    bits |= TIOCM_DTR;
-                } else {
-                    bits &= !TIOCM_DTR;
-                }
-                if !hw_flow {
-                    if rts {
-                        bits |= TIOCM_RTS;
-                    } else {
-                        bits &= !TIOCM_RTS;
-                    }
-                }
-                libc::ioctl(fd, TIOCMSET, &bits);
-            }
+    use modem::{Fd, Modem, TIOCM_DTR, TIOCM_RTS, TIOCMSET};
+    // Ports without modem lines (a pseudo-terminal) refuse TIOCMGET.
+    let Ok(mut bits) = Fd(fd).get() else {
+        return;
+    };
+    if dtr {
+        bits |= TIOCM_DTR;
+    } else {
+        bits &= !TIOCM_DTR;
+    }
+    if !hw_flow {
+        if rts {
+            bits |= TIOCM_RTS;
+        } else {
+            bits &= !TIOCM_RTS;
         }
     }
-    #[cfg(not(target_os = "macos"))]
-    let _ = (fd, dtr, rts, hw_flow);
+    // SAFETY: plain ioctl on a descriptor we own, with an int pointer.
+    unsafe { libc::ioctl(fd, TIOCMSET, &bits) };
 }
+
+/// Rates every driver takes through termios. Anything else is set with
+/// `IOSSIOSPEED` (or, where the driver lacks it, termios with the exact rate).
+const STANDARD_BAUDS: [u32; 18] = [
+    50, 75, 110, 134, 150, 200, 300, 600, 1200, 1800, 2400, 4800, 9600, 19200, 38400, 57600, 115200, 230400,
+];
+
+/// Configure `tio` at `baud` on `fd`. A custom rate goes through the
+/// placeholder-then-`IOSSIOSPEED` steps that IOSerialFamily drivers need;
+/// when the driver doesn't know `IOSSIOSPEED` (pseudo-terminals, some
+/// third-party drivers), termios gets the exact rate instead, and the rate
+/// counts as set only if termios reads it back.
+fn apply_termios(fd: libc::c_int, tio: &mut libc::termios, baud: u32) -> std::io::Result<()> {
+    let last = std::io::Error::last_os_error;
+    // SAFETY (every block below): termios calls and ioctls on a descriptor,
+    // with pointers to values we own.
+    let tcset = |tio: &libc::termios| match unsafe { libc::tcsetattr(fd, libc::TCSANOW, tio) } {
+        0 => Ok(()),
+        _ => Err(last()),
+    };
+    if STANDARD_BAUDS.contains(&baud) {
+        if unsafe { libc::cfsetspeed(tio, baud as libc::speed_t) } != 0 {
+            return Err(last());
+        }
+        return tcset(tio);
+    }
+    unsafe { libc::cfsetspeed(tio, 9600) };
+    tcset(tio)?;
+    #[cfg(target_os = "macos")]
+    {
+        // `_IOW('T', 2, speed_t)` with 64-bit `speed_t`.
+        const IOSSIOSPEED: libc::c_ulong = 0x8008_5402;
+        let speed = baud as libc::speed_t;
+        if unsafe { libc::ioctl(fd, IOSSIOSPEED, &speed) } == 0 {
+            return Ok(());
+        }
+    }
+    let refused = last();
+    unsafe { libc::cfsetspeed(tio, baud as libc::speed_t) };
+    let mut back: libc::termios = unsafe { std::mem::zeroed() };
+    if tcset(tio).is_ok()
+        && unsafe { libc::tcgetattr(fd, &mut back) } == 0
+        && unsafe { libc::cfgetospeed(&back) } == baud as libc::speed_t
+    {
+        return Ok(());
+    }
+    Err(refused)
+}
+
 use crate::session::{GridSize, Resizer, Session};
 use crate::ssh::{ChanReader, ChanWriter};
 
@@ -289,7 +347,9 @@ impl Resizer for NoResize {
     fn resize(&self, _: GridSize, _: u16, _: u16) {}
 }
 
-fn open_port(device: &str, baud: u32, o: &SerialOptions) -> std::io::Result<File> {
+/// Open and configure the port, raising DTR and RTS as `dtr` and `rts` say
+/// (the profile's setting, or what the user changed them to in this tab).
+fn open_port(device: &str, baud: u32, o: &SerialOptions, dtr: bool, rts: bool) -> std::io::Result<File> {
     let path = std::ffi::CString::new(device).map_err(|_| std::io::Error::other(tr!("invalid path")))?;
     // SAFETY: plain libc calls on a file descriptor we own.
     unsafe {
@@ -309,7 +369,7 @@ fn open_port(device: &str, baud: u32, o: &SerialOptions) -> std::io::Result<File
         libc::cfmakeraw(&mut tio);
         tio.c_cflag &= !(libc::CSIZE | libc::PARENB | libc::PARODD | libc::CSTOPB | libc::CRTSCTS);
         tio.c_cflag |= libc::CLOCAL | libc::CREAD;
-        if o.dtr {
+        if dtr {
             tio.c_cflag |= libc::HUPCL;
         } else {
             tio.c_cflag &= !libc::HUPCL;
@@ -345,33 +405,8 @@ fn open_port(device: &str, baud: u32, o: &SerialOptions) -> std::io::Result<File
         }
         tio.c_cc[libc::VMIN] = 1;
         tio.c_cc[libc::VTIME] = 0;
-
-        // termios only takes the classic rates: tcsetattr rejects anything
-        // else, so a custom rate is applied afterwards with IOSSIOSPEED and
-        // the port is configured at a placeholder speed first.
-        const STANDARD: [u32; 18] = [
-            50, 75, 110, 134, 150, 200, 300, 600, 1200, 1800, 2400, 4800, 9600, 19200, 38400, 57600, 115200, 230400,
-        ];
-        let custom = !STANDARD.contains(&baud);
-        let termios_baud = if custom { 9600 } else { baud };
-        let speed_ok = libc::cfsetspeed(&mut tio, termios_baud as libc::speed_t) == 0 && !custom;
-        if libc::tcsetattr(fd, libc::TCSANOW, &tio) != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        if !speed_ok {
-            // macOS IOSSIOSPEED ioctl (`_IOW('T', 2, speed_t)` with 64-bit `speed_t`).
-            #[cfg(target_os = "macos")]
-            {
-                const IOSSIOSPEED: libc::c_ulong = 0x8008_5402;
-                let speed = baud as libc::speed_t;
-                if libc::ioctl(fd, IOSSIOSPEED, &speed) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-            }
-            #[cfg(not(target_os = "macos"))]
-            return Err(std::io::Error::last_os_error());
-        }
-        set_modem_lines(fd, o.dtr, o.rts, o.flow == FlowControl::RtsCts);
+        apply_termios(fd, &mut tio, baud)?;
+        set_modem_lines(fd, dtr, rts, o.flow == FlowControl::RtsCts);
         Ok(file)
     }
 }
@@ -391,8 +426,11 @@ pub fn connect_session_with_snapshot(
 ) -> Session {
     let (screen_tx, screen_rx) = flume::bounded::<Vec<u8>>(256);
     let (keys_tx, keys_rx) = flume::unbounded::<Vec<u8>>();
+    let backlog = keys_tx.downgrade();
     let (binary_tx, binary_rx) = flume::unbounded::<Vec<u8>>();
     let (break_tx, break_rx) = flume::unbounded::<()>();
+    let (lines, line_rx) = SerialLines::new(opts.dtr, opts.rts, opts.flow == FlowControl::RtsCts);
+    let lines = Arc::new(lines);
     let mut session = Session::from_streams_with_snapshot(
         GridSize { cols: 80, rows: 24 },
         Box::new(ChanReader {
@@ -409,35 +447,78 @@ pub fn connect_session_with_snapshot(
         options: opts.clone(),
     });
     session.serial_break = Some(break_tx);
+    lines.set_waker(session.waker());
+    session.serial_lines = Some(lines.clone());
     session.set_binary_out(binary_tx);
-
-    let link = session.link.clone();
+    session.watch_backlog(backlog);
+    let port = Port {
+        baud,
+        opts,
+        screen_tx,
+        keys_rx,
+        binary_rx,
+        break_rx,
+        line_rx,
+        lines,
+        link: session.link.clone(),
+    };
     let down = session.down.clone();
-    std::thread::spawn(move || {
-        use crate::session::{DownInfo, DownWait, LINK_CONNECTING, LINK_DOWN, set_down, set_down_wait, set_link};
-        let say = |s: String| {
-            let _ = screen_tx.send(s.replace('\n', "\r\n").into_bytes());
+    std::thread::spawn(move || port.run(&device, &down));
+    session
+}
+
+/// What the threads of one serial tab share.
+struct Port {
+    baud: u32,
+    opts: SerialOptions,
+    screen_tx: flume::Sender<Vec<u8>>,
+    keys_rx: flume::Receiver<Vec<u8>>,
+    binary_rx: flume::Receiver<Vec<u8>>,
+    break_rx: flume::Receiver<()>,
+    line_rx: flume::Receiver<Output>,
+    lines: Arc<SerialLines>,
+    link: crate::session::Link,
+}
+
+impl Port {
+    /// The tab was closed: the key channel or the BREAK sender (both held by
+    /// the `Session`) is gone.
+    fn gone(&self) -> bool {
+        self.keys_rx.is_disconnected() || self.break_rx.is_disconnected()
+    }
+
+    fn say(&self, s: String) {
+        let _ = self.screen_tx.send(s.replace('\n', "\r\n").into_bytes());
+    }
+
+    fn run(self, device: &str, down: &crate::session::DownSlot) {
+        use crate::session::{
+            DownInfo, DownWait, LINK_CONNECTING, LINK_DOWN, LINK_UP, set_down, set_down_wait, set_link,
         };
+        // The adapter this tab is for: the profile's, then the one it opened.
+        let mut identity = self.opts.usb.clone();
         loop {
-            set_link(&link, LINK_CONNECTING);
-            set_down(&down, None);
-            let Some(e) = run_once(
-                &device, baud, &opts, &screen_tx, &keys_rx, &binary_rx, &break_rx, &link, &say,
-            ) else {
+            set_link(&self.link, LINK_CONNECTING);
+            set_down(down, None);
+            let (path, info) = self.locate(device, identity.as_ref());
+            let Some(e) = self.run_once(&path, info.clone()) else {
                 break;
             };
-            if keys_rx.is_disconnected() {
+            if self.gone() {
                 break;
             }
             // Stay on screen: closing at once would hide the reason. A drop
             // mid-session starts on a fresh line; a failed open is line one.
-            let was_up = link.load(std::sync::atomic::Ordering::Relaxed) == crate::session::LINK_UP;
-            set_link(&link, LINK_DOWN);
-            let reopen = opts.auto_reopen && (was_up || !std::path::Path::new(&device).exists());
+            let was_up = self.link.load(std::sync::atomic::Ordering::Relaxed) == LINK_UP;
+            if was_up && let Some(id) = info.as_ref().and_then(SerialDevice::identity) {
+                identity = Some(id);
+            }
+            set_link(&self.link, LINK_DOWN);
+            let reopen = self.opts.auto_reopen && (was_up || !std::path::Path::new(&path).exists());
             let wait = if reopen { DownWait::Device } else { DownWait::Choice };
-            set_down(&down, Some(DownInfo::new(&e, was_up, wait)));
+            set_down(down, Some(DownInfo::new(&e, was_up, wait)));
             if reopen {
-                say(format!(
+                self.say(format!(
                     "{}\x1b[31m{e}\x1b[0m\n\x1b[2m{}\x1b[0m\n",
                     if was_up { "\n" } else { "" },
                     tr!(
@@ -445,42 +526,260 @@ pub fn connect_session_with_snapshot(
                         device = device
                     ),
                 ));
-                match wait_for_device(&device, &keys_rx) {
+                match self.wait_for_device(device, identity.as_ref()) {
                     Some(true) => continue,
                     None => break,
-                    Some(false) => set_down_wait(&down, DownWait::Choice),
+                    Some(false) => set_down_wait(down, DownWait::Choice),
                 }
             } else {
-                say(format!("{}\x1b[31m{e}\x1b[0m\n", if was_up { "\n" } else { "" },));
+                self.say(format!("{}\x1b[31m{e}\x1b[0m\n", if was_up { "\n" } else { "" },));
             }
-            say(format!(
+            self.say(format!(
                 "\x1b[2m{}\x1b[0m\n",
                 crate::i18n::tr(crate::session::RECONNECT_HINT)
             ));
-            if !crate::session::wait_reconnect_choice(&keys_rx) {
+            if !crate::session::wait_reconnect_choice(&self.keys_rx) {
                 break;
             }
-            say("\n".into());
+            self.say("\n".into());
         }
-    });
-    session
-}
+    }
 
-/// Wait until the device file is back. `Some(true)` = it is, `Some(false)` =
-/// the user pressed Esc, `None` = the tab was closed.
-fn wait_for_device(device: &str, keys_rx: &flume::Receiver<Vec<u8>>) -> Option<bool> {
-    while keys_rx.try_recv().is_ok() {}
-    loop {
-        match keys_rx.recv_timeout(std::time::Duration::from_millis(500)) {
-            Ok(k) if k == b"\x1b" => return Some(false),
-            Ok(_) | Err(flume::RecvTimeoutError::Timeout) => {}
-            Err(flume::RecvTimeoutError::Disconnected) => return None,
+    /// Where to open `device` now: the path itself or, when the adapter this
+    /// tab is for moved to another port, its new path. Says so when it moved
+    /// or when the path holds a different adapter.
+    fn locate(&self, device: &str, identity: Option<&UsbIdentity>) -> (String, Option<SerialDevice>) {
+        use usb::Located;
+        let devices = usb::devices();
+        let exists = std::path::Path::new(device).exists();
+        let path = match usb::locate(device, identity, &devices, exists) {
+            Located::Moved(d) => {
+                self.say(format!(
+                    "\x1b[2m{}\x1b[0m\n",
+                    tr!("{device} is now {path}.", device = device, path = d.path)
+                ));
+                d.path
+            }
+            Located::Different(d) => {
+                self.say(format!(
+                    "\x1b[33m{}\x1b[0m\n",
+                    tr!(
+                        "{device} is a different adapter now: {desc}.",
+                        device = device,
+                        desc = d.description()
+                    )
+                ));
+                device.to_string()
+            }
+            Located::Here | Located::Missing => device.to_string(),
+        };
+        let info = devices.into_iter().find(|d| d.path == path);
+        (path, info)
+    }
+
+    /// Wait until the port is back: the adapter this tab was using (at its
+    /// path or at another), or the path when the adapter can't be told apart.
+    /// `Some(true)` = it is, `Some(false)` = the user pressed Esc, `None` =
+    /// the tab was closed.
+    fn wait_for_device(&self, device: &str, identity: Option<&UsbIdentity>) -> Option<bool> {
+        use usb::Located;
+        while self.keys_rx.try_recv().is_ok() {}
+        let mut warned = false;
+        loop {
+            match self.keys_rx.recv_timeout(std::time::Duration::from_millis(500)) {
+                Ok(k) if k == b"\x1b" => return Some(false),
+                Ok(_) | Err(flume::RecvTimeoutError::Timeout) => {}
+                Err(flume::RecvTimeoutError::Disconnected) => return None,
+            }
+            if self.gone() {
+                return None;
+            }
+            // IOKit only matters when there is an adapter to recognize.
+            let devices = if identity.is_some() { usb::devices() } else { Vec::new() };
+            match usb::locate(device, identity, &devices, std::path::Path::new(device).exists()) {
+                Located::Here | Located::Moved(_) => {
+                    // Give the driver a moment to finish setting the port up.
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    return Some(true);
+                }
+                Located::Different(d) if !warned => {
+                    warned = true;
+                    self.say(format!(
+                        "\x1b[2m{}\x1b[0m\n",
+                        tr!(
+                            "A different adapter is at {device} ({desc}). Still waiting for the one this tab was using.",
+                            device = device,
+                            desc = d.description()
+                        )
+                    ));
+                }
+                Located::Different(_) | Located::Missing => {}
+            }
         }
-        if std::path::Path::new(device).exists() {
-            // Give the driver a moment to finish setting the port up.
-            std::thread::sleep(std::time::Duration::from_millis(300));
-            return Some(true);
+    }
+
+    /// One session on the port. `None` = the tab was closed; `Some(reason)` =
+    /// the port could not be opened or went away.
+    fn run_once(&self, device: &str, info: Option<SerialDevice>) -> Option<String> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (dtr, rts) = self.lines.wanted();
+        let port = match open_port(device, self.baud, &self.opts, dtr, rts) {
+            Ok(p) => p,
+            Err(e) => return Some(tr!("Couldn't open {device}: {e}", device = device, e = e)),
+        };
+        crate::session::set_link(&self.link, crate::session::LINK_UP);
+        self.say(format!(
+            "\x1b[2m{}\x1b[0m\n",
+            tr!(
+                "Connected to {device} at {baud} baud, {}.",
+                self.opts.frame(),
+                device = device,
+                baud = self.baud
+            )
+        ));
+        if let Some(d) = info.as_ref().filter(|d| d.usb.is_some()) {
+            self.say(format!("\x1b[2m{}\x1b[0m\n", d.description()));
         }
+        let Ok(mut writer) = port.try_clone() else {
+            return Some(tr!("Couldn't duplicate the serial descriptor.").into());
+        };
+        while self.break_rx.try_recv().is_ok() {}
+        // What is left of a transfer cut by a disconnection.
+        while self.binary_rx.try_recv().is_ok() {}
+        // Clicks made while the port was closed don't apply to this one.
+        while self.line_rx.try_recv().is_ok() {}
+        self.lines.opened(device, info, &modem::Fd(port.as_raw_fd()));
+        // Set when the writer stops (tab closed or write error).
+        let closed = Arc::new(AtomicBool::new(false));
+        // Set when this session ends, so the writer stops taking keys that
+        // belong to the reconnect prompt; dropping `stop` wakes it at once.
+        let done = Arc::new(AtomicBool::new(false));
+        let (stop, stopped) = flume::bounded::<()>(0);
+        let writer_thread = {
+            let (closed, done) = (closed.clone(), done.clone());
+            let (keys_rx, break_rx, binary_rx) = (self.keys_rx.clone(), self.break_rx.clone(), self.binary_rx.clone());
+            let (line_rx, lines) = (self.line_rx.clone(), self.lines.clone());
+            let (o, echo_tx) = (self.opts.clone(), self.screen_tx.clone());
+            std::thread::spawn(move || {
+                enum Got {
+                    Wire(Vec<u8>),
+                    Keys(Vec<u8>),
+                    Break,
+                    Line(Output),
+                    Stop,
+                }
+                let gone = || keys_rx.is_disconnected() || break_rx.is_disconnected();
+                loop {
+                    if done.load(Ordering::Relaxed) || gone() {
+                        closed.store(true, Ordering::Relaxed);
+                        return None;
+                    }
+                    // Blocks until there is something to do: no timer while idle.
+                    let got = flume::Selector::new()
+                        .recv(&binary_rx, |b| b.map_or(Got::Stop, Got::Wire))
+                        .recv(&keys_rx, |k| k.map_or(Got::Stop, Got::Keys))
+                        .recv(&break_rx, |b| b.map_or(Got::Stop, |()| Got::Break))
+                        .recv(&line_rx, |l| l.map_or(Got::Stop, Got::Line))
+                        .recv(&stopped, |_| Got::Stop)
+                        .wait();
+                    let wire = match got {
+                        // A channel closed: the tab or this session is over.
+                        Got::Stop => {
+                            closed.store(true, Ordering::Relaxed);
+                            return None;
+                        }
+                        Got::Break => {
+                            // SAFETY: tcsendbreak on a descriptor we own (0 = the default ~0.25-0.5 s).
+                            unsafe { libc::tcsendbreak(writer.as_raw_fd(), 0) };
+                            continue;
+                        }
+                        Got::Line(out) => {
+                            lines.apply(out, &modem::Fd(writer.as_raw_fd()));
+                            continue;
+                        }
+                        Got::Wire(wire) => wire,
+                        Got::Keys(bytes) => {
+                            // A transfer that just ended goes out whole before what is typed next.
+                            let mut wire: Vec<u8> = binary_rx.try_iter().flatten().collect();
+                            wire.extend(encode_keys(&o, &bytes));
+                            if o.local_echo {
+                                let _ = echo_tx.send(echo_bytes(&bytes));
+                            }
+                            wire
+                        }
+                    };
+                    if let Err(e) = send_paced(&mut writer, &o, &wire, || gone() || done.load(Ordering::Relaxed)) {
+                        closed.store(true, Ordering::Relaxed);
+                        return Some(e.to_string());
+                    }
+                }
+            })
+        };
+        // Poll so a closed tab ends the loop, and sample the modem lines.
+        let mut view = RxView::new(self.opts.clone());
+        let mut reader = port;
+        let fd = reader.as_raw_fd();
+        let mut buf = vec![0u8; 8192];
+        let mut failure = None;
+        let every = modem::SAMPLE_EVERY;
+        let mut sampled = std::time::Instant::now();
+        loop {
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: one valid pollfd.
+            let r = unsafe { libc::poll(&mut pfd, 1, every.as_millis() as libc::c_int) };
+            if closed.load(Ordering::Relaxed) {
+                break;
+            }
+            if sampled.elapsed() >= every {
+                self.lines.sample(&modem::Fd(fd));
+                sampled = std::time::Instant::now();
+            }
+            if r == 0 {
+                continue;
+            }
+            if r < 0 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                failure = Some(tr!("Error reading the serial port.").to_string());
+                break;
+            }
+            if pfd.revents & libc::POLLIN != 0 {
+                match reader.read(&mut buf) {
+                    Ok(0) => {
+                        failure = Some(tr!("The device was disconnected.").to_string());
+                        break;
+                    }
+                    Ok(n) => {
+                        if self.screen_tx.send(view.feed(&buf[..n])).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                        ) => {}
+                    Err(e) => {
+                        failure = Some(tr!("The device was disconnected: {e}", e = e));
+                        break;
+                    }
+                }
+            }
+            if pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+                failure = Some(tr!("The device was disconnected.").to_string());
+                break;
+            }
+        }
+        done.store(true, Ordering::Relaxed);
+        drop(stop);
+        let writer_err = writer_thread.join().ok().flatten();
+        self.lines.closed();
+        failure.or(writer_err)
     }
 }
 
@@ -558,141 +857,6 @@ fn echo_bytes(bytes: &[u8]) -> Vec<u8> {
         }
     }
     out
-}
-
-/// One session on the port. `None` = the tab was closed; `Some(reason)` = the
-/// port could not be opened or went away.
-#[allow(clippy::too_many_arguments)]
-fn run_once(
-    device: &str,
-    baud: u32,
-    opts: &SerialOptions,
-    screen_tx: &flume::Sender<Vec<u8>>,
-    keys_rx: &flume::Receiver<Vec<u8>>,
-    binary_rx: &flume::Receiver<Vec<u8>>,
-    break_rx: &flume::Receiver<()>,
-    link: &crate::session::Link,
-    say: &dyn Fn(String),
-) -> Option<String> {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    let port = match open_port(device, baud, opts) {
-        Ok(p) => p,
-        Err(e) => return Some(tr!("Couldn't open {device}: {e}", device = device, e = e)),
-    };
-    crate::session::set_link(link, crate::session::LINK_UP);
-    say(format!(
-        "\x1b[2m{}\x1b[0m\n",
-        tr!(
-            "Connected to {device} at {baud} baud, {}.",
-            opts.frame(),
-            device = device,
-            baud = baud
-        )
-    ));
-    let Ok(mut writer) = port.try_clone() else {
-        return Some(tr!("Couldn't duplicate the serial descriptor.").into());
-    };
-    while break_rx.try_recv().is_ok() {}
-    // What is left of a transfer cut by a disconnection.
-    while binary_rx.try_recv().is_ok() {}
-    // Set when the tab is closed (the key channel disconnects).
-    let closed = Arc::new(AtomicBool::new(false));
-    // Set when this session ends, so the key thread stops taking keys that
-    // belong to the reconnect prompt.
-    let done = Arc::new(AtomicBool::new(false));
-    let writer_thread = {
-        let (closed, done, keys_rx, break_rx) = (closed.clone(), done.clone(), keys_rx.clone(), break_rx.clone());
-        let binary_rx = binary_rx.clone();
-        let (o, echo_tx) = (opts.clone(), screen_tx.clone());
-        std::thread::spawn(move || {
-            loop {
-                if done.load(Ordering::Relaxed) || keys_rx.is_disconnected() {
-                    closed.store(true, Ordering::Relaxed);
-                    return None;
-                }
-                if break_rx.try_recv().is_ok() {
-                    // SAFETY: tcsendbreak on a descriptor we own (0 = the default ~0.25-0.5 s).
-                    unsafe { libc::tcsendbreak(writer.as_raw_fd(), 0) };
-                }
-                let (mut wire, typed) = flume::Selector::new()
-                    .recv(&binary_rx, |b| (b.unwrap_or_default(), None))
-                    .recv(&keys_rx, |k| (Vec::new(), k.ok()))
-                    .wait_timeout(std::time::Duration::from_millis(100))
-                    .unwrap_or_default();
-                if let Some(bytes) = typed {
-                    // A transfer that just ended goes out whole before what is typed next.
-                    wire.extend(binary_rx.try_iter().flatten());
-                    wire.extend(encode_keys(&o, &bytes));
-                    if o.local_echo {
-                        let _ = echo_tx.send(echo_bytes(&bytes));
-                    }
-                }
-                if let Err(e) = send_paced(&mut writer, &o, &wire, || {
-                    keys_rx.is_disconnected() || done.load(Ordering::Relaxed)
-                }) {
-                    closed.store(true, Ordering::Relaxed);
-                    return Some(e.to_string());
-                }
-            }
-        })
-    };
-    // Poll so a closed tab ends the loop.
-    let mut view = RxView::new(opts.clone());
-    let mut reader = port;
-    let fd = reader.as_raw_fd();
-    let mut buf = vec![0u8; 8192];
-    let mut failure = None;
-    loop {
-        let mut pfd = libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: one valid pollfd.
-        let r = unsafe { libc::poll(&mut pfd, 1, 200) };
-        if closed.load(Ordering::Relaxed) {
-            break;
-        }
-        if r == 0 {
-            continue;
-        }
-        if r < 0 {
-            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            failure = Some(tr!("Error reading the serial port.").to_string());
-            break;
-        }
-        if pfd.revents & libc::POLLIN != 0 {
-            match reader.read(&mut buf) {
-                Ok(0) => {
-                    failure = Some(tr!("The device was disconnected.").to_string());
-                    break;
-                }
-                Ok(n) => {
-                    if screen_tx.send(view.feed(&buf[..n])).is_err() {
-                        break;
-                    }
-                }
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
-                    ) => {}
-                Err(e) => {
-                    failure = Some(tr!("The device was disconnected: {e}", e = e));
-                    break;
-                }
-            }
-        }
-        if pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
-            failure = Some(tr!("The device was disconnected.").to_string());
-            break;
-        }
-    }
-    done.store(true, Ordering::Relaxed);
-    failure.or(writer_thread.join().ok().flatten())
 }
 
 #[cfg(test)]
@@ -892,5 +1056,222 @@ mod tests {
         let out = String::from_utf8(v.feed(b"ABCDEFGHIJKLMNO\n")).unwrap();
         assert!(out.starts_with("41 42 43 "), "{out}");
         assert!(out.ends_with(" \x1b[2mABCDEFGHIJKLMNO.\x1b[0m\r\n"), "{out}");
+    }
+
+    // ---- V08 on virtual ports: pseudo-terminal pairs stand in for adapters.
+
+    /// A pseudo-terminal pair: the master (the "device" side), the slave
+    /// descriptor and its path.
+    fn pty() -> (std::fs::File, std::fs::File, String) {
+        let (mut master, mut slave) = (0, 0);
+        // SAFETY: openpty fills two fds; ttyname returns a static buffer.
+        unsafe {
+            let null = std::ptr::null_mut();
+            assert_eq!(
+                libc::openpty(&mut master, &mut slave, null, null.cast(), null.cast()),
+                0
+            );
+            let path = std::ffi::CStr::from_ptr(libc::ttyname(slave))
+                .to_string_lossy()
+                .to_string();
+            (
+                std::fs::File::from_raw_fd(master),
+                std::fs::File::from_raw_fd(slave),
+                path,
+            )
+        }
+    }
+
+    fn wait_until(what: &str, f: impl Fn() -> bool, s: &crate::session::Session) {
+        let start = Instant::now();
+        while !f() {
+            assert!(start.elapsed() < Duration::from_secs(5), "{what}:\n{}", s.screen_text());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Bytes the master gets within `ms` milliseconds.
+    fn read_for(master: &std::fs::File, ms: u64) -> Vec<u8> {
+        use std::os::fd::AsRawFd;
+        let mut got = Vec::new();
+        let end = Instant::now() + Duration::from_millis(ms);
+        let mut buf = [0u8; 4096];
+        while let Some(left) = end.checked_duration_since(Instant::now()) {
+            let mut p = libc::pollfd {
+                fd: master.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: one valid pollfd.
+            if unsafe { libc::poll(&mut p, 1, left.as_millis().max(1) as libc::c_int) } > 0 {
+                match (&*master).read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => got.extend_from_slice(&buf[..n]),
+                }
+            }
+        }
+        got
+    }
+
+    fn up(s: &crate::session::Session) -> bool {
+        s.link.load(std::sync::atomic::Ordering::Relaxed) == crate::session::LINK_UP
+    }
+
+    /// A rate termios doesn't list: drivers without IOSSIOSPEED (a pty)
+    /// still get the exact rate.
+    #[test]
+    fn custom_baud_rates() {
+        use std::os::fd::AsRawFd;
+        let (_master, slave, path) = pty();
+        let s = super::connect_session(path, 250_000, Default::default());
+        wait_until("connected at 250000", || s.screen_text().contains("250000 baud"), &s);
+        let mut tio: libc::termios = unsafe { std::mem::zeroed() };
+        // SAFETY: valid descriptor and termios.
+        assert_eq!(unsafe { libc::tcgetattr(slave.as_raw_fd(), &mut tio) }, 0);
+        assert_eq!(unsafe { libc::cfgetospeed(&tio) }, 250_000);
+        // A standard rate still goes through termios alone.
+        drop(s);
+        let (_m2, slave2, path2) = pty();
+        let s = super::connect_session(path2, 57_600, Default::default());
+        wait_until("connected at 57600", || s.screen_text().contains("57600 baud"), &s);
+        assert_eq!(unsafe { libc::tcgetattr(slave2.as_raw_fd(), &mut tio) }, 0);
+        assert_eq!(unsafe { libc::cfgetospeed(&tio) }, 57_600);
+    }
+
+    /// XOFF from the device holds what is typed until XON; neither byte is
+    /// shown. A pty has no modem lines: the tab says so instead of guessing.
+    #[test]
+    fn xoff_holds_output_until_xon() {
+        let (mut master, _slave, path) = pty();
+        let opts = super::SerialOptions {
+            flow: super::FlowControl::XonXoff,
+            ..Default::default()
+        };
+        let s = super::connect_session(path, 115_200, opts);
+        wait_until("connected", || up(&s), &s);
+        let lines = s.serial_lines.clone().unwrap();
+        wait_until("line state", || lines.snapshot().open, &s);
+        assert_eq!(lines.snapshot().lines, None, "ptys report no modem lines");
+        master.write_all(b"\x13").unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        s.write(b"held\r".to_vec());
+        assert!(read_for(&master, 400).is_empty(), "sent despite XOFF");
+        master.write_all(b"\x11").unwrap();
+        let got = read_for(&master, 1000);
+        assert_eq!(got, b"held\r");
+        master.write_all(b"after\r\n").unwrap();
+        wait_until("output", || s.screen_text().contains("after"), &s);
+        assert!(!s.screen_text().contains('\x13') && !s.screen_text().contains('\x11'));
+    }
+
+    /// Closing the tab while XOFF stalls a large paste discards what is still
+    /// queued: nothing goes out once XON arrives.
+    #[test]
+    fn closing_during_a_stalled_write_discards_it() {
+        let (mut master, _slave, path) = pty();
+        let opts = super::SerialOptions {
+            flow: super::FlowControl::XonXoff,
+            ..Default::default()
+        };
+        let s = super::connect_session(path, 115_200, opts);
+        wait_until("connected", || up(&s), &s);
+        master.write_all(b"\x13").unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        s.write(vec![b'x'; 256 * 1024]);
+        std::thread::sleep(Duration::from_millis(300));
+        drop(s);
+        std::thread::sleep(Duration::from_millis(600));
+        master.write_all(b"\x11").unwrap();
+        let got = read_for(&master, 500);
+        assert!(got.is_empty(), "{} bytes left after closing", got.len());
+    }
+
+    /// Unplugging during a paced write: the link drops at once, the tab waits
+    /// for the device and the rest of the paste is not sent once it is back.
+    /// A symlink stands for the `/dev/cu.*` name that comes and goes.
+    #[test]
+    fn device_goes_away_and_comes_back() {
+        use crate::session::DownWait;
+        let dir = std::env::temp_dir().join(crate::profiles::new_id("serial-replug"));
+        std::fs::create_dir(&dir).unwrap();
+        let link = dir.join("cu.virtual");
+        let (master, slave, first) = pty();
+        std::os::unix::fs::symlink(&first, &link).unwrap();
+        let opts = super::SerialOptions {
+            auto_reopen: true,
+            char_delay_ms: 20,
+            ..Default::default()
+        };
+        let s = super::connect_session(link.to_string_lossy().into_owned(), 9600, opts);
+        wait_until("connected", || up(&s), &s);
+        s.write(vec![b'a'; 200]);
+        std::thread::sleep(Duration::from_millis(150));
+        let sent = read_for(&master, 50).len();
+        assert!(sent > 0 && sent < 200, "{sent} bytes before unplugging");
+        // Unplug: the name goes away and so does the device.
+        std::fs::remove_file(&link).unwrap();
+        drop((master, slave));
+        wait_until(
+            "waiting for the device",
+            || s.down_info().is_some_and(|d| d.wait == DownWait::Device && d.was_up),
+            &s,
+        );
+        assert!(!s.serial_lines.as_ref().unwrap().snapshot().open);
+        assert!(s.screen_text().contains("Waiting for"), "{}", s.screen_text());
+        // Plug it back (another pty behind the same name).
+        let (mut master, _slave, second) = pty();
+        std::os::unix::fs::symlink(&second, &link).unwrap();
+        wait_until("reconnected", || up(&s), &s);
+        assert_eq!(s.screen_text().matches("Connected").count(), 2, "{}", s.screen_text());
+        assert!(
+            read_for(&master, 500).is_empty(),
+            "the rest of the paste went to the new device"
+        );
+        master.write_all(b"back\r\n").unwrap();
+        wait_until("output after replug", || s.screen_text().contains("back"), &s);
+        s.write(b"ok\r".to_vec());
+        let mut got = Vec::new();
+        while !got.ends_with(b"ok\r") {
+            let chunk = read_for(&master, 200);
+            assert!(!chunk.is_empty(), "{got:?}");
+            got.extend(chunk);
+        }
+        drop(s);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Esc while waiting for the device stops waiting; R reconnects when the
+    /// user chooses.
+    #[test]
+    fn stop_waiting_then_reconnect_by_hand() {
+        use crate::session::DownWait;
+        let dir = std::env::temp_dir().join(crate::profiles::new_id("serial-esc"));
+        std::fs::create_dir(&dir).unwrap();
+        let link = dir.join("cu.virtual");
+        let opts = super::SerialOptions {
+            auto_reopen: true,
+            ..Default::default()
+        };
+        // Missing from the start: a failed open also waits when asked to.
+        let s = super::connect_session(link.to_string_lossy().into_owned(), 9600, opts);
+        wait_until(
+            "waiting",
+            || s.down_info().is_some_and(|d| d.wait == DownWait::Device && !d.was_up),
+            &s,
+        );
+        s.write(b"\x1b".to_vec());
+        wait_until(
+            "choice",
+            || s.down_info().is_some_and(|d| d.wait == DownWait::Choice),
+            &s,
+        );
+        let (_master, _slave, path) = pty();
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        std::thread::sleep(Duration::from_millis(700));
+        assert!(!up(&s), "Esc stopped waiting: no reconnection by itself");
+        s.write(b"r".to_vec());
+        wait_until("reconnected by hand", || up(&s), &s);
+        drop(s);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

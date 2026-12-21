@@ -52,7 +52,7 @@ fn candidate_names(host: &str, port: u16) -> Vec<String> {
 }
 
 /// Iterative ASCII case-insensitive glob matcher supporting `*` and `?`.
-fn glob_match_ci(pattern: &str, text: &str) -> bool {
+pub(crate) fn glob_match_ci(pattern: &str, text: &str) -> bool {
     let p = pattern.as_bytes();
     let t = text.as_bytes();
     let (mut pi, mut ti) = (0usize, 0usize);

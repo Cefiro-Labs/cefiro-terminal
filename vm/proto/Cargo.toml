@@ -1,0 +1,13 @@
+[package]
+name = "cefiro-terminal-vm-proto"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "What Cefiro Terminal and its gateway micro-VM agree on: protocol version, typed VPN settings and the checks both sides make"
+
+[dependencies]
+base64 = "0.22"
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+serde_json = "1"

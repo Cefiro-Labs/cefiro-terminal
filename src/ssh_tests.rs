@@ -1,6 +1,7 @@
 //! End-to-end test: a real SSH server (russh) on localhost with a shell that
 //! echoes input and an SFTP subsystem. Exercises Cefiro Terminal's connect flow through
-//! the terminal: host-key prompt, known_hosts, password prompt, certificates, ssh-agent, PTY and SFTP.
+//! the terminal: host-key prompt, known_hosts, password prompt, certificates, ssh-agent, PTY and SFTP,
+//! and several tabs sharing one connection (one sign-in with a second factor, a PTY each).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -22,6 +23,10 @@ struct Srv {
     channels: Arc<Mutex<HashMap<ChannelId, Channel<Msg>>>>,
     pty: Arc<std::sync::Mutex<Option<(u32, u32)>>>,
     shells: Arc<std::sync::Mutex<std::collections::HashSet<ChannelId>>>,
+    /// Columns and rows of each channel's PTY, as last requested.
+    sizes: Arc<std::sync::Mutex<HashMap<ChannelId, (u32, u32)>>>,
+    /// Successful sign-ins of the "mfa" user (keyboard-interactive code).
+    logins: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl russh::server::Handler for Srv {
@@ -55,6 +60,31 @@ impl russh::server::Handler for Srv {
         )
     }
 
+    /// "mfa" signs in with a one-time code only.
+    async fn auth_keyboard_interactive<'a>(
+        &'a mut self,
+        user: &str,
+        _submethods: &str,
+        response: Option<russh::server::Response<'a>>,
+    ) -> Result<Auth, Self::Error> {
+        if user != "mfa" {
+            return Ok(Auth::reject());
+        }
+        let Some(mut answers) = response else {
+            return Ok(Auth::Partial {
+                name: "".into(),
+                instructions: "".into(),
+                prompts: vec![("Verification code: ".into(), false)].into(),
+            });
+        };
+        Ok(if answers.next().as_deref() == Some(b"123456".as_slice()) {
+            self.logins.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Auth::Accept
+        } else {
+            Auth::reject()
+        })
+    }
+
     async fn channel_open_session(
         &mut self,
         channel: Channel<Msg>,
@@ -63,6 +93,39 @@ impl russh::server::Handler for Srv {
     ) -> Result<(), Self::Error> {
         self.channels.lock().await.insert(channel.id(), channel);
         reply.accept().await;
+        Ok(())
+    }
+
+    /// `-L` forwards: connect where asked and pipe.
+    async fn channel_open_direct_tcpip(
+        &mut self,
+        channel: Channel<Msg>,
+        host: &str,
+        port: u32,
+        _orig: &str,
+        _orig_port: u32,
+        reply: ChannelOpenHandle,
+        _s: &mut SrvSession,
+    ) -> Result<(), Self::Error> {
+        let Ok(tcp) = tokio::net::TcpStream::connect((host, port as u16)).await else {
+            reply.reject(russh::ChannelOpenFailure::ConnectFailed).await;
+            return Ok(());
+        };
+        reply.accept().await;
+        tokio::spawn(crate::forward::pipe(tcp, channel.into_stream()));
+        Ok(())
+    }
+
+    async fn window_change_request(
+        &mut self,
+        channel: ChannelId,
+        cols: u32,
+        rows: u32,
+        _pw: u32,
+        _ph: u32,
+        _s: &mut SrvSession,
+    ) -> Result<(), Self::Error> {
+        self.sizes.lock().unwrap().insert(channel, (cols, rows));
         Ok(())
     }
 
@@ -78,6 +141,7 @@ impl russh::server::Handler for Srv {
         s: &mut SrvSession,
     ) -> Result<(), Self::Error> {
         *self.pty.lock().unwrap() = Some((cols, rows));
+        self.sizes.lock().unwrap().insert(channel, (cols, rows));
         s.channel_success(channel)?;
         Ok(())
     }
@@ -173,7 +237,7 @@ impl russh_sftp::server::Handler for Sftp {
 
 // ---- helpers ---------------------------------------------------------------------
 
-fn screen(s: &Session) -> String {
+pub(crate) fn screen(s: &Session) -> String {
     s.screen_text()
 }
 
@@ -198,7 +262,7 @@ fn wait_exited(s: &Session) {
     panic!("la sesión no terminó; pantalla:\n{}", screen(s));
 }
 
-fn wait_for(s: &Session, needle: &str) {
+pub(crate) fn wait_for(s: &Session, needle: &str) {
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(10) {
         if screen(s).contains(needle) {
@@ -368,11 +432,202 @@ fn ssh_end_to_end() {
     certificate_logins(&home, port);
 }
 
+/// Serve `srv` with `host_key` on a free localhost port.
+fn serve(srv: Srv, host_key: russh::keys::PrivateKey) -> u16 {
+    let listener = runtime()
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let config = Arc::new(russh::server::Config {
+        keys: vec![host_key],
+        ..Default::default()
+    });
+    runtime().spawn(async move {
+        while let Ok((sock, _)) = listener.accept().await {
+            let (cfg, h) = (config.clone(), srv.clone());
+            tokio::spawn(async move {
+                if let Ok(running) = russh::server::run_stream(cfg, sock, h).await {
+                    let _ = running.await;
+                }
+            });
+        }
+    });
+    port
+}
+
+/// A TCP echo server on a free localhost port.
+fn echo_server() -> u16 {
+    let echo = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = echo.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for s in echo.incoming().flatten() {
+            std::thread::spawn(move || {
+                let mut r = s.try_clone().unwrap();
+                let mut w = s;
+                let _ = std::io::copy(&mut r, &mut w);
+            });
+        }
+    });
+    port
+}
+
+fn ping(port: u16) {
+    use std::io::{Read, Write};
+    let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    c.write_all(b"ping").unwrap();
+    let mut b = [0u8; 4];
+    c.read_exact(&mut b).unwrap();
+    assert_eq!(&b, b"ping");
+}
+
+pub(crate) fn live_handle(s: &Session) -> crate::ssh::SshHandle {
+    let start = Instant::now();
+    loop {
+        if let Some(h) = s.ssh_handle.lock().unwrap().clone() {
+            return h;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "{}", screen(s));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// "Duplicate over this connection": one sign-in with a second factor, a PTY
+/// of its own per tab, and either tab can close while the other keeps its
+/// shell, SFTP and the forwards. Once the connection is gone, a new one (with
+/// its sign-in) is needed, and a copy then joins that one.
+#[test]
+fn shared_connection_duplicate() {
+    use crate::forward::{Forward, ForwardKind, Status};
+    use crate::session::GridSize;
+    use std::sync::atomic::Ordering::SeqCst;
+    if !isolated_home("dup") {
+        return;
+    }
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap();
+    let key_path = home.join("hostkey");
+    assert!(
+        std::process::Command::new("/usr/bin/ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+            .arg(&key_path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let srv = Srv::default();
+    let (sizes, logins) = (srv.sizes.clone(), srv.logins.clone());
+    let port = serve(srv, russh::keys::load_secret_key(&key_path, None).unwrap());
+    let eport = echo_server();
+    let lport = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let target = SshTarget {
+        host: "127.0.0.1".into(),
+        port,
+        user: "mfa".into(),
+        forwards: vec![Forward {
+            kind: ForwardKind::Local,
+            spec: format!("{lport}:127.0.0.1:{eport}"),
+        }],
+        options: crate::ssh::SshOptions {
+            host_key: crate::ssh::HostKeyPolicy::AcceptNew,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let t1 = connect_session(target);
+    wait_for(&t1, "Verification code");
+    t1.write(b"123456\r".to_vec());
+    wait_for(&t1, "bienvenido");
+    assert_eq!(logins.load(SeqCst), 1);
+    let fw = t1.forwards.clone().unwrap();
+    let start = Instant::now();
+    while !fw.list().iter().all(|e| e.status == Status::Active) {
+        assert!(start.elapsed() < Duration::from_secs(10), "{:?}", fw.list());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    ping(lport);
+
+    // A second shell on the same connection: no prompt, no new sign-in.
+    let mut t2 = crate::ssh::duplicate_session(&t1).unwrap();
+    wait_for(&t2, "bienvenido");
+    assert!(screen(&t2).contains("no new sign-in"), "{}", screen(&t2));
+    assert!(!screen(&t2).contains("Verification code"));
+    assert_eq!(logins.load(SeqCst), 1);
+    assert!(Arc::ptr_eq(&live_handle(&t1), &live_handle(&t2)));
+    assert!(Arc::ptr_eq(
+        &t1.forwards.clone().unwrap(),
+        &t2.forwards.clone().unwrap()
+    ));
+
+    // Each tab sizes its own PTY and gets only its own output.
+    let mut t1 = t1;
+    t1.resize(GridSize { cols: 100, rows: 30 }, 9, 18);
+    t2.resize(GridSize { cols: 132, rows: 43 }, 9, 18);
+    let start = Instant::now();
+    loop {
+        let now: Vec<(u32, u32)> = sizes.lock().unwrap().values().copied().collect();
+        if now.contains(&(100, 30)) && now.contains(&(132, 43)) {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "{now:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    t1.write(b"uno\r".to_vec());
+    t2.write(b"dos\r".to_vec());
+    wait_for(&t1, "uno");
+    wait_for(&t2, "dos");
+    assert!(!screen(&t1).contains("dos") && !screen(&t2).contains("uno"));
+
+    // Closing the first tab leaves the second its shell, the forward and SFTP.
+    drop(t1);
+    std::thread::sleep(Duration::from_millis(400));
+    t2.write(b"sigue\r".to_vec());
+    wait_for(&t2, "sigue");
+    ping(lport);
+    let handle = live_handle(&t2);
+    let home_dir = runtime().block_on(async move {
+        let ch = handle.channel_open_session().await.unwrap();
+        ch.request_subsystem(true, "sftp").await.unwrap();
+        let sftp = russh_sftp::client::SftpSession::new(ch.into_stream()).await.unwrap();
+        sftp.canonicalize(".".to_string()).await.unwrap().to_string()
+    });
+    assert_eq!(home_dir, "/home/tester");
+
+    // With the connection gone there is nothing to share: reconnecting signs
+    // in again, and a copy joins that new connection.
+    t2.write(b"corta\r".to_vec());
+    wait_for(&t2, "Press R");
+    assert!(crate::ssh::duplicate_session(&t2).is_err());
+    t2.write(b"r".to_vec());
+    wait_for(&t2, "Verification code");
+    t2.write(b"123456\r".to_vec());
+    wait_count(&t2, "bienvenido", 2);
+    assert_eq!(logins.load(SeqCst), 2);
+    let t3 = crate::ssh::duplicate_session(&t2).unwrap();
+    wait_for(&t3, "bienvenido");
+    assert_eq!(logins.load(SeqCst), 2);
+    let start = Instant::now();
+    while !fw.list().iter().all(|e| e.status == Status::Active) {
+        assert!(start.elapsed() < Duration::from_secs(10), "{:?}", fw.list());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // Closing the copy leaves the original as it was.
+    drop(t3);
+    std::thread::sleep(Duration::from_millis(400));
+    t2.write(b"vale\r".to_vec());
+    wait_for(&t2, "vale");
+    ping(lport);
+    drop(t2);
+}
+
 /// Keep the test agent in the foreground so even a failed assertion stops it.
-struct TestAgent(std::process::Child);
+pub(crate) struct TestAgent(std::process::Child);
 
 impl TestAgent {
-    fn start(socket: &std::path::Path) -> Self {
+    pub(crate) fn start(socket: &std::path::Path) -> Self {
         let mut agent = Self(
             std::process::Command::new("/usr/bin/ssh-agent")
                 .args(["-D", "-a"])
@@ -486,7 +741,7 @@ fn certificate_logins(home: &std::path::Path, port: u16) {
 }
 
 /// Keep the real ~/.ssh/known_hosts untouched.
-fn isolated_home(tag: &str) -> bool {
+pub(crate) fn isolated_home(tag: &str) -> bool {
     let test = std::thread::current().name().unwrap().to_owned();
     if std::env::var("CEFIRO_TEST_CHILD").as_deref() == Ok(test.as_str()) {
         return true;
@@ -746,7 +1001,8 @@ fn real_openssh_extras() {
     let sock = home.join("agent.sock");
     let _agent = TestAgent::start(&sock);
 
-    // Echo server as the forward destination; free ports for the listeners.
+    // Echo server on this Mac, reached through -R; the other forwards go to
+    // that listener on the server, so it can run anywhere (a container).
     let echo = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let eport = echo.local_addr().unwrap().port();
     std::thread::spawn(move || {
@@ -779,7 +1035,7 @@ fn real_openssh_extras() {
         forwards: vec![
             Forward {
                 kind: ForwardKind::Local,
-                spec: format!("{pl}:127.0.0.1:{eport}"),
+                spec: format!("{pl}:127.0.0.1:{pr}"),
             },
             Forward {
                 kind: ForwardKind::Dynamic,
@@ -794,6 +1050,7 @@ fn real_openssh_extras() {
         proxy: crate::proxy::Proxy {
             kind: crate::proxy::ProxyKind::Command,
             value: "nc %h %p".into(),
+            ..Default::default()
         },
         ..Default::default()
     };
@@ -814,15 +1071,15 @@ fn real_openssh_extras() {
         c.read_exact(&mut b).unwrap();
         assert_eq!(&b, b"ping");
     };
-    ping(std::net::TcpStream::connect(("127.0.0.1", pl)).unwrap()); // -L
-    ping(std::net::TcpStream::connect(("127.0.0.1", pr)).unwrap()); // -R (server listens here too)
+    ping(std::net::TcpStream::connect(("127.0.0.1", pl)).unwrap()); // -L, then -R back
     runtime().block_on(async {
         // -D through our own SOCKS client.
         let p = crate::proxy::Proxy {
             kind: crate::proxy::ProxyKind::Socks5,
             value: format!("127.0.0.1:{pd}"),
+            ..Default::default()
         };
-        let mut c = crate::proxy::connect(&p, "127.0.0.1", eport, "u").await.unwrap();
+        let mut c = crate::proxy::connect(&p, "127.0.0.1", pr, "u").await.unwrap();
         c.write_all(b"ping").await.unwrap();
         let mut b = [0u8; 4];
         c.read_exact(&mut b).await.unwrap();
@@ -834,7 +1091,7 @@ fn real_openssh_extras() {
     fw.add(
         Forward {
             kind: ForwardKind::Local,
-            spec: format!("{plive}:127.0.0.1:{eport}"),
+            spec: format!("{plive}:127.0.0.1:{pr}"),
         },
         handle.clone(),
     )

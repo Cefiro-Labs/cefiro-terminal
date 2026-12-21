@@ -6,11 +6,21 @@
 //! 2FA), routes through Cefiro Terminal gateways (VPN, SSH jump, proxy), and verifies
 //! self-signed Proxmox TLS certificates via Trust-On-First-Use (TOFU) pinned
 //! per gateway in `~/.config/cefiro-terminal/proxmox_known_hosts`.
+//!
+//! Password sign-ins get an API ticket that is kept in memory only, per
+//! account, host, port and route, and reused and renewed by the dashboard,
+//! the editor and consoles (so a 2FA code is typed once per ticket). A ticket
+//! that expires while reading is replaced once; a request that changes
+//! something (a power action, a snapshot, an ISO) is sent once and never
+//! repeated. Also here: snapshots and CD/DVD media of a guest, followed as
+//! server tasks (UPID) to their end, and SPICE viewer files routed through
+//! the gateway.
 
+use std::collections::HashMap;
 use std::io::Write;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
@@ -20,10 +30,11 @@ use crate::profiles::Launch;
 use crate::remote::{Input, Remote};
 use crate::session::{GridSize, Resizer, Session};
 use crate::ssh::{ChanReader, ChanWriter, Tty, runtime};
+pub use crate::web::AccessError;
 pub use crate::web::ListError;
 use crate::web::{
-    HttpResponse, Service, TlsStream, WsConn, WsMsg, connect_tls, host_header, http_request_keepalive,
-    open_verified_tls, url_encode, verify_tofu_interactive, verify_tofu_non_interactive, ws_into_byte_stream,
+    BoxStream, HttpResponse, Service, WsConn, WsMsg, connect_tls, host_header, http_request_keepalive, open_checked,
+    open_verified_tls, url_encode, verify_tofu_interactive, ws_into_byte_stream,
 };
 
 /// Certificates of Proxmox servers are pinned in `~/.config/cefiro-terminal/proxmox_known_hosts`.
@@ -263,6 +274,10 @@ pub struct ClusterSnapshot {
     pub(crate) probes: ProbeCache,
     /// Additional node IPs discovered in a cluster (for automatic failover).
     pub fallback_hosts: Vec<String>,
+    /// Console detections still being read (see [`discover`]).
+    pub pending_probes: Vec<ProbeResult>,
+    /// What reading it took.
+    pub stats: RefreshStats,
 }
 
 /// Authentication method against the Proxmox VE API.
@@ -454,6 +469,7 @@ pub fn connect_session_with_snapshot(target: ProxmoxTarget, snapshot: Option<&[u
     }
     let (screen_tx, screen_rx) = flume::bounded::<Vec<u8>>(256);
     let (keys_tx, keys_rx) = flume::unbounded::<Vec<u8>>();
+    let backlog = keys_tx.downgrade();
     let (resize_tx, resize_rx) = flume::unbounded::<GridSize>();
     let snap = (target.console != ConsoleKind::Novnc).then_some(snapshot).flatten();
     let mut session = Session::from_streams_with_snapshot(
@@ -466,6 +482,7 @@ pub fn connect_session_with_snapshot(target: ProxmoxTarget, snapshot: Option<&[u
         Box::new(TermResizer(resize_tx)),
         snap,
     );
+    session.watch_backlog(backlog);
     session.launch = Some(Launch::Proxmox(target.clone()));
     let (remote, input) = Remote::new(session.waker());
     {
@@ -570,10 +587,29 @@ struct ApiClient {
     hh: String,
     user: String,
     gateway: Option<crate::gateway::Gateway>,
-    conn: Option<(TlsStream, Vec<u8>)>,
+    conn: Option<(BoxStream, Vec<u8>)>,
+    /// When the connection last carried something.
+    used: Instant,
+    /// Requests sent, for the dashboard's request count.
+    sent: usize,
 }
 
+/// Proxmox closes a connection that is idle for 5 seconds.
+#[cfg(not(test))]
+const MAX_IDLE: Duration = Duration::from_secs(3);
+#[cfg(test)]
+const MAX_IDLE: Duration = Duration::from_millis(300);
+
 impl ApiClient {
+    /// Forget a connection that has been idle too long (while the user was
+    /// answering something): a request that changes things is sent only once,
+    /// so it must not go out on one the server may have closed.
+    fn drop_idle(&mut self, method: &str) {
+        if method != "GET" && self.used.elapsed() > MAX_IDLE {
+            self.conn = None;
+        }
+    }
+
     fn new(host: String, port: u16, user: String, gateway: Option<crate::gateway::Gateway>) -> Self {
         let hh = host_header(&host, port);
         Self {
@@ -583,7 +619,25 @@ impl ApiClient {
             user,
             gateway,
             conn: None,
+            used: Instant::now(),
+            sent: 0,
         }
+    }
+
+    /// Another connection to the same host, for requests in parallel.
+    async fn sibling(&self) -> std::result::Result<ApiClient, ListError> {
+        let mut other = ApiClient::new(self.host.clone(), self.port, self.user.clone(), self.gateway.clone());
+        let stream = open_checked(
+            &SERVICE,
+            other.gateway.as_ref(),
+            &other.host,
+            other.port,
+            &other.user,
+            None,
+        )
+        .await?;
+        other.conn = Some((stream, Vec::with_capacity(2048)));
+        Ok(other)
     }
 
     async fn request_non_interactive(
@@ -593,19 +647,19 @@ impl ApiClient {
         headers: &[(&str, &str)],
         body: &str,
     ) -> std::result::Result<HttpResponse, ListError> {
+        self.drop_idle(method);
         for attempt in 0..2 {
             let reused = self.conn.is_some();
             if self.conn.is_none() {
-                let (stream, obs) =
-                    connect_tls(&SERVICE, self.gateway.as_ref(), &self.host, self.port, &self.user, None)
-                        .await
-                        .map_err(|e| ListError::Other(format!("{e:#}")))?;
-                verify_tofu_non_interactive(&SERVICE, self.gateway.as_ref(), &self.host, self.port, &obs)?;
+                let stream =
+                    open_checked(&SERVICE, self.gateway.as_ref(), &self.host, self.port, &self.user, None).await?;
                 self.conn = Some((stream, Vec::with_capacity(2048)));
             }
+            self.sent += 1;
             let (stream, buf) = self.conn.as_mut().unwrap();
             match http_request_keepalive(stream, buf, method, path, &self.hh, headers, body, true).await {
                 Ok(resp) => {
+                    self.used = Instant::now();
                     if !resp.keep_alive {
                         self.conn = None;
                     }
@@ -631,16 +685,19 @@ impl ApiClient {
         body: &str,
         tty: &Tty,
     ) -> Result<HttpResponse> {
+        self.drop_idle(method);
         for attempt in 0..2 {
             let reused = self.conn.is_some();
             if self.conn.is_none() {
                 let stream =
                     open_verified_tls(&SERVICE, self.gateway.as_ref(), &self.host, self.port, &self.user, tty).await?;
-                self.conn = Some((stream, Vec::with_capacity(2048)));
+                self.conn = Some((Box::new(stream), Vec::with_capacity(2048)));
             }
+            self.sent += 1;
             let (stream, buf) = self.conn.as_mut().unwrap();
             match http_request_keepalive(stream, buf, method, path, &self.hh, headers, body, true).await {
                 Ok(resp) => {
+                    self.used = Instant::now();
                     if !resp.keep_alive {
                         self.conn = None;
                     }
@@ -1095,10 +1152,12 @@ async fn open_interactive_client(target: &ProxmoxTarget, tty: &Tty) -> Result<Ap
         .await
         {
             Ok((stream, obs)) => {
+                let connected = Instant::now();
                 // Never fall back past a certificate mismatch or user refusal.
                 verify_tofu_interactive(&SERVICE, target.gateway.as_ref(), host, target.port, &obs, tty).await?;
                 let mut api = ApiClient::new(host.clone(), target.port, target.user.clone(), target.gateway.clone());
-                api.conn = Some((stream, Vec::with_capacity(2048)));
+                api.conn = Some((Box::new(stream), Vec::with_capacity(2048)));
+                api.used = connected;
                 return Ok(api);
             }
             Err(e) => last_err = Some(e),
@@ -1116,6 +1175,32 @@ async fn authenticate_interactive(
     let user = target.user.trim();
     if user.is_empty() {
         bail!("{}", tr!("Proxmox user or API token ID is required"));
+    }
+    // A ticket the dashboard (or another console) holds for this account,
+    // host and route: renewed, it needs neither the password nor a code.
+    if target.auth == ProxmoxAuth::Password {
+        let username = pve_username(user);
+        let slot = TicketSlot::new(&username, &api.host, target.port, target.gateway.as_ref());
+        let digest = saved.as_deref().filter(|s| !s.is_empty()).map(secret_digest);
+        if let Some(Cached::Fresh(t) | Cached::Renew(t)) = cached_ticket(&slot, digest.as_ref()) {
+            let body = format!(
+                "username={}&password={}",
+                url_encode(&t.username),
+                url_encode(&t.ticket)
+            );
+            let resp = api
+                .request_interactive("POST", "/api2/json/access/ticket", &[], &body, tty)
+                .await?;
+            if (200..300).contains(&resp.status)
+                && let Ok(data) = parse_pve_json(&resp)
+                && let Ok(renewed) = ticket_from(&data, &t.username, t.secret)
+            {
+                let creds = renewed.creds();
+                keep_ticket(&slot, renewed);
+                return Ok((creds, None));
+            }
+            forget_ticket(&slot);
+        }
     }
     let mut newly_typed: Option<String> = None;
     let secret = match saved.clone() {
@@ -1139,11 +1224,8 @@ async fn authenticate_interactive(
             Ok((AuthCreds::ApiToken { header }, newly_typed))
         }
         ProxmoxAuth::Password => {
-            let username = if user.contains('@') {
-                user.to_string()
-            } else {
-                format!("{user}@pam")
-            };
+            let username = pve_username(user);
+            let slot = TicketSlot::new(&username, &api.host, target.port, target.gateway.as_ref());
             let body = format!("username={}&password={}", url_encode(&username), url_encode(&secret));
             let resp = api
                 .request_interactive("POST", "/api2/json/access/ticket", &[], &body, tty)
@@ -1163,17 +1245,19 @@ async fn authenticate_interactive(
                     .get("ticket")
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| anyhow!("Proxmox TFA challenge missing ticket"))?;
+                if tfa_takes_code(challenge) == Some(false) {
+                    bail!(
+                        "{}",
+                        tr!(
+                            "This account's second factor is a security key (WebAuthn), which only a browser can use. Use an API token for the dashboard."
+                        )
+                    );
+                }
                 let code = tty.read_line(tr!("Proxmox 2FA / TOTP code: "), true).await?;
-                let code = code.trim();
-                let tfa_pass = if code.contains(':') {
-                    code.to_string()
-                } else {
-                    format!("totp:{code}")
-                };
                 let body2 = format!(
                     "username={}&password={}&tfa-challenge={}",
                     url_encode(&username),
-                    url_encode(&tfa_pass),
+                    url_encode(&tfa_response(&code)),
                     url_encode(challenge)
                 );
                 let resp2 = api
@@ -1182,24 +1266,243 @@ async fn authenticate_interactive(
                 data = parse_pve_json(&resp2)?;
             }
 
-            let ticket = data
-                .get("ticket")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| anyhow!("Proxmox login response missing ticket"))?;
-            let csrf = data
-                .get("CSRFPreventionToken")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            Ok((
-                AuthCreds::Ticket {
-                    cookie: format!("PVEAuthCookie={ticket}"),
-                    csrf,
-                },
-                newly_typed,
-            ))
+            let ticket = ticket_from(&data, &username, secret_digest(&secret))?;
+            let creds = ticket.creds();
+            // Kept for the dashboard and other consoles of this account and route.
+            keep_ticket(&slot, ticket);
+            Ok((creds, newly_typed))
         }
     }
+}
+
+// ---- API tickets -------------------------------------------------------------
+
+/// A Proxmox user as the API spells it (`root` → `root@pam`).
+fn pve_username(user: &str) -> String {
+    let user = user.trim();
+    if user.contains('@') {
+        user.to_string()
+    } else {
+        format!("{user}@pam")
+    }
+}
+
+/// The `password` of a second-factor answer: `totp:123456` for digits, a
+/// YubiKey OTP (44 modhex letters) as `yubico:…`, anything else as a
+/// recovery key; `type:value` as typed.
+fn tfa_response(code: &str) -> String {
+    let code: String = code.split_whitespace().collect();
+    if code.contains(':') {
+        code
+    } else if code.chars().all(|c| c.is_ascii_digit()) {
+        format!("totp:{code}")
+    } else if code.len() == 44 && code.chars().all(|c| "cbdefghijklnrtuv".contains(c)) {
+        format!("yubico:{code}")
+    } else {
+        format!("recovery:{code}")
+    }
+}
+
+/// Whether the 2FA challenge in `ticket` (`PVE:!tfa!{json}:…`) takes a
+/// typed code (TOTP, YubiKey OTP or a recovery key). `None` when it can't
+/// tell (an older server), so the code is asked for anyway.
+fn tfa_takes_code(ticket: &str) -> Option<bool> {
+    let raw = ticket.split(':').find_map(|p| p.strip_prefix("!tfa!"))?;
+    let mut bytes = Vec::with_capacity(raw.len());
+    let mut it = raw.bytes();
+    while let Some(b) = it.next() {
+        if b == b'%' {
+            let hex = [it.next()?, it.next()?];
+            bytes.push(u8::from_str_radix(std::str::from_utf8(&hex).ok()?, 16).ok()?);
+        } else {
+            bytes.push(b);
+        }
+    }
+    let challenge: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let obj = challenge.as_object()?;
+    Some(["totp", "yubico", "recovery"].iter().any(|k| {
+        obj.get(*k).is_some_and(|v| {
+            json_is_truthy(v)
+                || v.as_str().is_some_and(|s| s != "unavailable")
+                || v.as_array().is_some_and(|a| !a.is_empty())
+        })
+    }))
+}
+
+/// Whose a ticket is: one account on one host and port, reached one way (the
+/// gateway chain). Tickets are kept in memory only.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct TicketKey {
+    user: String,
+    host: String,
+    port: u16,
+    route: String,
+}
+
+#[derive(Default)]
+struct Tickets {
+    kept: HashMap<TicketKey, Ticket>,
+    /// How many times each account was signed out.
+    signed_out: HashMap<TicketKey, u64>,
+}
+
+/// Where a request keeps the ticket it signs in with: nowhere, if the
+/// account is signed out while it is under way.
+#[derive(Debug, Clone)]
+struct TicketSlot {
+    key: TicketKey,
+    signed_out: u64,
+}
+
+impl TicketSlot {
+    fn new(username: &str, host: &str, port: u16, gateway: Option<&crate::gateway::Gateway>) -> Self {
+        let key = TicketKey::new(username, host, port, gateway);
+        let signed_out = tickets().signed_out.get(&key).copied().unwrap_or_default();
+        TicketSlot { key, signed_out }
+    }
+}
+
+impl TicketKey {
+    fn new(username: &str, host: &str, port: u16, gateway: Option<&crate::gateway::Gateway>) -> Self {
+        TicketKey {
+            user: username.to_string(),
+            host: host
+                .trim()
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .to_ascii_lowercase(),
+            port,
+            route: route_id(gateway),
+        }
+    }
+}
+
+/// The gateways a connection crosses, as an id (empty: from the Mac).
+fn route_id(gateway: Option<&crate::gateway::Gateway>) -> String {
+    gateway
+        .map(|g| g.hops().iter().map(|h| h.rdp_key_prefix()).collect::<String>())
+        .unwrap_or_default()
+}
+
+#[derive(Debug, Clone)]
+struct Ticket {
+    ticket: String,
+    csrf: String,
+    /// The user as Proxmox spells it, to renew the ticket.
+    username: String,
+    issued: Instant,
+    /// SHA-256 of the password it was obtained with: another password means
+    /// the credentials changed, and the ticket is dropped.
+    secret: [u8; 32],
+}
+
+impl Ticket {
+    fn creds(&self) -> AuthCreds {
+        AuthCreds::Ticket {
+            cookie: format!("PVEAuthCookie={}", self.ticket),
+            csrf: self.csrf.clone(),
+        }
+    }
+}
+
+/// Proxmox tickets last two hours. One is used as it is for an hour, then
+/// renewed (a valid ticket stands in for the password and asks for no
+/// second factor) until shortly before it expires, and dropped after.
+const TICKET_REUSE: Duration = Duration::from_secs(60 * 60);
+const TICKET_LIFETIME: Duration = Duration::from_secs(115 * 60);
+
+static TICKETS: LazyLock<Mutex<Tickets>> = LazyLock::new(Default::default);
+
+fn tickets() -> std::sync::MutexGuard<'static, Tickets> {
+    TICKETS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn secret_digest(secret: &str) -> [u8; 32] {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(secret.as_bytes()).into()
+}
+
+enum Cached {
+    /// Use it as it is.
+    Fresh(Ticket),
+    /// Renew it first.
+    Renew(Ticket),
+}
+
+/// The ticket kept for `slot`, if it has not expired and came from `secret`
+/// (`None`: whichever). An expired one is forgotten; one from another
+/// password stays for whoever has that password, which may be the good one.
+fn cached_ticket(slot: &TicketSlot, secret: Option<&[u8; 32]>) -> Option<Cached> {
+    let mut map = tickets();
+    let t = map.kept.get(&slot.key)?;
+    let age = t.issued.elapsed();
+    if age >= TICKET_LIFETIME {
+        map.kept.remove(&slot.key);
+        return None;
+    }
+    if secret.is_some_and(|s| *s != t.secret) {
+        return None;
+    }
+    let t = t.clone();
+    Some(if age < TICKET_REUSE {
+        Cached::Fresh(t)
+    } else {
+        Cached::Renew(t)
+    })
+}
+
+fn keep_ticket(slot: &TicketSlot, ticket: Ticket) {
+    let mut map = tickets();
+    if map.signed_out.get(&slot.key).copied().unwrap_or_default() == slot.signed_out {
+        map.kept.insert(slot.key.clone(), ticket);
+    }
+}
+
+fn forget_ticket(slot: &TicketSlot) {
+    tickets().kept.remove(&slot.key);
+}
+
+/// Sign `target`'s account out: forget its tickets on its hosts (and
+/// `also`, the host that last answered) through its route. The next request
+/// signs in again, with a new code if the account has 2FA.
+pub fn sign_out(target: &ProxmoxTarget, also: Option<&str>) {
+    let username = pve_username(&target.user);
+    let mut hosts: Vec<String> = candidate_hosts(&target.host, &target.fallback_hosts);
+    hosts.extend(also.map(String::from));
+    let mut map = tickets();
+    for h in &hosts {
+        let key = TicketKey::new(&username, h, target.port, target.gateway.as_ref());
+        map.kept.remove(&key);
+        *map.signed_out.entry(key).or_default() += 1;
+    }
+}
+
+/// The ticket in a `/access/ticket` answer.
+fn ticket_from(data: &serde_json::Value, username: &str, secret: [u8; 32]) -> Result<Ticket> {
+    if data.get("NeedTFA").is_some_and(json_is_truthy) {
+        bail!("Proxmox login still needs a second factor");
+    }
+    let ticket = data
+        .get("ticket")
+        .and_then(|v| v.as_str())
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| anyhow!("Proxmox login response missing ticket"))?;
+    Ok(Ticket {
+        ticket: ticket.to_string(),
+        csrf: data
+            .get("CSRFPreventionToken")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        username: data
+            .get("username")
+            .and_then(|v| v.as_str())
+            .filter(|u| !u.is_empty())
+            .unwrap_or(username)
+            .to_string(),
+        issued: Instant::now(),
+        secret,
+    })
 }
 
 fn resource_api_segment(resource: ResourceKind) -> Option<&'static str> {
@@ -1609,86 +1912,272 @@ async fn run_termproxy_ws<S: AsyncRead + AsyncWrite + Unpin>(
 
 // ---- Non-interactive API helpers (Dashboard, Editor, Power Actions) ---------
 
-async fn connect_non_interactive_client(
-    host: &str,
-    port: u16,
-    fallback_hosts: &[String],
-    auth: ProxmoxAuth,
-    user: &str,
-    secret: &str,
-    gateway: Option<&crate::gateway::Gateway>,
-) -> std::result::Result<(ApiClient, AuthCreds), ListError> {
-    let hosts = candidate_hosts(host, fallback_hosts);
-    let secret = if auth == ProxmoxAuth::ApiToken {
-        secret.trim()
-    } else {
-        secret
-    };
-    let user = user.trim();
-    if hosts.is_empty() {
-        return Err(ListError::Other(tr!("Host is required").into()));
-    }
-    if user.is_empty() || secret.is_empty() {
-        return Err(ListError::Other(tr!("User and password/token are required").into()));
-    }
+/// How the dashboard and the editor reach a Proxmox account.
+#[derive(Clone, Copy)]
+pub struct Access<'a> {
+    pub host: &'a str,
+    pub port: u16,
+    pub fallback_hosts: &'a [String],
+    pub auth: ProxmoxAuth,
+    pub user: &'a str,
+    pub secret: &'a str,
+    /// One-time code for an account with 2FA (`123456`, or `recovery:…`).
+    pub otp: Option<&'a str>,
+    pub gateway: Option<&'a crate::gateway::Gateway>,
+}
 
-    let mut last_err: Option<ListError> = None;
-    let mut chosen: Option<ApiClient> = None;
-    for h in hosts {
-        match connect_tls(&SERVICE, gateway, &h, port, user, None).await {
-            Ok((stream, obs)) => {
-                // Certificate errors never silently fall back to another host.
-                verify_tofu_non_interactive(&SERVICE, gateway, &h, port, &obs)?;
-                let mut client = ApiClient::new(h, port, user.to_string(), gateway.cloned());
-                client.conn = Some((stream, Vec::with_capacity(2048)));
-                chosen = Some(client);
-                break;
-            }
-            Err(e) => last_err = Some(ListError::Other(format!("{e:#}"))),
+impl<'a> Access<'a> {
+    pub fn of(target: &'a ProxmoxTarget, secret: &'a str) -> Self {
+        Access {
+            host: &target.host,
+            port: target.port,
+            fallback_hosts: &target.fallback_hosts,
+            auth: target.auth,
+            user: &target.user,
+            secret,
+            otp: None,
+            gateway: target.gateway.as_ref(),
         }
     }
-    let mut api = chosen.ok_or_else(|| last_err.unwrap_or_else(|| ListError::Other(tr!("Host is required").into())))?;
+}
 
-    let creds = match auth {
-        ProxmoxAuth::ApiToken => AuthCreds::ApiToken {
-            header: format!("PVEAPIToken={user}={secret}"),
-        },
-        ProxmoxAuth::Password => {
-            let username = if user.contains('@') {
-                user.to_string()
-            } else {
-                format!("{user}@pam")
-            };
-            let body = format!("username={}&password={}", url_encode(&username), url_encode(secret));
-            let resp = api
-                .request_non_interactive("POST", "/api2/json/access/ticket", &[], &body)
+/// What the editor says when an account asks for a code it can't type.
+fn needs_code_message() -> &'static str {
+    tr!("This account requires 2FA; use an API token to load the VM list, or enter node & VMID manually.")
+}
+
+fn rejected_credentials() -> AccessError {
+    ListError::Rejected(tr!("Proxmox rejected the credentials.").into()).into()
+}
+
+/// A signed-in connection of the dashboard or the editor.
+struct Pve {
+    api: ApiClient,
+    creds: AuthCreds,
+    /// With a password: the ticket's key, the user and the password, to sign
+    /// in again once if the ticket expires while reading.
+    relogin: Option<(TicketSlot, String, String)>,
+}
+
+impl Pve {
+    /// Connect to the first host that answers (a certificate problem stops
+    /// there, never falling back to another host) and sign in, reusing or
+    /// renewing the account's ticket.
+    async fn open(a: &Access<'_>) -> std::result::Result<Pve, AccessError> {
+        let hosts = candidate_hosts(a.host, a.fallback_hosts);
+        let secret = if a.auth == ProxmoxAuth::ApiToken {
+            a.secret.trim()
+        } else {
+            a.secret
+        };
+        let user = a.user.trim();
+        if hosts.is_empty() {
+            return Err(ListError::Other(tr!("Host is required").into()).into());
+        }
+        if user.is_empty() || secret.is_empty() {
+            return Err(ListError::Other(tr!("User and password/token are required").into()).into());
+        }
+        let mut last_err: Option<ListError> = None;
+        let mut chosen: Option<ApiClient> = None;
+        for h in hosts {
+            match open_checked(&SERVICE, a.gateway, &h, a.port, user, None).await {
+                Ok(stream) => {
+                    let mut client = ApiClient::new(h, a.port, user.to_string(), a.gateway.cloned());
+                    client.conn = Some((stream, Vec::with_capacity(2048)));
+                    chosen = Some(client);
+                    break;
+                }
+                Err(e @ ListError::UntrustedCert { .. }) => return Err(e.into()),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        let mut api =
+            chosen.ok_or_else(|| last_err.unwrap_or_else(|| ListError::Other(tr!("Host is required").into())))?;
+        match a.auth {
+            ProxmoxAuth::ApiToken => Ok(Pve {
+                api,
+                creds: AuthCreds::ApiToken {
+                    header: format!("PVEAPIToken={user}={secret}"),
+                },
+                relogin: None,
+            }),
+            ProxmoxAuth::Password => {
+                let username = pve_username(user);
+                let slot = TicketSlot::new(&username, &api.host, a.port, a.gateway);
+                let digest = secret_digest(secret);
+                let creds = match cached_ticket(&slot, Some(&digest)) {
+                    Some(Cached::Fresh(t)) => t.creds(),
+                    Some(Cached::Renew(t)) => match renew_ticket(&mut api, &slot, &t).await? {
+                        Some(c) => c,
+                        None => ticket_login(&mut api, &slot, &username, secret, a.otp).await?,
+                    },
+                    None => ticket_login(&mut api, &slot, &username, secret, a.otp).await?,
+                };
+                Ok(Pve {
+                    api,
+                    creds,
+                    relogin: Some((slot, username, secret.to_string())),
+                })
+            }
+        }
+    }
+
+    /// Another connection with the same sign-in, for reading in parallel.
+    async fn sibling(&self) -> std::result::Result<Pve, ListError> {
+        Ok(Pve {
+            api: self.api.sibling().await?,
+            creds: self.creds.clone(),
+            relogin: None,
+        })
+    }
+
+    /// Read `path`. A ticket that expired (or was revoked) meanwhile is
+    /// replaced once, signing in again; a second refusal means the
+    /// credentials are no good.
+    async fn get(&mut self, path: &str) -> std::result::Result<HttpResponse, AccessError> {
+        let resp = self
+            .api
+            .request_non_interactive("GET", path, &self.creds.headers(false), "")
+            .await?;
+        if resp.status != 401 {
+            return Ok(resp);
+        }
+        if let Some((slot, username, secret)) = self.relogin.take() {
+            forget_ticket(&slot);
+            self.creds = ticket_login(&mut self.api, &slot, &username, &secret, None).await?;
+            let resp = self
+                .api
+                .request_non_interactive("GET", path, &self.creds.headers(false), "")
                 .await?;
-            if resp.status == 401 {
-                return Err(ListError::Rejected(tr!("Proxmox rejected the credentials.").into()));
-            }
-            let data = parse_pve_json(&resp).map_err(|e| ListError::Other(format!("{e:#}")))?;
-            if data.get("NeedTFA").is_some_and(json_is_truthy) {
-                return Err(ListError::Other(
-                    tr!("This account requires 2FA; use an API token to load the VM list, or enter node & VMID manually.")
-                        .into(),
-                ));
-            }
-            let ticket = data
-                .get("ticket")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| ListError::Other("Proxmox login missing ticket".into()))?;
-            let csrf = data
-                .get("CSRFPreventionToken")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            AuthCreds::Ticket {
-                cookie: format!("PVEAuthCookie={ticket}"),
-                csrf,
+            if resp.status != 401 {
+                return Ok(resp);
             }
         }
-    };
-    Ok((api, creds))
+        Err(rejected_credentials())
+    }
+
+    /// Read `path` and its `data`.
+    async fn get_json(&mut self, path: &str) -> std::result::Result<serde_json::Value, AccessError> {
+        let resp = self.get(path).await?;
+        parse_pve_json(&resp).map_err(|e| ListError::Other(format!("{e:#}")).into())
+    }
+
+    /// Send a request that changes something: once, and never again — not
+    /// after an expired ticket (nothing was done then: sign in and retry),
+    /// nor after a dropped connection (it may have been done).
+    async fn change(
+        &mut self,
+        method: &str,
+        path: &str,
+        body: &str,
+    ) -> std::result::Result<serde_json::Value, AccessError> {
+        let resp = self
+            .api
+            .request_non_interactive(method, path, &self.creds.headers(true), body)
+            .await?;
+        if resp.status == 401 {
+            if let Some((slot, ..)) = &self.relogin {
+                forget_ticket(slot);
+            }
+            return Err(ListError::Other(
+                tr!("The Proxmox session expired before the request was carried out; nothing was changed. Try again.")
+                    .into(),
+            )
+            .into());
+        }
+        parse_pve_json(&resp).map_err(|e| ListError::Other(format!("{e:#}")).into())
+    }
+
+    fn requests(&self) -> usize {
+        self.api.sent
+    }
+}
+
+/// Sign in with the password (and `otp` when the account has 2FA) for a new
+/// ticket, kept in `slot`.
+async fn ticket_login(
+    api: &mut ApiClient,
+    slot: &TicketSlot,
+    username: &str,
+    secret: &str,
+    otp: Option<&str>,
+) -> std::result::Result<AuthCreds, AccessError> {
+    let body = format!("username={}&password={}", url_encode(username), url_encode(secret));
+    let resp = api
+        .request_non_interactive("POST", "/api2/json/access/ticket", &[], &body)
+        .await?;
+    if resp.status == 401 {
+        return Err(rejected_credentials());
+    }
+    let mut data = parse_pve_json(&resp).map_err(|e| ListError::Other(format!("{e:#}")))?;
+    if data.get("NeedTFA").is_some_and(json_is_truthy) {
+        let challenge = data
+            .get("ticket")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| ListError::Other("Proxmox TFA challenge missing ticket".into()))?;
+        if tfa_takes_code(challenge) == Some(false) {
+            return Err(ListError::Other(
+                tr!("This account's second factor is a security key (WebAuthn), which only a browser can use. Use an API token for the dashboard.").into(),
+            )
+            .into());
+        }
+        let Some(code) = otp.map(str::trim).filter(|c| !c.is_empty()) else {
+            return Err(AccessError::NeedsCode { rejected: false });
+        };
+        let body = format!(
+            "username={}&password={}&tfa-challenge={}",
+            url_encode(username),
+            url_encode(&tfa_response(code)),
+            url_encode(challenge)
+        );
+        let resp = api
+            .request_non_interactive("POST", "/api2/json/access/ticket", &[], &body)
+            .await?;
+        if matches!(resp.status, 401 | 403) {
+            return Err(AccessError::NeedsCode { rejected: true });
+        }
+        data = parse_pve_json(&resp).map_err(|e| ListError::Other(format!("{e:#}")))?;
+        if data.get("NeedTFA").is_some_and(json_is_truthy) {
+            return Err(AccessError::NeedsCode { rejected: true });
+        }
+    }
+    let ticket = ticket_from(&data, username, secret_digest(secret))?;
+    let creds = ticket.creds();
+    keep_ticket(slot, ticket);
+    Ok(creds)
+}
+
+/// Renew ticket `t`; `None` when Proxmox no longer takes it (it is then
+/// forgotten, and the caller signs in again).
+async fn renew_ticket(
+    api: &mut ApiClient,
+    slot: &TicketSlot,
+    t: &Ticket,
+) -> std::result::Result<Option<AuthCreds>, AccessError> {
+    let body = format!(
+        "username={}&password={}",
+        url_encode(&t.username),
+        url_encode(&t.ticket)
+    );
+    let resp = api
+        .request_non_interactive("POST", "/api2/json/access/ticket", &[], &body)
+        .await?;
+    let renewed = (200..300)
+        .contains(&resp.status)
+        .then(|| parse_pve_json(&resp).ok())
+        .flatten()
+        .and_then(|data| ticket_from(&data, &t.username, t.secret).ok());
+    match renewed {
+        Some(n) => {
+            let creds = n.creds();
+            keep_ticket(slot, n);
+            Ok(Some(creds))
+        }
+        None => {
+            forget_ticket(slot);
+            Ok(None)
+        }
+    }
 }
 
 // Only a dashboard retains probes. Manual detection and console opens
@@ -1699,11 +2188,57 @@ pub(crate) struct ProbeCache {
     entries: std::collections::BTreeMap<String, (std::time::Instant, ConsoleProbe)>,
 }
 
+/// How long the dashboard trusts a console detection while the guest keeps
+/// its name and state (a start or stop reads it again).
+const PROBE_TTL: Duration = Duration::from_secs(5 * 60);
+
 impl ProbeCache {
     fn lookup(&self, host: &str, path: &str) -> Option<(std::time::Instant, ConsoleProbe)> {
         let (when, probe) = self.entries.get(path)?;
-        (self.host == host && when.elapsed().as_secs() < 60).then(|| (*when, probe.clone()))
+        (self.host == host && when.elapsed() < PROBE_TTL).then(|| (*when, probe.clone()))
     }
+
+    fn insert(&mut self, key: String, probe: ConsoleProbe) {
+        self.entries.insert(key, (std::time::Instant::now(), probe));
+    }
+}
+
+/// A console detection the dashboard still has to make (or has made).
+#[derive(Debug, Clone)]
+pub struct ProbeResult {
+    pub node: String,
+    pub vmid: u32,
+    pub resource: ResourceKind,
+    /// `None` while not yet read.
+    pub probe: Option<ConsoleProbe>,
+    key: String,
+    path: String,
+}
+
+impl ClusterSnapshot {
+    /// Apply a console detection the dashboard made after the inventory.
+    pub fn apply_probe(&mut self, r: &ProbeResult) {
+        let Some(probe) = r.probe.clone() else { return };
+        if let Some(res) = self
+            .resources
+            .iter_mut()
+            .find(|x| x.node == r.node && x.vmid == Some(r.vmid) && x.resource == r.resource)
+        {
+            res.template = res.template || probe.tag == VideoTag::Template;
+            res.probe = probe.clone();
+        }
+        self.probes.insert(r.key.clone(), probe);
+        self.pending_probes
+            .retain(|p| !(p.node == r.node && p.vmid == r.vmid && p.resource == r.resource));
+    }
+}
+
+/// Requests a refresh made and how long it took.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct RefreshStats {
+    pub requests: usize,
+    pub probes: usize,
+    pub elapsed: Duration,
 }
 
 /// Discover topology (standalone vs multi-node cluster), all nodes/VMs/LXCs,
@@ -1721,18 +2256,80 @@ pub async fn discover_cluster(
     probe_configs: bool,
     previous: Option<&ProbeCache>,
 ) -> std::result::Result<ClusterSnapshot, ListError> {
-    let (mut api, creds) =
-        connect_non_interactive_client(host, port, fallback_hosts, auth, user, secret, gateway).await?;
+    let access = Access {
+        host,
+        port,
+        fallback_hosts,
+        auth,
+        user,
+        secret,
+        otp: None,
+        gateway,
+    };
+    discover(&access, probe_configs, previous, None)
+        .await
+        .map_err(|e| e.into_list(needs_code_message()))
+}
 
-    // 1. Detect cluster vs standalone topology via `/cluster/status` (with `/nodes` fallback).
+/// Like [`discover_cluster`], for the dashboard: with a 2FA code, and with
+/// `progress`, the inventory is sent there as soon as it is read (with the
+/// detections still valid from `previous`) and each new console detection
+/// after it, so the list shows before every configuration is read.
+pub async fn discover(
+    access: &Access<'_>,
+    probe_configs: bool,
+    previous: Option<&ProbeCache>,
+    progress: Option<flume::Sender<DiscoverEvent>>,
+) -> std::result::Result<ClusterSnapshot, AccessError> {
+    let started = Instant::now();
+    let mut pve = Pve::open(access).await?;
+    let mut snap = read_inventory(&mut pve, access, previous).await?;
+    snap.stats = RefreshStats {
+        requests: pve.requests(),
+        probes: 0,
+        elapsed: started.elapsed(),
+    };
+    if !probe_configs {
+        snap.pending_probes.clear();
+        return Ok(snap);
+    }
+    if let Some(tx) = &progress
+        && tx.send(DiscoverEvent::Inventory(Box::new(snap.clone()))).is_err()
+    {
+        return Ok(snap);
+    }
+    let pending = std::mem::take(&mut snap.pending_probes);
+    let (probed, requests) = probe_configs_parallel(pve, pending, progress.as_ref()).await;
+    for r in &probed {
+        snap.apply_probe(r);
+    }
+    snap.stats = RefreshStats {
+        requests: snap.stats.requests + requests,
+        probes: probed.len(),
+        elapsed: started.elapsed(),
+    };
+    Ok(snap)
+}
+
+/// What a dashboard refresh sends while it goes on.
+pub enum DiscoverEvent {
+    /// The inventory, before the remaining console detections.
+    Inventory(Box<ClusterSnapshot>),
+    /// One more console detection.
+    Probe(ProbeResult),
+}
+
+/// Topology, nodes and guests; the console detections still valid in
+/// `previous` are applied, and the rest are left in `pending_probes`.
+async fn read_inventory(
+    pve: &mut Pve,
+    access: &Access<'_>,
+    previous: Option<&ProbeCache>,
+) -> std::result::Result<ClusterSnapshot, AccessError> {
+    // 1. Detect cluster vs standalone topology via `/cluster/status`.
     let mut topology: Option<ClusterTopology> = None;
     {
-        let resp = api
-            .request_non_interactive("GET", "/api2/json/cluster/status", &creds.headers(false), "")
-            .await?;
-        if resp.status == 401 {
-            return Err(ListError::Rejected(tr!("Proxmox rejected the credentials.").into()));
-        }
+        let resp = pve.get("/api2/json/cluster/status").await?;
         if (200..300).contains(&resp.status)
             && let Ok(data) = parse_pve_json(&resp)
         {
@@ -1740,51 +2337,39 @@ pub async fn discover_cluster(
         }
     }
 
-    // 2. Fetch `/nodes` for per-node CPU/RAM metrics (and fallback topology if `/cluster/status` was 403).
+    // 2. Nodes and guests from one `/cluster/resources`; `/nodes` only when it
+    //    lists no node (no `Sys.Audit`) or is refused, and per-node lists then.
     let mut out: Vec<ProxmoxResource> = Vec::new();
     let mut node_list: Vec<ClusterNode> = Vec::new();
-    {
-        let resp = api
-            .request_non_interactive("GET", "/api2/json/nodes", &creds.headers(false), "")
-            .await?;
-        if resp.status == 401 {
-            return Err(ListError::Rejected(tr!("Proxmox rejected the credentials.").into()));
+    let resources = {
+        let resp = pve.get("/api2/json/cluster/resources").await?;
+        if (200..300).contains(&resp.status) {
+            Some(parse_pve_json(&resp).map_err(|e| ListError::Other(format!("{e:#}")))?)
+        } else {
+            None
         }
-        let data = parse_pve_json(&resp).map_err(|e| ListError::Other(format!("{e:#}")))?;
-        if let Some(arr) = data.as_array() {
-            for item in arr {
-                if let Some(node) = item.get("node").and_then(|v| v.as_str()) {
-                    let status = item.get("status").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    let online = status == "online";
-                    let cpu = item.get("cpu").and_then(|v| v.as_f64()).map(|c| c as f32);
-                    let mem = item.get("mem").and_then(|v| v.as_u64());
-                    let maxmem = item.get("maxmem").and_then(|v| v.as_u64());
-                    node_list.push(ClusterNode {
-                        name: node.to_string(),
-                        ip: None,
-                        online,
-                        cpu,
-                        mem,
-                        maxmem,
-                    });
-                    out.push(ProxmoxResource {
-                        node: node.to_string(),
-                        resource: ResourceKind::Node,
-                        vmid: None,
-                        name: node.to_string(),
-                        status,
-                        template: false,
-                        cpu,
-                        mem,
-                        maxmem,
-                        probe: probe_for_node(),
-                    });
-                }
+    };
+    if let Some(arr) = resources.as_ref().and_then(|d| d.as_array()) {
+        for item in arr {
+            if item.get("type").and_then(|v| v.as_str()) == Some("node")
+                && let Some((n, r)) = parse_node_item(item)
+            {
+                node_list.push(n);
+                out.push(r);
+            }
+        }
+    }
+    if node_list.is_empty() {
+        let data = pve.get_json("/api2/json/nodes").await?;
+        for item in data.as_array().into_iter().flatten() {
+            if let Some((n, r)) = parse_node_item(item) {
+                node_list.push(n);
+                out.push(r);
             }
         }
     }
 
-    // Merge CPU/RAM from `/nodes` into `/cluster/status` topology, or build fallback topology.
+    // Merge CPU/RAM of the nodes into `/cluster/status` topology, or build fallback topology.
     let topology = match topology {
         Some(ClusterTopology::Cluster {
             name,
@@ -1817,7 +2402,7 @@ pub async fn discover_cluster(
                 }
             } else {
                 ClusterTopology::Standalone {
-                    node: api.host.clone(),
+                    node: pve.api.host.clone(),
                     online: true,
                 }
             }
@@ -1829,13 +2414,13 @@ pub async fn discover_cluster(
     let mut push_fallback = |h: &str| {
         let h = h.trim();
         if !h.is_empty()
-            && !h.eq_ignore_ascii_case(host.trim())
+            && !h.eq_ignore_ascii_case(access.host.trim())
             && !learned_fallbacks.iter().any(|x| x.eq_ignore_ascii_case(h))
         {
             learned_fallbacks.push(h.to_string());
         }
     };
-    for h in fallback_hosts {
+    for h in access.fallback_hosts {
         push_fallback(h);
     }
     if let ClusterTopology::Cluster { nodes, .. } = &topology {
@@ -1846,66 +2431,10 @@ pub async fn discover_cluster(
         }
     }
 
-    // 3. List all VMs and LXC containers via `/cluster/resources?type=vm` (fallback: per-node endpoints).
-    let parse_vm_item = |item: &serde_json::Value,
-                         fallback_node: Option<&str>,
-                         fallback_kind: Option<ResourceKind>|
-     -> Option<ProxmoxResource> {
-        let node = item.get("node").and_then(|v| v.as_str()).or(fallback_node)?;
-        let vmid = item.get("vmid").and_then(parse_vmid)?;
-        let kind = match item.get("type").and_then(|v| v.as_str()) {
-            Some("qemu") => ResourceKind::Qemu,
-            Some("lxc") => ResourceKind::Lxc,
-            _ => fallback_kind?,
-        };
-        let name = item
-            .get("name")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .map(String::from)
-            .unwrap_or_else(|| format!("{} {vmid}", kind.short()));
-        let status = item.get("status").and_then(|v| v.as_str()).unwrap_or("").to_string();
-        let template = item.get("template").is_some_and(json_is_truthy);
-        let cpu = item.get("cpu").and_then(|v| v.as_f64()).map(|c| c as f32);
-        let mem = item.get("mem").and_then(|v| v.as_u64());
-        let maxmem = item.get("maxmem").and_then(|v| v.as_u64());
-        Some(ProxmoxResource {
-            node: node.to_string(),
-            resource: kind,
-            vmid: Some(vmid),
-            name,
-            status,
-            template,
-            cpu,
-            mem,
-            maxmem,
-            probe: fallback_probe_without_config(kind, template),
-        })
-    };
-
-    let cluster_ok = {
-        let resp = api
-            .request_non_interactive("GET", "/api2/json/cluster/resources?type=vm", &creds.headers(false), "")
-            .await?;
-        if resp.status == 401 {
-            return Err(ListError::Rejected(tr!("Proxmox rejected the credentials.").into()));
-        }
-        if (200..300).contains(&resp.status) {
-            let data = parse_pve_json(&resp).map_err(|e| ListError::Other(format!("{e:#}")))?;
-            if let Some(arr) = data.as_array() {
-                for item in arr {
-                    if let Some(res) = parse_vm_item(item, None, None) {
-                        out.push(res);
-                    }
-                }
-            }
-            true
-        } else {
-            false
-        }
-    };
-
-    if !cluster_ok {
+    // 3. The VMs and containers (from `/cluster/resources`, else per node).
+    if let Some(arr) = resources.as_ref().and_then(|d| d.as_array()) {
+        out.extend(arr.iter().filter_map(|item| parse_vm_item(item, None, None)));
+    } else {
         let mut any_ok = false;
         let mut last_err: Option<ListError> = None;
         for n in &node_list {
@@ -1914,12 +2443,7 @@ pub async fn discover_cluster(
             }
             for (kind, seg) in [(ResourceKind::Qemu, "qemu"), (ResourceKind::Lxc, "lxc")] {
                 let path = format!("/api2/json/nodes/{}/{seg}", url_encode(&n.name));
-                let resp = api
-                    .request_non_interactive("GET", &path, &creds.headers(false), "")
-                    .await?;
-                if resp.status == 401 {
-                    return Err(ListError::Rejected(tr!("Proxmox rejected the credentials.").into()));
-                }
+                let resp = pve.get(&path).await?;
                 if matches!(resp.status, 595 | 596) {
                     last_err = Some(ListError::Other(format!("HTTP {} on node {}", resp.status, n.name)));
                     continue;
@@ -1927,82 +2451,64 @@ pub async fn discover_cluster(
                 match parse_pve_json(&resp) {
                     Ok(data) => {
                         any_ok = true;
-                        if let Some(arr) = data.as_array() {
-                            for item in arr {
-                                if let Some(res) = parse_vm_item(item, Some(&n.name), Some(kind)) {
-                                    out.push(res);
-                                }
-                            }
-                        }
+                        out.extend(
+                            data.as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|item| parse_vm_item(item, Some(&n.name), Some(kind))),
+                        );
                     }
-                    Err(e) => {
-                        last_err = Some(ListError::Other(format!("{e:#}")));
-                    }
+                    Err(e) => last_err = Some(ListError::Other(format!("{e:#}"))),
                 }
             }
         }
         if !any_ok && let Some(err) = last_err {
-            return Err(err);
+            return Err(err.into());
         }
     }
 
-    // 4. Probe `/config` over Keep-Alive for non-template QEMU/LXC resources to detect video/serial compatibility.
+    // 4. Console detections still valid; the rest wait in `pending_probes`.
     let mut probes = ProbeCache {
-        host: api.host.clone(),
+        host: pve.api.host.clone(),
         ..Default::default()
     };
-    if probe_configs {
-        for r in &mut out {
-            if r.template {
-                continue;
-            }
-            let Some(seg) = resource_api_segment(r.resource) else {
-                continue;
-            };
-            let Some(vmid) = r.vmid else {
-                continue;
-            };
-            // Skip probing guests on nodes known to be offline (would hang/500).
-            if let ClusterTopology::Cluster { nodes, .. } = &topology
-                && nodes.iter().any(|n| n.name == r.node && !n.online)
-            {
-                continue;
-            }
-            let path = format!("/api2/json/nodes/{}/{seg}/{vmid}/config", url_encode(&r.node));
-            let key = format!("{path}:{}:{}", r.name, r.status);
-            if let Some((started, probe)) = previous.and_then(|cache| cache.lookup(&api.host, &key)) {
-                r.probe = probe.clone();
-                r.template = probe.tag == VideoTag::Template;
-                probes.entries.insert(key, (started, probe));
-                continue;
-            }
-            let resp = match api
-                .request_non_interactive("GET", &path, &creds.headers(false), "")
-                .await
-            {
-                Ok(resp) => resp,
-                // Stop probing further configs on transport failure instead of hanging per VM.
-                Err(_) => break,
-            };
-            if resp.status == 403 {
-                // Token lacks VM.Audit — stop probing further configs to save roundtrips.
-                break;
-            }
-            if (200..300).contains(&resp.status)
-                && let Ok(cfg) = parse_pve_json(&resp)
-            {
-                r.probe = match r.resource {
-                    ResourceKind::Qemu => analyze_qemu_config(&cfg),
-                    ResourceKind::Lxc => analyze_lxc_config(&cfg),
-                    ResourceKind::Node => probe_for_node(),
-                };
-                probes.entries.insert(key, (std::time::Instant::now(), r.probe.clone()));
-                if r.probe.tag == VideoTag::Template {
-                    r.template = true;
-                }
-            }
+    let mut pending = Vec::new();
+    for r in &mut out {
+        if r.template {
+            continue;
         }
+        let (Some(seg), Some(vmid)) = (resource_api_segment(r.resource), r.vmid) else {
+            continue;
+        };
+        // Skip probing guests on nodes known to be offline (would hang/500).
+        if let ClusterTopology::Cluster { nodes, .. } = &topology
+            && nodes.iter().any(|n| n.name == r.node && !n.online)
+        {
+            continue;
+        }
+        let path = format!("/api2/json/nodes/{}/{seg}/{vmid}/config", url_encode(&r.node));
+        let key = format!("{path}:{}:{}", r.name, r.status);
+        if let Some((started, probe)) = previous.and_then(|cache| cache.lookup(&pve.api.host, &key)) {
+            r.probe = probe.clone();
+            r.template = probe.tag == VideoTag::Template;
+            probes.entries.insert(key, (started, probe));
+            continue;
+        }
+        pending.push(ProbeResult {
+            node: r.node.clone(),
+            vmid,
+            resource: r.resource,
+            probe: None,
+            key,
+            path,
+        });
     }
+    // Running guests first: they are the ones a console opens on.
+    let running = |p: &ProbeResult| {
+        out.iter()
+            .any(|r| r.node == p.node && r.vmid == Some(p.vmid) && r.status == "running")
+    };
+    pending.sort_by_key(|p| !running(p));
 
     out.sort_by(|a, b| {
         a.node
@@ -2014,9 +2520,188 @@ pub async fn discover_cluster(
         probes,
         topology,
         resources: out,
-        active_host: api.host,
+        active_host: pve.api.host.clone(),
         fallback_hosts: learned_fallbacks,
+        pending_probes: pending,
+        stats: RefreshStats::default(),
     })
+}
+
+/// A node in `/cluster/resources` (`type: node`) or `/nodes`.
+fn parse_node_item(item: &serde_json::Value) -> Option<(ClusterNode, ProxmoxResource)> {
+    let node = item.get("node").and_then(|v| v.as_str())?;
+    let status = item.get("status").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let online = status == "online";
+    let cpu = item.get("cpu").and_then(|v| v.as_f64()).map(|c| c as f32);
+    let mem = item.get("mem").and_then(|v| v.as_u64());
+    let maxmem = item.get("maxmem").and_then(|v| v.as_u64());
+    Some((
+        ClusterNode {
+            name: node.to_string(),
+            ip: None,
+            online,
+            cpu,
+            mem,
+            maxmem,
+        },
+        ProxmoxResource {
+            node: node.to_string(),
+            resource: ResourceKind::Node,
+            vmid: None,
+            name: node.to_string(),
+            status,
+            template: false,
+            cpu,
+            mem,
+            maxmem,
+            probe: probe_for_node(),
+        },
+    ))
+}
+
+/// A VM or container in `/cluster/resources` or a node's list.
+fn parse_vm_item(
+    item: &serde_json::Value,
+    fallback_node: Option<&str>,
+    fallback_kind: Option<ResourceKind>,
+) -> Option<ProxmoxResource> {
+    let node = item.get("node").and_then(|v| v.as_str()).or(fallback_node)?;
+    let vmid = item.get("vmid").and_then(parse_vmid)?;
+    let kind = match item.get("type").and_then(|v| v.as_str()) {
+        Some("qemu") => ResourceKind::Qemu,
+        Some("lxc") => ResourceKind::Lxc,
+        Some(_) if fallback_kind.is_none() => return None,
+        _ => fallback_kind?,
+    };
+    let name = item
+        .get("name")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| format!("{} {vmid}", kind.short()));
+    let status = item.get("status").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let template = item.get("template").is_some_and(json_is_truthy);
+    let cpu = item.get("cpu").and_then(|v| v.as_f64()).map(|c| c as f32);
+    let mem = item.get("mem").and_then(|v| v.as_u64());
+    let maxmem = item.get("maxmem").and_then(|v| v.as_u64());
+    Some(ProxmoxResource {
+        node: node.to_string(),
+        resource: kind,
+        vmid: Some(vmid),
+        name,
+        status,
+        template,
+        cpu,
+        mem,
+        maxmem,
+        probe: fallback_probe_without_config(kind, template),
+    })
+}
+
+/// Read the configurations in `pending` (up to four connections at once:
+/// `pve` and three more with the same sign-in). Stops at the first `403`
+/// (no `VM.Audit`: the rest would be refused too). Returns the detections
+/// made and the requests sent.
+async fn probe_configs_parallel(
+    pve: Pve,
+    pending: Vec<ProbeResult>,
+    progress: Option<&flume::Sender<DiscoverEvent>>,
+) -> (Vec<ProbeResult>, usize) {
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    if pending.is_empty() || progress.is_some_and(|tx| tx.is_disconnected()) {
+        return (Vec::new(), 0);
+    }
+    let extra = match pending.len() {
+        0..=16 => 0,
+        17..=48 => 1,
+        _ => 3,
+    };
+    let queue = Arc::new(Mutex::new(std::collections::VecDeque::from(pending)));
+    let denied = Arc::new(AtomicBool::new(false));
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let sent = Arc::new(AtomicUsize::new(0));
+    let (done_tx, done_rx) = flume::unbounded::<ProbeResult>();
+
+    async fn worker(
+        mut pve: Pve,
+        queue: Arc<Mutex<std::collections::VecDeque<ProbeResult>>>,
+        denied: Arc<AtomicBool>,
+        cancelled: Arc<AtomicBool>,
+        sent: Arc<AtomicUsize>,
+        done: flume::Sender<ProbeResult>,
+        progress: Option<flume::Sender<DiscoverEvent>>,
+    ) {
+        let before = pve.requests();
+        loop {
+            if denied.load(Ordering::SeqCst)
+                || cancelled.load(Ordering::SeqCst)
+                || progress.as_ref().is_some_and(|tx| tx.is_disconnected())
+            {
+                break;
+            }
+            let Some(mut job) = queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front() else {
+                break;
+            };
+            let resp = match pve.get(&job.path).await {
+                Ok(r) => r,
+                // Stop on a transport failure instead of waiting on each VM.
+                Err(_) => break,
+            };
+            if resp.status == 403 {
+                denied.store(true, Ordering::SeqCst);
+                break;
+            }
+            if (200..300).contains(&resp.status)
+                && let Ok(cfg) = parse_pve_json(&resp)
+            {
+                job.probe = Some(match job.resource {
+                    ResourceKind::Qemu => analyze_qemu_config(&cfg),
+                    ResourceKind::Lxc => analyze_lxc_config(&cfg),
+                    ResourceKind::Node => probe_for_node(),
+                });
+                if let Some(tx) = &progress
+                    && tx.send(DiscoverEvent::Probe(job.clone())).is_err()
+                {
+                    cancelled.store(true, Ordering::SeqCst);
+                    break;
+                }
+                let _ = done.send(job);
+            }
+        }
+        sent.fetch_add(pve.requests() - before, Ordering::SeqCst);
+    }
+
+    let mut set = tokio::task::JoinSet::new();
+    for _ in 0..extra {
+        if cancelled.load(Ordering::SeqCst) || progress.is_some_and(|tx| tx.is_disconnected()) {
+            break;
+        }
+        if let Ok(other) = pve.sibling().await {
+            set.spawn(worker(
+                other,
+                queue.clone(),
+                denied.clone(),
+                cancelled.clone(),
+                sent.clone(),
+                done_tx.clone(),
+                progress.cloned(),
+            ));
+        }
+    }
+    worker(
+        pve,
+        queue,
+        denied,
+        cancelled,
+        sent.clone(),
+        done_tx.clone(),
+        progress.cloned(),
+    )
+    .await;
+    while set.join_next().await.is_some() {}
+    drop(done_tx);
+    let probed: Vec<ProbeResult> = done_rx.drain().collect();
+    (probed, sent.load(Ordering::SeqCst))
 }
 
 /// Whether a finished task did its job: `OK`, or `WARNINGS: N` (done, with
@@ -2025,96 +2710,570 @@ fn task_succeeded(exitstatus: &str) -> bool {
     exitstatus == "OK" || exitstatus.starts_with("WARNINGS:")
 }
 
+/// The node a task runs on, from its UPID (`UPID:node:pid:…`).
+fn upid_node(upid: &str) -> Option<&str> {
+    let mut parts = upid.split(':');
+    (parts.next()? == "UPID").then_some(())?;
+    parts.next().filter(|n| !n.is_empty())
+}
+
+/// How following a server task ended (failures are errors).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskOutcome {
+    /// It ended well (`warnings`: `WARNINGS: N`).
+    Done { warnings: Option<String> },
+    /// It went through but can't be followed (no task, or no right to read it).
+    Untracked,
+    /// Still running when we stopped waiting; it goes on in Proxmox.
+    StillRunning,
+}
+
+/// Once a state-changing request has already succeeded, a failure while
+/// polling its task or status must not read as if nothing was done
+/// (`AccessError::NeedsCode`), nor as if the action itself had failed.
+fn unverified(e: AccessError) -> AccessError {
+    match e {
+        AccessError::NeedsCode { .. } | AccessError::List(ListError::Rejected(_)) => ListError::Other(
+            tr!("The action was sent to Proxmox, but the session expired before its completion could be checked.")
+                .into(),
+        )
+        .into(),
+        AccessError::List(ListError::Other(why)) => ListError::Other(tr!(
+            "The action was sent to Proxmox, but its result couldn't be checked: {why}",
+            why = why
+        ))
+        .into(),
+        other => other,
+    }
+}
+
+/// Follow task `upid` (on `node`, unless its UPID names another) until it
+/// ends or `deadline`, telling `progress` what it is doing.
+async fn wait_task(
+    pve: &mut Pve,
+    node: &str,
+    upid: &str,
+    deadline: Instant,
+    progress: Option<&flume::Sender<String>>,
+) -> std::result::Result<TaskOutcome, AccessError> {
+    if upid.is_empty() {
+        return Ok(TaskOutcome::Untracked);
+    }
+    let node = upid_node(upid).unwrap_or(node);
+    let path = format!(
+        "/api2/json/nodes/{}/tasks/{}/status",
+        url_encode(node),
+        url_encode(upid)
+    );
+    let mut wait = Duration::from_millis(400);
+    loop {
+        let resp = pve.get(&path).await.map_err(unverified)?;
+        if resp.status == 403 {
+            return Ok(TaskOutcome::Untracked);
+        }
+        let data = parse_pve_json(&resp).map_err(|e| unverified(ListError::Other(format!("{e:#}")).into()))?;
+        if data.get("status").and_then(|v| v.as_str()) == Some("stopped") {
+            let exit = data.get("exitstatus").and_then(|v| v.as_str()).unwrap_or("OK");
+            if !task_succeeded(exit) {
+                return Err(ListError::Other(exit.to_string()).into());
+            }
+            return Ok(TaskOutcome::Done {
+                warnings: exit.starts_with("WARNINGS:").then(|| exit.to_string()),
+            });
+        }
+        if let Some(tx) = progress {
+            let _ = tx.send(tr!("Proxmox task running ({upid})…", upid = upid).to_string());
+        }
+        if Instant::now() >= deadline {
+            return Ok(TaskOutcome::StillRunning);
+        }
+        tokio::time::sleep(wait).await;
+        wait = (wait * 2).min(Duration::from_secs(2));
+    }
+}
+
 /// Trigger a power action and poll its UPID task (reusing a single HTTP/1.1 connection),
-/// falling back to `status/current` on `403` or an empty UPID.
+/// falling back to `status/current` on `403` or an empty UPID. The action is
+/// sent once: an expired session or a dropped connection never repeats it.
 #[allow(clippy::too_many_arguments)]
 pub async fn power_action_and_wait(
-    host: &str,
-    port: u16,
-    fallback_hosts: &[String],
-    auth: ProxmoxAuth,
-    user: &str,
-    secret: &str,
-    gateway: Option<&crate::gateway::Gateway>,
+    access: &Access<'_>,
     resource: ResourceKind,
     node: &str,
     vmid: u32,
     action: PowerAction,
     timeout: Duration,
-) -> std::result::Result<(), ListError> {
+) -> std::result::Result<(), AccessError> {
     let seg = resource_api_segment(resource)
         .ok_or_else(|| ListError::Other(tr!("Power actions apply only to VMs and containers.").into()))?;
-    let (mut api, creds) =
-        connect_non_interactive_client(host, port, fallback_hosts, auth, user, secret, gateway).await?;
+    let mut pve = Pve::open(access).await?;
     let act_path = format!(
         "/api2/json/nodes/{}/{seg}/{vmid}/status/{}",
         url_encode(node),
         action.api_segment()
     );
-    let resp = api
-        .request_non_interactive("POST", &act_path, &creds.headers(true), "")
-        .await?;
-    let data = parse_pve_json(&resp).map_err(|e| ListError::Other(format!("{e:#}")))?;
-    let upid = data.as_str().unwrap_or("").trim();
-    let deadline = std::time::Instant::now() + timeout;
+    let data = pve.change("POST", &act_path, "").await?;
+    let upid = data.as_str().unwrap_or("").trim().to_string();
+    let deadline = Instant::now() + timeout;
     let poll_status = matches!(action, PowerAction::Start | PowerAction::Resume);
-
-    if !upid.is_empty() {
-        let task_path = format!(
-            "/api2/json/nodes/{}/tasks/{}/status",
-            url_encode(node),
-            url_encode(upid)
-        );
-        loop {
-            let tresp = api
-                .request_non_interactive("GET", &task_path, &creds.headers(false), "")
-                .await?;
-            if tresp.status == 403 {
-                break;
-            }
-            let tdata = parse_pve_json(&tresp).map_err(|e| ListError::Other(format!("{e:#}")))?;
-            if tdata.get("status").and_then(|v| v.as_str()) == Some("stopped") {
-                if let Some(exit) = tdata.get("exitstatus").and_then(|v| v.as_str())
-                    && !task_succeeded(exit)
-                {
-                    return Err(ListError::Other(exit.to_string()));
-                }
-                if !poll_status {
-                    return Ok(());
-                }
-                break;
-            }
-            if std::time::Instant::now() >= deadline {
-                return Err(ListError::Other(tr!("Timed out waiting for the Proxmox task.").into()));
-            }
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        }
-    }
-
+    wait_task(&mut pve, node, &upid, deadline, None).await?;
+    // A guest takes its time to shut down: Proxmox goes on by itself.
     if !poll_status {
         return Ok(());
     }
     let path = format!("/api2/json/nodes/{}/{seg}/{vmid}/status/current", url_encode(node));
     loop {
-        let resp = api
-            .request_non_interactive("GET", &path, &creds.headers(false), "")
-            .await?;
-        let data = parse_pve_json(&resp).map_err(|e| ListError::Other(format!("{e:#}")))?;
+        let data = pve.get_json(&path).await.map_err(unverified)?;
         if data.get("status").and_then(|v| v.as_str()) == Some("running") {
             return Ok(());
         }
-        if std::time::Instant::now() >= deadline {
-            return Err(ListError::Other(
-                tr!("Timed out waiting for the machine to start.").into(),
-            ));
+        if Instant::now() >= deadline {
+            return Err(ListError::Other(tr!("Timed out waiting for the machine to start.").into()).into());
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
 }
 
+// ---- Snapshots and CD/DVD media ---------------------------------------------------
+
+/// A snapshot of a VM or container.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Snapshot {
+    pub name: String,
+    pub description: String,
+    /// When it was taken (Unix time).
+    pub taken: Option<i64>,
+    pub parent: Option<String>,
+    /// It saved the VM's memory too.
+    pub vmstate: bool,
+}
+
+/// The privileges an account has on a guest (`/access/permissions`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GuestPermissions {
+    /// Proxmox said; otherwise every operation is offered and Proxmox decides.
+    pub known: bool,
+    privs: std::collections::BTreeSet<String>,
+}
+
+impl GuestPermissions {
+    pub fn has(&self, privilege: &str) -> bool {
+        !self.known || self.privs.contains(privilege)
+    }
+
+    pub fn snapshot(&self) -> bool {
+        self.has("VM.Snapshot")
+    }
+
+    pub fn rollback(&self) -> bool {
+        self.has("VM.Snapshot") || self.has("VM.Snapshot.Rollback")
+    }
+
+    pub fn cdrom(&self) -> bool {
+        self.has("VM.Config.CDROM")
+    }
+}
+
+/// A CD/DVD drive of a VM (`ide2`…) and what is in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CdDrive {
+    pub slot: String,
+    /// The image in it (`local:iso/debian.iso`); `None` when empty.
+    pub media: Option<String>,
+    /// The host's physical drive (`cdrom`), not an image.
+    pub physical: bool,
+}
+
+/// An ISO image on a storage of the node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IsoImage {
+    pub volid: String,
+    pub storage: String,
+    /// File name (`debian-12.iso`).
+    pub name: String,
+    pub size: Option<u64>,
+}
+
+/// What the snapshot and media sheet shows of a guest.
+#[derive(Debug, Clone, Default)]
+pub struct GuestDetails {
+    pub perms: GuestPermissions,
+    /// Newest last; without the `current` placeholder.
+    pub snapshots: Vec<Snapshot>,
+    /// The snapshot the guest runs on top of.
+    pub current: Option<String>,
+    pub snapshots_error: Option<String>,
+    pub drives: Vec<CdDrive>,
+    pub isos: Vec<IsoImage>,
+    pub isos_error: Option<String>,
+    /// `digest` of the configuration read, so a media change fails rather
+    /// than overwrite a configuration changed meanwhile.
+    pub config_digest: Option<String>,
+    pub status: String,
+}
+
+/// An operation on a guest's snapshots or media.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GuestOp {
+    CreateSnapshot {
+        name: String,
+        description: String,
+        vmstate: bool,
+    },
+    Rollback {
+        name: String,
+    },
+    DeleteSnapshot {
+        name: String,
+    },
+    Insert {
+        slot: String,
+        volid: String,
+    },
+    Eject {
+        slot: String,
+    },
+}
+
+/// Whether `name` can name a snapshot (Proxmox: a letter, then letters,
+/// digits, `-` and `_`; 2 to 40 characters).
+pub fn valid_snapshot_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    (2..=40).contains(&name.len())
+        && chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        && name != "current"
+}
+
+/// The privileges in an `/access/permissions?path=…` answer for `path`.
+fn parse_permissions(data: &serde_json::Value, path: &str) -> GuestPermissions {
+    let privs = data
+        .get(path)
+        .and_then(|v| v.as_object())
+        .map(|m| m.keys().cloned().collect())
+        .unwrap_or_default();
+    GuestPermissions { known: true, privs }
+}
+
+/// The snapshots in a `…/snapshot` answer (oldest first), and the one the
+/// guest runs on top of.
+fn parse_snapshots(data: &serde_json::Value) -> (Vec<Snapshot>, Option<String>) {
+    let mut list = Vec::new();
+    let mut current = None;
+    for item in data.as_array().into_iter().flatten() {
+        let Some(name) = item.get("name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let parent = item
+            .get("parent")
+            .and_then(|v| v.as_str())
+            .filter(|p| !p.is_empty())
+            .map(String::from);
+        if name == "current" {
+            current = parent;
+            continue;
+        }
+        list.push(Snapshot {
+            name: name.to_string(),
+            description: item
+                .get("description")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string(),
+            taken: item.get("snaptime").and_then(|v| v.as_i64()),
+            parent,
+            vmstate: item.get("vmstate").is_some_and(json_is_truthy),
+        });
+    }
+    list.sort_by_key(|s| s.taken.unwrap_or(0));
+    (list, current)
+}
+
+/// A cloud-init drive (`local-lvm:vm-101-cloudinit`, `local:101/vm-101-cloudinit.qcow2`):
+/// Proxmox marks it as a CD, but taking it out leaves the guest without its setup.
+fn is_cloud_init(volume: &str) -> bool {
+    let name = volume.rsplit([':', '/']).next().unwrap_or(volume);
+    let name = name.split_once('.').map_or(name, |(n, _)| n);
+    let own = name
+        .strip_prefix("vm-")
+        .and_then(|n| n.split_once('-'))
+        .filter(|(id, _)| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(name, |(_, rest)| rest);
+    own == "cloudinit"
+}
+
+/// The CD/DVD drives in a VM `/config` (`ide2: local:iso/x.iso,media=cdrom`),
+/// except the cloud-init one.
+fn parse_cd_drives(cfg: &serde_json::Value) -> Vec<CdDrive> {
+    let mut drives: Vec<CdDrive> = cfg
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(k, _)| {
+            let bus = k.trim_end_matches(|c: char| c.is_ascii_digit());
+            matches!(bus, "ide" | "sata" | "scsi") && bus.len() < k.len()
+        })
+        .filter_map(|(k, v)| {
+            let v = v.as_str()?;
+            let mut parts = v.split(',');
+            let volume = parts.next()?.trim();
+            let cd = parts.any(|p| p.trim() == "media=cdrom") && !is_cloud_init(volume);
+            cd.then(|| CdDrive {
+                slot: k.clone(),
+                media: (!matches!(volume, "none" | "cdrom" | "")).then(|| volume.to_string()),
+                physical: volume == "cdrom",
+            })
+        })
+        .collect();
+    drives.sort_by(|a, b| a.slot.cmp(&b.slot));
+    drives
+}
+
+/// The ISO images in a storage's `content` answer.
+fn parse_isos(data: &serde_json::Value, storage: &str) -> Vec<IsoImage> {
+    data.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            let volid = item.get("volid").and_then(|v| v.as_str())?;
+            let is_iso = item.get("content").and_then(|v| v.as_str()).is_none_or(|c| c == "iso");
+            is_iso.then(|| IsoImage {
+                volid: volid.to_string(),
+                storage: storage.to_string(),
+                name: volid.rsplit(['/', ':']).next().unwrap_or(volid).to_string(),
+                size: item.get("size").and_then(|v| v.as_u64()),
+            })
+        })
+        .collect()
+}
+
+/// Read what the snapshot and media sheet shows of guest `vmid` on `node`:
+/// the account's privileges on it, its snapshots and, for a VM, its CD/DVD
+/// drives and the node's ISO images.
+pub async fn guest_details(
+    access: &Access<'_>,
+    resource: ResourceKind,
+    node: &str,
+    vmid: u32,
+) -> std::result::Result<GuestDetails, AccessError> {
+    let seg = resource_api_segment(resource)
+        .ok_or_else(|| ListError::Other(tr!("Snapshots apply only to VMs and containers.").into()))?;
+    let n = url_encode(node);
+    let mut pve = Pve::open(access).await?;
+    let mut out = GuestDetails::default();
+
+    let vm_path = format!("/vms/{vmid}");
+    let resp = pve
+        .get(&format!("/api2/json/access/permissions?path={}", url_encode(&vm_path)))
+        .await?;
+    if (200..300).contains(&resp.status)
+        && let Ok(data) = parse_pve_json(&resp)
+    {
+        out.perms = parse_permissions(&data, &vm_path);
+    }
+
+    if let Ok(data) = pve
+        .get_json(&format!("/api2/json/nodes/{n}/{seg}/{vmid}/status/current"))
+        .await
+    {
+        out.status = data.get("status").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    }
+
+    let resp = pve.get(&format!("/api2/json/nodes/{n}/{seg}/{vmid}/snapshot")).await?;
+    match parse_pve_json(&resp) {
+        Ok(data) => (out.snapshots, out.current) = parse_snapshots(&data),
+        Err(e) => out.snapshots_error = Some(format!("{e:#}")),
+    }
+
+    if resource == ResourceKind::Qemu {
+        let resp = pve.get(&format!("/api2/json/nodes/{n}/qemu/{vmid}/config")).await?;
+        match parse_pve_json(&resp) {
+            Ok(cfg) => {
+                out.drives = parse_cd_drives(&cfg);
+                out.config_digest = cfg.get("digest").and_then(|v| v.as_str()).map(String::from);
+            }
+            Err(e) => out.isos_error = Some(format!("{e:#}")),
+        }
+        if !out.drives.is_empty() {
+            let resp = pve
+                .get(&format!("/api2/json/nodes/{n}/storage?content=iso&enabled=1"))
+                .await?;
+            match parse_pve_json(&resp) {
+                Ok(data) => {
+                    let storages: Vec<String> = data
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|s| s.get("storage").and_then(|v| v.as_str()).map(String::from))
+                        .collect();
+                    for st in storages {
+                        let resp = pve
+                            .get(&format!(
+                                "/api2/json/nodes/{n}/storage/{}/content?content=iso",
+                                url_encode(&st)
+                            ))
+                            .await?;
+                        // A storage the account may not read is left out.
+                        if let Ok(data) = parse_pve_json(&resp) {
+                            out.isos.extend(parse_isos(&data, &st));
+                        }
+                    }
+                    out.isos.sort_by_key(|i| i.name.to_ascii_lowercase());
+                }
+                Err(e) => out.isos_error = Some(format!("{e:#}")),
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Carry out `op` on guest `vmid` of `node` (once: never repeated) and
+/// follow its task until it ends or `timeout`, telling `progress` how it goes.
+#[allow(clippy::too_many_arguments)]
+pub async fn guest_operation(
+    access: &Access<'_>,
+    resource: ResourceKind,
+    node: &str,
+    vmid: u32,
+    op: &GuestOp,
+    config_digest: Option<&str>,
+    timeout: Duration,
+    progress: Option<flume::Sender<String>>,
+) -> std::result::Result<TaskOutcome, AccessError> {
+    let seg = resource_api_segment(resource)
+        .ok_or_else(|| ListError::Other(tr!("Snapshots apply only to VMs and containers.").into()))?;
+    let base = format!("/api2/json/nodes/{}/{seg}/{vmid}", url_encode(node));
+    let (method, path, body) = match op {
+        GuestOp::CreateSnapshot {
+            name,
+            description,
+            vmstate,
+        } => {
+            if !valid_snapshot_name(name) {
+                return Err(ListError::Other(tr!("Invalid snapshot name.").into()).into());
+            }
+            let mut body = format!("snapname={}", url_encode(name));
+            if !description.trim().is_empty() {
+                body.push_str(&format!("&description={}", url_encode(description.trim())));
+            }
+            if *vmstate && resource == ResourceKind::Qemu {
+                body.push_str("&vmstate=1");
+            }
+            ("POST", format!("{base}/snapshot"), body)
+        }
+        GuestOp::Rollback { name } => (
+            "POST",
+            format!("{base}/snapshot/{}/rollback", url_encode(name)),
+            String::new(),
+        ),
+        GuestOp::DeleteSnapshot { name } => ("DELETE", format!("{base}/snapshot/{}", url_encode(name)), String::new()),
+        GuestOp::Insert { slot, .. } | GuestOp::Eject { slot } if resource == ResourceKind::Qemu => {
+            let media = match op {
+                GuestOp::Insert { volid, .. } => volid.as_str(),
+                _ => "none",
+            };
+            let mut body = format!("{}={}", url_encode(slot), url_encode(&format!("{media},media=cdrom")));
+            if let Some(d) = config_digest.filter(|d| !d.is_empty()) {
+                body.push_str(&format!("&digest={}", url_encode(d)));
+            }
+            ("POST", format!("{base}/config"), body)
+        }
+        GuestOp::Insert { .. } | GuestOp::Eject { .. } => {
+            return Err(ListError::Other(tr!("Only VMs have CD/DVD drives.").into()).into());
+        }
+    };
+    let mut pve = Pve::open(access).await?;
+    let data = pve.change(method, &path, &body).await?;
+    let upid = data.as_str().unwrap_or("").trim().to_string();
+    wait_task(&mut pve, node, &upid, Instant::now() + timeout, progress.as_ref()).await
+}
+
+// ---- SPICE ---------------------------------------------------------------------------
+
+/// Port of `spiceproxy` on every Proxmox node.
+pub const SPICE_PROXY_PORT: u16 = 3128;
+
+/// The SPICE connection file (`.vv`) of VM `vmid`: Proxmox's answer with its
+/// `proxy` pointing at `proxy` when one is given (a [`crate::web::Tunnel`] on
+/// this Mac through the gateway). Returns it and the host that answered.
+pub async fn spice_file(
+    access: &Access<'_>,
+    node: &str,
+    vmid: u32,
+) -> std::result::Result<(Vec<(String, String)>, String), AccessError> {
+    let mut pve = Pve::open(access).await?;
+    let host = pve.api.host.clone();
+    let path = format!("/api2/json/nodes/{}/qemu/{vmid}/spiceproxy", url_encode(node));
+    let data = pve
+        .change("POST", &path, &format!("proxy={}", url_encode(&host)))
+        .await?;
+    let entries = data
+        .as_object()
+        .ok_or_else(|| ListError::Other("Proxmox SPICE answer is not an object".into()))?
+        .iter()
+        .map(|(k, v)| {
+            let value = match v {
+                serde_json::Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            (k.clone(), value)
+        })
+        .collect();
+    Ok((entries, host))
+}
+
+/// A `.vv` file from `entries`, with `proxy` replaced when given.
+pub fn vv_file(entries: &[(String, String)], proxy: Option<&str>) -> String {
+    let mut out = String::from("[virt-viewer]\n");
+    let mut replaced_proxy = false;
+    for (k, v) in entries {
+        let k: String = k
+            .chars()
+            .filter(|c| !c.is_control() && *c != '=')
+            .collect::<String>()
+            .trim()
+            .to_string();
+        if k.is_empty() {
+            continue;
+        }
+        if k.eq_ignore_ascii_case("proxy")
+            && let Some(p) = proxy
+        {
+            if !replaced_proxy {
+                out.push_str(&format!("proxy={}\n", p.replace('\r', "").replace('\n', "\\n")));
+                replaced_proxy = true;
+            }
+            continue;
+        }
+        let v = v.replace('\r', "").replace('\n', "\\n");
+        out.push_str(&format!("{k}={v}\n"));
+    }
+    if let Some(p) = proxy
+        && !replaced_proxy
+    {
+        out.push_str(&format!("proxy={}\n", p.replace('\r', "").replace('\n', "\\n")));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cloud_init_drives_are_not_offered_as_cds() {
+        let drives = parse_cd_drives(&serde_json::json!({
+            "ide0": "local:iso/cloudinit-tools.iso,media=cdrom",
+            "ide1": "local:101/vm-101-cloudinit.qcow2,media=cdrom",
+            "ide2": "local-lvm:vm-101-cloudinit,media=cdrom,size=4M",
+            "sata0": "none,media=cdrom",
+            "scsi0": "local-lvm:vm-101-disk-0,size=8G"
+        }));
+        let slots: Vec<_> = drives.iter().map(|d| d.slot.as_str()).collect();
+        assert_eq!(slots, ["ide0", "sata0"]);
+        assert!(is_cloud_init("local:cloudinit") && !is_cloud_init("local-lvm:vm-x-cloudinit"));
+    }
 
     #[test]
     fn tasks_with_warnings_succeeded() {
@@ -2134,10 +3293,13 @@ mod tests {
         assert!(probes.lookup("cluster-a", path).is_some());
         assert!(probes.lookup("cluster-b", path).is_none());
         assert!(probes.lookup("cluster-a", "/nodes/node2/qemu/101/config").is_none());
-        probes.entries.get_mut(path).unwrap().0 = now - std::time::Duration::from_secs(61);
+        probes.entries.get_mut(path).unwrap().0 = now - std::time::Duration::from_secs(4 * 60);
+        assert!(probes.lookup("cluster-a", path).is_some());
+        probes.entries.get_mut(path).unwrap().0 = now - PROBE_TTL - std::time::Duration::from_secs(1);
         assert!(probes.lookup("cluster-a", path).is_none());
     }
     use crate::web::tests::{accept_ws, server_send_ws_bin};
+    use std::collections::HashSet;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
@@ -2446,5 +3608,1000 @@ mod tests {
             let _ = remote.input.send(Input::Close);
             let _ = tokio::time::timeout(Duration::from_secs(2), rfb_task).await;
         });
+    }
+
+    // ---- A fake Proxmox API on localhost -------------------------------------
+
+    /// One request the fake received.
+    #[derive(Debug, Clone)]
+    pub(crate) struct Req {
+        pub method: String,
+        pub path: String,
+        pub headers: HashMap<String, String>,
+        pub body: String,
+        /// Which connection it came on.
+        pub conn: usize,
+    }
+
+    fn url_decode(s: &str) -> String {
+        let mut out = Vec::new();
+        let b = s.as_bytes();
+        let mut i = 0;
+        while i < b.len() {
+            match b[i] {
+                b'%' if i + 2 < b.len() => {
+                    out.push(u8::from_str_radix(&s[i + 1..i + 3], 16).unwrap_or(b'?'));
+                    i += 3;
+                }
+                b'+' => {
+                    out.push(b' ');
+                    i += 1;
+                }
+                c => {
+                    out.push(c);
+                    i += 1;
+                }
+            }
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    impl Req {
+        pub fn form(&self, key: &str) -> Option<String> {
+            self.body.split('&').find_map(|kv| {
+                let (k, v) = kv.split_once('=')?;
+                (k == key).then(|| url_decode(v))
+            })
+        }
+
+        fn ticket(&self) -> Option<String> {
+            let c = self.headers.get("cookie")?;
+            c.split(';')
+                .find_map(|p| p.trim().strip_prefix("PVEAuthCookie="))
+                .map(url_decode)
+        }
+
+        fn line(&self) -> String {
+            format!("{} {}", self.method, self.path)
+        }
+    }
+
+    /// Every request a fake got.
+    type Log = Arc<Mutex<Vec<Req>>>;
+    type Handler = Arc<dyn Fn(&Req) -> (u16, serde_json::Value) + Send + Sync>;
+
+    /// Serve `handler` on 127.0.0.1 for `host` (dialed in the clear), each
+    /// answer after `delay`. Returns its port and every request it got.
+    pub(crate) fn serve_pve(host: &str, delay: Duration, handler: Handler) -> (u16, Log) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        crate::web::fake::register(host, port);
+        let log = Log::default();
+        let seen = log.clone();
+        runtime().spawn(async move {
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            let mut conns = 0;
+            while let Ok((mut s, _)) = listener.accept().await {
+                conns += 1;
+                let conn = conns;
+                let (handler, seen) = (handler.clone(), seen.clone());
+                tokio::spawn(async move {
+                    let mut buf: Vec<u8> = Vec::new();
+                    loop {
+                        let end = loop {
+                            if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break i;
+                            }
+                            let mut tmp = [0u8; 4096];
+                            // Like pveproxy, it closes idle connections (sooner).
+                            match tokio::time::timeout(MAX_IDLE * 2, s.read(&mut tmp)).await {
+                                Err(_) | Ok(Ok(0) | Err(_)) => return,
+                                Ok(Ok(n)) => buf.extend_from_slice(&tmp[..n]),
+                            }
+                        };
+                        let head = String::from_utf8_lossy(&buf[..end]).into_owned();
+                        buf.drain(..end + 4);
+                        let mut lines = head.split("\r\n");
+                        let mut first = lines.next().unwrap_or("").split(' ');
+                        let (method, path) = (first.next().unwrap_or("").to_string(), first.next().unwrap_or("").to_string());
+                        let headers: HashMap<String, String> = lines
+                            .filter_map(|l| l.split_once(':'))
+                            .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
+                            .collect();
+                        let len = headers.get("content-length").and_then(|v| v.parse().ok()).unwrap_or(0usize);
+                        while buf.len() < len {
+                            let mut tmp = [0u8; 4096];
+                            match s.read(&mut tmp).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                            }
+                        }
+                        let body = String::from_utf8_lossy(&buf[..len]).into_owned();
+                        buf.drain(..len);
+                        let req = Req {
+                            method,
+                            path,
+                            headers,
+                            body,
+                            conn,
+                        };
+                        seen.lock().unwrap().push(req.clone());
+                        if !delay.is_zero() {
+                            tokio::time::sleep(delay).await;
+                        }
+                        let (status, json) = handler(&req);
+                        // The connection drops instead of answering.
+                        if status == 0 {
+                            return;
+                        }
+                        let body = json.to_string();
+                        let reason = match status {
+                            200 => "OK",
+                            401 => "authentication failure",
+                            403 => "Permission check failed",
+                            _ => "Error",
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+                            body.len()
+                        );
+                        if s.write_all(resp.as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (port, log)
+    }
+
+    fn ok(data: serde_json::Value) -> (u16, serde_json::Value) {
+        (200, serde_json::json!({ "data": data }))
+    }
+
+    /// A Proxmox VE server: one account (with 2FA when `totp` is set), its
+    /// tickets, and `guests` (`node`, `vmid`, running) on `nodes`.
+    #[derive(Default)]
+    struct Sim {
+        passwords: Vec<String>,
+        totp: Option<String>,
+        challenge: String,
+        issued: usize,
+        valid: HashSet<String>,
+        nodes: Vec<String>,
+        guests: Vec<(String, u32, bool)>,
+        config_status: u16,
+        /// What `tasks/{upid}/status` answers, in turn (the last one stays).
+        task: Vec<(&'static str, &'static str)>,
+        task_polls: usize,
+        /// Expire every issued ticket right after answering a mutating request.
+        expire_after_change: bool,
+        /// Drop the connection when asked for `tasks/{upid}/status`.
+        drop_tasks: bool,
+        /// Expire every issued ticket right after answering `tasks/{upid}/status`.
+        expire_after_task: bool,
+    }
+
+    impl Sim {
+        fn new(nodes: usize, guests: usize) -> Sim {
+            let nodes: Vec<String> = (1..=nodes).map(|n| format!("pve{n}")).collect();
+            let guests = (0..guests)
+                .map(|i| (nodes[i % nodes.len()].clone(), 100 + i as u32, i % 3 != 0))
+                .collect();
+            Sim {
+                passwords: vec!["pw".into()],
+                nodes,
+                guests,
+                config_status: 200,
+                task: vec![("running", ""), ("stopped", "OK")],
+                ..Default::default()
+            }
+        }
+
+        fn new_ticket(&mut self) -> serde_json::Value {
+            self.issued += 1;
+            let t = format!("PVE:root@pam:{:08X}::sig", self.issued);
+            self.valid.insert(t.clone());
+            serde_json::json!({ "ticket": t, "CSRFPreventionToken": "csrf", "username": "root@pam" })
+        }
+
+        fn handle(&mut self, r: &Req) -> (u16, serde_json::Value) {
+            let path = r.path.split('?').next().unwrap_or("");
+            if r.method == "POST" && path == "/api2/json/access/ticket" {
+                let password = r.form("password").unwrap_or_default();
+                if let Some(challenge) = r.form("tfa-challenge") {
+                    let good = challenge == self.challenge
+                        && self.totp.as_ref().is_some_and(|c| password == format!("totp:{c}"));
+                    return if good {
+                        ok(self.new_ticket())
+                    } else {
+                        (401, serde_json::json!({ "data": null }))
+                    };
+                }
+                if password.starts_with("PVE:") {
+                    return if self.valid.contains(&password) {
+                        ok(self.new_ticket())
+                    } else {
+                        (401, serde_json::json!({ "data": null }))
+                    };
+                }
+                if !self.passwords.contains(&password) {
+                    return (401, serde_json::json!({ "data": null }));
+                }
+                if self.totp.is_some() {
+                    return ok(serde_json::json!({
+                        "ticket": self.challenge, "NeedTFA": 1, "username": "root@pam"
+                    }));
+                }
+                return ok(self.new_ticket());
+            }
+            if !r.ticket().is_some_and(|t| self.valid.contains(&t)) {
+                return (401, serde_json::json!({ "data": null }));
+            }
+            if r.method != "GET" && r.headers.get("csrfpreventiontoken").map(String::as_str) != Some("csrf") {
+                return (401, serde_json::json!({ "data": null }));
+            }
+            let parts: Vec<&str> = path.trim_start_matches("/api2/json/").split('/').collect();
+            if self.drop_tasks && parts.get(2) == Some(&"tasks") {
+                return (0, serde_json::Value::Null);
+            }
+            match (r.method.as_str(), parts.as_slice()) {
+                ("GET", ["cluster", "status"]) => ok(serde_json::Value::Array(
+                    self.nodes
+                        .iter()
+                        .map(|n| serde_json::json!({ "type": "node", "name": n, "online": 1 }))
+                        .chain(
+                            (self.nodes.len() > 1)
+                                .then(|| serde_json::json!({ "type": "cluster", "name": "lab", "quorate": 1 })),
+                        )
+                        .collect(),
+                )),
+                ("GET", ["cluster", "resources"]) => ok(serde_json::Value::Array(
+                    self.nodes
+                        .iter()
+                        .map(|n| serde_json::json!({ "type": "node", "node": n, "status": "online" }))
+                        .chain(self.guests.iter().map(|(n, id, on)| {
+                            serde_json::json!({
+                                "type": "qemu", "node": n, "vmid": id, "name": format!("vm{id}"),
+                                "status": if *on { "running" } else { "stopped" }, "template": 0,
+                                "id": format!("qemu/{id}"), "cpu": 0.0213, "maxcpu": 4, "mem": 2147483648u64,
+                                "maxmem": 4294967296u64, "disk": 0, "maxdisk": 34359738368u64, "uptime": 86400,
+                                "netin": 123456789, "netout": 987654321, "diskread": 1234567, "diskwrite": 7654321
+                            })
+                        }))
+                        .chain([serde_json::json!({ "type": "storage", "node": "pve1", "storage": "local" })])
+                        .collect(),
+                )),
+                ("GET", ["nodes"]) => ok(serde_json::Value::Array(
+                    self.nodes
+                        .iter()
+                        .map(|n| serde_json::json!({ "node": n, "status": "online", "cpu": 0.1, "maxcpu": 16 }))
+                        .collect(),
+                )),
+                ("GET", ["nodes", _, "qemu", _, "config"]) if self.config_status != 200 => {
+                    (self.config_status, serde_json::json!({ "data": null }))
+                }
+                ("GET", ["nodes", _, "qemu", _, "config"]) => ok(serde_json::json!({
+                    "vga": "qxl", "serial0": "socket", "digest": "d1",
+                    "ide2": "local:iso/debian.iso,media=cdrom", "scsi0": "local-lvm:vm-disk-0,size=8G"
+                })),
+                ("POST", ["nodes", n, "qemu", id, "status", _])
+                | ("POST", ["nodes", n, "qemu", id, "snapshot", ..])
+                | ("DELETE", ["nodes", n, "qemu", id, "snapshot", _])
+                | ("POST", ["nodes", n, "qemu", id, "config"]) => {
+                    if self.expire_after_change {
+                        self.valid.clear();
+                    }
+                    ok(serde_json::json!(format!(
+                        "UPID:{n}:0000AAAA:0000BBBB:65000000:qmtask:{id}:root@pam:"
+                    )))
+                }
+                ("GET", ["nodes", _, "qemu", _, "status", "current"]) => ok(serde_json::json!({ "status": "running" })),
+                ("GET", ["nodes", _, "tasks", _, "status"]) => {
+                    let (status, exit) = self.task[self.task_polls.min(self.task.len() - 1)];
+                    self.task_polls += 1;
+                    if self.expire_after_task {
+                        self.valid.clear();
+                    }
+                    ok(serde_json::json!({ "status": status, "exitstatus": exit }))
+                }
+                ("GET", ["access", "permissions"]) => ok(serde_json::json!({
+                    "/vms/101": { "VM.Audit": 1, "VM.Snapshot": 1, "VM.Config.CDROM": 1 }
+                })),
+                ("GET", ["nodes", _, "qemu", _, "snapshot"]) => ok(serde_json::json!([
+                    { "name": "before-upgrade", "description": "clean\n", "snaptime": 1700000000, "vmstate": 1 },
+                    { "name": "current", "parent": "before-upgrade", "running": 1 }
+                ])),
+                ("GET", ["nodes", _, "storage"]) => ok(serde_json::json!([
+                    { "storage": "local", "content": "iso,vztmpl" }, { "storage": "nfs" }
+                ])),
+                ("GET", ["nodes", _, "storage", "local", "content"]) => ok(serde_json::json!([
+                    { "volid": "local:iso/debian.iso", "content": "iso", "size": 650_000_000u64 },
+                    { "volid": "local:iso/alpine.iso", "content": "iso", "size": 60_000_000u64 }
+                ])),
+                ("GET", ["nodes", _, "storage", "nfs", "content"]) => (403, serde_json::json!({ "data": null })),
+                ("POST", ["nodes", _, "qemu", _, "spiceproxy"]) => ok(serde_json::json!({
+                    "type": "spice", "host": "pvespiceproxy:abc:101:pve1::x", "proxy": "http://pve1.lan:3128",
+                    "password": "secret", "tls-port": 61000, "ca": "-----BEGIN CERTIFICATE-----\nabc\n-----END CERTIFICATE-----"
+                })),
+                _ => (501, serde_json::json!({ "data": null, "message": "not in the fake" })),
+            }
+        }
+    }
+
+    /// A fake Proxmox for `host` with `sim`, and its request log.
+    fn fake_pve(host: &str, delay: Duration, sim: Sim) -> (u16, Arc<Mutex<Sim>>, Log) {
+        let sim = Arc::new(Mutex::new(sim));
+        let s2 = sim.clone();
+        let (port, log) = serve_pve(host, delay, Arc::new(move |r| s2.lock().unwrap().handle(r)));
+        (port, sim, log)
+    }
+
+    fn lines(log: &Log) -> Vec<String> {
+        std::mem::take(&mut *log.lock().unwrap())
+            .iter()
+            .map(Req::line)
+            .collect()
+    }
+
+    fn logins(lines: &[String]) -> usize {
+        lines
+            .iter()
+            .filter(|l| l.as_str() == "POST /api2/json/access/ticket")
+            .count()
+    }
+
+    fn access<'a>(host: &'a str, port: u16, secret: &'a str, otp: Option<&'a str>) -> Access<'a> {
+        Access {
+            host,
+            port,
+            fallback_hosts: &[],
+            auth: ProxmoxAuth::Password,
+            user: "root",
+            secret,
+            otp,
+            gateway: None,
+        }
+    }
+
+    fn age_tickets(host: &str, by: Duration) {
+        for (k, t) in tickets().kept.iter_mut() {
+            if k.host == host {
+                t.issued = Instant::now() - by;
+            }
+        }
+    }
+
+    #[test]
+    fn tickets_are_reused_renewed_and_signed_in_again_once() {
+        let host = "pve-tickets.test";
+        let (port, sim, log) = fake_pve(host, Duration::ZERO, Sim::new(1, 3));
+        runtime().block_on(async {
+            // Cold: one sign-in, then the inventory (no `/nodes`) and the configs.
+            let snap = discover(&access(host, port, "pw", None), true, None, None)
+                .await
+                .unwrap();
+            let l = lines(&log);
+            assert_eq!(logins(&l), 1);
+            assert!(!l.iter().any(|x| x.ends_with("/nodes")), "{l:?}");
+            assert_eq!(snap.stats.requests, l.len());
+            assert_eq!(l.len(), 1 + 2 + 3);
+            assert!(snap.resources.iter().any(|r| r.probe.tag == VideoTag::NovncQxl));
+
+            // Warm: the ticket and the detections are reused.
+            let warm = discover(&access(host, port, "pw", None), true, Some(&snap.probes), None)
+                .await
+                .unwrap();
+            let l = lines(&log);
+            assert_eq!(l, ["GET /api2/json/cluster/status", "GET /api2/json/cluster/resources"]);
+            assert_eq!(warm.stats.requests, 2);
+
+            // An hour on, the ticket is renewed with itself (no password, no code).
+            age_tickets(host, TICKET_REUSE + Duration::from_secs(1));
+            discover(&access(host, port, "pw", None), false, None, None)
+                .await
+                .unwrap();
+            let posts: Vec<Req> = log
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.method == "POST")
+                .cloned()
+                .collect();
+            assert_eq!(posts.len(), 1);
+            assert!(posts[0].form("password").unwrap().starts_with("PVE:"));
+            lines(&log);
+
+            // Expired on the server during a refresh: signed in again once, and the GET repeated.
+            sim.lock().unwrap().valid.clear();
+            discover(&access(host, port, "pw", None), false, None, None)
+                .await
+                .unwrap();
+            let l = lines(&log);
+            assert_eq!(logins(&l), 1);
+            assert_eq!(l.iter().filter(|x| x.ends_with("/cluster/status")).count(), 2, "{l:?}");
+
+            // Expired before a power action: it is sent once, never again, and reported.
+            sim.lock().unwrap().valid.clear();
+            let err = power_action_and_wait(
+                &access(host, port, "pw", None),
+                ResourceKind::Qemu,
+                "pve1",
+                101,
+                PowerAction::Start,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(&err, AccessError::List(ListError::Other(m)) if m.contains("nothing was changed")));
+            let l = lines(&log);
+            assert_eq!(l, ["POST /api2/json/nodes/pve1/qemu/101/status/start"]);
+            // The next one signs in first, then sends it (once) and follows it.
+            power_action_and_wait(
+                &access(host, port, "pw", None),
+                ResourceKind::Qemu,
+                "pve1",
+                101,
+                PowerAction::Start,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+            let l = lines(&log);
+            assert_eq!(logins(&l), 1);
+            assert_eq!(l.iter().filter(|x| x.ends_with("/status/start")).count(), 1);
+
+            // Another password: the ticket of the old one is not used.
+            sim.lock().unwrap().passwords.push("pw2".into());
+            discover(&access(host, port, "pw2", None), false, None, None)
+                .await
+                .unwrap();
+            assert_eq!(logins(&lines(&log)), 1);
+            discover(&access(host, port, "pw2", None), false, None, None)
+                .await
+                .unwrap();
+            assert_eq!(logins(&lines(&log)), 0);
+
+            // Signing out forgets it; a wrong password is refused.
+            let target = ProxmoxTarget {
+                host: host.into(),
+                port,
+                auth: ProxmoxAuth::Password,
+                user: "root".into(),
+                ..Default::default()
+            };
+            sign_out(&target, None);
+            discover(&access(host, port, "pw2", None), false, None, None)
+                .await
+                .unwrap();
+            assert_eq!(logins(&lines(&log)), 1);
+            sign_out(&target, None);
+            let bad = discover(&access(host, port, "nope", None), false, None, None)
+                .await
+                .unwrap_err();
+            assert!(matches!(bad, AccessError::List(ListError::Rejected(_))));
+        });
+    }
+
+    /// A sign-in under way when the user signs out isn't kept, and one with
+    /// another password leaves the ticket of the good one alone.
+    #[test]
+    fn signing_out_and_other_passwords_leave_the_right_ticket() {
+        let host = "pve-signout.test";
+        let (port, _sim, log) = fake_pve(host, Duration::from_millis(100), Sim::new(1, 1));
+        let target = ProxmoxTarget {
+            host: host.into(),
+            port,
+            auth: ProxmoxAuth::Password,
+            user: "root".into(),
+            ..Default::default()
+        };
+        runtime().block_on(async {
+            let under_way = tokio::spawn(async move {
+                discover(&access(host, port, "pw", None), false, None, None)
+                    .await
+                    .is_ok()
+            });
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            sign_out(&target, None);
+            assert!(under_way.await.unwrap());
+            assert!(!tickets().kept.keys().any(|k| k.host == host));
+
+            lines(&log);
+            discover(&access(host, port, "pw", None), false, None, None)
+                .await
+                .unwrap();
+            let bad = discover(&access(host, port, "old", None), false, None, None).await;
+            assert!(matches!(bad, Err(AccessError::List(ListError::Rejected(_)))));
+            assert_eq!(logins(&lines(&log)), 2);
+            discover(&access(host, port, "pw", None), false, None, None)
+                .await
+                .unwrap();
+            assert_eq!(logins(&lines(&log)), 0);
+        });
+    }
+
+    /// Once sent, an action never reads as failed because it takes long or
+    /// because its task can't be followed.
+    #[test]
+    fn actions_already_sent_are_not_reported_as_failed() {
+        let host = "pve-sent.test";
+        let (port, sim, log) = fake_pve(host, Duration::ZERO, Sim::new(1, 1));
+        sim.lock().unwrap().task = vec![("running", "")];
+        let shutdown = || async move {
+            power_action_and_wait(
+                &access(host, port, "pw", None),
+                ResourceKind::Qemu,
+                "pve1",
+                100,
+                PowerAction::Shutdown,
+                Duration::from_millis(500),
+            )
+            .await
+        };
+        runtime().block_on(async {
+            shutdown().await.unwrap();
+            sim.lock().unwrap().drop_tasks = true;
+            let err = shutdown().await.unwrap_err();
+            assert!(
+                matches!(&err, AccessError::List(ListError::Other(m)) if m.contains("couldn't be checked")),
+                "{err:?}"
+            );
+            let sent = lines(&log).iter().filter(|l| l.ends_with("/status/shutdown")).count();
+            assert_eq!(sent, 2);
+        });
+    }
+
+    /// The server closed the connection while the user was answering
+    /// something: what changes things goes out on a new one.
+    #[test]
+    fn changes_never_go_out_on_an_idle_connection() {
+        let host = "pve-idle.test";
+        let (port, _sim, log) = fake_pve(host, Duration::ZERO, Sim::new(1, 1));
+        runtime().block_on(async {
+            let mut pve = Pve::open(&access(host, port, "pw", None)).await.unwrap();
+            pve.get_json("/api2/json/cluster/status").await.unwrap();
+            tokio::time::sleep(MAX_IDLE * 3).await;
+            pve.change("POST", "/api2/json/nodes/pve1/qemu/100/status/start", "")
+                .await
+                .unwrap();
+            let conns: Vec<usize> = log.lock().unwrap().iter().map(|r| r.conn).collect();
+            assert_eq!(conns, [1, 1, 2]);
+        });
+    }
+
+    #[test]
+    fn two_factor_asks_for_the_code_once_and_again_when_refused() {
+        let host = "pve-2fa.test";
+        let mut sim = Sim::new(1, 1);
+        sim.totp = Some("123456".into());
+        sim.challenge = "PVE:!tfa!%7B%22totp%22%3Atrue%2C%22recovery%22%3A%22available%22%7D:65000000::sig".into();
+        let (port, sim, log) = fake_pve(host, Duration::ZERO, sim);
+        runtime().block_on(async {
+            let a = |otp| access(host, port, "pw", otp);
+            let e = discover(&a(None), false, None, None).await.unwrap_err();
+            assert!(matches!(e, AccessError::NeedsCode { rejected: false }));
+            let e = discover(&a(Some("000000")), false, None, None).await.unwrap_err();
+            assert!(matches!(e, AccessError::NeedsCode { rejected: true }));
+            discover(&a(Some("123 456")), false, None, None).await.unwrap();
+            lines(&log);
+            // Signed in: the next refreshes need no code.
+            discover(&a(None), false, None, None).await.unwrap();
+            assert_eq!(logins(&lines(&log)), 0);
+            // Expired on the server: asks for the code, sends nothing else.
+            sim.lock().unwrap().valid.clear();
+            let e = discover(&a(None), false, None, None).await.unwrap_err();
+            assert!(matches!(e, AccessError::NeedsCode { rejected: false }));
+            // A security key only: said so, no code asked.
+            sim.lock().unwrap().challenge = "PVE:!tfa!%7B%22webauthn%22%3A%7B%7D%7D:65000000::sig".into();
+            let e = discover(&a(None), false, None, None).await.unwrap_err();
+            assert!(matches!(e, AccessError::List(ListError::Other(m)) if m.contains("WebAuthn")));
+        });
+        // The editor's wrapper turns a code into a message.
+        assert_eq!(tfa_response("123 456"), "totp:123456");
+        assert_eq!(tfa_response("ab12-cd34-ef56-0789"), "recovery:ab12-cd34-ef56-0789");
+        assert_eq!(tfa_response("recovery:xyz"), "recovery:xyz");
+        assert_eq!(tfa_response(&"c".repeat(44)), format!("yubico:{}", "c".repeat(44)));
+        assert_eq!(tfa_takes_code("PVE:root@pam:65000000::sig"), None);
+        assert_eq!(
+            tfa_takes_code("PVE:!tfa!%7B%22recovery%22%3A%22available%22%7D:1::s"),
+            Some(true)
+        );
+        // Proxmox 8+ sends recovery indices as a JSON array alongside WebAuthn.
+        assert_eq!(
+            tfa_takes_code("PVE:!tfa!%7B%22webauthn%22%3A%7B%7D%2C%22recovery%22%3A%5B0%2C1%2C2%5D%7D:1::s"),
+            Some(true)
+        );
+        assert_eq!(
+            tfa_takes_code("PVE:!tfa!%7B%22webauthn%22%3A%7B%7D%2C%22recovery%22%3A%5B%5D%7D:1::s"),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn post_change_session_expiry_does_not_return_needs_code() {
+        let host = "pve-post-change-2fa.test";
+        let mut sim = Sim::new(1, 1);
+        sim.totp = Some("123456".into());
+        sim.challenge = "PVE:!tfa!%7B%22totp%22%3Atrue%7D:65000000::sig".into();
+        let (port, sim, log) = fake_pve(host, Duration::ZERO, sim);
+        runtime().block_on(async {
+            let a = |otp| access(host, port, "pw", otp);
+            // Sign in once with 2FA so the ticket is cached.
+            discover(&a(Some("123456")), false, None, None).await.unwrap();
+            lines(&log);
+
+            // Ticket expires right after POST /snapshot succeeds, before wait_task polls.
+            sim.lock().unwrap().expire_after_change = true;
+            let op = GuestOp::CreateSnapshot {
+                name: "snap1".into(),
+                description: String::new(),
+                vmstate: false,
+            };
+            let err = guest_operation(
+                &a(None),
+                ResourceKind::Qemu,
+                "pve1",
+                100,
+                &op,
+                None,
+                Duration::from_secs(5),
+                None,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(&err, AccessError::List(ListError::Other(m)) if m.contains("sent to Proxmox")),
+                "expected post-change expiry error, got {err:?}"
+            );
+            sim.lock().unwrap().expire_after_change = false;
+
+            // Re-sign in, then expire after wait_task completes before status/current polling.
+            discover(&a(Some("123456")), false, None, None).await.unwrap();
+            {
+                let mut s = sim.lock().unwrap();
+                s.task = vec![("stopped", "OK")];
+                s.task_polls = 0;
+                s.expire_after_task = true;
+            }
+            let err = power_action_and_wait(
+                &a(None),
+                ResourceKind::Qemu,
+                "pve1",
+                100,
+                PowerAction::Start,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(&err, AccessError::List(ListError::Other(m)) if m.contains("sent to Proxmox")),
+                "expected post-change status polling error, got {err:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn large_inventories_show_first_and_probe_in_parallel() {
+        let host = "pve-large.test";
+        let (port, sim, log) = fake_pve(host, Duration::from_millis(2), Sim::new(3, 60));
+        runtime().block_on(async {
+            let (tx, rx) = flume::unbounded();
+            let snap = discover(&access(host, port, "pw", None), true, None, Some(tx))
+                .await
+                .unwrap();
+            let events: Vec<DiscoverEvent> = rx.drain().collect();
+            let DiscoverEvent::Inventory(first) = &events[0] else {
+                panic!("the inventory comes first");
+            };
+            assert_eq!(first.resources.len(), 63);
+            assert_eq!(first.pending_probes.len(), 60);
+            // Running guests are detected first.
+            assert!(first.pending_probes[..40].iter().all(|p| (p.vmid - 100) % 3 != 0));
+            assert_eq!(events.len(), 61);
+            assert!(snap.pending_probes.is_empty());
+            let reqs: Vec<Req> = std::mem::take(&mut *log.lock().unwrap());
+            assert_eq!(reqs.len(), 1 + 2 + 60);
+            assert_eq!(snap.stats.requests, reqs.len());
+            assert_eq!(snap.stats.probes, 60);
+            // Several connections read the configurations.
+            let conns: HashSet<usize> = reqs
+                .iter()
+                .filter(|r| r.path.ends_with("/config"))
+                .map(|r| r.conn)
+                .collect();
+            assert_eq!(conns.len(), 4);
+
+            // Refused configurations stop the detections.
+            sim.lock().unwrap().config_status = 403;
+            let denied = discover(&access(host, port, "pw", None), true, None, None)
+                .await
+                .unwrap();
+            let l = lines(&log);
+            assert!(l.iter().filter(|x| x.ends_with("/config")).count() <= 4, "{l:?}");
+            assert_eq!(denied.resources.len(), 63);
+
+            // Dropping the progress receiver stops probing early.
+            sim.lock().unwrap().config_status = 200;
+            let (tx, rx) = flume::unbounded();
+            let a = access(host, port, "pw", None);
+            let (res, ()) = tokio::join!(discover(&a, true, None, Some(tx)), async move {
+                assert!(matches!(rx.recv_async().await, Ok(DiscoverEvent::Inventory(_))));
+                drop(rx);
+            });
+            res.unwrap();
+            let config_reqs = lines(&log).iter().filter(|x| x.ends_with("/config")).count();
+            assert!(
+                config_reqs < 60,
+                "expected early cancellation, got {config_reqs} /config requests"
+            );
+        });
+    }
+
+    #[test]
+    fn vv_file_replaces_proxy_variants_and_skips_empty_keys() {
+        let entries = vec![
+            ("host".into(), "pve1".into()),
+            ("Proxy".into(), "http://old1:3128".into()),
+            ("proxy\r".into(), "http://old2:3128".into()),
+            ("proxy=".into(), "http://old3:3128".into()),
+            ("".into(), "ignored".into()),
+            ("\r\n=\t ".into(), "ignored".into()),
+        ];
+        let vv = vv_file(&entries, Some("http://127.0.0.1:4242"));
+        assert_eq!(vv, "[virt-viewer]\nhost=pve1\nproxy=http://127.0.0.1:4242\n");
+        // When no proxy entry exists, it is appended once.
+        let no_proxy = vec![("host".into(), "pve1".into())];
+        assert_eq!(
+            vv_file(&no_proxy, Some("http://127.0.0.1:4242")),
+            "[virt-viewer]\nhost=pve1\nproxy=http://127.0.0.1:4242\n"
+        );
+    }
+
+    #[test]
+    fn snapshots_and_media_follow_their_task() {
+        let host = "pve-guest.test";
+        let (port, sim, log) = fake_pve(host, Duration::ZERO, Sim::new(1, 2));
+        runtime().block_on(async {
+            let a = access(host, port, "pw", None);
+            let d = guest_details(&a, ResourceKind::Qemu, "pve1", 101).await.unwrap();
+            assert!(d.perms.known && d.perms.snapshot() && d.perms.cdrom() && d.perms.rollback());
+            assert!(!d.perms.has("VM.PowerMgmt"));
+            assert_eq!(d.snapshots.len(), 1);
+            assert_eq!(d.snapshots[0].name, "before-upgrade");
+            assert!(d.snapshots[0].vmstate);
+            assert_eq!(d.current.as_deref(), Some("before-upgrade"));
+            assert_eq!(
+                d.drives,
+                vec![CdDrive {
+                    slot: "ide2".into(),
+                    media: Some("local:iso/debian.iso".into()),
+                    physical: false
+                }]
+            );
+            // The storage this account can't read is left out.
+            let names: Vec<&str> = d.isos.iter().map(|i| i.name.as_str()).collect();
+            assert_eq!(names, ["alpine.iso", "debian.iso"]);
+            assert_eq!(d.config_digest.as_deref(), Some("d1"));
+            lines(&log);
+
+            let (ptx, prx) = flume::unbounded();
+            let op = GuestOp::CreateSnapshot {
+                name: "pre-test".into(),
+                description: "before the test".into(),
+                vmstate: true,
+            };
+            let out = guest_operation(
+                &a,
+                ResourceKind::Qemu,
+                "pve1",
+                101,
+                &op,
+                None,
+                Duration::from_secs(10),
+                Some(ptx),
+            )
+            .await
+            .unwrap();
+            assert_eq!(out, TaskOutcome::Done { warnings: None });
+            assert_eq!(prx.drain().count(), 1);
+            let reqs: Vec<Req> = std::mem::take(&mut *log.lock().unwrap());
+            let sent: Vec<&Req> = reqs.iter().filter(|r| r.method != "GET").collect();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0].path, "/api2/json/nodes/pve1/qemu/101/snapshot");
+            assert_eq!(sent[0].form("snapname").as_deref(), Some("pre-test"));
+            assert_eq!(sent[0].form("vmstate").as_deref(), Some("1"));
+            // The task is read on the node its UPID names.
+            assert!(
+                reqs.iter()
+                    .any(|r| r.path.starts_with("/api2/json/nodes/pve1/tasks/UPID%3Apve1%3A"))
+            );
+
+            // A failed task is an error with Proxmox's reason.
+            {
+                let mut s = sim.lock().unwrap();
+                s.task = vec![("stopped", "snapshot 'pre-test' does not exist")];
+                s.task_polls = 0;
+            }
+            let op = GuestOp::Rollback {
+                name: "pre-test".into(),
+            };
+            let e = guest_operation(
+                &a,
+                ResourceKind::Qemu,
+                "pve1",
+                101,
+                &op,
+                None,
+                Duration::from_secs(10),
+                None,
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(e, AccessError::List(ListError::Other(m)) if m.contains("does not exist")));
+            assert_eq!(
+                lines(&log)[0],
+                "POST /api2/json/nodes/pve1/qemu/101/snapshot/pre-test/rollback"
+            );
+
+            // Media: the drive's new contents and the digest read.
+            {
+                let mut s = sim.lock().unwrap();
+                s.task = vec![("stopped", "WARNINGS: 1")];
+                s.task_polls = 0;
+            }
+            let op = GuestOp::Insert {
+                slot: "ide2".into(),
+                volid: "local:iso/alpine.iso".into(),
+            };
+            let out = guest_operation(
+                &a,
+                ResourceKind::Qemu,
+                "pve1",
+                101,
+                &op,
+                Some("d1"),
+                Duration::from_secs(10),
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                out,
+                TaskOutcome::Done {
+                    warnings: Some("WARNINGS: 1".into())
+                }
+            );
+            let reqs: Vec<Req> = std::mem::take(&mut *log.lock().unwrap());
+            assert_eq!(
+                reqs[0].form("ide2").as_deref(),
+                Some("local:iso/alpine.iso,media=cdrom")
+            );
+            assert_eq!(reqs[0].form("digest").as_deref(), Some("d1"));
+            let op = GuestOp::Eject { slot: "ide2".into() };
+            guest_operation(
+                &a,
+                ResourceKind::Qemu,
+                "pve1",
+                101,
+                &op,
+                None,
+                Duration::from_secs(10),
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                std::mem::take(&mut *log.lock().unwrap())[0].form("ide2").as_deref(),
+                Some("none,media=cdrom")
+            );
+
+            // Checked before anything is sent.
+            let bad = GuestOp::CreateSnapshot {
+                name: "1bad name".into(),
+                description: String::new(),
+                vmstate: false,
+            };
+            assert!(
+                guest_operation(
+                    &a,
+                    ResourceKind::Qemu,
+                    "pve1",
+                    101,
+                    &bad,
+                    None,
+                    Duration::from_secs(1),
+                    None
+                )
+                .await
+                .is_err()
+            );
+            let ct = GuestOp::Eject { slot: "ide2".into() };
+            assert!(
+                guest_operation(
+                    &a,
+                    ResourceKind::Lxc,
+                    "pve1",
+                    101,
+                    &ct,
+                    None,
+                    Duration::from_secs(1),
+                    None
+                )
+                .await
+                .is_err()
+            );
+            assert!(log.lock().unwrap().is_empty());
+
+            // SPICE: Proxmox's file, its proxy through a local tunnel.
+            let (entries, answered) = spice_file(&a, "pve1", 101).await.unwrap();
+            assert_eq!(answered, host);
+            assert_eq!(
+                std::mem::take(&mut *log.lock().unwrap())[0].form("proxy").as_deref(),
+                Some(host)
+            );
+            let vv = vv_file(&entries, Some("http://127.0.0.1:4242"));
+            assert!(vv.starts_with("[virt-viewer]\n"));
+            assert!(vv.contains("proxy=http://127.0.0.1:4242\n"));
+            assert!(vv.contains("ca=-----BEGIN CERTIFICATE-----\\nabc\\n-----END CERTIFICATE-----\n"));
+            assert!(vv_file(&entries, None).contains("proxy=http://pve1.lan:3128\n"));
+        });
+        assert!(valid_snapshot_name("pre-upgrade_2") && !valid_snapshot_name("current"));
+        assert!(!valid_snapshot_name("a") && !valid_snapshot_name("9lives") && !valid_snapshot_name("has space"));
+    }
+
+    /// Backlog E21: requests and times of the dashboard with large
+    /// inventories (`docs/reviews/backlog/E21.md`).
+    #[test]
+    #[ignore = "a measurement: cargo test --release dashboard_timings -- --ignored --nocapture"]
+    fn proxmox_dashboard_timings() {
+        for (guests, delay, reps) in crate::web::fake::cases(&[(50, 5, 5), (200, 5, 5), (1000, 5, 5), (200, 40, 5)]) {
+            let (mut cold, mut warm, mut later) = (Vec::new(), Vec::new(), Vec::new());
+            for rep in 0..reps {
+                let host = format!("pve-{guests}-{delay}-{rep}.test");
+                let (port, _, log) = fake_pve(&host, Duration::from_millis(delay), Sim::new(3, guests));
+                runtime().block_on(async {
+                    let mut snap = None;
+                    for (n, scenario) in [&mut cold, &mut warm, &mut later].into_iter().enumerate() {
+                        let mut probes = snap.take().map(|s: ClusterSnapshot| s.probes);
+                        if n == 2
+                            && let Some(p) = &mut probes
+                        {
+                            // The same refresh two minutes on.
+                            for (when, _) in p.entries.values_mut() {
+                                *when -= Duration::from_secs(120);
+                            }
+                        }
+                        let (first, all, read) = timed_reading(&host, port, probes.as_ref()).await;
+                        let reqs = std::mem::take(&mut *log.lock().unwrap());
+                        let conns: HashSet<usize> = reqs.iter().map(|r| r.conn).collect();
+                        assert_eq!(read.resources.len(), guests + 3);
+                        scenario.push((reqs.len(), conns.len(), first, all));
+                        snap = Some(read);
+                    }
+                });
+            }
+            for (name, rows) in [("cold", &cold), ("refresh", &warm), ("refresh 2 min later", &later)] {
+                crate::web::fake::report("proxmox", guests, delay, name, rows);
+            }
+        }
+    }
+
+    /// One reading as the dashboard makes it: how long until it shows the
+    /// inventory, and until every console is detected.
+    async fn timed_reading(
+        host: &str,
+        port: u16,
+        previous: Option<&ProbeCache>,
+    ) -> (Duration, Duration, ClusterSnapshot) {
+        let started = Instant::now();
+        let (tx, rx) = flume::unbounded();
+        let a = access(host, port, "pw", None);
+        let (snap, first) = tokio::join!(discover(&a, true, previous, Some(tx)), async {
+            assert!(matches!(rx.recv_async().await, Ok(DiscoverEvent::Inventory(_))));
+            started.elapsed()
+        });
+        (first, started.elapsed(), snap.unwrap())
     }
 }

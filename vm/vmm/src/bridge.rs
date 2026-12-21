@@ -100,14 +100,21 @@ fn peer_executable_path(s: &UnixStream) -> Option<std::path::PathBuf> {
 }
 
 /// Whether the peer of a Unix control socket is authorized to talk to the daemon:
-/// same UID everywhere, and on macOS also the same executable (or, for a
-/// dev-resigned daemon copy, a peer matching the stamped SHA-256).
+/// same UID everywhere, and on macOS also Cefiro Terminal's own code, by its
+/// signature ([`crate::identity`]): the daemon's designated requirement (the
+/// same team and identifier for a signed app, the same binary for an ad hoc
+/// one), or, for a dev-resigned daemon copy, a peer matching the stamped
+/// SHA-256. Only if the signatures cannot be read at all does it fall back to
+/// comparing executable paths.
 pub fn authorized_peer(s: &UnixStream) -> bool {
     if !same_user(s) {
         return false;
     }
     #[cfg(target_os = "macos")]
     {
+        if let Some(verdict) = crate::identity::check(s) {
+            return verdict;
+        }
         let (Ok(me), Some(peer)) = (
             std::env::current_exe().and_then(std::fs::canonicalize),
             peer_executable_path(s),

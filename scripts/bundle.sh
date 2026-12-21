@@ -123,6 +123,20 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>NSHighResolutionCapable</key><true/>
   <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
   <key>NSMicrophoneUsageDescription</key><string>Cefiro Terminal uses the microphone only when you enable microphone redirection in an RDP connection.</string>
+  <!-- ssh://, vnc:// and rdp:// links: Cefiro Terminal asks before connecting (src/cli.rs). -->
+  <key>CFBundleURLTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleURLName</key><string>io.cefiro.terminal.remote</string>
+      <key>CFBundleTypeRole</key><string>Viewer</string>
+      <key>CFBundleURLSchemes</key>
+      <array>
+        <string>ssh</string>
+        <string>vnc</string>
+        <string>rdp</string>
+      </array>
+    </dict>
+  </array>
 </dict>
 </plist>
 PLIST

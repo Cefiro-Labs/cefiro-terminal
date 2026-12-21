@@ -1,0 +1,94 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -69,6 +69,15 @@
+ test = false
+ doctest = true
+ 
++[dependencies.pdu11]
++package = "ironrdp-pdu"
++version = "0.11"
++
++[dependencies.core03]
++package = "ironrdp-core"
++version = "0.3"
++features = ["alloc"]
++
+ [dependencies.anyhow]
+ version = "1.0"
+ 
+@@ -146,6 +155,7 @@
+     "macros",
+     "sync",
+     "rt",
++    "time",
+ ]
+ 
+ [dependencies.tokio-rustls]
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -1394,6 +1394,10 @@
+             }
+         }
+ 
++        if !result.reactivation {
++            scripted(writer, result.io_channel_id, result.user_channel_id).await?;
++        }
++
+         let mut update_codecs = UpdateEncoderCodecs::new();
+         let mut surface_flags = CmdFlags::empty();
+         for c in result.capabilities {
+@@ -1867,4 +1871,54 @@
+             writer: Rc::new(Mutex::new(writer)),
+         }
+     }
++}
++
++
++/// Test only: what this connection does, from RDP_TEST_SCRIPT.
++async fn scripted(writer: &mut impl FramedWrite, io: u16, user: u16) -> Result<()> {
++    use core::sync::atomic::AtomicUsize;
++    use pdu11::rdp::headers as h;
++    use pdu11::rdp::session_info as si;
++    static N: AtomicUsize = AtomicUsize::new(0);
++    let n = N.fetch_add(1, Ordering::Relaxed);
++    let script = std::env::var("RDP_TEST_SCRIPT").unwrap_or_default();
++    let step = script.split(',').nth(n).unwrap_or("plain").to_owned();
++    println!("SCRIPT {n} {step}");
++    let share = match step.as_str() {
++        "cookie" => h::ShareControlPdu::Data(h::ShareDataHeader {
++            share_data_pdu: h::ShareDataPdu::SaveSessionInfo(si::SaveSessionInfoPdu {
++                info_type: si::InfoType::LogonExtended,
++                info_data: si::InfoData::LogonExtended(si::LogonInfoExtended {
++                    present_fields_flags: si::LogonExFlags::AUTO_RECONNECT_COOKIE,
++                    auto_reconnect: Some(si::ServerAutoReconnect { logon_id: 77, random_bits: [5; 16] }),
++                    errors_info: None,
++                }),
++            }),
++            stream_priority: h::StreamPriority::Medium,
++            compression_flags: h::CompressionFlags::empty(),
++            compression_type: pdu11::rdp::client_info::CompressionType::K8,
++        }),
++        "redirect" => h::ShareControlPdu::ServerRedirect(pdu11::rdp::server_redirection::ServerRedirectionPdu {
++            session_id: 42,
++            flags: pdu11::rdp::server_redirection::ServerRedirectionFlags::empty(),
++            target_net_address: Some("localhost".into()),
++            load_balance_info: Some(b"Cookie: msts=16777343.15629.0000\r\n".to_vec()),
++            username: None,
++            domain: None,
++            password: None,
++            target_fqdn: None,
++            target_netbios_name: None,
++            tsv_url: None,
++            redirection_guid: None,
++            target_certificate: None,
++            target_net_addresses: None,
++        }),
++        _ => return Ok(()),
++    };
++    let pdu = h::ShareControlHeader { share_id: 0, pdu_source: io, share_control_pdu: share };
++    let user_data = core03::encode_vec(&pdu).map_err(|e| anyhow::anyhow!("{e}"))?.into();
++    let msg = encode_vec(&X224(SendDataIndication { initiator_id: user, channel_id: io, user_data }))?;
++    writer.write_all(&msg).await?;
++    tokio::time::sleep(Duration::from_millis(1500)).await;
++    bail!("scripted drop")
+ }

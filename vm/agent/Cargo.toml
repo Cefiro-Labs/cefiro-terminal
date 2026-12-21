@@ -7,6 +7,7 @@ description = "PID 1 of the Cefiro Terminal gateway micro-VM: runs each VPN in i
 
 # The agent only runs inside the VM; on other systems it builds as a stub.
 [target.'cfg(target_os = "linux")'.dependencies]
+cefiro-terminal-vm-proto = { path = "../proto" }
 base64 = "0.22"
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }

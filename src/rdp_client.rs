@@ -7,11 +7,6 @@ use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
 use ironrdp_cliprdr::CliprdrClient;
-use ironrdp_cliprdr::backend::CliprdrBackend;
-use ironrdp_cliprdr::pdu::{
-    ClipboardFormat, ClipboardFormatId, ClipboardGeneralCapabilityFlags, FileContentsRequest, FileContentsResponse,
-    FormatDataRequest, FormatDataResponse, LockDataId, OwnedFormatDataResponse,
-};
 use ironrdp_connector::{ClientConnector, Credentials, DesktopSize, ServerName};
 use ironrdp_displaycontrol::client::DisplayControlClient;
 use ironrdp_dvc::DrdynvcClient;
@@ -27,8 +22,12 @@ use ironrdp_tokio::{FramedWrite, NetworkClient, TokioFramed, split_tokio_framed}
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
 
+mod clipboard;
+
+use self::clipboard::{ChannelGuard, ClipBackend, ClipEvent, ClipState, Verdict};
 use crate::profiles::Launch;
-use crate::remote::{Input, Remote, mod_scancode, scancode};
+use crate::remote::keyboard::rdp_stroke;
+use crate::remote::{Input, Mod, Remote, mod_scancode};
 use crate::session::{GridSize, Resizer, Session};
 use crate::ssh::{ChanReader, ChanWriter, Tty, runtime};
 
@@ -305,87 +304,6 @@ impl NetworkClient for NoNetwork {
     }
 }
 
-// ---- shared clipboard ----------------------------------------------------------------
-
-/// What the CLIPRDR channel tells the session loop. The backend is called from
-/// inside `ActiveStage::process`, so it only queues work for the loop.
-#[derive(Debug)]
-enum ClipEvent {
-    /// The channel is up (or the server asks for our formats again).
-    Ready,
-    /// Something was copied on the remote, in these formats.
-    RemoteCopy(Vec<ClipboardFormatId>),
-    /// The remote wants our clipboard data, in this format.
-    DataRequest(ClipboardFormatId),
-    /// The remote's clipboard text arrived (None = it failed).
-    Data(Option<String>),
-}
-
-#[derive(Debug)]
-struct ClipBackend {
-    tx: flume::Sender<ClipEvent>,
-    /// Formats asked for in pastes currently in flight (FIFO).
-    asked: std::collections::VecDeque<ClipboardFormatId>,
-}
-
-ironrdp_pdu::ironrdp_core::impl_as_any!(ClipBackend);
-
-impl CliprdrBackend for ClipBackend {
-    fn temporary_directory(&self) -> &str {
-        ".cliprdr"
-    }
-
-    fn client_capabilities(&self) -> ClipboardGeneralCapabilityFlags {
-        ClipboardGeneralCapabilityFlags::USE_LONG_FORMAT_NAMES
-    }
-
-    fn on_ready(&mut self) {
-        self.asked.clear();
-        let _ = self.tx.send(ClipEvent::Ready);
-    }
-
-    fn on_request_format_list(&mut self) {
-        let _ = self.tx.send(ClipEvent::Ready);
-    }
-
-    fn on_process_negotiated_capabilities(&mut self, _: ClipboardGeneralCapabilityFlags) {}
-
-    fn on_remote_copy(&mut self, formats: &[ClipboardFormat]) {
-        let _ = self
-            .tx
-            .send(ClipEvent::RemoteCopy(formats.iter().map(|f| f.id()).collect()));
-    }
-
-    fn on_format_data_request(&mut self, request: FormatDataRequest) {
-        let _ = self.tx.send(ClipEvent::DataRequest(request.format));
-    }
-
-    fn on_format_data_response(&mut self, response: FormatDataResponse<'_>) {
-        let Some(asked) = self.asked.pop_front() else {
-            return;
-        };
-        let text = if response.is_error() {
-            None
-        } else if asked == ClipboardFormatId::CF_TEXT {
-            if response.data().len() > MAX_CLIP {
-                None
-            } else {
-                response.to_string().ok()
-            }
-        } else if response.data().len() > MAX_CLIP * 2 {
-            None
-        } else {
-            response.to_unicode_string().ok()
-        };
-        let _ = self.tx.send(ClipEvent::Data(text));
-    }
-
-    fn on_file_contents_request(&mut self, _: FileContentsRequest) {}
-    fn on_file_contents_response(&mut self, _: FileContentsResponse<'_>) {}
-    fn on_lock(&mut self, _: LockDataId) {}
-    fn on_unlock(&mut self, _: LockDataId) {}
-}
-
 /// Marker error for a session the server ended in an orderly way (sign-out,
 /// another client took it, an administrator closed it…). It is not a dropped
 /// connection: coming back on its own would undo what was asked for.
@@ -399,6 +317,130 @@ impl std::fmt::Display for SessionEnded {
 }
 
 impl std::error::Error for SessionEnded {}
+
+/// What a pane carries from one connection to the next one of the same
+/// session, in memory only (never saved).
+#[derive(Default)]
+struct Continuity {
+    /// The latest auto-reconnect cookie ([MS-RDPBCGR] 2.2.4.2), only handed
+    /// back to the server that issued it: same entry in `rdp_known_hosts`
+    /// and same key, checked before it goes out.
+    cookie: Option<Cookie>,
+    /// Where the server sent the pane on (an RDS broker to a session host),
+    /// followed by the next attempt.
+    redirect: Option<Redirect>,
+    /// The user and password of the attempt that was redirected, for the
+    /// next hop only: a broker's redirection never asks again.
+    handover: Option<(String, String)>,
+    /// The user and password of the desktop now open: if it drops, the
+    /// automatic reconnection doesn't ask for them again. In memory only.
+    session: Option<(String, String)>,
+    /// Redirections in a row without reaching a desktop.
+    hops: u8,
+}
+
+struct Cookie {
+    server: String,
+    fingerprint: String,
+    cookie: ironrdp_pdu::rdp::session_info::ServerAutoReconnect,
+}
+
+impl Continuity {
+    /// The cookie to resume with on `server`, whose key has `fingerprint`.
+    fn cookie_for(
+        &self,
+        server: &str,
+        fingerprint: &str,
+    ) -> Option<ironrdp_pdu::rdp::session_info::ServerAutoReconnect> {
+        self.cookie
+            .as_ref()
+            .filter(|c| c.server == server && c.fingerprint == fingerprint)
+            .map(|c| c.cookie.clone())
+    }
+
+    /// Take note of a redirection; `false` once there were too many in a row.
+    fn follow(&mut self, to: Redirect) -> bool {
+        self.hops += 1;
+        if self.hops > MAX_REDIRECTS {
+            *self = Self {
+                cookie: self.cookie.take(),
+                ..Default::default()
+            };
+            return false;
+        }
+        self.redirect = Some(to);
+        true
+    }
+}
+
+/// A redirection to follow ([MS-RDPBCGR] 2.2.13.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Redirect {
+    /// The machine to connect to, through the same gateway.
+    host: String,
+    /// The load-balancing info, sent back as the X.224 routing token.
+    routing_token: Option<String>,
+    /// The session to attach to, in the Client Cluster Data.
+    session_id: u32,
+    /// The password cookie for the Client Info PDU (not the RDSTLS one).
+    password_cookie: Option<Vec<u8>>,
+}
+
+/// Redirections followed in a row before giving up (a loop between brokers).
+const MAX_REDIRECTS: u8 = 4;
+
+/// The server asked for the connection to go elsewhere.
+#[derive(Debug)]
+struct Redirected(Redirect);
+
+impl std::fmt::Display for Redirected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&tr!("the server redirected the connection to {}", self.0.host))
+    }
+}
+
+impl std::error::Error for Redirected {}
+
+impl Redirect {
+    /// Where a Server Redirection PDU sends the client; `None` when it only
+    /// informs (`LB_NOREDIRECT`). Without an address, the same server again,
+    /// with the routing token. The FQDN goes first: it is what the target's
+    /// certificate and `rdp_known_hosts` name.
+    fn from_pdu(pdu: &ironrdp_pdu::rdp::server_redirection::ServerRedirectionPdu, current: &str) -> Option<Self> {
+        use ironrdp_pdu::rdp::server_redirection::ServerRedirectionFlags as F;
+        if pdu.is_informational() {
+            return None;
+        }
+        let clean = |s: &str| {
+            let s = s.trim_matches(|c: char| c == '\0' || c.is_whitespace());
+            (!s.is_empty() && !s.bytes().any(|b| b < 0x20 || b == 0x7f)).then(|| s.to_string())
+        };
+        let host = pdu
+            .target_fqdn
+            .as_deref()
+            .and_then(clean)
+            .or_else(|| pdu.target_net_address.as_deref().and_then(clean))
+            .or_else(|| pdu.target_net_addresses.iter().flatten().find_map(|a| clean(a)))
+            .or_else(|| pdu.target_netbios_name.as_deref().and_then(clean))
+            .unwrap_or_else(|| current.to_string());
+        let routing_token = pdu
+            .load_balance_info
+            .as_deref()
+            .and_then(|b| std::str::from_utf8(b).ok())
+            .map(|t| t.trim_end_matches(['\r', '\n', '\0']).to_string())
+            .filter(|t| !t.is_empty());
+        let password_cookie = pdu
+            .password
+            .clone()
+            .filter(|_| !pdu.flags.contains(F::PASSWORD_IS_PK_ENCRYPTED));
+        Some(Redirect {
+            host,
+            routing_token,
+            session_id: pdu.session_id,
+            password_cookie,
+        })
+    }
+}
 
 /// Servers (by their key in `rdp_known_hosts`) that turned out to have no NLA,
 /// until the app quits: their next connections offer TLS from the start. NLA
@@ -417,16 +459,6 @@ fn lacks_nla(kind: &ironrdp_connector::ConnectorErrorKind) -> bool {
         Kind::Reason(r) => r.contains("but server selected"),
         _ => false,
     }
-}
-
-/// Largest clipboard text passed either way.
-const MAX_CLIP: usize = 4 * 1024 * 1024;
-
-/// Text formats we read from the remote, best first.
-fn pick_text_format(formats: &[ClipboardFormatId]) -> Option<ClipboardFormatId> {
-    [ClipboardFormatId::CF_UNICODETEXT, ClipboardFormatId::CF_TEXT]
-        .into_iter()
-        .find(|f| formats.contains(f))
 }
 
 pub fn connect_session(target: RdpTarget) -> Session {
@@ -451,16 +483,41 @@ pub fn connect_session(target: RdpTarget) -> Session {
 
     runtime().spawn(async move {
         use crate::session::{DownInfo, DownWait, set_down, set_down_wait};
+        let continuity = Arc::new(std::sync::Mutex::new(Continuity::default()));
         loop {
             crate::session::set_link(&remote.link, crate::session::LINK_CONNECTING);
             set_down(&down, None);
             // A panic in the connection must not leave the tab stuck.
             let (t, y, rm, i) = (target.clone(), tty.clone(), remote.clone(), input.clone());
-            let r = match runtime().spawn(async move { run(&t, &y, &rm, &i).await }).await {
+            let c = continuity.clone();
+            let r = match runtime().spawn(async move { run(&t, &y, &rm, &i, &c).await }).await {
                 Ok(r) => r,
                 Err(e) => Err(anyhow!("{}", tr!("internal RDP connection error: {e}", e = e))),
             };
             remote.set_active(false);
+            // Redirected (an RDS broker to its session host): straight on,
+            // unless it goes round in circles.
+            let r = match r {
+                Err(e) if e.downcast_ref::<Redirected>().is_some() => {
+                    let Ok(Redirected(to)) = e.downcast::<Redirected>() else {
+                        unreachable!()
+                    };
+                    let line = tr!(
+                        "The server sends the connection on to {} (session {}).",
+                        to.host,
+                        to.session_id
+                    );
+                    if continuity.lock().unwrap_or_else(|e| e.into_inner()).follow(to) {
+                        tty.info(&line);
+                        continue;
+                    }
+                    Err(anyhow!("{}", tr!("RDP: too many redirections in a row")))
+                }
+                r => {
+                    continuity.lock().unwrap_or_else(|e| e.into_inner()).hops = 0;
+                    r
+                }
+            };
             let was_up = remote.link.load(std::sync::atomic::Ordering::Relaxed) == crate::session::LINK_UP;
             let ended = r.as_ref().is_err_and(|e| e.downcast_ref::<SessionEnded>().is_some());
             let why = match r {
@@ -472,6 +529,7 @@ pub fn connect_session(target: RdpTarget) -> Session {
             };
             crate::session::set_link(&remote.link, crate::session::LINK_DOWN);
             let auto = was_up && target.options.auto_reconnect && !ended;
+            let session = continuity.lock().unwrap_or_else(|e| e.into_inner()).session.take();
             let wait = if auto { DownWait::AutoRetry } else { DownWait::Choice };
             set_down(&down, Some(DownInfo::new(&why, was_up, wait)));
             tty.error(&format!("\n{why}"));
@@ -480,6 +538,7 @@ pub fn connect_session(target: RdpTarget) -> Session {
             if auto {
                 tty.info(crate::i18n::tr(crate::session::AUTO_RECONNECT_HINT));
                 if crate::session::auto_reconnect_countdown(&tty.keys).await {
+                    continuity.lock().unwrap_or_else(|e| e.into_inner()).handover = session;
                     continue;
                 }
                 set_down_wait(&down, DownWait::Choice);
@@ -493,17 +552,55 @@ pub fn connect_session(target: RdpTarget) -> Session {
     session
 }
 
-fn known_hosts_path() -> Option<std::path::PathBuf> {
-    dirs::home_dir().map(|h| h.join(".config/cefiro-terminal/rdp_known_hosts"))
+/// Where a server's key is pinned on first use: RDP and VNC (VeNCrypt) keep
+/// their own files, with the same format and rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KeyStore {
+    Rdp,
+    Vnc,
 }
 
-/// Entry name in `rdp_known_hosts` for a server.
-fn known_hosts_key(gateway: Option<&crate::gateway::Gateway>, clean_host: &str, port: u16) -> String {
+impl KeyStore {
+    fn file_name(self) -> &'static str {
+        match self {
+            KeyStore::Rdp => "rdp_known_hosts",
+            KeyStore::Vnc => "vnc_known_hosts",
+        }
+    }
+
+    fn path(self) -> Option<std::path::PathBuf> {
+        // Tests never read or write the user's real files.
+        #[cfg(test)]
+        return Some(
+            std::env::temp_dir()
+                .join(format!("cefiro-terminal-test-kh-{}", std::process::id()))
+                .join(self.file_name()),
+        );
+        #[cfg(not(test))]
+        dirs::home_dir().map(|h| h.join(".config/cefiro-terminal").join(self.file_name()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn path_for_tests(self) -> std::path::PathBuf {
+        self.path().unwrap_or_default()
+    }
+}
+
+/// Entry name in `rdp_known_hosts` (or `vnc_known_hosts`) for a server.
+pub(crate) fn known_hosts_key(gateway: Option<&crate::gateway::Gateway>, clean_host: &str, port: u16) -> String {
     let prefix = gateway.map(|g| g.rdp_key_prefix()).unwrap_or_default();
     format!("{prefix}{clean_host}:{port}")
 }
 
-fn fingerprint(key: &[u8]) -> String {
+/// The file where `id` already has a trusted key, if it has one.
+pub(crate) fn pinned_in(store: KeyStore, id: &str) -> Option<std::path::PathBuf> {
+    let path = store.path()?;
+    let _guard = RDP_KH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    lookup_known(&text, id).map(|_| path)
+}
+
+pub(crate) fn fingerprint(key: &[u8]) -> String {
     let d = sha2::Sha256::digest(key);
     d.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":")
 }
@@ -520,16 +617,36 @@ async fn check_server_key(
     port: u16,
     key: &[u8],
 ) -> Result<()> {
+    check_pinned_key(KeyStore::Rdp, tty, gateway, host, port, key).await
+}
+
+/// [`check_server_key`] for either store: asks before trusting a new key and
+/// refuses a changed one. Called before any credentials go out.
+pub(crate) async fn check_pinned_key(
+    store: KeyStore,
+    tty: &Tty,
+    gateway: Option<&crate::gateway::Gateway>,
+    host: &str,
+    port: u16,
+    key: &[u8],
+) -> Result<()> {
     let clean_host = host.trim().to_ascii_lowercase();
     if clean_host.is_empty() || clean_host.bytes().any(|b| b <= 0x20 || b == 0x7f) {
-        bail!("{}", tr!("invalid RDP host name: “{host}”", host = host));
+        match store {
+            KeyStore::Rdp => bail!("{}", tr!("invalid RDP host name: “{host}”", host = host)),
+            KeyStore::Vnc => bail!("{}", tr!("invalid VNC host name: “{host}”", host = host)),
+        }
     }
     let id = known_hosts_key(gateway, &clean_host, port);
     let fp = fingerprint(key);
-    let path = known_hosts_path().ok_or_else(|| anyhow!("{}", tr!("couldn't find the HOME folder")))?;
+    let path = store
+        .path()
+        .ok_or_else(|| anyhow!("{}", tr!("couldn't find the HOME folder")))?;
     // Earlier versions named a gateway's entries differently: a key trusted
     // there still counts, and is saved again under the current name.
-    let legacy_id = gateway.map(|g| format!("{}{clean_host}:{port}", g.legacy_rdp_key_prefix()));
+    let legacy_id = gateway
+        .filter(|_| store == KeyStore::Rdp)
+        .map(|g| format!("{}{clean_host}:{port}", g.legacy_rdp_key_prefix()));
     let (existing, from_legacy) = {
         let _guard = RDP_KH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let text = std::fs::read_to_string(&path).unwrap_or_default();
@@ -545,18 +662,28 @@ async fn check_server_key(
         Some(known) if known == fp => {
             if from_legacy {
                 let _guard = RDP_KH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-                let _ = remember_key(&path, &id, &fp);
+                let _ = remember_in(store, &path, &id, &fp);
             }
             Ok(())
         }
-        Some(_) => bail!(
-            "{}",
-            tr!(
-                "WARNING! THE RDP SERVER KEY HAS CHANGED.\nSomeone could be intercepting the connection. If the change is legitimate,\ndelete the line for {id} in {}.",
-                id = id,
-                path.display()
-            )
-        ),
+        Some(_) => match store {
+            KeyStore::Rdp => bail!(
+                "{}",
+                tr!(
+                    "WARNING! THE RDP SERVER KEY HAS CHANGED.\nSomeone could be intercepting the connection. If the change is legitimate,\ndelete the line for {id} in {}.",
+                    id = id,
+                    path.display()
+                )
+            ),
+            KeyStore::Vnc => bail!(
+                "{}",
+                tr!(
+                    "WARNING! THE VNC SERVER'S CERTIFICATE HAS CHANGED.\nSomeone could be intercepting the connection. If the change is legitimate,\ndelete the line for {id} in {}.",
+                    id = id,
+                    path.display()
+                )
+            ),
+        },
         None => {
             tty.print(&tr!(
                 "The server '{clean_host}' is unknown.\nSHA256 fingerprint of its key:\n{fp}\n",
@@ -574,7 +701,7 @@ async fn check_server_key(
                 }
             }
             let _guard = RDP_KH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            remember_key(&path, &id, &fp)
+            remember_in(store, &path, &id, &fp)
         }
     }
 }
@@ -585,20 +712,31 @@ fn lookup_known(text: &str, id: &str) -> Option<String> {
         .find_map(|l| l.split_once(' ').filter(|(h, _)| *h == id).map(|(_, f)| f.to_string()))
 }
 
+#[cfg(test)]
+fn remember_key(path: &std::path::Path, id: &str, fp: &str) -> Result<()> {
+    remember_in(KeyStore::Rdp, path, id, fp)
+}
+
 /// Saves `id fp` in `rdp_known_hosts` (call with `RDP_KH_LOCK` held). The
 /// file is read again first: another connection may have saved this server
 /// meanwhile, and then its key must be the same one.
-fn remember_key(path: &std::path::Path, id: &str, fp: &str) -> Result<()> {
+fn remember_in(store: KeyStore, path: &std::path::Path, id: &str, fp: &str) -> Result<()> {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
     let mut next = std::fs::read_to_string(path).unwrap_or_default();
     match lookup_known(&next, id) {
         Some(known) if known == fp => return Ok(()),
-        Some(_) => bail!(
-            "{}",
-            tr!("the key of RDP server {id} changed while connecting", id = id)
-        ),
+        Some(_) => match store {
+            KeyStore::Rdp => bail!(
+                "{}",
+                tr!("the key of RDP server {id} changed while connecting", id = id)
+            ),
+            KeyStore::Vnc => bail!(
+                "{}",
+                tr!("the certificate of VNC server {id} changed while connecting", id = id)
+            ),
+        },
         None => {}
     }
     if !next.is_empty() && !next.ends_with('\n') {
@@ -645,6 +783,9 @@ fn config(
         enable_tls: !nla_only,
         enable_credssp: true,
         enable_standard_rdp_security: false,
+        // Without NLA the server reads the password only if asked to sign in
+        // with it; otherwise it shows its own sign-in window.
+        autologon: !nla_only && !password.is_empty(),
         credentials: Credentials::UsernamePassword {
             username: user,
             password,
@@ -672,7 +813,6 @@ fn config(
         platform: MajorPlatformType::MACINTOSH,
         hardware_id: None,
         request_data: None,
-        autologon: false,
         enable_audio_playback: o.audio,
         enable_audio_capture: o.microphone,
         performance_flags: o.performance_flags(),
@@ -690,15 +830,77 @@ fn config(
 
 /// Verifies TLS handshake signatures cryptographically while deferring
 /// certificate identity pinning to TOFU (`rdp_known_hosts`).
+///
+/// What is pinned is the server's key, so the signature is checked with that
+/// key and the rest of the certificate is not read: servers sign their own in
+/// forms webpki refuses (X.509 v1, critical extensions it doesn't know).
 #[derive(Debug)]
 struct RdpTofuVerifier {
     algs: rustls::crypto::WebPkiSupportedAlgorithms,
+    /// Why the server was refused, in words for the user.
+    refused: std::sync::Mutex<Option<String>>,
+}
+
+impl RdpTofuVerifier {
+    fn new(algs: rustls::crypto::WebPkiSupportedAlgorithms) -> Self {
+        Self {
+            algs,
+            refused: std::sync::Mutex::default(),
+        }
+    }
+
+    /// Checks the server's handshake signature with the key of its certificate.
+    fn verify(
+        &self,
+        message: &[u8],
+        cert: &[u8],
+        dss: &rustls::DigitallySignedStruct,
+        tls13: bool,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        use rustls::{CertificateError, PeerMisbehaved, SignatureScheme as Scheme};
+        let pkcs1 = matches!(
+            dss.scheme,
+            Scheme::RSA_PKCS1_SHA256 | Scheme::RSA_PKCS1_SHA384 | Scheme::RSA_PKCS1_SHA512
+        );
+        let algs = self.algs.mapping.iter().find(|(s, _)| *s == dss.scheme);
+        let Some((_, algs)) = algs.filter(|_| !(tls13 && pkcs1)) else {
+            return Err(PeerMisbehaved::SignedHandshakeWithUnadvertisedSigScheme.into());
+        };
+        let (alg_id, key) = certificate_key(cert).ok_or(CertificateError::BadEncoding)?;
+        // TLS 1.3 ties each scheme to a curve; TLS 1.2 doesn't.
+        algs.iter()
+            .take(if tls13 { 1 } else { algs.len() })
+            .find(|a| a.public_key_alg_id().as_ref() == alg_id)
+            .ok_or(PeerMisbehaved::SignedHandshakeWithUnadvertisedSigScheme)?
+            .verify_signature(key, message, dss.signature())
+            .map_err(|_| CertificateError::BadSignature)?;
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+}
+
+/// The shortest RSA key a server may have: shorter ones can be broken, and
+/// then anybody can pass for the server.
+const MIN_RSA_BITS: usize = 2048;
+
+/// Bits of an RSA public key (`RSAPublicKey`); `None` for any other kind.
+fn rsa_bits(alg_id: &[u8], key: &[u8]) -> Option<usize> {
+    const RSA: &[u8] = &[0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
+    if !alg_id.starts_with(RSA) {
+        return None;
+    }
+    let (0x30, body, _) = der_tlv(key)? else { return None };
+    let (0x02, modulus, _) = der_tlv(body)? else {
+        return None;
+    };
+    let zeros = modulus.iter().take_while(|&&b| b == 0).count();
+    let modulus = &modulus[zeros..];
+    Some(modulus.len() * 8 - modulus.first()?.leading_zeros() as usize)
 }
 
 impl rustls::client::danger::ServerCertVerifier for RdpTofuVerifier {
     fn verify_server_cert(
         &self,
-        _end_entity: &rustls::pki_types::CertificateDer<'_>,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
         _intermediates: &[rustls::pki_types::CertificateDer<'_>],
         _server_name: &rustls::pki_types::ServerName<'_>,
         _ocsp_response: &[u8],
@@ -706,6 +908,16 @@ impl rustls::client::danger::ServerCertVerifier for RdpTofuVerifier {
     ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
         // Real verification happens immediately after the TLS handshake against
         // `rdp_known_hosts`, before CredSSP or any credentials are sent.
+        if let Some(bits) = certificate_key(end_entity).and_then(|(alg, key)| rsa_bits(alg, key))
+            && bits < MIN_RSA_BITS
+        {
+            *self.refused.lock().unwrap_or_else(|e| e.into_inner()) = Some(tr!(
+                "the server's certificate has a {bits}-bit RSA key, too short to be safe (at least {min} bits are needed). Give the server a new certificate.",
+                bits = bits,
+                min = MIN_RSA_BITS
+            ));
+            return Err(rustls::CertificateError::ApplicationVerificationFailure.into());
+        }
         Ok(rustls::client::danger::ServerCertVerified::assertion())
     }
 
@@ -715,7 +927,7 @@ impl rustls::client::danger::ServerCertVerifier for RdpTofuVerifier {
         cert: &rustls::pki_types::CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.algs)
+        self.verify(message, cert, dss, false)
     }
 
     fn verify_tls13_signature(
@@ -724,7 +936,7 @@ impl rustls::client::danger::ServerCertVerifier for RdpTofuVerifier {
         cert: &rustls::pki_types::CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algs)
+        self.verify(message, cert, dss, true)
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
@@ -760,6 +972,12 @@ fn der_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
 /// Extracts the raw `subjectPublicKey` bit-string bytes from an X.509 DER certificate
 /// (matching `ironrdp_tls::extract_tls_server_public_key` for CredSSP and TOFU pinning).
 fn extract_spki_public_key(cert_der: &[u8]) -> Option<&[u8]> {
+    certificate_key(cert_der).map(|(_, key)| key)
+}
+
+/// The kind of key of a certificate (its `AlgorithmIdentifier`, without the
+/// outer tag) and the key itself.
+fn certificate_key(cert_der: &[u8]) -> Option<(&[u8], &[u8])> {
     let (cert_tag, cert_body, _) = der_tlv(cert_der)?;
     if cert_tag != 0x30 {
         return None;
@@ -783,28 +1001,43 @@ fn extract_spki_public_key(cert_der: &[u8]) -> Option<&[u8]> {
     if spki_tag != 0x30 {
         return None;
     }
-    let (_, _, after_alg) = der_tlv(spki_body)?;
+    let (0x30, alg_id, after_alg) = der_tlv(spki_body)? else {
+        return None;
+    };
     let (pk_tag, pk_body, _) = der_tlv(after_alg)?;
     if pk_tag != 0x03 || pk_body.first() != Some(&0) || pk_body.len() < 2 {
         return None;
     }
-    Some(&pk_body[1..])
+    Some((alg_id, &pk_body[1..]))
 }
 
-async fn upgrade_tls<S>(stream: S, host: &str) -> Result<(tokio_rustls::client::TlsStream<S>, Vec<u8>)>
+/// «TLS 1.3 · NLA» when CredSSP/NLA was negotiated, else «TLS 1.3».
+fn encryption_label(tls: &str, nla: bool) -> String {
+    if nla { format!("{tls} · NLA") } else { tls.to_string() }
+}
+
+/// «TLS 1.3», for the pane's lock.
+pub(crate) fn tls_version(conn: &rustls::ClientConnection) -> &'static str {
+    match conn.protocol_version() {
+        Some(rustls::ProtocolVersion::TLSv1_3) => "TLS 1.3",
+        Some(rustls::ProtocolVersion::TLSv1_2) => "TLS 1.2",
+        _ => "TLS",
+    }
+}
+
+pub(crate) async fn upgrade_tls<S>(stream: S, host: &str) -> Result<(tokio_rustls::client::TlsStream<S>, Vec<u8>)>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     use tokio::io::AsyncWriteExt;
 
     let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let verifier = Arc::new(RdpTofuVerifier::new(provider.signature_verification_algorithms));
     let mut cfg = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
         .map_err(|e| anyhow!("TLS: {e}"))?
         .dangerous()
-        .with_custom_certificate_verifier(Arc::new(RdpTofuVerifier {
-            algs: provider.signature_verification_algorithms,
-        }))
+        .with_custom_certificate_verifier(verifier.clone())
         .with_no_client_auth();
     // CredSSP binds to the fresh TLS handshake; never resume or write SSLKEYLOGFILE.
     cfg.resumption = rustls::client::Resumption::disabled();
@@ -815,7 +1048,12 @@ where
     let mut tls = tokio_rustls::TlsConnector::from(Arc::new(cfg))
         .connect(domain, stream)
         .await
-        .map_err(|e| anyhow!("TLS: {e}"))?;
+        .map_err(
+            |e| match verifier.refused.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                Some(why) => anyhow!("TLS: {why}"),
+                None => anyhow!("TLS: {e}"),
+            },
+        )?;
     tls.flush().await.map_err(|e| anyhow!("TLS: {e}"))?;
     let cert = tls
         .get_ref()
@@ -880,16 +1118,41 @@ fn init_tls() {
     });
 }
 
+/// Say that this client follows redirections (Client Cluster Data, as
+/// mstsc does), and follow `r`: its session, routing token and cookie.
+fn with_redirect(connector: ClientConnector, r: Option<&Redirect>) -> ClientConnector {
+    use ironrdp_pdu::gcc::{ClientClusterData, RedirectionFlags, RedirectionVersion};
+    let mut flags = RedirectionFlags::REDIRECTION_SUPPORTED;
+    if r.is_some() {
+        flags |= RedirectionFlags::REDIRECTED_SESSION_FIELD_VALID;
+    }
+    let mut c = connector.with_cluster_data(ClientClusterData {
+        flags,
+        redirection_version: RedirectionVersion::V4,
+        redirected_session_id: r.map_or(0, |r| r.session_id),
+    });
+    if let Some(r) = r {
+        if let Some(t) = &r.routing_token {
+            c = c.with_load_balance_info(t.clone());
+        }
+        if let Some(p) = &r.password_cookie {
+            c = c.with_redirection_password_cookie(p.clone());
+        }
+    }
+    c
+}
+
 /// A connection to the server, through its gateway if it has one, and our
 /// address on it.
 async fn open_stream(
     target: &RdpTarget,
+    host: &str,
     user: &str,
     tty: &Tty,
 ) -> Result<(crate::gateway::SyncStream, std::net::SocketAddr)> {
     if let Some(gw) = &target.gateway {
         tty.info(&tr!("Going through the gateway “{}”…", gw.name));
-        let s = crate::gateway::connect(gw, &target.host, target.port, user, tty)
+        let s = crate::gateway::connect(gw, host, target.port, user, tty)
             .await
             .map_err(|e| anyhow!("{e}"))?;
         // Our address on the gateway's network is unknown here; the server
@@ -901,7 +1164,7 @@ async fn open_stream(
     }
     let tcp = tokio::time::timeout(
         Duration::from_secs(15),
-        tokio::net::TcpStream::connect((target.host.as_str(), target.port)),
+        tokio::net::TcpStream::connect((host, target.port)),
     )
     .await
     .map_err(|_| anyhow!("{}", tr!("timed out")))??;
@@ -909,26 +1172,48 @@ async fn open_stream(
     Ok((crate::gateway::SyncStream::new(Box::new(tcp)), addr))
 }
 
-async fn run(target: &RdpTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume::Receiver<Input>) -> Result<()> {
+async fn run(
+    target: &RdpTarget,
+    tty: &Tty,
+    remote: &Arc<Remote>,
+    input: &flume::Receiver<Input>,
+    continuity: &std::sync::Mutex<Continuity>,
+) -> Result<()> {
     init_tls();
+    // A redirection the server asked for is followed once, by this attempt.
+    let (redirect, handover) = {
+        let mut c = continuity.lock().unwrap_or_else(|e| e.into_inner());
+        (c.redirect.take(), c.handover.take())
+    };
+    let host = redirect.as_ref().map_or(target.host.clone(), |r| r.host.clone());
     // Validate the gateway up front before asking the user for RDP credentials.
     if let Some(gw) = &target.gateway
         && let Some(why) = gw.problem()
     {
         bail!("{why}");
     }
-    let user = if target.user.is_empty() {
-        tty.read_line(tr!("User: "), true).await?
-    } else {
-        target.user.clone()
-    };
     let saved = crate::keychain::get_async(target.keychain_id.clone()).await;
-    let password = match saved.clone() {
-        Some(p) => p,
+    let (user, password) = match handover {
+        Some(typed) => typed,
         None => {
-            tty.read_line(&tr!("Password for {user} on {}: ", user = user, target.host), false)
-                .await?
+            let user = if target.user.is_empty() {
+                tty.read_line(tr!("User: "), true).await?
+            } else {
+                target.user.clone()
+            };
+            let password = match saved.clone() {
+                Some(p) => p,
+                None => {
+                    tty.read_line(&tr!("Password for {user} on {}: ", user = user, target.host), false)
+                        .await?
+                }
+            };
+            (user, password)
         }
+    };
+    let send_on = |to: Redirect| {
+        continuity.lock().unwrap_or_else(|e| e.into_inner()).handover = Some((user.clone(), password.clone()));
+        anyhow::Error::new(Redirected(to))
     };
     let domain = (!target.domain.is_empty()).then(|| target.domain.clone());
     let o = &target.options;
@@ -944,7 +1229,7 @@ async fn run(target: &RdpTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
     let size = target.options.desktop_size(remote.pane());
     tty.info(&tr!(
         "Connecting to {}:{} (RDP, {}×{})…",
-        target.host,
+        host,
         target.port,
         size.0,
         size.1
@@ -955,11 +1240,7 @@ async fn run(target: &RdpTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
     let step = Duration::from_secs(20);
     let late = || anyhow!("{}", tr!("timed out"));
     let handshake = async {
-        let server_id = known_hosts_key(
-            target.gateway.as_ref(),
-            &target.host.trim().to_ascii_lowercase(),
-            target.port,
-        );
+        let server_id = known_hosts_key(target.gateway.as_ref(), &host.trim().to_ascii_lowercase(), target.port);
         // NLA alone first, so nobody on the way can talk the server out of it
         // unnoticed. Without it the password goes inside TLS, and only once
         // the server's key has been checked below.
@@ -969,12 +1250,13 @@ async fn run(target: &RdpTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
                 .unwrap_or_else(|e| e.into_inner())
                 .contains(&server_id);
         let (framed, mut connector, should_upgrade) = loop {
-            let (stream, client_addr) = open_stream(target, &user, tty).await?;
+            let (stream, client_addr) = open_stream(target, &host, &user, tty).await?;
             let mut framed = TokioFramed::new(stream);
-            let mut connector = ClientConnector::new(
+            let connector = ClientConnector::new(
                 config(user.clone(), password.clone(), domain.clone(), size, o, nla_only),
                 client_addr,
             );
+            let mut connector = with_redirect(connector, redirect.as_ref());
             match tokio::time::timeout(step, ironrdp_tokio::connect_begin(&mut framed, &mut connector))
                 .await
                 .map_err(|_| late())?
@@ -997,14 +1279,33 @@ async fn run(target: &RdpTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
         };
         attach_channels(&mut connector, o, remote, &clip_tx, &dvc_tx);
         let (stream, leftover) = framed.into_inner();
-        let (tls, key) = tokio::time::timeout(step, upgrade_tls(stream, &target.host))
+        let (tls, key) = tokio::time::timeout(step, upgrade_tls(stream, &host))
             .await
             .map_err(|_| late())??;
-        check_server_key(tty, target.gateway.as_ref(), &target.host, target.port, &key).await?;
-        if !nla_only {
-            WITHOUT_NLA.lock().unwrap_or_else(|e| e.into_inner()).insert(server_id);
+        check_server_key(tty, target.gateway.as_ref(), &host, target.port, &key).await?;
+        // The cookie goes back only to the server that issued it, now that
+        // its key is known to be the same.
+        let fp = fingerprint(&key);
+        let cookie = continuity
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cookie_for(&server_id, &fp);
+        if let Some(c) = cookie {
+            connector.auto_reconnect_cookie = Some(c);
+            tty.info(tr!("Resuming the session with its reconnection cookie…"));
         }
         let upgraded = ironrdp_tokio::mark_as_upgraded(should_upgrade, &mut connector);
+        let nla = connector.should_perform_credssp();
+        let how = encryption_label(tls_version(tls.get_ref().1), nla);
+        *remote.encryption.lock().unwrap_or_else(|e| e.into_inner()) = crate::remote::Encryption::EndToEnd(how);
+        if nla {
+            WITHOUT_NLA.lock().unwrap_or_else(|e| e.into_inner()).remove(&server_id);
+        } else {
+            WITHOUT_NLA
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(server_id.clone());
+        }
         let mut framed = TokioFramed::new_with_leftover(tls, leftover);
         let mut no_network = NoNetwork;
         let outcome = tokio::time::timeout(
@@ -1014,7 +1315,7 @@ async fn run(target: &RdpTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
                 connector,
                 &mut framed,
                 &mut no_network,
-                ServerName::new(target.host.clone()),
+                ServerName::new(host.clone()),
                 key,
                 None,
             ),
@@ -1053,17 +1354,33 @@ async fn run(target: &RdpTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
             }
             anyhow!("RDP: {e}")
         })?;
-        let result = outcome.into_connected().map_err(|e| anyhow!("RDP: {e}"))?;
-        Ok::<_, anyhow::Error>((framed, result))
+        let result = match outcome {
+            ironrdp_connector::ConnectionOutcome::Connected(r) => r,
+            ironrdp_connector::ConnectionOutcome::Redirected(pdu) => match Redirect::from_pdu(&pdu, &host) {
+                Some(r) => return Err(send_on(r)),
+                None => bail!(
+                    "{}",
+                    tr!("RDP: the server sent redirection details without a destination")
+                ),
+            },
+        };
+        Ok::<_, anyhow::Error>((framed, result, server_id, fp, nla))
     };
-    let (framed, result) = tokio::select! {
+    let (framed, result, server_id, fp, nla) = tokio::select! {
         r = handshake => r?,
         _ = crate::remote::until_closed(input) => return Ok(()),
     };
-    if saved.is_none()
-        && let Some(id) = &target.keychain_id
-    {
+    // A password that isn't saved yet. With NLA the server has just checked it.
+    // Without, only its logon tells, and only while nothing was typed on its
+    // own sign-in window.
+    let mut to_save = target.keychain_id.as_ref().filter(|_| saved.is_none());
+    if nla && let Some(id) = to_save.take() {
         crate::keychain::set(id, &password);
+    }
+    {
+        let mut c = continuity.lock().unwrap_or_else(|e| e.into_inner());
+        c.hops = 0;
+        c.session = Some((user.clone(), password.clone()));
     }
 
     let ds = result.desktop_size;
@@ -1079,6 +1396,7 @@ async fn run(target: &RdpTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
         .resize(ds.width as u32, ds.height as u32);
     remote.set_pointer(None, true);
     remote.set_active(true);
+    let mut guard = ChannelGuard::new(&result.static_channels);
     let mut stage: ActiveStage = ActiveStageBuilder {
         static_channels: result.static_channels,
         user_channel_id: result.user_channel_id,
@@ -1107,8 +1425,7 @@ async fn run(target: &RdpTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
         let outputs = tokio::select! {
             ev = clip_rx.recv_async() => {
                 let Ok(ev) = ev else { continue };
-                let view_only = remote.view_only.load(Ordering::Acquire);
-                clip.on_event(ev, o.clipboard, view_only, &mut stage)?
+                clip.on_event(ev, o.clipboard, remote, &mut stage)?
             }
             msgs = dvc_rx.recv_async() => {
                 let Ok(msgs) = msgs else { continue };
@@ -1143,7 +1460,18 @@ async fn run(target: &RdpTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
             frame = reader.read_pdu() => {
                 let received_at = reader.last_read_at();
                 let (action, payload) = frame.map_err(|e| anyhow!("{}", tr!("connection: {e}", e = e)))?;
-                stage.process(&mut image, action, &payload, received_at).map_err(|e| anyhow!("RDP: {e}"))?
+                // Before IronRDP keeps any of it: messages too large to join.
+                let verdict = if action == ironrdp_pdu::Action::X224 {
+                    guard.check(&payload)?
+                } else {
+                    Verdict::Pass
+                };
+                let payload: &[u8] = match &verdict {
+                    Verdict::Pass => &payload,
+                    Verdict::Drop => continue,
+                    Verdict::Replace(frame) => frame,
+                };
+                stage.process(&mut image, action, payload, received_at).map_err(|e| anyhow!("RDP: {e}"))?
             }
             i = async {
                 tokio::select! {
@@ -1167,20 +1495,31 @@ async fn run(target: &RdpTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
                 if (view_only && !i.passes_view_only()) || i == Input::CancelType {
                     continue;
                 }
+                remote.note_input(&i);
+                if matches!(i, Input::Key { .. } | Input::Text(_) | Input::TypeText(_)) {
+                    to_save = None;
+                }
                 if let Input::TypeText(text) = i {
                     typing = normalize_newlines(&text).chars().take(10_000).collect();
                     next = tokio::time::Instant::now() + Duration::from_millis(15);
                     remote.typing_paste.store(!typing.is_empty(), Ordering::Release);
                     remote.wake_view();
-                    continue;
-                }
-                if i == Input::Close {
+                    // ⇧⌘V: the Shift still held would turn its Enter into Shift+Enter.
+                    let events = db.apply(
+                        [Mod::Shift, Mod::Control, Mod::Alt]
+                            .map(|m| Operation::KeyReleased(Scancode::from_u16(mod_scancode(m)))),
+                    );
+                    if events.is_empty() {
+                        continue;
+                    }
+                    stage.process_fastpath_input(&mut image, &events).map_err(|e| anyhow!("RDP: {e}"))?
+                } else if i == Input::Close {
                     closing = true;
                     stage.graceful_shutdown().map_err(|e| anyhow!("{e}"))?
                 } else if let Input::Clipboard(text) = i {
                     clip.offer_local(text, o.clipboard, &mut stage)?
                 } else {
-                    let ops = operations(&i, &db, o.swap_mouse_buttons);
+                    let ops = operations(&i, &db, o);
                     let events = db.apply(ops);
                     if events.is_empty() {
                         Vec::new()
@@ -1219,7 +1558,30 @@ async fn run(target: &RdpTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
                     );
                 }
                 ActiveStageOutput::GraphicsUpdate(rect) => dirty_rects.push(rect),
+                ActiveStageOutput::AutoReconnectCookie(cookie) => {
+                    continuity.lock().unwrap_or_else(|e| e.into_inner()).cookie = Some(Cookie {
+                        server: server_id.clone(),
+                        fingerprint: fp.clone(),
+                        cookie,
+                    });
+                }
+                ActiveStageOutput::SaveSessionInfo { logon_complete: true } => {
+                    if let Some(id) = to_save.take() {
+                        crate::keychain::set(id, &password);
+                    }
+                }
+                ActiveStageOutput::AutoReconnectFailed => {
+                    continuity.lock().unwrap_or_else(|e| e.into_inner()).cookie = None;
+                    tty.info(tr!("The server didn't take the reconnection cookie: signing in again."));
+                }
+                ActiveStageOutput::ServerRedirection(pdu) => {
+                    if let Some(r) = Redirect::from_pdu(&pdu, &host) {
+                        return Err(send_on(r));
+                    }
+                }
                 ActiveStageOutput::Terminate(reason) => {
+                    // The session is over: its cookie with it.
+                    continuity.lock().unwrap_or_else(|e| e.into_inner()).cookie = None;
                     let msg = tr!("RDP session ended: {reason}", reason = reason);
                     if closing {
                         tty.info(&msg);
@@ -1387,10 +1749,7 @@ fn attach_channels(
     }
     connector.attach_static_channel(dvc);
     if o.clipboard != ClipboardMode::Off {
-        connector.attach_static_channel(CliprdrClient::new(Box::new(ClipBackend {
-            tx: clip_tx.clone(),
-            asked: std::collections::VecDeque::new(),
-        })));
+        connector.attach_static_channel(CliprdrClient::new(Box::new(ClipBackend::new(clip_tx.clone()))));
     }
     if o.audio {
         connector.attach_static_channel(ironrdp_rdpsnd::client::Rdpsnd::new(Box::new(
@@ -1436,138 +1795,16 @@ fn shared_folder(o: &RdpOptions) -> Option<(String, String)> {
     Some((path.to_string_lossy().into_owned(), name))
 }
 
-/// Text on each side, to avoid bouncing the same copy back and forth.
-#[derive(Default)]
-struct ClipState {
-    /// Mac text currently offered to the remote.
-    local: Option<String>,
-    /// Last text the remote put on the Mac.
-    from_remote: Option<String>,
-}
-
-impl ClipState {
-    fn send(
-        stage: &mut ActiveStage,
-        f: impl FnOnce(
-            &mut CliprdrClient,
-        ) -> ironrdp_pdu::PduResult<ironrdp_cliprdr::CliprdrSvcMessages<ironrdp_cliprdr::Client>>,
-    ) -> Result<Vec<ActiveStageOutput>> {
-        let Some(c) = stage.get_svc_processor_mut::<CliprdrClient>() else {
-            return Ok(Vec::new());
-        };
-        let messages = f(c).map_err(|e| anyhow!("{}", tr!("clipboard: {e}", e = e)))?;
-        let frame = stage
-            .process_svc_processor_messages(messages)
-            .map_err(|e| anyhow!("{}", tr!("clipboard: {e}", e = e)))?;
-        Ok(frame_output(frame))
-    }
-
-    fn formats(&self, mode: ClipboardMode) -> Vec<ClipboardFormat> {
-        if mode.to_remote() && self.local.is_some() {
-            vec![ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT)]
-        } else {
-            Vec::new()
-        }
-    }
-
-    /// The Mac clipboard as the view saw it (on a click or ⌘V).
-    fn offer_local(
-        &mut self,
-        text: String,
-        mode: ClipboardMode,
-        stage: &mut ActiveStage,
-    ) -> Result<Vec<ActiveStageOutput>> {
-        if !mode.to_remote()
-            || text.len() > MAX_CLIP
-            || self.local.as_deref() == Some(text.as_str())
-            || self.from_remote.as_deref() == Some(text.as_str())
-        {
-            return Ok(Vec::new());
-        }
-        self.from_remote = None;
-        self.local = Some(text);
-        let formats = self.formats(mode);
-        Self::send(stage, |c| {
-            if c.is_ready() {
-                c.initiate_copy(&formats)
-            } else {
-                Ok(Vec::new().into())
-            }
-        })
-    }
-
-    fn on_event(
-        &mut self,
-        ev: ClipEvent,
-        mode: ClipboardMode,
-        view_only: bool,
-        stage: &mut ActiveStage,
-    ) -> Result<Vec<ActiveStageOutput>> {
-        match ev {
-            ClipEvent::Ready => {
-                let formats = self.formats(mode);
-                Self::send(stage, |c| c.initiate_copy(&formats))
-            }
-            ClipEvent::RemoteCopy(formats) => {
-                self.local = None;
-                let Some(format) = pick_text_format(&formats).filter(|_| mode.to_local() && !view_only) else {
-                    return Ok(Vec::new());
-                };
-                Self::send(stage, |c| {
-                    if !c.is_ready() {
-                        return Ok(Vec::new().into());
-                    }
-                    if let Some(b) = c.downcast_backend_mut::<ClipBackend>() {
-                        if b.asked.len() >= 16 {
-                            return Ok(Vec::new().into());
-                        }
-                        b.asked.push_back(format);
-                    }
-                    let res = c.initiate_paste(format);
-                    if res.is_err()
-                        && let Some(b) = c.downcast_backend_mut::<ClipBackend>()
-                    {
-                        b.asked.pop_back();
-                    }
-                    res
-                })
-            }
-            ClipEvent::DataRequest(format) => {
-                let reply = match (&self.local, format) {
-                    (Some(t), ClipboardFormatId::CF_UNICODETEXT) if mode.to_remote() => {
-                        OwnedFormatDataResponse::new_unicode_string(t)
-                    }
-                    (Some(t), ClipboardFormatId::CF_TEXT) if mode.to_remote() => OwnedFormatDataResponse::new_string(t),
-                    _ => OwnedFormatDataResponse::new_error(),
-                };
-                Self::send(stage, |c| c.submit_format_data(reply))
-            }
-            ClipEvent::Data(Some(text)) => {
-                let text = text.trim_end_matches('\0').to_string();
-                if mode.to_local() && !view_only && !text.is_empty() && text.len() <= MAX_CLIP {
-                    set_mac_clipboard(&text);
-                    self.from_remote = Some(text);
-                }
-                Ok(Vec::new())
-            }
-            ClipEvent::Data(None) => Ok(Vec::new()),
-        }
-    }
-}
-
-fn set_mac_clipboard(text: &str) {
-    crate::vnc_client::set_clipboard(text);
-}
-
-/// Translate one input event into IronRDP operations.
-fn operations(i: &Input, db: &Database, swap_buttons: bool) -> Vec<Operation> {
-    let _ = db;
+/// Translate one input event into IronRDP operations. `db` knows which keys
+/// are down on the remote.
+fn operations(i: &Input, db: &Database, o: &RdpOptions) -> Vec<Operation> {
     let sc = |code: u16| Scancode::from_u16(code);
+    let shift = sc(mod_scancode(Mod::Shift));
     match i {
         Input::Mouse { x, y, buttons } => {
             let mut ops = vec![Operation::MouseMove(MousePosition { x: *x, y: *y })];
             // Left-handed: the Mac's left button is the remote's right one.
-            let buttons = if swap_buttons {
+            let buttons = if o.swap_mouse_buttons {
                 (buttons & !0b101) | ((buttons & 1) << 2) | ((buttons & 4) >> 2)
             } else {
                 *buttons
@@ -1603,11 +1840,31 @@ fn operations(i: &Input, db: &Database, swap_buttons: bool) -> Vec<Operation> {
             }
             ops
         }
-        Input::Key { key, down } => match scancode(key) {
-            Some(code) if *down => vec![Operation::KeyPressed(sc(code))],
-            Some(code) => vec![Operation::KeyReleased(sc(code))],
-            None => Vec::new(),
-        },
+        Input::Key { key, code, down } => {
+            let Some(stroke) = rdp_stroke(key, *code, o.keyboard_layout) else {
+                return Vec::new();
+            };
+            let key = sc(stroke.code);
+            if !down {
+                return vec![Operation::KeyReleased(key)];
+            }
+            // The server's layout may need Shift for a symbol the Mac's
+            // doesn't, or the other way around.
+            let held = db.is_key_pressed(shift);
+            match stroke.shift {
+                Some(true) if !held => vec![
+                    Operation::KeyPressed(shift),
+                    Operation::KeyPressed(key),
+                    Operation::KeyReleased(shift),
+                ],
+                Some(false) if held => vec![
+                    Operation::KeyReleased(shift),
+                    Operation::KeyPressed(key),
+                    Operation::KeyPressed(shift),
+                ],
+                _ => vec![Operation::KeyPressed(key)],
+            }
+        }
         Input::Modifier { which, down } => {
             let code = sc(mod_scancode(*which));
             vec![if *down {
@@ -1649,27 +1906,60 @@ mod tests {
     #[test]
     fn input_to_operations() {
         let db = Database::new();
-        let ops = operations(&Input::Text("ñA\n".into()), &db, false);
+        let o = RdpOptions::default();
+        let ops = operations(&Input::Text("ñA\n".into()), &db, &o);
         assert_eq!(ops.len(), 6);
         assert!(matches!(ops[0], Operation::UnicodeKeyPressed('ñ')));
         assert!(matches!(ops[4], Operation::KeyPressed(_)));
         let ops = operations(
             &Input::Key {
                 key: "left".into(),
+                code: None,
                 down: true,
             },
             &db,
-            false,
+            &o,
         );
         assert!(matches!(ops.as_slice(), [Operation::KeyPressed(sc)] if *sc == Scancode::from_u16(0xe04b)));
         assert_eq!(fingerprint(b"x").len(), 32 * 3 - 1);
+    }
+
+    /// ⌃/ from a US Mac on a Spanish Windows, where it is Shift+7, and ⌃⇧7
+    /// from a Spanish Mac on a US one, where it has a key of its own.
+    #[test]
+    fn shift_follows_the_server_layout() {
+        use Operation::{KeyPressed, KeyReleased};
+        let sc = Scancode::from_u16;
+        let slash = |down| Input::Key {
+            key: "/".into(),
+            code: None,
+            down,
+        };
+        let on = |keyboard_layout| RdpOptions {
+            keyboard_layout,
+            ..Default::default()
+        };
+        let mut db = Database::new();
+        let ops = operations(&slash(true), &db, &on(0x040A));
+        assert!(matches!(ops.as_slice(), [KeyPressed(a), KeyPressed(b), KeyReleased(c)]
+                if *a == sc(0x2a) && *b == sc(0x08) && *c == sc(0x2a)));
+        assert!(matches!(operations(&slash(false), &db, &on(0x040A)).as_slice(), [KeyReleased(k)] if *k == sc(0x08)));
+        db.apply([KeyPressed(sc(0x2a))]);
+        assert!(matches!(operations(&slash(true), &db, &on(0x040A)).as_slice(), [KeyPressed(k)] if *k == sc(0x08)));
+        let ops = operations(&slash(true), &db, &on(0x0409));
+        assert!(matches!(ops.as_slice(), [KeyReleased(a), KeyPressed(b), KeyPressed(c)]
+                if *a == sc(0x2a) && *b == sc(0x35) && *c == sc(0x2a)));
     }
 
     /// Left-handed mouse: the left button reaches the remote as the right one.
     #[test]
     fn swapped_buttons() {
         let db = Database::new();
-        let ops = operations(&Input::Mouse { x: 1, y: 1, buttons: 1 }, &db, true);
+        let o = RdpOptions {
+            swap_mouse_buttons: true,
+            ..Default::default()
+        };
+        let ops = operations(&Input::Mouse { x: 1, y: 1, buttons: 1 }, &db, &o);
         assert!(
             ops.iter()
                 .any(|o| matches!(o, Operation::MouseButtonPressed(MouseButton::Right)))
@@ -1760,6 +2050,116 @@ mod tests {
         assert_eq!(extract_spki_public_key(&[0x30, 0x01]), None);
     }
 
+    /// X.509 v1, as some servers sign their own, for a P-256 key.
+    const V1_CERT: &str = "-----BEGIN CERTIFICATE-----
+MIIBFDCBuwIJAO/JuHf0VgjSMAkGByqGSM49BAEwEjEQMA4GA1UEAwwHdjEudGVz
+dDAgFw0yNjEyMjExMTI3MTBaGA8yMTI2MTEyNzExMjcxMFowEjEQMA4GA1UEAwwH
+djEudGVzdDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABDPX/gH7e2WD9wyyS3Lx
+wIiPvDkHaigBDWG+cp9fmrPIAe7hWKzB35WnSjTDPF7YqCNRSaoEIAoImyNRizAI
+pq4wCQYHKoZIzj0EAQNJADBGAiEAsi0N+AzLADPlg83wZVHIDhvDjPdqky5n1K5y
+pCiRNWkCIQD5HpWQTvHzH1SLLkHihHhrtLvuILqeyHsH/bnUPhpj7Q==
+-----END CERTIFICATE-----
+";
+    const V1_KEY: &str = "-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQglEujt6Fe/Mkzjf5e
+DplYL9aR4zin/ngTrvr1r3rvhjuhRANCAAQz1/4B+3tlg/cMskty8cCIj7w5B2oo
+AQ1hvnKfX5qzyAHu4Viswd+Vp0o0wzxe2KgjUUmqBCAKCJsjUYswCKau
+-----END PRIVATE KEY-----
+";
+    /// 1024-bit RSA.
+    const SHORT_CERT: &str = "-----BEGIN CERTIFICATE-----
+MIIBozCCAQwCCQCXOKDcBJwm4zANBgkqhkiG9w0BAQsFADAVMRMwEQYDVQQDDApz
+aG9ydC50ZXN0MCAXDTI2MTIyMTExMjcxMFoYDzIxMjYxMTI3MTEyNzEwWjAVMRMw
+EQYDVQQDDApzaG9ydC50ZXN0MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDv
+Aho4/e46vb178SnFm7bqSnx78COLQNe81ukT7Au0rSp39KzfOG7VmXRDIPD0D7Uh
+1SiAebENo6JXu0/3JABSg69ax2jzmFwb3blT6sPNGk/QY0bs7tGmbdUggDz6ro0/
+CyMLicTCCNoYl7Q4delyMRlAsCwZj2NysRYqBe6ZYQIDAQABMA0GCSqGSIb3DQEB
+CwUAA4GBAJgyurKIeK4AyMaVz/at4gYIhQyRANgYAt4ggWCKS18AtM1LorSUvH0R
+htAAH1KR9bU3WmQCy5zWpsAL0Ieb+H02sOQp2CCM+ToLrUz4wyabSirFXoqv6gw/
+vjTQ2I9gp12nhHRwtQ4tjdkF7xWRRaLyZyz28ZFj8VV/NGAtshKf
+-----END CERTIFICATE-----
+";
+
+    fn der(pem: &str) -> rustls::pki_types::CertificateDer<'static> {
+        use rustls::pki_types::pem::PemObject;
+        rustls::pki_types::CertificateDer::from_pem_slice(pem.as_bytes()).unwrap()
+    }
+
+    /// What is pinned is the key: a certificate webpki can't read still works,
+    /// and only for the server that has its key.
+    #[test]
+    fn servers_with_old_certificates_connect() {
+        use rustls::pki_types::pem::PemObject;
+        #[derive(Debug)]
+        struct Fixed(Arc<rustls::sign::CertifiedKey>);
+        impl rustls::server::ResolvesServerCert for Fixed {
+            fn resolve(&self, _: rustls::server::ClientHello<'_>) -> Option<Arc<rustls::sign::CertifiedKey>> {
+                Some(self.0.clone())
+            }
+        }
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let private = rustls::pki_types::PrivateKeyDer::from_pem_slice(V1_KEY.as_bytes()).unwrap();
+        let mine = provider.key_provider.load_private_key(private).unwrap();
+        let other = rustls::pki_types::PrivateKeyDer::from_pem_slice(
+            "-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgKM2CMWTxTEQj6rSF
+q17an2sQ38Oej5YfewvgtTysDpOhRANCAASGRLnPe77d/AOapd1i5LGYU/OJVtRY
+avNSgBvtGfZ8gAyvrdTXg9mhaqbRLc36jHhx9/d/SwgPdRNct8zWY7h9
+-----END PRIVATE KEY-----
+"
+            .as_bytes(),
+        )
+        .unwrap();
+        let other = provider.key_provider.load_private_key(other).unwrap();
+        for (version, name) in [
+            (&rustls::version::TLS12, "TLS 1.2"),
+            (&rustls::version::TLS13, "TLS 1.3"),
+        ] {
+            for (key, good) in [(&mine, true), (&other, false)] {
+                let cert = Arc::new(rustls::sign::CertifiedKey::new(vec![der(V1_CERT)], key.clone()));
+                let cfg = rustls::ServerConfig::builder_with_provider(provider.clone())
+                    .with_protocol_versions(&[version])
+                    .unwrap()
+                    .with_no_client_auth()
+                    .with_cert_resolver(Arc::new(Fixed(cert)));
+                let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(cfg));
+                runtime().block_on(async {
+                    let (a, b) = tokio::io::duplex(1 << 16);
+                    let server = tokio::spawn(async move { acceptor.accept(b).await.map(|_| ()) });
+                    let r = upgrade_tls(a, "v1.test").await;
+                    if good {
+                        let (tls, pinned) = r.unwrap();
+                        assert_eq!(tls_version(tls.get_ref().1), name);
+                        assert_eq!(pinned, extract_spki_public_key(&der(V1_CERT)).unwrap());
+                    } else {
+                        assert!(r.is_err(), "{name}: another key's signature was taken");
+                    }
+                    let _ = server.await;
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn short_rsa_keys_are_refused_saying_so() {
+        use rustls::client::danger::ServerCertVerifier;
+        let provider = rustls::crypto::ring::default_provider();
+        let verifier = RdpTofuVerifier::new(provider.signature_verification_algorithms);
+        let check = |pem: &str| {
+            verifier.verify_server_cert(
+                &der(pem),
+                &[],
+                &"short.test".try_into().unwrap(),
+                &[],
+                rustls::pki_types::UnixTime::now(),
+            )
+        };
+        assert!(check(V1_CERT).is_ok());
+        assert!(check(SHORT_CERT).is_err());
+        let why = verifier.refused.lock().unwrap().take().unwrap();
+        assert!(why.contains("1024-bit"), "{why}");
+    }
+
     #[test]
     fn rdp_tofu_verifier_rejects_invalid_tls_signatures() {
         use rustls::client::danger::ServerCertVerifier;
@@ -1767,9 +2167,7 @@ mod tests {
         use rustls::{DigitallySignedStruct, SignatureScheme};
 
         let provider = rustls::crypto::ring::default_provider();
-        let verifier = RdpTofuVerifier {
-            algs: provider.signature_verification_algorithms,
-        };
+        let verifier = RdpTofuVerifier::new(provider.signature_verification_algorithms);
         let bogus_cert = CertificateDer::from(vec![0x30, 0x03, 0x02, 0x01, 0x01]);
         use rustls::internal::msgs::codec::{Codec, Reader};
         let mut raw = Vec::with_capacity(68);
@@ -1797,6 +2195,11 @@ mod tests {
                 ..Default::default()
             };
             let cfg = config("u".into(), "p".into(), None, (1280, 720, 100), &opts, true);
+            // With NLA the server has the password already; without, it has
+            // to be told to sign in with it.
+            assert!(!cfg.autologon);
+            assert!(config("u".into(), "p".into(), None, (1280, 720, 100), &opts, false).autologon);
+            assert!(!config("u".into(), String::new(), None, (1280, 720, 100), &opts, false).autologon);
             assert_eq!(cfg.support_dyn_vc_gfx_protocol, color_depth == 32);
             assert!(cfg.enable_server_pointer && !cfg.pointer_software_rendering);
         }
@@ -1848,6 +2251,46 @@ mod tests {
             let cfg = config("u".into(), "p".into(), None, (1280, 720, 100), &opts, nla_only);
             assert_eq!(cfg.enable_tls, !nla_only);
             assert!(cfg.enable_credssp && !cfg.enable_standard_rdp_security);
+        }
+    }
+
+    #[test]
+    fn encryption_label_follows_the_negotiated_protocol() {
+        use ironrdp_connector::{ClientConnector, ClientConnectorState, Sequence as _};
+        use ironrdp_pdu::nego::{ConnectionConfirm, ResponseFlags, SecurityProtocol};
+
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 0));
+        let offered = SecurityProtocol::SSL | SecurityProtocol::HYBRID | SecurityProtocol::HYBRID_EX;
+        for (selected, expect_nla, expect_label) in [
+            (SecurityProtocol::HYBRID, true, "TLS 1.3 · NLA"),
+            (SecurityProtocol::HYBRID_EX, true, "TLS 1.3 · NLA"),
+            (SecurityProtocol::SSL, false, "TLS 1.3"),
+        ] {
+            let cfg = config(
+                "u".into(),
+                "p".into(),
+                None,
+                (1280, 720, 100),
+                &RdpOptions::default(),
+                false,
+            );
+            let mut connector = ClientConnector::new(cfg, addr);
+            connector.state = ClientConnectorState::ConnectionInitiationWaitConfirm {
+                requested_protocol: offered,
+            };
+            let confirm =
+                ironrdp_pdu::ironrdp_core::encode_vec(&ironrdp_pdu::x224::X224(ConnectionConfirm::Response {
+                    flags: ResponseFlags::empty(),
+                    protocol: selected,
+                }))
+                .unwrap();
+            connector.step(&confirm, None, &mut Default::default()).unwrap();
+            connector.mark_security_upgrade_as_done();
+            assert_eq!(connector.should_perform_credssp(), expect_nla);
+            assert_eq!(
+                encryption_label("TLS 1.3", connector.should_perform_credssp()),
+                expect_label
+            );
         }
     }
 
@@ -1929,6 +2372,127 @@ mod tests {
             assert_eq!(hello[..2], [0x16, 0x03]);
         }
     }
+
+    fn redirection(session_id: u32) -> ironrdp_pdu::rdp::server_redirection::ServerRedirectionPdu {
+        ironrdp_pdu::rdp::server_redirection::ServerRedirectionPdu {
+            session_id,
+            flags: ironrdp_pdu::rdp::server_redirection::ServerRedirectionFlags::empty(),
+            target_net_address: None,
+            load_balance_info: None,
+            username: None,
+            domain: None,
+            password: None,
+            target_fqdn: None,
+            target_netbios_name: None,
+            tsv_url: None,
+            redirection_guid: None,
+            target_certificate: None,
+            target_net_addresses: None,
+        }
+    }
+
+    /// W6.7: where a Server Redirection PDU sends the pane. The FQDN first
+    /// (what `rdp_known_hosts` and the certificate name), then the
+    /// addresses, the NetBIOS name, and else the same server with the
+    /// routing token; an informational one is not followed.
+    #[test]
+    fn redirection_destination_and_routing_token() {
+        use ironrdp_pdu::rdp::server_redirection::ServerRedirectionFlags as F;
+        let mut pdu = redirection(7);
+        pdu.target_net_address = Some("10.0.0.21\0".into());
+        pdu.target_net_addresses = Some(vec!["10.0.0.22".into()]);
+        pdu.target_netbios_name = Some("SH02".into());
+        pdu.target_fqdn = Some("sh02.corp.example".into());
+        pdu.load_balance_info = Some(b"Cookie: msts=3640205228.15629.0000\r\n".to_vec());
+        pdu.password = Some(vec![1, 2, 3]);
+        let r = super::Redirect::from_pdu(&pdu, "broker").unwrap();
+        assert_eq!(r.host, "sh02.corp.example");
+        assert_eq!(r.session_id, 7);
+        assert_eq!(r.routing_token.as_deref(), Some("Cookie: msts=3640205228.15629.0000"));
+        assert_eq!(r.password_cookie, Some(vec![1, 2, 3]));
+
+        pdu.target_fqdn = Some("  ".into());
+        assert_eq!(super::Redirect::from_pdu(&pdu, "broker").unwrap().host, "10.0.0.21");
+        pdu.target_net_address = None;
+        assert_eq!(super::Redirect::from_pdu(&pdu, "broker").unwrap().host, "10.0.0.22");
+        pdu.target_net_addresses = None;
+        assert_eq!(super::Redirect::from_pdu(&pdu, "broker").unwrap().host, "SH02");
+        pdu.target_netbios_name = Some("bad\nname".into());
+        assert_eq!(super::Redirect::from_pdu(&pdu, "broker").unwrap().host, "broker");
+
+        // RDSTLS's encrypted password is not a Client Info cookie.
+        pdu.flags = F::PASSWORD_IS_PK_ENCRYPTED;
+        assert_eq!(super::Redirect::from_pdu(&pdu, "broker").unwrap().password_cookie, None);
+        // A token that isn't text can't travel as the X.224 cookie.
+        pdu.load_balance_info = Some(vec![0xff, 0xfe, b'\r', b'\n']);
+        assert_eq!(super::Redirect::from_pdu(&pdu, "broker").unwrap().routing_token, None);
+        pdu.flags = F::NO_REDIRECT;
+        assert_eq!(super::Redirect::from_pdu(&pdu, "broker"), None);
+    }
+
+    /// The routing token goes in the first packet to the session host.
+    #[test]
+    fn redirected_connection_sends_the_routing_token() {
+        use ironrdp_connector::Sequence;
+        let r = super::Redirect {
+            host: "sh02".into(),
+            routing_token: Some("Cookie: msts=3640205228.15629.0000".into()),
+            session_id: 7,
+            password_cookie: None,
+        };
+        let config = super::config(
+            "ana".into(),
+            "x".into(),
+            None,
+            (1024, 768, 100),
+            &super::RdpOptions::default(),
+            true,
+        );
+        let mut c = super::with_redirect(
+            ironrdp_connector::ClientConnector::new(config, std::net::SocketAddr::from(([127, 0, 0, 1], 0))),
+            Some(&r),
+        );
+        let mut buf = ironrdp_pdu::ironrdp_core::WriteBuf::new();
+        c.step_no_input(&mut buf).unwrap();
+        let sent = buf.filled();
+        let token = b"Cookie: msts=3640205228.15629.0000\r\n";
+        assert!(sent.windows(token.len()).any(|w| w == token), "{sent:?}");
+    }
+
+    /// The reconnection cookie only goes back to the server that issued it,
+    /// with the same key; redirections stop after a few in a row.
+    #[test]
+    fn reconnection_cookie_and_redirect_limit() {
+        let cookie = ironrdp_pdu::rdp::session_info::ServerAutoReconnect {
+            logon_id: 3,
+            random_bits: [9; 16],
+        };
+        let mut c = super::Continuity {
+            cookie: Some(super::Cookie {
+                server: "gw/a/sh02:3389".into(),
+                fingerprint: "aa".into(),
+                cookie: cookie.clone(),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(c.cookie_for("gw/a/sh02:3389", "aa"), Some(cookie));
+        assert_eq!(c.cookie_for("gw/a/sh02:3389", "bb"), None);
+        assert_eq!(c.cookie_for("sh02:3389", "aa"), None);
+        assert_eq!(c.cookie_for("gw/a/broker:3389", "aa"), None);
+
+        let to = super::Redirect {
+            host: "sh02".into(),
+            routing_token: None,
+            session_id: 1,
+            password_cookie: None,
+        };
+        for _ in 0..super::MAX_REDIRECTS {
+            assert!(c.follow(to.clone()));
+        }
+        assert!(!c.follow(to.clone()));
+        assert_eq!(c.redirect, None);
+        assert!(c.follow(to));
+    }
 }
 
 /// Against a real RDP server process (IronRDP's server, NLA):
@@ -1955,6 +2519,16 @@ mod real {
                 screen(s)
             );
             std::thread::sleep(Duration::from_millis(30));
+        }
+    }
+
+    /// The server process, stopped also when the test fails.
+    struct Server(std::process::Child);
+
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
         }
     }
 
@@ -2046,13 +2620,15 @@ mod real {
             .local_addr()
             .unwrap()
             .port();
-        let mut child = std::process::Command::new(bin)
-            .args([&port.to_string(), cert, key, "ana", "s3cr3t"])
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
+        let mut child = Server(
+            std::process::Command::new(bin)
+                .args([&port.to_string(), cert, key, "ana", "s3cr3t"])
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
         let (tx, rx) = flume::unbounded::<String>();
-        let out = child.stdout.take().unwrap();
+        let out = child.0.stdout.take().unwrap();
         std::thread::spawn(move || {
             for l in std::io::BufReader::new(out).lines().map_while(Result::ok) {
                 let _ = tx.send(l);
@@ -2110,6 +2686,7 @@ mod real {
         r.input
             .send(Input::Key {
                 key: "c".into(),
+                code: None,
                 down: true,
             })
             .unwrap();
@@ -2153,11 +2730,12 @@ mod real {
         s.write(b"s3cr3t\r".to_vec());
         wait(&s, "(yes/no)");
         assert_eq!(seen.lock().unwrap().as_slice(), [format!("rdp-interno:{port}")]);
-        let kh = std::fs::read_to_string(home.join(".config/cefiro-terminal/rdp_known_hosts")).unwrap();
+        let known = super::KeyStore::Rdp.path_for_tests();
+        let kh = std::fs::read_to_string(&known).unwrap();
         assert!(!kh.contains("rdp-interno"), "aún no aceptado: {kh}");
         s.write(b"yes\r".to_vec());
         let start = Instant::now();
-        while !std::fs::read_to_string(home.join(".config/cefiro-terminal/rdp_known_hosts"))
+        while !std::fs::read_to_string(&known)
             .unwrap()
             .lines()
             .any(|line| line.split_whitespace().next() == Some(expected_key.as_str()))
@@ -2165,8 +2743,195 @@ mod real {
             assert!(start.elapsed() < Duration::from_secs(10), "{}", screen(&s));
             std::thread::sleep(Duration::from_millis(30));
         }
-        let _ = child.kill();
-        let _ = child.wait();
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// E04 end to end, against the server of
+    /// `docs/reviews/backlog/rdp-test-server`, which copies back what it is
+    /// given: text both ways, 9 MiB refused with the next copy still
+    /// arriving, a copy made just before leaving the pane, and nothing while
+    /// only watching.
+    #[test]
+    #[ignore]
+    fn against_ironrdp_server_clipboard() {
+        use crate::vnc_client::TEST_CLIPBOARD;
+        let spec = std::env::var("CEFIRO_TERMINAL_RDP_SERVER").unwrap();
+        let parts: Vec<&str> = spec.split_whitespace().collect();
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let mut child = Server(
+            std::process::Command::new(parts[0])
+                .args([&port.to_string(), parts[1], parts[2], "ana", "s3cr3t"])
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let (tx, rx) = flume::unbounded::<String>();
+        let out = child.0.stdout.take().unwrap();
+        std::thread::spawn(move || {
+            for l in std::io::BufReader::new(out).lines().map_while(Result::ok) {
+                let _ = tx.send(l);
+            }
+        });
+        assert_eq!(rx.recv_timeout(Duration::from_secs(10)).unwrap(), "READY");
+        let s = connect_session(RdpTarget {
+            host: "127.0.0.1".into(),
+            port,
+            user: "ana".into(),
+            ..Default::default()
+        });
+        wait(&s, "Password for ana");
+        s.write(b"s3cr3t\r".to_vec());
+        wait(&s, "(yes/no)");
+        s.write(b"yes\r".to_vec());
+        let r = s.remote.clone().unwrap();
+        let server_says = |text: &str| {
+            let start = Instant::now();
+            loop {
+                match rx.recv_timeout(Duration::from_millis(200)) {
+                    Ok(l) if l == text => return,
+                    _ => assert!(
+                        start.elapsed() < Duration::from_secs(10),
+                        "no «{text}»:\n{}",
+                        screen(&s)
+                    ),
+                }
+            }
+        };
+        let on_mac = |text: &str| TEST_CLIPBOARD.lock().unwrap().iter().any(|t| t == text);
+        let arrives = |text: &str| {
+            let start = Instant::now();
+            while !on_mac(text) {
+                assert!(start.elapsed() < Duration::from_secs(10), "no «{text}» on the Mac");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        // The channel is ready once the (empty) list of formats got there.
+        server_says("CLIP formats 0");
+        r.set_focused(true);
+        r.input.send(Input::Clipboard("año ✓".into())).unwrap();
+        server_says("CLIP año ✓");
+        arrives("server: año ✓");
+
+        r.input.send(Input::Clipboard("big".into())).unwrap();
+        server_says("CLIP big");
+        arrives("server: big");
+        assert!(!TEST_CLIPBOARD.lock().unwrap().iter().any(|t| t.starts_with("bbbb")));
+
+        // Just left the pane: what was copied there still arrives.
+        r.set_focused(false);
+        r.input.send(Input::Clipboard("on the way out".into())).unwrap();
+        server_says("CLIP on the way out");
+        arrives("server: on the way out");
+
+        r.set_view_only(true);
+        r.input.send(Input::Clipboard("only watching".into())).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        while let Ok(l) = rx.try_recv() {
+            assert!(!l.starts_with("CLIP"), "{l}");
+        }
+        assert!(r.is_active());
+    }
+
+    /// W6.7 end to end, against the server of
+    /// `docs/reviews/backlog/rdp-test-server`: the reconnection cookie goes
+    /// back to the server that issued it when the pane reconnects, and a
+    /// redirection is followed with its routing token and session, asking
+    /// for the new host's key but not for the password again.
+    #[test]
+    #[ignore]
+    fn against_ironrdp_server_cookie_and_redirect() {
+        let spec = std::env::var("CEFIRO_TERMINAL_RDP_SERVER").unwrap();
+        let parts: Vec<&str> = spec.split_whitespace().collect();
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let mut child = Server(
+            std::process::Command::new(parts[0])
+                .args([&port.to_string(), parts[1], parts[2], "ana", "s3cr3t"])
+                .env("RDP_TEST_SCRIPT", "cookie,redirect,plain")
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let (tx, rx) = flume::unbounded::<String>();
+        let out = child.0.stdout.take().unwrap();
+        std::thread::spawn(move || {
+            for l in std::io::BufReader::new(out).lines().map_while(Result::ok) {
+                let _ = tx.send(l);
+            }
+        });
+        // The next line starting with `tag`.
+        let log = |tag: &str| loop {
+            let l = rx
+                .recv_timeout(Duration::from_secs(15))
+                .unwrap_or_else(|_| panic!("the server never logged {tag}"));
+            if l.starts_with(tag) {
+                break l;
+            }
+        };
+        assert_eq!(log("READY"), "READY");
+        let s = connect_session(RdpTarget {
+            host: "127.0.0.1".into(),
+            port,
+            user: "ana".into(),
+            ..Default::default()
+        });
+        wait(&s, "Password for ana");
+        s.write(b"s3cr3t\r".to_vec());
+        wait(&s, "(yes/no)");
+        s.write(b"yes\r".to_vec());
+        // First connection: supports redirection, has no cookie; then it drops.
+        let cluster = log("CLUSTER");
+        assert!(cluster.contains("REDIRECTION_SUPPORTED"), "{cluster}");
+        assert!(!cluster.contains("REDIRECTED_SESSION_FIELD_VALID"), "{cluster}");
+        assert_eq!(log("ARC"), "ARC None");
+        assert_eq!(log("SCRIPT"), "SCRIPT 0 cookie");
+        wait(&s, "Reconnecting in");
+
+        // On its own, the same server gets its cookie back (logon id 77);
+        // then it sends the pane on to "localhost".
+        let start = Instant::now();
+        while screen(&s).matches("Password for ana").count() < 2 {
+            assert!(start.elapsed() < Duration::from_secs(10), "{}", screen(&s));
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        s.write(b"s3cr3t\r".to_vec());
+        let arc = log("ARC");
+        assert!(
+            arc.starts_with("ARC Some([28, 0, 0, 0, 1, 0, 0, 0, 77, 0, 0, 0, "),
+            "{arc}"
+        );
+        assert_eq!(log("SCRIPT"), "SCRIPT 1 redirect");
+        wait(&s, "on to localhost (session 42)");
+        let start = Instant::now();
+        while !screen(&s).contains("'localhost' is unknown") {
+            assert!(start.elapsed() < Duration::from_secs(10), "{}", screen(&s));
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        assert_eq!(screen(&s).matches("Password for ana").count(), 2, "{}", screen(&s));
+        s.write(b"yes\r".to_vec());
+        let nego = log("NEGO");
+        // IronRDP prints the token without its "Cookie: msts=" prefix.
+        assert!(
+            nego.contains("RoutingToken") && nego.contains("16777343.15629.0000"),
+            "{nego}"
+        );
+        let cluster = log("CLUSTER");
+        assert!(cluster.contains("REDIRECTED_SESSION_FIELD_VALID"), "{cluster}");
+        assert!(cluster.contains("redirected_session_id: 42"), "{cluster}");
+        // The cookie belongs to the other server entry: not sent here.
+        assert_eq!(log("ARC"), "ARC None");
+        let r = s.remote.clone().unwrap();
+        let start = Instant::now();
+        while !(r.is_active() && r.screen.lock().unwrap().width == 640) {
+            assert!(start.elapsed() < Duration::from_secs(10), "{}", screen(&s));
+            std::thread::sleep(Duration::from_millis(30));
+        }
     }
 }

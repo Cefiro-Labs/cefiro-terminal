@@ -31,7 +31,7 @@ revocation constraints pubkey kernel-netlink socket-default vici updown resolve 
 eap-md5 eap-gtc eap-tls eap-ttls eap-peap eap-dynamic xauth-generic counters";
 
 /// XFRM interface id shared by the `ipsec0` link and the SAs.
-pub const IPSEC_IF_ID: u32 = 0x52;
+pub const IPSEC_IF_ID: u32 = crate::proto::shared::ipsec::IF_ID;
 
 const IPSEC_SAS_DIR: &str = "/run/cefiro-terminal-ipsec-sas";
 
@@ -294,7 +294,7 @@ pub fn openconnect_argv(o: &Openconnect) -> Result<(Vec<String>, Option<String>)
 }
 
 /// Splits `host`, `host:port`, `[ipv6]` or `[ipv6]:port` safely.
-fn split_host_port<'a>(server: &'a str, default_port: &'a str) -> (&'a str, &'a str) {
+pub fn split_host_port<'a>(server: &'a str, default_port: &'a str) -> (&'a str, &'a str) {
     if let Some(rest) = server.strip_prefix('[')
         && let Some((h, tail)) = rest.split_once(']')
     {
@@ -483,7 +483,7 @@ fn tokenize_swanctl(config: &str) -> Result<Vec<SwanTok>, String> {
                 return Err("unexpected backslash".into());
             }
             '#' => {
-                while let Some(ch) = chars.next() {
+                for ch in chars.by_ref() {
                     if ch == '\n' {
                         break;
                     }
@@ -705,6 +705,14 @@ fn validate_swanctl_conf(config: &str, allowed_updown: &str) -> Result<(), Strin
 }
 
 /// Writes strongSwan's files in `dir` and returns the `ipsec-run` command.
+/// [`ipsec_argv`] for typed settings (protocol 2): the swanctl.conf is
+/// written here from them, and checked like one the host sent.
+pub fn ipsec_argv_spec(dir: &str, spec: &crate::proto::shared::ipsec::Spec) -> Result<Vec<String>, String> {
+    let exe = agent()?;
+    let made = crate::proto::shared::ipsec::swanctl(spec, &format!("{exe} ipsec-updown")).map_err(String::from)?;
+    ipsec_argv(dir, &made.config, &made.files)
+}
+
 pub fn ipsec_argv(dir: &str, config: &str, files: &BTreeMap<String, String>) -> Result<Vec<String>, String> {
     use base64::Engine;
     let exe = agent()?;

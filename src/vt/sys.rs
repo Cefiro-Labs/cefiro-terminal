@@ -210,11 +210,25 @@ pub const GHOSTTY_CELL_DATA_HAS_TEXT: GhosttyCellData = 4;
 pub const GHOSTTY_CELL_DATA_HAS_STYLING: GhosttyCellData = 5;
 pub const GHOSTTY_CELL_DATA_STYLE_ID: GhosttyCellData = 6;
 pub const GHOSTTY_CELL_DATA_HAS_HYPERLINK: GhosttyCellData = 7;
+pub const GHOSTTY_CELL_DATA_SEMANTIC_CONTENT: GhosttyCellData = 9;
+
+/// OSC 133 role of a cell (`GHOSTTY_CELL_DATA_SEMANTIC_CONTENT`).
+pub type GhosttyCellSemanticContent = c_int;
+pub const GHOSTTY_CELL_SEMANTIC_OUTPUT: GhosttyCellSemanticContent = 0;
+pub const GHOSTTY_CELL_SEMANTIC_INPUT: GhosttyCellSemanticContent = 1;
+pub const GHOSTTY_CELL_SEMANTIC_PROMPT: GhosttyCellSemanticContent = 2;
 
 pub type GhosttyRowData = c_int;
 pub const GHOSTTY_ROW_DATA_WRAP: GhosttyRowData = 1;
 pub const GHOSTTY_ROW_DATA_WRAP_CONTINUATION: GhosttyRowData = 2;
 pub const GHOSTTY_ROW_DATA_HYPERLINK: GhosttyRowData = 5;
+pub const GHOSTTY_ROW_DATA_SEMANTIC_PROMPT: GhosttyRowData = 6;
+
+/// OSC 133 prompt state of a row (`GHOSTTY_ROW_DATA_SEMANTIC_PROMPT`).
+pub type GhosttyRowSemanticPrompt = c_int;
+pub const GHOSTTY_ROW_SEMANTIC_NONE: GhosttyRowSemanticPrompt = 0;
+pub const GHOSTTY_ROW_SEMANTIC_PROMPT: GhosttyRowSemanticPrompt = 1;
+pub const GHOSTTY_ROW_SEMANTIC_PROMPT_CONTINUATION: GhosttyRowSemanticPrompt = 2;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -722,6 +736,11 @@ pub const GHOSTTY_SEARCH_DATA_SELECTED_MATCH: GhosttySearchData = 5;
 pub const GHOSTTY_SEARCH_DATA_MATCHES: GhosttySearchData = 6;
 pub const GHOSTTY_SEARCH_DATA_VIEWPORT_MATCHES: GhosttySearchData = 7;
 
+pub type GhosttySearchStatus = c_int;
+pub const GHOSTTY_SEARCH_STATUS_RUNNING: GhosttySearchStatus = 0;
+pub const GHOSTTY_SEARCH_STATUS_FEED_REQUIRED: GhosttySearchStatus = 1;
+pub const GHOSTTY_SEARCH_STATUS_COMPLETE: GhosttySearchStatus = 2;
+
 pub type GhosttySearchOption = c_int;
 pub const GHOSTTY_SEARCH_OPT_NEEDLE: GhosttySearchOption = 1;
 pub const GHOSTTY_SEARCH_OPT_SELECT_SCROLL: GhosttySearchOption = 4;
@@ -734,6 +753,8 @@ pub const GHOSTTY_SEARCH_SCROLL_NONE: GhosttySearchScroll = 1;
 
 pub type GhosttyFormatterFormat = c_int;
 pub const GHOSTTY_FORMATTER_FORMAT_PLAIN: GhosttyFormatterFormat = 0;
+pub const GHOSTTY_FORMATTER_FORMAT_VT: GhosttyFormatterFormat = 1;
+pub const GHOSTTY_FORMATTER_FORMAT_HTML: GhosttyFormatterFormat = 2;
 
 pub type GhosttyFormatterOption = c_int;
 pub const GHOSTTY_FORMATTER_OPT_EMIT: GhosttyFormatterOption = 1;
@@ -944,6 +965,7 @@ unsafe extern "C" {
 
     // GridRef
     pub fn ghostty_grid_ref_cell(r#ref: *const GhosttyGridRef, out_cell: *mut GhosttyCell) -> GhosttyResult;
+    pub fn ghostty_grid_ref_row(r#ref: *const GhosttyGridRef, out_row: *mut GhosttyRow) -> GhosttyResult;
     pub fn ghostty_grid_ref_hyperlink_uri(
         r#ref: *const GhosttyGridRef,
         buf: *mut u8,
@@ -998,6 +1020,24 @@ unsafe extern "C" {
         r#ref: *const GhosttyGridRef,
         tag: GhosttyPointTag,
         out: *mut GhosttyPointCoordinate,
+    ) -> GhosttyResult;
+    pub fn ghostty_terminal_grid_ref_track(
+        terminal: GhosttyTerminal,
+        point: GhosttyPoint,
+        out_ref: *mut GhosttyTrackedGridRef,
+    ) -> GhosttyResult;
+
+    // Tracked grid references
+    pub fn ghostty_tracked_grid_ref_free(r#ref: GhosttyTrackedGridRef);
+    pub fn ghostty_tracked_grid_ref_has_value(r#ref: GhosttyTrackedGridRef) -> bool;
+    pub fn ghostty_tracked_grid_ref_point(
+        r#ref: GhosttyTrackedGridRef,
+        tag: GhosttyPointTag,
+        out_point: *mut GhosttyPointCoordinate,
+    ) -> GhosttyResult;
+    pub fn ghostty_tracked_grid_ref_snapshot(
+        r#ref: GhosttyTrackedGridRef,
+        out_ref: *mut GhosttyGridRef,
     ) -> GhosttyResult;
 
     // Selection
@@ -1110,6 +1150,8 @@ unsafe extern "C" {
     ) -> GhosttyResult;
     pub fn ghostty_search_free(search: GhosttySearch);
     pub fn ghostty_search_run(search: GhosttySearch) -> GhosttyResult;
+    pub fn ghostty_search_feed(search: GhosttySearch) -> GhosttyResult;
+    pub fn ghostty_search_tick(search: GhosttySearch, out_status: *mut GhosttySearchStatus) -> GhosttyResult;
     pub fn ghostty_search_select_next(search: GhosttySearch) -> GhosttyResult;
     pub fn ghostty_search_select_prev(search: GhosttySearch) -> GhosttyResult;
     pub fn ghostty_search_set(

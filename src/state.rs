@@ -1,6 +1,12 @@
 //! Open windows, tabs and splits, saved to ~/.config/cefiro-terminal/session.toml so
 //! they come back on the next launch (or only on the next one, after
 //! [`mark_restore_once`]: restarting to install an update).
+//!
+//! Each pane keeps a copy of its launch, gateways and proxies included, but
+//! never a proxy password: those live in the Keychain (see `proxy.rs`).
+//! Saving leaves passwords out of every proxy address, loading gives a pane
+//! opened from a profile the proxy credentials that profile has now, and a
+//! session file written by an older version is rewritten without them.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -77,7 +83,102 @@ pub enum SavedPane {
 }
 
 pub fn path() -> Option<PathBuf> {
-    dirs::home_dir().map(|h| h.join(".config/cefiro-terminal/session.toml"))
+    Some(crate::profiles::config_dir().join("session.toml"))
+}
+
+/// Serializes writes of `session.toml` (the interface saving, and the
+/// background clean-up of an old file).
+static SESSION_WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Every proxy a launch carries: its own (SSH) and those of its gateways.
+fn proxies_mut(launch: &mut Launch, mut f: impl FnMut(&mut crate::proxy::Proxy)) {
+    if let Launch::Ssh(t) = launch {
+        f(&mut t.proxy);
+    }
+    if let Some(mut gw) = launch.gateway().cloned() {
+        let mut g = Some(&mut gw);
+        while let Some(cur) = g {
+            if let crate::gateway::GatewayKind::Proxy { proxy } = &mut cur.kind {
+                f(proxy);
+            }
+            g = cur.via.as_deref_mut();
+        }
+        launch.set_gateway(Some(gw));
+    }
+}
+
+fn leaves_mut(pane: &mut SavedPane, f: &mut impl FnMut(&mut Launch, Option<&str>)) {
+    match pane {
+        SavedPane::Leaf { launch, profile, .. } => f(launch, profile.as_deref()),
+        SavedPane::Split { a, b, .. } => {
+            leaves_mut(a, f);
+            leaves_mut(b, f);
+        }
+    }
+}
+
+fn each_launch(state: &mut SavedState, mut f: impl FnMut(&mut Launch, Option<&str>)) {
+    for w in &mut state.windows {
+        for t in &mut w.tabs {
+            leaves_mut(&mut t.root, &mut f);
+        }
+    }
+}
+
+/// The state without any proxy password; `true` if one was removed.
+fn scrub(state: &mut SavedState) -> bool {
+    let mut found = false;
+    each_launch(state, |launch, _| {
+        proxies_mut(launch, |p| {
+            if p.needs_scrub() {
+                found = true;
+                *p = p.without_password();
+            }
+        })
+    });
+    found
+}
+
+/// A pane opened from an SSH profile whose proxy is still the same takes
+/// that profile's proxy credentials (its Keychain account, or its old
+/// address until the profile is migrated).
+fn refresh_proxies(state: &mut SavedState, store: &crate::profiles::Store) {
+    each_launch(state, |launch, profile| {
+        let (Launch::Ssh(t), Some(pid)) = (launch, profile) else {
+            return;
+        };
+        let Some(crate::profiles::ProfileKind::Ssh { proxy, .. }) =
+            store.profiles.iter().find(|p| p.id == pid).map(|p| &p.kind)
+        else {
+            return;
+        };
+        if proxy.kind.has_address() && proxy.same_target(&t.proxy) {
+            t.proxy = proxy.clone();
+        }
+    });
+}
+
+/// Rewrite a `session.toml` left by an older version without its proxy
+/// passwords. Only if the file is still the one read: a save made in the
+/// meantime is newer, and already clean.
+pub fn scrub_saved_file() {
+    if let Some(p) = path() {
+        scrub_file_at(&p);
+    }
+}
+
+fn scrub_file_at(p: &Path) {
+    let _guard = SESSION_WRITER.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(text) = std::fs::read_to_string(p) else { return };
+    let Some(mut state) = codec::from_str::<SavedState>(&text) else {
+        return;
+    };
+    if scrub(&mut state)
+        && let Some(clean) = codec::to_string(&state)
+        && let Err(e) = crate::profiles::atomic_write_private(p, &clean)
+    {
+        eprintln!("cefiro-terminal: session.toml: {e}");
+    }
 }
 
 /// Marker next to `session.toml`: restore the session on the next launch
@@ -122,7 +223,7 @@ fn take_at(path: &Path) -> bool {
 }
 
 pub fn snapshots_dir() -> Option<PathBuf> {
-    dirs::home_dir().map(|h| h.join(".config/cefiro-terminal/snapshots"))
+    Some(crate::profiles::config_dir().join("snapshots"))
 }
 
 fn is_valid_snapshot_id(id: &str) -> bool {
@@ -227,13 +328,26 @@ pub fn save_generation(state: &SavedState, staged: Option<&HashSet<String>>) -> 
 }
 
 pub fn load() -> Option<SavedState> {
-    let text = std::fs::read_to_string(path()?).ok()?;
-    codec::from_str(&text)
+    let file = path()?;
+    let text = std::fs::read_to_string(&file).ok()?;
+    let mut state: SavedState = codec::from_str(&text)?;
+    if let Ok(store) = crate::profiles::Store::load() {
+        refresh_proxies(&mut state, &store);
+    }
+    // This run keeps what it read (an orphan pane's old address still
+    // connects once); the file loses it now, off the interface thread.
+    if scrub(&mut state.clone()) {
+        std::thread::spawn(move || scrub_file_at(&file));
+    }
+    Some(state)
 }
 
 fn save(state: &SavedState) -> Result<(), String> {
     let p = path().ok_or_else(|| tr!("No session folder.").to_string())?;
-    let text = codec::to_string(state).ok_or_else(|| tr!("Could not encode the session.").to_string())?;
+    let mut clean = state.clone();
+    scrub(&mut clean);
+    let text = codec::to_string(&clean).ok_or_else(|| tr!("Could not encode the session.").to_string())?;
+    let _guard = SESSION_WRITER.lock().unwrap_or_else(|e| e.into_inner());
     crate::profiles::atomic_write_private(&p, &text)
 }
 
@@ -398,5 +512,118 @@ mod tests {
         assert!(!is_valid_snapshot_id("../etc/passwd"));
         assert!(!is_valid_snapshot_id("a/b"));
         assert!(!is_valid_snapshot_id("a.bin"));
+    }
+
+    fn proxied_leaf(profile: Option<&str>) -> SavedPane {
+        let mut gw = crate::gateway::Gateway::new_socks5();
+        gw.name = "outer".into();
+        if let crate::gateway::GatewayKind::Proxy { proxy } = &mut gw.kind {
+            proxy.value = "gwuser:synthetic-gw@10.0.0.2:1080".into();
+        }
+        let mut inner = gw.clone();
+        inner.via = Some(Box::new(gw));
+        if let crate::gateway::GatewayKind::Proxy { proxy } = &mut inner.kind {
+            proxy.value = "inner:synthetic-inner@10.0.0.3:1080".into();
+        }
+        SavedPane::Leaf {
+            title: "t".into(),
+            color: [1, 2, 3],
+            launch: Launch::Ssh(SshTarget {
+                host: "10.0.0.1".into(),
+                port: 22,
+                user: "ana".into(),
+                proxy: crate::proxy::Proxy {
+                    kind: crate::proxy::ProxyKind::Http,
+                    value: "ana:synthetic-own@10.0.0.9:3128".into(),
+                    keychain_id: None,
+                },
+                gateway: Some(inner),
+                ..Default::default()
+            }),
+            script: vec![],
+            terminal: Default::default(),
+            snapshot: None,
+            profile: profile.map(Into::into),
+        }
+    }
+
+    fn one_window(root: SavedPane) -> SavedState {
+        SavedState {
+            windows: vec![SavedWindow {
+                tabs: vec![SavedTab {
+                    title: None,
+                    color: None,
+                    root,
+                }],
+                ..Default::default()
+            }],
+        }
+    }
+
+    /// D01: no proxy password (own, gateway or nested gateway) reaches
+    /// session.toml, while the addresses and accounts stay.
+    #[test]
+    fn sessions_never_store_proxy_passwords() {
+        let _dir = crate::profiles::test_dir::fresh("session-scrub");
+        let state = one_window(proxied_leaf(None));
+        save(&state).unwrap();
+        let text = std::fs::read_to_string(path().unwrap()).unwrap();
+        assert!(!text.contains("synthetic"), "{text}");
+        assert!(text.contains("ana@10.0.0.9:3128"), "{text}");
+        assert!(
+            text.contains("inner@10.0.0.3:1080") && text.contains("gwuser@10.0.0.2:1080"),
+            "{text}"
+        );
+    }
+
+    /// D01: an older session file is cleaned, and a pane opened from a
+    /// profile gets that profile's proxy (its Keychain account) back.
+    #[test]
+    fn old_sessions_are_cleaned_and_refilled_from_profiles() {
+        let _dir = crate::profiles::test_dir::fresh("session-refill");
+        let pid = crate::profiles::new_id("psess");
+        let mut store = crate::profiles::Store::default();
+        let mut p = crate::profiles::Profile::new_ssh(None, "10.0.0.1");
+        p.id = pid.clone();
+        let account = crate::proxy::keychain_account(&pid);
+        if let crate::profiles::ProfileKind::Ssh { proxy, .. } = &mut p.kind {
+            *proxy = crate::proxy::Proxy {
+                kind: crate::proxy::ProxyKind::Http,
+                value: "ana@10.0.0.9:3128".into(),
+                keychain_id: Some(account.clone()),
+            };
+        }
+        store.profiles.push(p);
+        store.save().unwrap();
+        let old = codec::to_string(&one_window(SavedPane::Split {
+            row: true,
+            ratio: 0.5,
+            a: Box::new(proxied_leaf(Some(&pid))),
+            b: Box::new(proxied_leaf(None)),
+        }))
+        .unwrap();
+        let file = path().unwrap();
+        crate::profiles::atomic_write_private(&file, &old).unwrap();
+
+        let loaded = load().unwrap();
+        let SavedPane::Split { a, b, .. } = &loaded.windows[0].tabs[0].root else {
+            panic!()
+        };
+        let own = |p: &SavedPane| match p {
+            SavedPane::Leaf {
+                launch: Launch::Ssh(t), ..
+            } => t.proxy.clone(),
+            _ => panic!(),
+        };
+        assert_eq!(own(a).keychain_id.as_deref(), Some(account.as_str()));
+        assert_eq!(own(a).value, "ana@10.0.0.9:3128");
+        // An orphan pane keeps its old address for this run only.
+        assert_eq!(own(b).inline_password().as_deref(), Some("synthetic-own"));
+        scrub_file_at(&file);
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(!text.contains("synthetic"), "{text}");
+        // A file saved meanwhile is newer: the clean-up leaves it alone.
+        scrub_file_at(&file);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
     }
 }

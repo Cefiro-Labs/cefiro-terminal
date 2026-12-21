@@ -76,6 +76,22 @@ fi
 builtin typeset _cefiro_terminal_si_dir="${CEFIRO_TERMINAL_SHELL_INTEGRATION_DIR:-}"
 builtin unset _cefiro_terminal_zdotdir_set _cefiro_terminal_zdotdir_val CEFIRO_TERMINAL_SHELL_INTEGRATION_DIR
 
+# /etc/zshrc keeps the history in ZDOTDIR, which was this folder when it ran:
+# back to the user's file, with what earlier versions left here.
+if [[ -n "$_cefiro_terminal_si_dir" && "${HISTFILE:-}" == "${_cefiro_terminal_si_dir}/zsh/"* ]]; then
+    builtin typeset _cefiro_terminal_stray="$HISTFILE"
+    HISTFILE="${ZDOTDIR:-$HOME}/.zsh_history"
+    if [[ -s "$_cefiro_terminal_stray" ]] &&
+        command mv -- "$_cefiro_terminal_stray" "$_cefiro_terminal_stray.$$" 2>/dev/null; then
+        if (umask 077; command cat -- "$_cefiro_terminal_stray.$$" >> "$HISTFILE") 2>/dev/null; then
+            command rm -f -- "$_cefiro_terminal_stray.$$"
+        else
+            command mv -- "$_cefiro_terminal_stray.$$" "$_cefiro_terminal_stray" 2>/dev/null
+        fi
+    fi
+    builtin unset _cefiro_terminal_stray
+fi
+
 {
     builtin typeset _cefiro_terminal_user_zshrc="${ZDOTDIR:-$HOME}/.zshrc"
     if [[ -f "$_cefiro_terminal_user_zshrc" && -r "$_cefiro_terminal_user_zshrc" ]]; then
@@ -134,6 +150,12 @@ _cefiro_terminal_precmd() {
         [[ "$body" == *[^%]% || "$body" == % ]] && body="${body}%"
         PS1=$'%{\e]133;A\a%}'"${body}"$'%{\e]133;B\a%}'
         _cefiro_terminal_marked_ps1="$PS1"
+        # Continuation lines (`for>`, `quote>`) are secondary prompts.
+        if [[ "$PS2" != *'133;A'* ]]; then
+            builtin local body2="$PS2"
+            [[ "$body2" == *[^%]% || "$body2" == % ]] && body2="${body2}%"
+            PS2=$'%{\e]133;A;k=s\a%}'"${body2}"$'%{\e]133;B\a%}'
+        fi
     else
         builtin printf '\e]133;A\a'
     fi
@@ -205,16 +227,32 @@ _cefiro_terminal_precmd() {
         _cefiro_terminal_si_cmd_active=0
     fi
     _cefiro_terminal_osc7
-    if [[ "$PS1" != *'133;A'* ]]; then
-        PS1='\[\e]133;A\a\]'"$PS1"'\[\e]133;B\a\]'
+    # The other entries see the PS1 they left (without last prompt's marks),
+    # so one that edits or rebuilds PS1 never duplicates or loses them.
+    if [[ -n "${_cefiro_terminal_marked_ps1+x}" && "$PS1" == "$_cefiro_terminal_marked_ps1" ]]; then
+        PS1="$_cefiro_terminal_saved_ps1"
     fi
     return $st
+}
+
+# Wrap the final PS1 (whatever the PROMPT_COMMAND entries made of it) and PS2,
+# unless they already carry OSC 133 marks of their own.
+_cefiro_terminal_mark_prompts() {
+    if [[ "$PS1" != *'133;A'* ]]; then
+        _cefiro_terminal_saved_ps1="$PS1"
+        PS1='\[\e]133;A\a\]'"$PS1"'\[\e]133;B\a\]'
+        _cefiro_terminal_marked_ps1="$PS1"
+    fi
+    if [[ "$PS2" != *'133;A'* ]]; then
+        PS2='\[\e]133;A;k=s\a\]'"$PS2"'\[\e]133;B\a\]'
+    fi
 }
 
 # Last entry of PROMPT_COMMAND: from here on the DEBUG trap sees what the
 # user runs, not the other PROMPT_COMMAND entries.
 _cefiro_terminal_prompt_ready() {
     local st=$?
+    _cefiro_terminal_mark_prompts
     _cefiro_terminal_si_at_prompt=1
     return $st
 }
@@ -310,6 +348,28 @@ end
 function _cefiro_terminal_prompt --on-event fish_prompt
     _cefiro_terminal_osc7
     printf '\e]133;A\a'
+    _cefiro_terminal_wrap_prompt
+end
+
+# fish has no hook after the prompt, so wrap fish_prompt to end it with OSC
+# 133;B (where typing starts). It is autoloaded lazily and themes redefine
+# it, so check before every prompt that it is still our wrapper. Needs
+# `string collect -N` (fish 3.1+); older versions keep only the A mark.
+function _cefiro_terminal_wrap_prompt
+    functions -q fish_prompt; or return 0
+    if functions -q _cefiro_terminal_user_prompt
+        string match -q '*_cefiro_terminal_user_prompt*' -- (functions fish_prompt); and return 0
+        functions -e _cefiro_terminal_user_prompt
+    end
+    string collect -N -- x >/dev/null 2>&1; or return 0
+    functions -c fish_prompt _cefiro_terminal_user_prompt; or return 0
+    function fish_prompt
+        # Run the user's prompt first so `$status` and `$pipestatus` reach it
+        # untouched. A repaint redraws the prompt without the fish_prompt
+        # event, so mark it again: its text never counts as typed input.
+        set -l prompt (_cefiro_terminal_user_prompt $argv | string collect -N)
+        printf '\e]133;A\a%s\e]133;B\a' "$prompt"
+    end
 end
 "#;
 
@@ -548,6 +608,47 @@ mod tests {
         out
     }
 
+    /// /etc/zshrc puts the history in ZDOTDIR, which is the scripts' folder
+    /// when it runs. It goes to the user's file, along with what had ended up
+    /// here; a file of the user's choice is left alone.
+    #[test]
+    fn zsh_history_stays_in_the_users_folder() {
+        let root = std::env::temp_dir().join(format!("cefiro-terminal-si-hist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (si, home) = (root.join("si"), root.join("home"));
+        ensure_installed(&si).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join(".zsh_history"), "echo mine\n").unwrap();
+        let stray = si.join("zsh/.zsh_history");
+        std::fs::write(&stray, "echo stray\n").unwrap();
+        let run = |rc: &str| {
+            std::fs::write(home.join(".zshrc"), format!("PS1='$ '\n{rc}\n")).unwrap();
+            let mut cmd = CommandBuilder::new("/bin/zsh");
+            cmd.env("HOME", &home);
+            cmd.env("TERM", "xterm-256color");
+            cmd.env("ZDOTDIR", si.join("zsh"));
+            cmd.env("CEFIRO_TERMINAL_SHELL_INTEGRATION_DIR", &si);
+            run_pty_transcript(
+                cmd,
+                &[("$ ", "echo \"<$HISTFILE>\"\n"), (">", "fc -l\n"), ("$ ", "exit\n")],
+            )
+        };
+        let out = run("");
+        assert!(
+            out.contains(&format!("<{}>", home.join(".zsh_history").display())),
+            "{out:?}"
+        );
+        assert!(out.contains("echo mine") && out.contains("echo stray"), "{out:?}");
+        let mine = std::fs::read_to_string(home.join(".zsh_history")).unwrap();
+        assert!(mine.contains("echo stray") && !stray.exists(), "{mine:?}");
+        assert_eq!(std::fs::read_dir(si.join("zsh")).unwrap().count(), 4);
+
+        let own = home.join("own_history");
+        let out = run(&format!("HISTFILE='{}'", own.display()));
+        assert!(out.contains(&format!("<{}>", own.display())), "{out:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn zsh_first_prompt_keeps_osc133_with_theme_precmd() {
         let root = std::env::temp_dir().join(format!("cefiro-terminal-si-zsh-{}", std::process::id()));
@@ -647,5 +748,316 @@ mod tests {
         assert!(out.contains("<PREV cmd=echo ok rc=1>"), "{out:?}");
         assert!(out.contains("<PC rc=1>"), "{out:?}");
         assert!(out.contains("\x1b]133;D;1\x07"), "{out:?}");
+    }
+
+    #[test]
+    fn bash_marks_dynamic_ps1_ps2_and_keeps_status() {
+        let root = std::env::temp_dir().join(format!("cefiro-terminal-si-bash-dyn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let si = root.join("si");
+        let home = root.join("home");
+        ensure_installed(&si).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        // A theme-like PROMPT_COMMAND entry that rebuilds PS1 from `$?` every
+        // time, and a second one that edits the PS1 it is given.
+        std::fs::write(
+            home.join(".bashrc"),
+            "dyn_prompt() { local rc=$?; PS1=\"DYN($rc)\"; return $rc; }\n\
+             edit_prompt() { local rc=$?; PS1=\"${PS1}[\\$?]> \"; return $rc; }\n\
+             PROMPT_COMMAND='dyn_prompt\nedit_prompt'\n\
+             PS2='more> '\n",
+        )
+        .unwrap();
+
+        let mut cmd = CommandBuilder::new("/bin/bash");
+        cmd.arg("--init-file");
+        cmd.arg(si.join("bash/cefiro-terminal.bash"));
+        cmd.env("HOME", &home);
+        cmd.env("TERM", "xterm-256color");
+
+        let out = run_pty_transcript(
+            cmd,
+            &[
+                ("DYN(0)[0]> ", "false\n"),
+                ("DYN(1)[1]> ", "if true\n"),
+                ("more> ", "then echo yes; fi\n"),
+                ("DYN(0)[0]> ", "exit\n"),
+            ],
+        );
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Rebuilt every time, and marked exactly once each time.
+        assert!(
+            out.contains("\x1b]133;A\x07DYN(1)[1]> \x1b]133;B\x07"),
+            "dynamic PS1 lost its marks: {out:?}"
+        );
+        assert!(
+            !out.contains("\x1b]133;A\x07\x1b]133;A\x07"),
+            "duplicated marks: {out:?}"
+        );
+        assert!(
+            out.contains("\x1b]133;A;k=s\x07more> \x1b]133;B\x07"),
+            "PS2 missing secondary marks: {out:?}"
+        );
+        assert!(out.contains("\x1b]133;D;1\x07"), "{out:?}");
+    }
+
+    #[test]
+    fn zsh_marks_continuation_prompts() {
+        let root = std::env::temp_dir().join(format!("cefiro-terminal-si-zsh-ps2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let si = root.join("si");
+        let home = root.join("home");
+        ensure_installed(&si).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join(".zshrc"), "PS1='Z%?> '\nPS2='%_> '\n").unwrap();
+
+        let mut cmd = CommandBuilder::new("/bin/zsh");
+        cmd.env("HOME", &home);
+        cmd.env("TERM", "xterm-256color");
+        cmd.env("ZDOTDIR", si.join("zsh"));
+        cmd.env("CEFIRO_TERMINAL_SHELL_INTEGRATION_DIR", &si);
+
+        let out = run_pty_transcript(
+            cmd,
+            &[
+                ("Z0> ", "for x in 1; do\n"),
+                ("for> ", "echo got$x; done\n"),
+                ("got1", ""),
+                ("Z0> ", "exit\n"),
+            ],
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            out.contains("\x1b]133;A;k=s\x07for> \x1b]133;B\x07"),
+            "PS2 missing secondary marks: {out:?}"
+        );
+        assert!(out.contains("\x1b]133;A\x07Z0> \x1b]133;B\x07"), "{out:?}");
+    }
+
+    /// A real shell on a PTY whose output feeds a terminal, to click on what
+    /// its line editor draws.
+    struct LiveShell {
+        writer: Box<dyn std::io::Write + Send>,
+        rx: std::sync::mpsc::Receiver<Vec<u8>>,
+        term: crate::vt::Terminal,
+        child: Box<dyn portable_pty::Child + Send + Sync>,
+        _master: Box<dyn portable_pty::MasterPty + Send>,
+    }
+
+    impl LiveShell {
+        fn spawn(cmd: CommandBuilder, cols: u16) -> Self {
+            use std::io::Read;
+            let pty = portable_pty::native_pty_system()
+                .openpty(portable_pty::PtySize {
+                    rows: 24,
+                    cols,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                })
+                .unwrap();
+            let child = pty.slave.spawn_command(cmd).unwrap();
+            drop(pty.slave);
+            let mut reader = pty.master.try_clone_reader().unwrap();
+            let writer = pty.master.take_writer().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = reader.read(&mut buf) {
+                    if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+            });
+            let callbacks = crate::vt::TerminalCallbacks {
+                write_pty: Box::new(|_| {}),
+                on_bell: Box::new(|| {}),
+                on_title: Box::new(|_| {}),
+                on_pwd: Box::new(|_| {}),
+                on_clipboard_write: Box::new(|_| {}),
+                on_render_hold: Box::new(|_| {}),
+                on_notify: Box::new(|_, _| {}),
+                on_progress: Box::new(|_| {}),
+                on_status: Box::new(|_| {}),
+                on_semantic_prompt: Box::new(|_| {}),
+            };
+            Self {
+                writer,
+                rx,
+                term: crate::vt::Terminal::new(cols, 24, callbacks),
+                child,
+                _master: pty.master,
+            }
+        }
+
+        fn row(&self, row: usize) -> String {
+            let chars = self.term.viewport_row_chars(row as u16);
+            let text: String = chars.iter().map(|&(_, c)| c).collect();
+            // Without the right prompt zsh draws.
+            text.trim_end().trim_end_matches("right").trim_end().to_string()
+        }
+
+        /// Feed output until some row ends with `text`; its number.
+        fn wait_row(&mut self, text: &str) -> usize {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                if let Some(row) = (0..24).rev().find(|&r| self.row(r).ends_with(text)) {
+                    return row;
+                }
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                match self.rx.recv_timeout(left) {
+                    Ok(chunk) => self.term.vt_write(&chunk),
+                    Err(e) => panic!("no row ends with {text:?} ({e}): {:?}", self.term.format_plain()),
+                }
+            }
+        }
+
+        fn send(&mut self, bytes: &[u8]) {
+            use std::io::Write;
+            self.writer.write_all(bytes).unwrap();
+            self.writer.flush().unwrap();
+        }
+
+        fn click(&mut self, col: usize, row: usize) {
+            let delta = self.term.prompt_click(col, row).expect("not on the command line");
+            let key = if delta < 0 { "left" } else { "right" };
+            let mut enc = crate::vt::KeyEncoder::new();
+            let bytes = crate::keys::encode_taps(&mut enc, &self.term, key, delta.unsigned_abs(), false, false);
+            self.send(&bytes);
+        }
+
+        /// Column of the first `c` on `row`.
+        fn col_of(&self, c: char, row: usize) -> usize {
+            let chars = self.term.viewport_row_chars(row as u16);
+            chars.iter().find(|&&(_, x)| x == c).expect("character on the row").0
+        }
+    }
+
+    impl Drop for LiveShell {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    /// Click around a real line editor and check where the typed text lands.
+    fn click_through_line_editor(mut sh: LiveShell, name: &str) {
+        sh.wait_row("P>");
+        sh.send("printf '[%s]\\n' aa 日本 bb".as_bytes());
+        let row = sh.wait_row("aa 日本 bb");
+        let col = sh.col_of('b', row);
+        sh.click(col, row);
+        sh.send(b"X");
+        let row = sh.wait_row("aa 日本 Xbb");
+        // Wide characters are one step each; their right half counts as them.
+        let col = sh.col_of('本', row);
+        sh.click(col + 1, row);
+        sh.send(b"Y");
+        let row = sh.wait_row("aa 日Y本 Xbb");
+        // And back to the right, past the end of the text.
+        sh.click(70, row);
+        sh.send(b"Z\r");
+        sh.wait_row("[aa]");
+        sh.wait_row("[日Y本]");
+        sh.wait_row("[XbbZ]");
+
+        // A command that wraps is one line for the editor.
+        sh.wait_row("P>");
+        let long = "a".repeat(100);
+        sh.send(format!("echo {long}-end").as_bytes());
+        let row = sh.wait_row("-end");
+        let first = sh.row(row - 1);
+        assert!(first.starts_with("P> echo aaa"), "{name}: {first:?}");
+        sh.click("P> echo ".len() + 3, row - 1);
+        sh.send(b"Q\r");
+        sh.wait_row(&format!("{}-end", "a".repeat(20)));
+        sh.wait_row("P>");
+        let screen = sh.term.format_plain().replace('\n', "");
+        assert!(
+            screen.contains(&format!("aaaQ{}-end", "a".repeat(97))),
+            "{name}: {screen:?}"
+        );
+
+        // Only the last line of a multi-line command can still be edited.
+        sh.send(b"if true\r");
+        let row = sh.wait_row("+>");
+        assert_eq!(sh.term.prompt_click(4, row - 1), None, "{name}");
+        sh.send(b"then echo yes; fi");
+        let row = sh.wait_row("; fi");
+        let col = sh.col_of('y', row);
+        sh.click(col, row);
+        sh.send(b"oh\r");
+        let row = sh.wait_row("ohyes");
+        // The output is not editable.
+        assert_eq!(sh.term.prompt_click(1, row), None, "{name}");
+    }
+
+    #[test]
+    fn clicks_move_the_cursor_in_real_shells() {
+        let root = std::env::temp_dir().join(format!("cefiro-terminal-si-click-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let si = root.join("si");
+        let home = root.join("home");
+        ensure_installed(&si).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join(".zshrc"), "PS1='P> '\nPS2='+> '\nRPS1='right'\n").unwrap();
+        std::fs::write(home.join(".bashrc"), "PS1='P> '\nPS2='+> '\n").unwrap();
+        let setup = |mut cmd: CommandBuilder| {
+            cmd.env("HOME", &home);
+            cmd.env("TERM", "xterm-256color");
+            cmd.env("LANG", "en_US.UTF-8");
+            cmd.env("LC_ALL", "en_US.UTF-8");
+            cmd.cwd(&home);
+            cmd
+        };
+
+        let mut bash = setup(CommandBuilder::new("/bin/bash"));
+        bash.arg("--init-file");
+        bash.arg(si.join("bash/cefiro-terminal.bash"));
+        click_through_line_editor(LiveShell::spawn(bash, 80), "bash");
+
+        let mut zsh = setup(CommandBuilder::new("/bin/zsh"));
+        zsh.env("ZDOTDIR", si.join("zsh"));
+        zsh.env("CEFIRO_TERMINAL_SHELL_INTEGRATION_DIR", &si);
+        click_through_line_editor(LiveShell::spawn(zsh, 80), "zsh");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fish_prompt_is_wrapped_with_prompt_end() {
+        // The wrapper keeps `$status`/`$pipestatus` (the user's prompt runs
+        // first) and ends the prompt with OSC 133;B.
+        assert!(FISH_INTEGRATION.contains("functions -c fish_prompt _cefiro_terminal_user_prompt"));
+        assert!(FISH_INTEGRATION.contains("set -l prompt (_cefiro_terminal_user_prompt $argv | string collect -N)"));
+        assert!(FISH_INTEGRATION.contains("printf '\\e]133;A\\a%s\\e]133;B\\a' \"$prompt\""));
+        // Re-wrapped when a theme replaces fish_prompt.
+        assert!(FISH_INTEGRATION.contains("functions -e _cefiro_terminal_user_prompt"));
+
+        let Some(fish) = ["/opt/homebrew/bin/fish", "/usr/local/bin/fish", "/usr/bin/fish"]
+            .into_iter()
+            .find(|p| Path::new(p).is_file())
+        else {
+            eprintln!("fish is not installed: only the script text was checked");
+            return;
+        };
+        let root = std::env::temp_dir().join(format!("cefiro-terminal-si-fish-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let si = root.join("si");
+        let home = root.join("home");
+        ensure_installed(&si).unwrap();
+        std::fs::create_dir_all(home.join(".config/fish")).unwrap();
+        std::fs::write(
+            home.join(".config/fish/config.fish"),
+            "function fish_prompt; echo -n \"F$status:$pipestatus> \"; end\n",
+        )
+        .unwrap();
+        let mut cmd = CommandBuilder::new(fish);
+        cmd.env("HOME", &home);
+        cmd.env("TERM", "xterm-256color");
+        cmd.env("XDG_CONFIG_HOME", home.join(".config"));
+        cmd.env("XDG_DATA_DIRS", format!("{}:/usr/share", si.join("fish").display()));
+        let out = run_pty_transcript(cmd, &[("F0:0> ", "false | true\n"), ("F0:1 0> ", "exit\n")]);
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(out.contains("\x1b]133;A\x07F0:1 0> \x1b]133;B\x07"), "{out:?}");
     }
 }
