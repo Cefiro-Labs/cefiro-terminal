@@ -11,7 +11,8 @@ use gpui::*;
 
 use crate::forward::{Forward, ForwardKind};
 use crate::profiles::{
-    COLORS, Group, KindTag, Profile, ProfileKind, Store, available_shells, new_id, shell_chip_label, shell_short_name,
+    AuthTarget, COLORS, Group, KindTag, Profile, ProfileKind, Store, available_shells, new_id, shell_chip_label,
+    shell_short_name,
 };
 use crate::proxy::{Proxy, ProxyKind};
 use crate::script::Step;
@@ -786,9 +787,7 @@ pub struct ProfileEditor {
     proxmox_resource: crate::proxmox::ResourceKind,
     proxmox_console: crate::proxmox::ConsoleKind,
     proxmox_auth: crate::proxmox::ProxmoxAuth,
-    orig_kind: KindTag,
     orig_has_saved_secret: bool,
-    api_has_saved_secret: bool,
     proxmox_auto_name: Option<String>,
     proxmox_detected_probe: Option<crate::proxmox::ConsoleProbe>,
     proxmox_test: Option<ApiTestState>,
@@ -817,9 +816,9 @@ pub struct ProfileEditor {
     proxy_kind: ProxyKind,
     proxy: Entity<TextInput>,
     /// The proxy's password, typed now; empty keeps the one saved in the
-    /// Keychain (`proxy_saved`) unless `proxy_clear`.
+    /// Keychain for the original destination unless `proxy_clear`.
     proxy_password: Entity<TextInput>,
-    proxy_saved: bool,
+    original: Profile,
     proxy_clear: bool,
     /// A save, duplicate or delete is running off the interface thread:
     /// the buttons wait, and a second click does nothing.
@@ -1197,9 +1196,7 @@ impl ProfileEditor {
             proxmox_resource: pve_resource,
             proxmox_console: pve_console,
             proxmox_auth: pve_auth,
-            orig_kind: profile.kind.tag(),
             orig_has_saved_secret: false,
-            api_has_saved_secret: false,
             proxmox_auto_name: None,
             proxmox_detected_probe: None,
             proxmox_test: None,
@@ -1238,7 +1235,6 @@ impl ProfileEditor {
                     .revealable()
                     .with_text(proxy.inline_password().unwrap_or_default())
             }),
-            proxy_saved: proxy.keychain_id.is_some(),
             proxy_clear: false,
             saving: false,
             conn_test: None,
@@ -1303,6 +1299,7 @@ impl ProfileEditor {
                 cx,
             ),
             term_opts: profile.terminal.clone(),
+            original: profile,
             sftp_remote: mk(tr!("The terminal's (e.g. /var/www or ~/project)"), sftp_remote, cx),
             sftp_local: mk("~/Downloads", sftp_local, cx),
             folder_picker: None,
@@ -1326,7 +1323,6 @@ impl ProfileEditor {
                     .await;
                 let _ = ed.update(cx, |ed, cx| {
                     ed.orig_has_saved_secret = has;
-                    ed.api_has_saved_secret = has && ed.kind == ed.orig_kind;
                     ed.update_port_placeholder(cx);
                     cx.notify();
                 });
@@ -1339,7 +1335,7 @@ impl ProfileEditor {
 
     /// Enter saves, Esc closes, typing clears the error.
     fn watch(&mut self, input: &Entity<TextInput>, window: &mut Window, cx: &mut Context<Self>) {
-        let sub = cx.subscribe_in(input, window, |ed, _, ev: &InputEvent, window, cx| match ev {
+        let sub = cx.subscribe_in(input, window, |ed, field, ev: &InputEvent, window, cx| match ev {
             InputEvent::Submit => {
                 if ed.proxmox_picker.is_some() {
                     ed.confirm_proxmox_picker(cx);
@@ -1364,7 +1360,10 @@ impl ProfileEditor {
             }
             InputEvent::Changed => {
                 // A test of the old draft says nothing about this one.
-                if ed.error.take().is_some() | ed.conn_test.take().is_some() {
+                if ed.orig_has_saved_secret && [&ed.host, &ed.user, &ed.port].contains(&field) {
+                    ed.update_port_placeholder(cx);
+                }
+                if ed.error.take().is_some() | ed.conn_test.take().is_some() | (field == &ed.proxy) {
                     cx.notify();
                 }
             }
@@ -1559,7 +1558,6 @@ impl ProfileEditor {
             self.truenas_test = None;
             self.truenas_detected_probe = None;
             self.truenas_picker = None;
-            self.api_has_saved_secret = self.orig_has_saved_secret && self.kind == self.orig_kind;
             if !self.existing && matches!(k, KindTag::Proxmox | KindTag::TrueNas) {
                 self.save_password = true;
             }
@@ -1622,7 +1620,7 @@ impl ProfileEditor {
             i.set_placeholder(user_ph);
             cx.notify();
         });
-        let secret_ph = if self.api_has_saved_secret && self.save_password {
+        let secret_ph = if self.api_has_saved_secret(cx) && self.save_password {
             tr!("Saved in Keychain (leave blank to keep)")
         } else if self.kind == KindTag::TrueNas {
             match self.truenas_auth {
@@ -1657,11 +1655,45 @@ impl ProfileEditor {
             .unwrap_or_default()
     }
 
+    /// Tests and resource pickers run before Save, so they must check the
+    /// draft's endpoint themselves before looking up the original secret.
+    fn api_has_saved_secret(&self, cx: &App) -> bool {
+        if !self.orig_has_saved_secret || !self.same_original_route() {
+            return false;
+        }
+        let host = self.text(&self.host, cx);
+        let user = self.text(&self.user, cx);
+        let port = self.text(&self.port, cx);
+        let target = match self.kind {
+            KindTag::Proxmox => parse_port(&port, crate::proxmox::DEFAULT_PORT)
+                .map(|p| AuthTarget::Proxmox(&host, p, &user, self.proxmox_auth, None)),
+            KindTag::TrueNas => parse_port(&port, crate::truenas::DEFAULT_PORT)
+                .map(|p| AuthTarget::TrueNas(&host, p, &user, self.truenas_auth, None)),
+            _ => return false,
+        };
+        target.is_ok_and(|t| self.original.kind.auth_target() == Some(t))
+    }
+
+    fn same_original_route(&self) -> bool {
+        self.original.group == self.group
+            || self.gateway_for(self.original.group.as_deref()) == self.gateway_for(self.group.as_deref())
+    }
+
+    fn saved_proxy(&self) -> Option<&Proxy> {
+        match &self.original.kind {
+            ProfileKind::Ssh { proxy, .. } if self.existing && proxy.keychain_id.is_some() => Some(proxy),
+            _ => None,
+        }
+    }
+
     /// The SSH proxy of the form: its address without a password, pointing
     /// at the profile's Keychain account when it keeps one.
     fn draft_proxy(&self, cx: &App) -> Result<Proxy, Invalid> {
+        if self.proxy_kind == ProxyKind::None {
+            return Ok(Proxy::default());
+        }
         let value = self.text(&self.proxy, cx);
-        if self.proxy_kind != ProxyKind::None && value.is_empty() {
+        if value.is_empty() {
             return Err(Invalid::new(
                 EditorTab::Network,
                 Some(&self.proxy),
@@ -1682,17 +1714,15 @@ impl ProfileEditor {
             keychain_id: None,
         };
         let typed = self.proxy_typed_password(cx);
-        if proxy.user().is_none() {
-            if !typed.is_empty() {
-                return Err(Invalid::new(
-                    EditorTab::Network,
-                    Some(&self.proxy),
-                    tr!("A proxy password needs a user in the address: user@host:port."),
-                ));
-            }
-        } else if !typed.is_empty() || (self.proxy_saved && !self.proxy_clear) {
-            proxy.keychain_id = Some(crate::proxy::keychain_account(&self.id));
+        if proxy.user().is_none() && !typed.is_empty() {
+            return Err(Invalid::new(
+                EditorTab::Network,
+                Some(&self.proxy),
+                tr!("A proxy password needs a user in the address: user@host:port."),
+            ));
         }
+        let saved = self.saved_proxy().filter(|_| !self.proxy_clear);
+        proxy.bind_password(&self.id, !typed.is_empty(), saved, self.same_original_route());
         Ok(proxy)
     }
 
@@ -2186,32 +2216,6 @@ impl ProfileEditor {
             Err(e) => return self.invalid(e, window, cx),
         };
         let proxy_change = self.proxy_change(&profile, cx);
-        fn auth_target(k: &ProfileKind) -> (&'static str, &str, &str) {
-            match k {
-                ProfileKind::Ssh { host, user, .. } => ("ssh", host.as_str(), user.as_str()),
-                ProfileKind::Rdp { host, user, .. } => ("rdp", host.as_str(), user.as_str()),
-                ProfileKind::Vnc { host, user, .. } => ("vnc", host.as_str(), user.as_str()),
-                ProfileKind::Proxmox { host, user, auth, .. } => (
-                    match auth {
-                        crate::proxmox::ProxmoxAuth::ApiToken => "proxmox-token",
-                        crate::proxmox::ProxmoxAuth::Password => "proxmox-pw",
-                    },
-                    host.as_str(),
-                    user.as_str(),
-                ),
-                ProfileKind::TrueNas { host, user, auth, .. } => (
-                    match auth {
-                        crate::truenas::TrueNasAuth::ApiKey => "truenas-key",
-                        crate::truenas::TrueNasAuth::Password => "truenas-pw",
-                    },
-                    host.as_str(),
-                    user.as_str(),
-                ),
-                ProfileKind::Telnet { host, .. } => ("telnet", host.as_str(), ""),
-                ProfileKind::Serial { device, .. } => ("serial", device.as_str(), ""),
-                ProfileKind::Local { .. } => ("local", "", ""),
-            }
-        }
         let own_api = match self.kind {
             KindTag::Proxmox => {
                 self.proxmox_mode == crate::proxmox::ProxmoxMode::Server || self.proxmox_server_id.is_none()
@@ -2232,7 +2236,7 @@ impl ProfileEditor {
                 let mut target_changed = false;
                 if let Some(prev) = s.profiles.iter().find(|p| p.id == profile.id) {
                     let exit = |group: &Option<String>| s.gateway_chain(group.as_deref()).map(|g| g.id);
-                    target_changed = auth_target(&prev.kind) != auth_target(&profile.kind)
+                    target_changed = prev.kind.auth_target() != profile.kind.auth_target()
                         || exit(&prev.group) != exit(&profile.group);
                 }
                 if keep_password && !api_secret.is_empty() {
@@ -2300,6 +2304,7 @@ impl ProfileEditor {
         // A password typed in the form is tested as typed; a saved one is
         // read from the Keychain when connecting, as a tab would.
         if let crate::profiles::Launch::Ssh(t) = &mut launch
+            && self.proxy_kind.has_address()
             && t.proxy.kind.has_address()
         {
             let typed = self.proxy_typed_password(cx);
@@ -2507,7 +2512,11 @@ impl ProfileEditor {
             String::new()
         };
         let keeps = p.kind.keeps_password() && own_api;
-        let read_saved = keeps && typed_secret.is_empty() && self.api_has_saved_secret;
+        let read_saved = keeps
+            && typed_secret.is_empty()
+            && self.orig_has_saved_secret
+            && self.original.kind.auth_target() == p.kind.auth_target()
+            && self.same_original_route();
         let mut copy = p.clone();
         let job = move || {
             // Read the saved secrets here, off the interface thread: the
@@ -2718,8 +2727,12 @@ impl ProfileEditor {
                     self.proxy_kind == k,
                 )
                 .on_click(cx.listener(move |ed, _, _, cx| {
+                    let switch_command = (ed.proxy_kind == ProxyKind::Command) != (k == ProxyKind::Command);
                     ed.proxy_kind = k;
                     ed.proxy.update(cx, |i, cx| {
+                        if switch_command {
+                            i.set_text("");
+                        }
                         i.set_placeholder(proxy_placeholder(k));
                         cx.notify();
                     });
@@ -2727,7 +2740,19 @@ impl ProfileEditor {
                 })),
             )
         });
-        let saved = self.proxy_saved && !self.proxy_clear;
+        let has_saved = self.saved_proxy().is_some_and(|p| {
+            p.kind == self.proxy_kind
+                && self.same_original_route()
+                && p.without_password().value == crate::proxy::split_password(&self.text(&self.proxy, cx)).0
+        });
+        let saved = has_saved && !self.proxy_clear;
+        self.proxy_password.update(cx, |i, _| {
+            i.set_placeholder(if saved {
+                tr!("•••••• (saved)")
+            } else {
+                tr!("Password (optional)")
+            });
+        });
         let password = div()
             .flex()
             .items_center()
@@ -2748,7 +2773,7 @@ impl ProfileEditor {
                         })),
                 )
             })
-            .when(!saved && self.proxy_saved, |d| {
+            .when(!saved && has_saved, |d| {
                 d.child(
                     crate::ui::btn("proxy-pw-keep", tr!("Keep saved"), crate::ui::ButtonKind::Ghost)
                         .tooltip(crate::ui::tooltip(tr!("Keep the password saved in the Keychain")))
@@ -4304,7 +4329,7 @@ impl ProfileEditor {
         if !self.kind.uses_gateway() {
             return None;
         }
-        let (gw, detail) = match self.proxmox_gateway_for(self.group.as_deref()) {
+        let (gw, detail) = match self.gateway_for(self.group.as_deref()) {
             Some(gw) => (gw, tr!("Inherited from its location. Choose another one to change it.")),
             None => match self.exit_gateway() {
                 Some(gw) if self.kind == KindTag::TrueNas => (gw, tr!("Inherited from the linked TrueNAS server.")),
@@ -4981,7 +5006,7 @@ impl ProfileEditor {
         }
     }
 
-    fn proxmox_gateway_for(&self, group: Option<&str>) -> Option<crate::gateway::Gateway> {
+    fn gateway_for(&self, group: Option<&str>) -> Option<crate::gateway::Gateway> {
         Store {
             groups: self.groups.clone(),
             gateways: self.gateways.clone(),
@@ -5004,10 +5029,10 @@ impl ProfileEditor {
     /// one above its location or, for a machine linked to a Proxmox server,
     /// the one above the server.
     fn exit_gateway(&self) -> Option<crate::gateway::Gateway> {
-        self.proxmox_gateway_for(self.group.as_deref()).or_else(|| {
+        self.gateway_for(self.group.as_deref()).or_else(|| {
             self.linked_proxmox_server()
                 .or_else(|| self.linked_truenas_server())
-                .and_then(|srv| self.proxmox_gateway_for(srv.group.as_deref()))
+                .and_then(|srv| self.gateway_for(srv.group.as_deref()))
         })
     }
 
@@ -5064,11 +5089,11 @@ impl ProfileEditor {
             return None;
         }
         let typed_secret = self.text(&self.api_secret, cx);
-        if typed_secret.is_empty() && !self.api_has_saved_secret {
+        if typed_secret.is_empty() && !self.api_has_saved_secret(cx) {
             self.api_secret.read(cx).focus(window);
             return None;
         }
-        let keychain_id = self.api_has_saved_secret.then(|| self.id.clone());
+        let keychain_id = self.api_has_saved_secret(cx).then(|| self.id.clone());
         Some((
             host,
             port,
@@ -5106,7 +5131,7 @@ impl ProfileEditor {
             cx.notify();
             return false;
         }
-        if self.text(&self.api_secret, cx).is_empty() && !self.api_has_saved_secret {
+        if self.text(&self.api_secret, cx).is_empty() && !self.api_has_saved_secret(cx) {
             self.error = Some(tr!("Enter the API token secret or password to load VMs.").into());
             self.api_secret.read(cx).focus(window);
             cx.notify();
@@ -5255,7 +5280,7 @@ impl ProfileEditor {
     }
 
     fn trust_proxmox_test_cert_and_retry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let gw = self.proxmox_gateway_for(self.group.as_deref());
+        let gw = self.gateway_for(self.group.as_deref());
         let port = self
             .text(&self.port, cx)
             .parse::<u16>()
@@ -5964,7 +5989,7 @@ impl ProfileEditor {
             return None;
         }
         let typed_secret = self.text(&self.api_secret, cx);
-        if typed_secret.is_empty() && !self.api_has_saved_secret {
+        if typed_secret.is_empty() && !self.api_has_saved_secret(cx) {
             let f = self.api_secret.clone();
             let msg = match self.truenas_auth {
                 crate::truenas::TrueNasAuth::ApiKey => tr!("Enter the API key to list what the server runs."),
@@ -5979,7 +6004,7 @@ impl ProfileEditor {
             auth: self.truenas_auth,
             user,
             typed_secret,
-            keychain_id: self.api_has_saved_secret.then(|| self.id.clone()),
+            keychain_id: self.api_has_saved_secret(cx).then(|| self.id.clone()),
             gateway: self.exit_gateway(),
         })
     }
@@ -7437,15 +7462,6 @@ fn parse_port(s: &str, default: u16) -> Result<u16, String> {
     }
 }
 
-/// Proxy identity (kind and address without any inline password) for
-/// deciding whether a saved proxy password still belongs to the same target.
-fn proxy_target(kind: &ProfileKind) -> Option<(ProxyKind, String)> {
-    match kind {
-        ProfileKind::Ssh { proxy, .. } => Some((proxy.kind, proxy.without_password().value)),
-        _ => None,
-    }
-}
-
 /// Apply the form's proxy password change when saving `profile`: if an
 /// existing SSH profile's proxy or gateway route changed and the user didn't
 /// type a new proxy password, retire the saved password and clear
@@ -7462,7 +7478,8 @@ fn apply_proxy_change(
         && let Some(prev) = s.profiles.iter().find(|p| p.id == profile.id)
     {
         let route_changed = s.gateway_chain(prev.group.as_deref()) != s.gateway_chain(profile.group.as_deref());
-        let proxy_changed = proxy_target(&prev.kind) != proxy_target(&profile.kind);
+        let proxy_changed = !matches!((&prev.kind, &profile.kind),
+            (ProfileKind::Ssh { proxy: a, .. }, ProfileKind::Ssh { proxy: b, .. }) if a.same_target(b));
         if proxy_changed || route_changed {
             if let ProfileKind::Ssh { proxy, .. } = &mut profile.kind {
                 proxy.keychain_id = None;

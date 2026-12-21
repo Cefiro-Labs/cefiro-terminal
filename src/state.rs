@@ -130,7 +130,7 @@ fn scrub(state: &mut SavedState) -> bool {
     let mut found = false;
     each_launch(state, |launch, _| {
         proxies_mut(launch, |p| {
-            if p.inline_password().is_some() {
+            if p.needs_scrub() {
                 found = true;
                 *p = p.without_password();
             }
@@ -152,7 +152,7 @@ fn refresh_proxies(state: &mut SavedState, store: &crate::profiles::Store) {
         else {
             return;
         };
-        if proxy.kind == t.proxy.kind && proxy.without_password().value == t.proxy.without_password().value {
+        if proxy.kind.has_address() && proxy.same_target(&t.proxy) {
             t.proxy = proxy.clone();
         }
     });

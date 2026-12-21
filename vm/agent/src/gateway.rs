@@ -295,15 +295,14 @@ fn latency_target(servers: &[IpAddr], routing: &Routing) -> Option<IpAddr> {
 
 /// Which servers resolve `name` in a gateway, and with which socket mark:
 /// the servers of the most specific resolver rule that covers it (the
-/// tunnel's when it names none), through the tunnel; with `direct` and
-/// rules of its own, the outside DNS for every other name; else the
-/// tunnel's DNS.
+/// tunnel's when it names none), through the tunnel. With `direct`, all
+/// unmatched names use outside DNS, including when there are no rules.
 fn dns_route(name: &str, routing: &Routing, tunnel: &[IpAddr], outside: &[IpAddr]) -> (Vec<IpAddr>, u32) {
     if let Some(rule) = routing.rule_for(name) {
         let own: Vec<IpAddr> = rule.servers.iter().filter_map(|s| s.parse().ok()).collect();
         return (if own.is_empty() { tunnel.to_vec() } else { own }, MARK);
     }
-    if routing.direct && !routing.dns.is_empty() {
+    if routing.direct {
         return (outside.to_vec(), DIRECT_MARK);
     }
     (tunnel.to_vec(), MARK)
@@ -1871,6 +1870,24 @@ mod tests {
     }
 
     #[test]
+    fn unmatched_names_go_direct_without_explicit_dns_rules() {
+        let routes = Routing::parse("10.0.0.0/8", true, "", "").unwrap();
+        let outside: Vec<IpAddr> = vec!["192.168.127.1".parse().unwrap()];
+        let tunnel = vec!["10.0.0.53".parse().unwrap()];
+        for servers in [&[][..], tunnel.as_slice()] {
+            assert_eq!(
+                dns_route("example.org", &routes, servers, &outside),
+                (outside.clone(), DIRECT_MARK)
+            );
+        }
+        // A nested tunnel resolving its own server must still use its parent.
+        assert_eq!(
+            parent_dns_route("example.org", &routes, &tunnel),
+            (tunnel.clone(), MARK)
+        );
+    }
+
+    #[test]
     fn split_tunnel_and_resolver_rules() {
         let r = Routing::parse(
             "10.20.0.0/16",
@@ -1919,7 +1936,7 @@ mod tests {
             (vec![ip("10.20.0.53")], MARK)
         );
         assert_eq!(parent_dns_route("example.com", &r, &tunnel), (tunnel.clone(), MARK));
-        // No rules: everything through the tunnel, as before.
+        // Default routing keeps everything in the tunnel.
         let all = Routing::default();
         assert_eq!(connect_mark(ip("93.184.216.34"), &all), Some(MARK));
         assert_eq!(dns_route("example.com", &all, &tunnel, &outside), (tunnel, MARK));

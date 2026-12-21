@@ -339,14 +339,7 @@ fn main() {
     let links = incoming_tx.clone();
     app.on_open_urls(move |urls| {
         for url in urls {
-            let msg = match cli::parse_link(&url) {
-                Ok(t) => cli::Incoming::Request(cli::Request::Target(t), cli::Source::Link),
-                Err(error) => cli::Incoming::Invalid {
-                    what: cli::quote(&url),
-                    error,
-                },
-            };
-            let _ = links.send(msg);
+            let _ = links.send(cli::Incoming::from_link(&url));
         }
     });
     app.run(move |cx: &mut App| {

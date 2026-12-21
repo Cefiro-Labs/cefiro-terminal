@@ -766,18 +766,15 @@ impl GatewayDialog {
         };
         let name = cx.new(|cx| TextInput::new(tr!("Client A, Office, Lab…"), cx).with_text(gw.name.clone()));
         let value = cx.new(|cx| TextInput::new(kind.placeholder(), cx).with_text(value));
-        let on_event = |d: &mut Self,
-                        _: &Entity<TextInput>,
-                        ev: &InputEvent,
-                        window: &mut Window,
-                        cx: &mut Context<Self>| {
-            match ev {
-                InputEvent::Submit => d.save(window, cx),
-                InputEvent::Cancel => d.request_close(window, cx),
-                InputEvent::Changed if d.error.take().is_some() => cx.notify(),
-                _ => {}
-            }
-        };
+        let on_event =
+            |d: &mut Self, field: &Entity<TextInput>, ev: &InputEvent, window: &mut Window, cx: &mut Context<Self>| {
+                match ev {
+                    InputEvent::Submit => d.save(window, cx),
+                    InputEvent::Cancel => d.request_close(window, cx),
+                    InputEvent::Changed if d.error.take().is_some() || field == &d.value => cx.notify(),
+                    _ => {}
+                }
+            };
         let password = cx.new(|cx| {
             let placeholder = if proxy_saved {
                 tr!("•••••• (saved)")
@@ -1265,6 +1262,20 @@ impl GatewayDialog {
         self.has_password && !self.clear_password
     }
 
+    fn saved_proxy(&self) -> Option<&Proxy> {
+        let g = self.original_gateway.as_ref()?;
+        match &g.kind {
+            GatewayKind::Proxy { proxy } if self.effective_has_password() => Some(proxy),
+            _ => None,
+        }
+    }
+
+    fn same_original_route(&self) -> bool {
+        self.original_gateway.as_ref().is_some_and(|g| {
+            self.route_store.gateway_chain(g.group.as_deref()) == self.route_store.gateway_chain(self.group.as_deref())
+        })
+    }
+
     /// The VPN pages' fields, with their text fields read and checked.
     fn vpn_fields(&self, cx: &App) -> Result<VpnFields, InvalidNumber> {
         // Hidden inputs keep their drafts when switching protocols and must
@@ -1631,9 +1642,13 @@ impl GatewayDialog {
         // `None`: leave the saved proxy password as it is.
         let proxy_change: Option<Option<String>> = match &mut gw.kind {
             GatewayKind::Proxy { proxy } if proxy.kind.has_address() && proxy.user().is_some() => {
-                let keep = proxy_password.is_empty() && self.effective_has_password();
-                proxy.keychain_id = (keep || !proxy_password.is_empty()).then(|| proxy_account.clone());
-                if keep {
+                proxy.bind_password(
+                    &gw.id,
+                    !proxy_password.is_empty(),
+                    self.saved_proxy(),
+                    self.same_original_route(),
+                );
+                if proxy_password.is_empty() && proxy.keychain_id.is_some() {
                     None
                 } else {
                     Some((!proxy_password.is_empty()).then(|| proxy_password.clone()))
@@ -1657,7 +1672,10 @@ impl GatewayDialog {
         cx.notify();
         let saved = gw.clone();
         let saved_fp = self.fingerprint(cx);
-        let has_password_after = !password.is_empty() || effective_has_pw;
+        let has_password_after = match &gw.kind {
+            GatewayKind::Proxy { proxy } => proxy.keychain_id.is_some(),
+            _ => !password.is_empty() || effective_has_pw,
+        };
 
         cx.spawn_in(window, async move |this, cx| {
             let res: Result<(), Failed> = cx
@@ -2544,7 +2562,28 @@ impl GatewayDialog {
     }
 
     fn password_field(&self, label: &'static str, cx: &mut Context<Self>) -> Div {
-        let has_saved = self.effective_has_password();
+        let has_saved = if matches!(self.kind, Kind::Socks5 | Kind::Http) {
+            let saved = self.saved_proxy().is_some_and(|p| {
+                let kind = if self.kind == Kind::Http {
+                    ProxyKind::Http
+                } else {
+                    ProxyKind::Socks5
+                };
+                p.kind == kind
+                    && self.same_original_route()
+                    && p.without_password().value == crate::proxy::split_password(self.value.read(cx).text().trim()).0
+            });
+            self.password.update(cx, |i, _| {
+                i.set_placeholder(if saved {
+                    tr!("•••••• (saved)")
+                } else {
+                    tr!("Password")
+                });
+            });
+            saved
+        } else {
+            self.effective_has_password()
+        };
         field(
             label,
             div()

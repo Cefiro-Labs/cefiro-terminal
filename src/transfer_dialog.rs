@@ -256,7 +256,7 @@ impl TransferDialog {
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
             let path = match rx.await {
-                Ok(Ok(Some(path))) => Some(with_extension(path)),
+                Ok(Ok(Some(path))) => Some(path),
                 _ => None,
             };
             let Some(path) = path else {
@@ -268,7 +268,6 @@ impl TransferDialog {
                 });
                 return;
             };
-            let target = path.clone();
             let result = cx
                 .background_executor()
                 .spawn(async move {
@@ -281,9 +280,8 @@ impl TransferDialog {
                         transfer::Kdf::DEFAULT,
                         crate::keychain::try_get,
                     )?;
-                    crate::profiles::atomic_write_private(&target, &text)
-                        .map_err(|e| tr!("Couldn't write the file: {}", e))?;
-                    Ok::<_, String>(summary)
+                    let target = write_export(path, &text)?;
+                    Ok::<_, String>((target, summary))
                 })
                 .await;
             let _ = this.update(cx, |d, cx| {
@@ -292,7 +290,7 @@ impl TransferDialog {
                 }
                 d.busy = None;
                 match result {
-                    Ok(summary) => {
+                    Ok((path, summary)) => {
                         d.done = Some(Done::Exported(path, summary));
                         d.clear_passwords(cx);
                     }
@@ -791,12 +789,21 @@ impl TransferDialog {
     }
 }
 
-/// Make sure a chosen name ends in `.cefiro` when it was typed without one.
-fn with_extension(mut path: PathBuf) -> PathBuf {
-    if path.extension().is_none() {
+/// The save panel can authorize replacement only for the path it returned.
+/// A filename we complete ourselves must still be free at publication time.
+fn write_export(mut path: PathBuf, text: &str) -> Result<PathBuf, String> {
+    let explicit = path.extension().is_some();
+    if !explicit {
         path.set_extension(transfer::EXTENSION);
     }
-    path
+    crate::profiles::publish_private(&path, text, explicit).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            tr!("“{}” already exists. Choose another name.", path.display())
+        } else {
+            tr!("Couldn't write the file: {}", e)
+        }
+    })?;
+    Ok(path)
 }
 
 /// A row of a list: indent, check box (`lead`, for rows that can be ticked),
@@ -1033,5 +1040,31 @@ impl Render for TransferDialog {
             )
             .when_some(self.error.clone(), |d, e| d.child(ui::error_bar(e)))
             .child(footer)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{transfer, write_export};
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[test]
+    fn adding_an_extension_cannot_overwrite_an_unconfirmed_export() {
+        let dir = crate::profiles::test_dir::fresh("export");
+        let bare = dir.0.join("office");
+        let target = bare.with_extension(transfer::EXTENSION);
+        assert_eq!(write_export(bare.clone(), "first").unwrap(), target);
+        assert_eq!(fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(write_export(bare.clone(), "unconfirmed").is_err());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "first");
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+        write_export(target.clone(), "confirmed").unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "confirmed");
+
+        let link = dir.0.join("link");
+        symlink(&target, link.with_extension(transfer::EXTENSION)).unwrap();
+        assert!(write_export(link, "unconfirmed").is_err());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "confirmed");
     }
 }

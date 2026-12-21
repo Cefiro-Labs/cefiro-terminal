@@ -453,13 +453,17 @@ right-click menu has **Export…** for what is inside it.
 - **Export**: tick what goes in the file. Folders and gateways above it and the servers its linked
   machines use go with it (marked *needed*). Saved passwords, VPN configurations and keys go only
   if you tick them one by one under **Saved secrets**. Everything is encrypted with a password of
-  at least 8 characters that can't be recovered.
+  at least 8 characters that can't be recovered. If you omit the extension, Cefiro adds
+  `.cefiro`. To replace an existing export, select its full name in the save dialog.
 - **Import**: choose the `.cefiro` file and type its password. Before anything changes, the preview
   lists what is new, what is already here and what is missing: a gateway, a linked server, a VPN
   configuration or a proxy password. It also names what would run on your Mac when connecting (a
   proxy command, a local profile's own command). For what is already here, choose **Keep mine**, **Replace
   them** or **Import copies**. A connection whose gateway is missing doesn't connect directly: it
-  waits until you move it.
+  waits until you move it. Replacing a server, its port, account or gateway route clears the
+  previous saved password unless you import a replacement. This also applies to connections
+  already on this Mac that use a replaced gateway. Importing a new WireGuard or OpenVPN
+  configuration counts as a route change because the file can specify different servers.
 - The import is all or nothing: if the Keychain refuses a secret or the file can't be written, your
   connections stay as they were.
 - Not included: settings, open sessions, `~/.ssh` (keys, `config`, `known_hosts`) and accepted host
@@ -578,8 +582,8 @@ pages of each type, with what the official client allows:
     never goes direct: it fails while the tunnel is down.
   - **DNS rules**: each domain with its own servers, separated by semicolons
     (`corp.example = 10.0.0.53; lab.example`). Without servers, the tunnel's DNS resolves it. The
-    most specific domain wins. If other destinations go direct, names without a rule are resolved
-    by the Mac's network, not by the VPN.
+    most specific domain wins. If other destinations go direct, the outside network resolves
+    names without a matching rule, including when the rule list is empty.
   - **Search domains** tried after a short name, besides those the VPN gives.
   - Two VPNs can claim the same networks and domains: each connection uses its own gateway's.
 - **Logs** (on an already saved VPN): the tunnel state, with the reason if it dropped, and
@@ -716,7 +720,8 @@ against `~/.ssh/known_hosts`.
   field and is kept in the Keychain (`<profile>:proxy`), never in `profiles.toml` or
   `session.toml`. Passwords that earlier versions wrote in the address move there when the app
   starts; if the Keychain is locked or refuses, they keep working as they were and the move is
-  tried again next time.
+  tried again next time. If you change the proxy type, address, user or gateway route,
+  enter the password again before testing, duplicating or saving the connection.
 - **Network**: keepalive (or none), connection timeout and zlib compression.
 - **Security**: what to do with a new host key (ask, accept or reject it),
   try only the chosen key (`IdentitiesOnly`) and allow legacy algorithms (SHA-1,

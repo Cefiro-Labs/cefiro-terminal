@@ -80,13 +80,35 @@ impl Proxy {
         split_password(&self.value).1
     }
 
+    /// Direct connections have no proxy fields. Earlier editors could leave a
+    /// hidden address (including a password) behind when switching to Direct.
+    pub fn needs_scrub(&self) -> bool {
+        (self.kind == ProxyKind::None && (!self.value.is_empty() || self.keychain_id.is_some()))
+            || self.inline_password().is_some()
+    }
+
     /// The same proxy without a password in its address.
     pub fn without_password(&self) -> Proxy {
+        if self.kind == ProxyKind::None {
+            return Self::default();
+        }
         let mut p = self.clone();
         if p.kind.has_address() {
             p.value = split_password(&p.value).0;
         }
         p
+    }
+
+    /// Compare routes without treating a password change as a new proxy.
+    pub fn same_target(&self, other: &Self) -> bool {
+        self.kind == other.kind && self.without_password().value == other.without_password().value
+    }
+
+    /// Bind an editor draft before it can be tested, duplicated or saved.
+    /// Only a new password may follow a change of user, endpoint or route.
+    pub fn bind_password(&mut self, owner: &str, typed: bool, saved: Option<&Self>, same_route: bool) {
+        let keep = same_route && saved.is_some_and(|p| p.keychain_id.is_some() && self.same_target(p));
+        self.keychain_id = (self.user().is_some() && (typed || keep)).then(|| keychain_account(owner));
     }
 
     /// The user named in a SOCKS5/HTTP address.
@@ -750,5 +772,44 @@ mod tests {
             );
         });
         crate::keychain::remove_slot(&account);
+    }
+    #[test]
+    fn editor_drafts_bind_a_saved_password_only_to_the_original_proxy_and_route() {
+        let saved = Proxy {
+            kind: ProxyKind::Http,
+            value: "ana@proxy.lan:3128".into(),
+            keychain_id: Some(keychain_account("owner")),
+        };
+        for (kind, address, same_route, keep) in [
+            (ProxyKind::Http, "ana@proxy.lan:3128", true, true),
+            (ProxyKind::Http, "ana@proxy.lan:3128", false, false),
+            (ProxyKind::Http, "ana@other.lan:3128", true, false),
+            (ProxyKind::Http, "bob@proxy.lan:3128", true, false),
+            (ProxyKind::Http, "ana@proxy.lan:8080", true, false),
+            (ProxyKind::Socks5, "ana@proxy.lan:3128", true, false),
+        ] {
+            let mut draft = Proxy {
+                kind,
+                value: address.into(),
+                keychain_id: None,
+            };
+            draft.bind_password("owner", false, Some(&saved), same_route);
+            assert_eq!(draft.keychain_id.is_some(), keep, "{kind:?} {address}");
+            if !keep {
+                crate::ssh::runtime().block_on(async {
+                    let (_, password) = credentials(&draft, |_| async {
+                        panic!("a changed proxy must not read the previous Keychain item")
+                    })
+                    .await
+                    .unwrap()
+                    .unwrap();
+                    assert!(password.is_empty());
+                });
+            }
+            draft.bind_password("owner", true, Some(&saved), same_route);
+            assert_eq!(draft.keychain_id, saved.keychain_id);
+            draft.bind_password("owner", false, None, same_route);
+            assert!(draft.keychain_id.is_none());
+        }
     }
 }

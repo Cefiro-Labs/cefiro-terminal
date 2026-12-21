@@ -172,6 +172,51 @@ struct Entry {
     mode: Option<u32>,
 }
 
+/// Automatic relists reflect a completed operation. Its error must remain
+/// visible even when the new directory listing succeeds.
+#[derive(Clone, Copy, PartialEq)]
+enum Listing {
+    Manual,
+    Automatic,
+}
+
+impl Listing {
+    fn reconcile(
+        self,
+        same_directory: bool,
+        entries: &[Entry],
+        selected: &mut std::collections::HashSet<String>,
+        error: &mut Option<String>,
+    ) {
+        if same_directory {
+            selected.retain(|n| entries.iter().any(|e| &e.name == n));
+        } else {
+            selected.clear();
+        }
+        if !same_directory || self == Self::Manual {
+            *error = None;
+        }
+    }
+}
+
+fn delete_error(results: &[(String, Result<(), String>)]) -> Option<String> {
+    let failed: Vec<_> = results
+        .iter()
+        .filter_map(|(name, r)| r.as_ref().err().map(|e| format!("{name}: {e}")))
+        .collect();
+    (!failed.is_empty()).then(|| {
+        format!(
+            "{}\n{}",
+            tr!(
+                "Deleted {ok} of {n} items. These couldn't be deleted:",
+                ok = results.len() - failed.len(),
+                n = results.len()
+            ),
+            failed.join("\n")
+        )
+    })
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Dir {
     Up,
@@ -456,26 +501,27 @@ fn checkpoint_time() -> Duration {
 /// Largest remote file whose content is compared before an edit replaces it.
 pub(crate) const CONTENT_CHECK_MAX: u64 = 16 * 1024 * 1024;
 
-/// Size and modification time of a file (seconds since the epoch), to
-/// notice that it changed.
+/// Keep the full local timestamp. Only the SFTP v3 side is limited to seconds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FileStamp {
     pub len: u64,
-    pub mtime: Option<u64>,
+    pub mtime: Option<SystemTime>,
 }
 
 impl FileStamp {
     fn remote(a: &FileAttributes) -> Self {
         Self {
             len: a.size.unwrap_or(0),
-            mtime: a.mtime.map(u64::from),
+            mtime: a
+                .mtime
+                .map(|t| SystemTime::UNIX_EPOCH + Duration::from_secs(u64::from(t))),
         }
     }
 
     fn local(m: &std::fs::Metadata) -> Self {
         Self {
             len: m.len(),
-            mtime: m.modified().ok().and_then(secs),
+            mtime: m.modified().ok(),
         }
     }
 }
@@ -825,8 +871,7 @@ pub(crate) async fn download_core(
         } else {
             {
                 let current = tokio::fs::symlink_metadata(local).await.ok();
-                let stamp = |m: &std::fs::Metadata| (m.len(), m.modified().ok());
-                if current.as_ref().map(stamp) != original.as_ref().map(stamp) {
+                if current.as_ref().map(FileStamp::local) != target {
                     return Err(tr!("Destination changed during the transfer.").into());
                 }
             }
@@ -851,21 +896,8 @@ async fn commit_exclusive(
 ) -> std::io::Result<()> {
     #[cfg(target_os = "macos")]
     let res = {
-        use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt;
-        let src_c = CString::new(tmp.as_os_str().as_bytes())
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
-        let dst_c = CString::new(local.as_os_str().as_bytes())
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
-        let outcome = tokio::task::spawn_blocking(move || {
-            // SAFETY: both owned C strings live through the synchronous call.
-            if unsafe { libc::renamex_np(src_c.as_ptr(), dst_c.as_ptr(), libc::RENAME_EXCL) } == 0 {
-                Ok(())
-            } else {
-                Err(std::io::Error::last_os_error())
-            }
-        })
-        .await?;
+        let (src, dst) = (tmp.to_owned(), local.to_owned());
+        let outcome = tokio::task::spawn_blocking(move || crate::profiles::rename_exclusive(&src, &dst)).await?;
         let Err(err) = outcome else { return Ok(()) };
         match err.raw_os_error() {
             Some(libc::ENOTSUP | libc::EINVAL | libc::EPERM) => tokio::fs::hard_link(tmp, local).await,
@@ -2088,6 +2120,10 @@ impl SftpPanel {
     }
 
     fn cd(&mut self, path: String, cx: &mut Context<Self>) {
+        self.list_directory(path, Listing::Manual, cx);
+    }
+
+    fn list_directory(&mut self, path: String, listing: Listing, cx: &mut Context<Self>) {
         let Some(sftp) = self.sftp.clone() else { return };
         self.cd_gen = self.cd_gen.wrapping_add(1);
         let epoch = self.cd_gen;
@@ -2128,15 +2164,14 @@ impl SftpPanel {
                         // A refresh keeps the picked rows while they are still there;
                         // another folder starts with none and without a filter.
                         let same = dir == p.cwd;
+                        listing.reconcile(same, &entries, &mut p.selected, &mut p.error);
                         if same {
-                            p.selected.retain(|n| entries.iter().any(|e| &e.name == n));
                             let listed = |n: &Option<String>| {
                                 n.as_ref().filter(|n| entries.iter().any(|e| &e.name == *n)).cloned()
                             };
                             p.anchor = listed(&p.anchor);
                             p.cursor = listed(&p.cursor);
                         } else {
-                            p.selected.clear();
                             p.anchor = None;
                             p.cursor = None;
                             p.query.clear();
@@ -2151,7 +2186,6 @@ impl SftpPanel {
                         p.entries = entries;
                         p.update_rows();
                         p.status = None;
-                        p.error = None;
                         p.path_input.update(cx, |i, cx| {
                             i.set_text(dir);
                             cx.notify();
@@ -2168,7 +2202,7 @@ impl SftpPanel {
     fn refresh(&mut self, cx: &mut Context<Self>) {
         let cwd = self.cwd.clone();
         if !cwd.is_empty() {
-            self.cd(cwd, cx);
+            self.list_directory(cwd, Listing::Automatic, cx);
         }
     }
 
@@ -3220,27 +3254,14 @@ impl SftpPanel {
             })
             .await;
             let _ = this.update(cx, |p, cx| {
-                let failed: Vec<String> = results
-                    .iter()
-                    .filter_map(|(name, r)| r.as_ref().err().map(|e| format!("{name}: {e}")))
-                    .collect();
                 for (name, r) in &results {
                     if r.is_ok() {
                         p.selected.remove(name);
                     }
                 }
-                if failed.is_empty() {
+                p.error = delete_error(&results);
+                if p.error.is_none() {
                     p.show_notice(tr!("Deleted {} items", results.len()), cx);
-                } else {
-                    p.error = Some(format!(
-                        "{}\n{}",
-                        tr!(
-                            "Deleted {ok} of {n} items. These couldn't be deleted:",
-                            ok = results.len() - failed.len(),
-                            n = results.len()
-                        ),
-                        failed.join("\n")
-                    ));
                 }
                 p.refresh(cx);
             });
@@ -3688,7 +3709,7 @@ impl SftpPanel {
                     .child(
                         crate::ui::icon_btn("refresh", "refresh", 26., false)
                             .tooltip(crate::ui::tooltip(tr!("Refresh")))
-                            .on_click(cx.listener(|p, _, _, cx| p.refresh(cx))),
+                            .on_click(cx.listener(|p, _, _, cx| p.cd(p.cwd.clone(), cx))),
                     ),
             )
     }
@@ -3943,7 +3964,7 @@ impl SftpPanel {
     }
 
     /// The last operation that failed, pinned under the list until it is
-    /// dismissed or a folder loads.
+    /// dismissed or the user reloads or changes folders.
     fn render_error(&self, message: String, cx: &mut Context<Self>) -> Div {
         // The bar keeps its block layout, so a long message wraps; the close
         // button sits in the right padding, where the text can't push it out.
@@ -5286,5 +5307,89 @@ mod tests {
         assert!(!should_copy(OnExists::IfNewer, Some(5), Some(Some(5))));
         // Unknown times: copy rather than lose a change.
         assert!(should_copy(OnExists::IfNewer, None, Some(Some(5))));
+    }
+
+    #[tokio::test]
+    async fn resumed_download_preserves_same_second_local_edit() {
+        use super::{Cancel, FileStamp, OnExists, Partial, XferOpts, download_core, local_digest};
+        use std::{
+            fs,
+            time::{Duration, UNIX_EPOCH},
+        };
+        let root = std::env::temp_dir().join(crate::profiles::new_id("sftp-resume"));
+        fs::create_dir_all(&root).unwrap();
+        let dest = root.join("dest.bin");
+        let remote = root.join("remote.bin");
+        let temp = root.join("partial.bin");
+        let set_dest = |data: &[u8], ms| {
+            fs::write(&dest, data).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&dest)
+                .unwrap()
+                .set_modified(UNIX_EPOCH + Duration::from_secs(1700000000) + Duration::from_millis(ms))
+                .unwrap();
+        };
+        set_dest(b"old", 100);
+        fs::write(&remote, b"published").unwrap();
+        fs::write(&temp, b"pub").unwrap();
+        let (sftp, _child) = local_sftp(&root).await;
+        let x = XferOpts {
+            on_exists: OnExists::Overwrite,
+            ..Default::default()
+        };
+        let part = Partial {
+            up: false,
+            remote: "remote.bin".into(),
+            local: dest.clone(),
+            local_part: temp.clone(),
+            remote_part: String::new(),
+            offset: 3,
+            digest: local_digest(&temp, None).await.unwrap().0,
+            source: FileStamp::remote(&sftp.metadata("remote.bin").await.unwrap()),
+            target: Some(FileStamp::local(&fs::metadata(&dest).unwrap())),
+            opts: x.clone(),
+            scope: String::new(),
+        };
+        set_dest(b"new", 800);
+        let result = download_core(
+            &sftp,
+            "remote.bin".into(),
+            &dest,
+            &Cancel::default(),
+            &x,
+            Some(&part),
+            |_| {},
+        )
+        .await;
+        let final_data = fs::read_to_string(&dest).unwrap();
+        fs::remove_dir_all(root).unwrap();
+        assert_eq!(final_data, "new", "result {result:?}");
+        assert!(matches!(result, Err(super::Fail::Changed(_))), "{result:?}");
+    }
+    #[test]
+    fn automatic_listing_preserves_failed_deletions_until_manual_refresh() {
+        use super::{Entry, Listing, delete_error};
+        let mut selected = std::collections::HashSet::from(["removed".into(), "locked".into()]);
+        let mut error = delete_error(&[
+            ("removed".into(), Ok(())),
+            ("locked".into(), Err("permission denied".into())),
+        ]);
+        let entries = [Entry {
+            name: "locked".into(),
+            is_dir: false,
+            is_link: false,
+            size: 12,
+            mode: None,
+        }];
+        Listing::Automatic.reconcile(true, &entries, &mut selected, &mut error);
+        assert_eq!(selected.len(), 1);
+        assert!(selected.contains("locked"));
+        let message = error.as_deref().unwrap();
+        assert!(message.contains("locked: permission denied"));
+        assert!(!message.contains("removed"));
+        Listing::Manual.reconcile(true, &entries, &mut selected, &mut error);
+        assert!(error.is_none());
+        assert!(delete_error(&[("removed".into(), Ok(()))]).is_none());
     }
 }

@@ -312,7 +312,71 @@ impl KindTag {
     }
 }
 
+/// A password belongs to one service and account. The enclosing gateway
+/// chain is checked separately against the catalogue that owns the profile.
+#[derive(PartialEq, Eq)]
+pub(crate) enum AuthTarget<'a> {
+    Ssh {
+        host: &'a str,
+        port: u16,
+        inherit_port: bool,
+        user: &'a str,
+        jump: &'a str,
+        proxy: (crate::proxy::ProxyKind, String),
+    },
+    Rdp(&'a str, u16, &'a str, &'a str),
+    Vnc(&'a str, u16, &'a str),
+    Proxmox(&'a str, u16, &'a str, crate::proxmox::ProxmoxAuth, Option<&'a str>),
+    TrueNas(&'a str, u16, &'a str, crate::truenas::TrueNasAuth, Option<&'a str>),
+}
+
 impl ProfileKind {
+    pub(crate) fn auth_target(&self) -> Option<AuthTarget<'_>> {
+        Some(match self {
+            Self::Ssh {
+                host,
+                port,
+                port_explicit,
+                user,
+                proxy_jump,
+                proxy,
+                ..
+            } => AuthTarget::Ssh {
+                host,
+                port: *port,
+                inherit_port: *port == 22 && !port_explicit,
+                user,
+                jump: proxy_jump,
+                proxy: (proxy.kind, proxy.without_password().value),
+            },
+            Self::Rdp {
+                host,
+                port,
+                user,
+                domain,
+                ..
+            } => AuthTarget::Rdp(host, *port, user, domain),
+            Self::Vnc { host, port, user, .. } => AuthTarget::Vnc(host, *port, user),
+            Self::Proxmox {
+                host,
+                port,
+                user,
+                auth,
+                server_id,
+                ..
+            } => AuthTarget::Proxmox(host, *port, user, *auth, server_id.as_deref()),
+            Self::TrueNas {
+                host,
+                port,
+                user,
+                auth,
+                server_id,
+                ..
+            } => AuthTarget::TrueNas(host, *port, user, *auth, server_id.as_deref()),
+            Self::Local { .. } | Self::Serial { .. } | Self::Telnet { .. } => return None,
+        })
+    }
+
     pub fn keeps_password(&self) -> bool {
         matches!(
             self,
@@ -1045,38 +1109,56 @@ pub fn new_id(prefix: &str) -> String {
 pub(crate) fn atomic_write_private(path: &std::path::Path, content: &str) -> Result<(), String> {
     // A config kept as a symlink (dotfiles repo) must stay one: write to
     // what it points at instead of replacing the link with a regular file.
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     let resolved = if path.is_symlink() {
         Some(std::fs::canonicalize(path).map_err(|e| e.to_string())?)
     } else {
         None
     };
-    let path = resolved.as_deref().unwrap_or(path);
+    publish_private(resolved.as_deref().unwrap_or(path), content, true).map_err(|e| e.to_string())
+}
+
+/// Publish a private file atomically. Only replace an existing entry when the
+/// caller has permission for this exact path, including any extension.
+pub(crate) fn publish_private(path: &std::path::Path, content: &str, replace: bool) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     if let Some(dir) = path.parent() {
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)
-            .map_err(|e| e.to_string())?;
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
     }
     let tmp = path.with_extension(format!("tmp-{}", new_id("w")));
     let mut f = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(&tmp)
-        .map_err(|e| e.to_string())?;
-    use std::io::Write;
-    if let Err(e) = f.write_all(content.as_bytes()).and_then(|()| f.sync_all()) {
+        .open(&tmp)?;
+    let result = (|| {
+        f.write_all(content.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        if replace {
+            std::fs::rename(&tmp, path)
+        } else {
+            rename_exclusive(&tmp, path)
+        }
+    })();
+    if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
-        return Err(e.to_string());
     }
-    drop(f);
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e.to_string());
+    result
+}
+
+/// Atomically refuse an existing destination, including a dangling symlink.
+pub(crate) fn rename_exclusive(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let src = CString::new(from.as_os_str().as_bytes())?;
+    let dst = CString::new(to.as_os_str().as_bytes())?;
+    // SAFETY: both owned C strings live through the synchronous call.
+    if unsafe { libc::renamex_np(src.as_ptr(), dst.as_ptr(), libc::RENAME_EXCL) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
     }
-    Ok(())
 }
 
 pub fn path() -> PathBuf {
@@ -1451,20 +1533,28 @@ impl Store {
         res
     }
 
-    /// Whether a profile or gateway still keeps a proxy password in its address.
+    /// Whether a proxy still has an inline password or stale fields in Direct mode.
     pub fn has_inline_proxy_secrets(&self) -> bool {
         self.profiles
             .iter()
-            .any(|p| matches!(&p.kind, ProfileKind::Ssh { proxy, .. } if proxy.inline_password().is_some()))
-            || self.gateways.iter().any(
-                |g| matches!(&g.kind, crate::gateway::GatewayKind::Proxy { proxy } if proxy.inline_password().is_some()),
-            )
+            .any(|p| matches!(&p.kind, ProfileKind::Ssh { proxy, .. } if proxy.needs_scrub()))
+            || self
+                .gateways
+                .iter()
+                .any(|g| matches!(&g.kind, crate::gateway::GatewayKind::Proxy { proxy } if proxy.needs_scrub()))
     }
 
     /// Take the passwords out of proxy addresses into `changes`, pointing
     /// each proxy at its Keychain account. An empty password just goes.
     pub(crate) fn move_proxy_secrets(&mut self, changes: &mut SecretChanges) -> usize {
         fn take(owner: &str, proxy: &mut crate::proxy::Proxy, changes: &mut SecretChanges) -> bool {
+            if proxy.kind == crate::proxy::ProxyKind::None && proxy.needs_scrub() {
+                if proxy.keychain_id.is_some() {
+                    changes.insert(crate::proxy::keychain_account(owner), None);
+                }
+                *proxy = Default::default();
+                return true;
+            }
             let Some(password) = proxy.inline_password() else {
                 return false;
             };
@@ -3520,5 +3610,23 @@ resource = "host"
                 fmt(&slots)
             );
         }
+    }
+    #[test]
+    fn stale_direct_proxy_is_discarded_instead_of_migrated_as_a_password() {
+        let mut p = Profile::new_ssh(None, "db");
+        let ProfileKind::Ssh { proxy, .. } = &mut p.kind else {
+            unreachable!()
+        };
+        proxy.value = "ana:synthetic-direct-secret@host:8080".into();
+        let mut store = Store {
+            profiles: vec![p],
+            ..Default::default()
+        };
+        assert!(store.has_inline_proxy_secrets());
+        let mut changes = SecretChanges::new();
+        assert_eq!(store.move_proxy_secrets(&mut changes), 1);
+        assert!(changes.is_empty());
+        assert!(!store.has_inline_proxy_secrets());
+        assert!(!toml::to_string(&store).unwrap().contains("synthetic-direct-secret"));
     }
 }

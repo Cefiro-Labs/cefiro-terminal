@@ -100,7 +100,17 @@ pub enum Source {
 /// What reaches the app: a request to confirm, or a link it can't use.
 pub enum Incoming {
     Request(Request, Source),
-    Invalid { what: String, error: String },
+    Invalid(String),
+}
+
+impl Incoming {
+    /// Carry only the diagnostic on failure. Even a rejected link can contain credentials.
+    pub fn from_link(url: &str) -> Self {
+        match parse_link(url) {
+            Ok(t) => Self::Request(Request::Target(t), Source::Link),
+            Err(error) => Self::Invalid(error),
+        }
+    }
 }
 
 /// What the command line asks for.
@@ -293,7 +303,7 @@ fn check_host(host: &str) -> Result<(), String> {
             !z.is_empty() && z.len() <= 32 && z.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
         });
         if addr.parse::<std::net::Ipv6Addr>().is_err() || !zone_ok {
-            return Err(tr!("“{}” is not a valid IPv6 address.", quote(host)));
+            return Err(tr!("The IPv6 address is invalid.").to_string());
         }
         return Ok(());
     }
@@ -303,7 +313,7 @@ fn check_host(host: &str) -> Result<(), String> {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
     if !ok {
-        return Err(tr!("“{}” is not a valid host name.", quote(host)));
+        return Err(tr!("The host name is invalid.").to_string());
     }
     Ok(())
 }
@@ -324,7 +334,7 @@ fn check_user(user: &str, scheme: Scheme) -> Result<(), String> {
             .chars()
             .any(|c| matches!(c, '@' | ';' | '/' | '\\') || (c.is_whitespace() && !space_ok));
     if bad {
-        return Err(tr!("“{}” is not a valid user name.", quote(user)));
+        return Err(tr!("The user name is invalid.").to_string());
     }
     Ok(())
 }
@@ -332,7 +342,7 @@ fn check_user(user: &str, scheme: Scheme) -> Result<(), String> {
 fn parse_port(p: &str) -> Result<u16, String> {
     match p.parse::<u16>() {
         Ok(n) if n > 0 && p.chars().all(|c| c.is_ascii_digit()) => Ok(n),
-        _ => Err(tr!("The port must be a number from 1 to 65535 (not “{}”).", quote(p))),
+        _ => Err(tr!("The port must be a number from 1 to 65535.").to_string()),
     }
 }
 
@@ -346,14 +356,15 @@ fn parse_host_port(s: &str, bare_v6: bool) -> Result<(String, Option<u16>), Stri
         // In a URL the zone's `%` is written `%25`.
         let addr = addr.replacen("%25", "%", 1);
         if !addr.contains(':') {
-            return Err(tr!("“{}” is not a valid IPv6 address.", quote(&addr)));
+            return Err(tr!("The IPv6 address is invalid.").to_string());
         }
         check_host(&addr)?;
         let port = match tail {
             "" => None,
-            t => Some(parse_port(t.strip_prefix(':').ok_or_else(|| {
-                tr!("Unexpected text after the address: “{}”.", quote(t)).to_string()
-            })?)?),
+            t => Some(parse_port(
+                t.strip_prefix(':')
+                    .ok_or_else(|| tr!("Unexpected text after the address.").to_string())?,
+            )?),
         };
         return Ok((addr, port));
     }
@@ -408,7 +419,7 @@ pub fn parse_link(url: &str) -> Result<Target, String> {
         return Err(tr!("The link contains spaces or control characters.").into());
     }
     let Some((scheme, rest)) = url.split_once("://") else {
-        return Err(tr!("“{}” is not a link.", quote(url)));
+        return Err(tr!("The link is invalid.").to_string());
     };
     let scheme = match scheme.to_ascii_lowercase().as_str() {
         "ssh" => Scheme::Ssh,
@@ -424,10 +435,7 @@ pub fn parse_link(url: &str) -> Result<Target, String> {
         if scheme == Scheme::Ssh || extra.to_ascii_lowercase().contains("command") {
             return Err(command_error());
         }
-        return Err(tr!(
-            "The link has settings Cefiro Terminal doesn't accept: “{}”.",
-            quote(extra)
-        ));
+        return Err(tr!("The link contains unsupported settings.").to_string());
     }
     let (authority, path) = match rest.find('/') {
         Some(i) => rest.split_at(i),
@@ -480,7 +488,7 @@ fn check_domain(d: &str) -> Result<(), String> {
     if ok {
         Ok(())
     } else {
-        Err(tr!("“{}” is not a valid domain.", quote(d)))
+        Err(tr!("The domain is invalid.").to_string())
     }
 }
 
@@ -494,7 +502,7 @@ fn parse_ms_rdp(rest: &str) -> Result<Target, String> {
         let pair = percent_decode(pair)?;
         let (key, value) = pair
             .split_once('=')
-            .ok_or_else(|| tr!("The RDP setting “{}” is not valid.", quote(&pair)).to_string())?;
+            .ok_or_else(|| tr!("An RDP setting is invalid.").to_string())?;
         let key = key.trim().to_ascii_lowercase();
         let value = value
             .strip_prefix("s:")
@@ -512,7 +520,7 @@ fn parse_ms_rdp(rest: &str) -> Result<Target, String> {
             {
                 return Err(command_error());
             }
-            k => return Err(tr!("The RDP setting “{}” is not supported in links.", quote(k))),
+            _ => return Err(tr!("The link contains an unsupported RDP setting.").to_string()),
         }
     }
     let address = address.ok_or_else(|| tr!("The RDP link has no “full address”.").to_string())?;
@@ -898,6 +906,26 @@ mod tests {
             "us\u{1b}er@host",
         ] {
             assert!(parse_ssh_spec(bad).is_err(), "{bad:?} should be rejected");
+        }
+    }
+
+    #[test]
+    fn rejected_links_never_echo_credentials_in_the_alert() {
+        for url in [
+            "ssh://ana:synthetic-secret@host",
+            "vnc://host?password=synthetic-secret",
+            "rdp://full%20address=s:win&password%2051=b:synthetic-secret",
+            "rdp://ana:synthetic-secret@host?x=y",
+            "ssh://ana%3Asynthetic-secret%40host",
+            "ssh://host:synthetic-secret",
+        ] {
+            let Incoming::Invalid(message) = Incoming::from_link(url) else {
+                panic!("unexpectedly accepted {url}");
+            };
+            assert!(
+                !message.is_empty() && !message.contains("synthetic-secret"),
+                "{message}"
+            );
         }
     }
 

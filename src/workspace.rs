@@ -3560,11 +3560,11 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         match msg {
-            crate::cli::Incoming::Invalid { what, error } => {
+            crate::cli::Incoming::Invalid(error) => {
                 let answer = window.prompt(
                     PromptLevel::Warning,
                     tr!("Can't open this link"),
-                    Some(&format!("{what}\n\n{error}")),
+                    Some(&error),
                     &[tr!("OK")],
                     cx,
                 );
