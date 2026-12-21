@@ -405,6 +405,7 @@ pub fn serve(
                     // Lock `id` and `parent` (if any) in canonical order so `expire_idle_gateways`
                     // and `gw_down` cannot race with `PARENTS` registration. Only `id` stays
                     // locked while the agent creates it: streams through the parent go on.
+                    // Whoever reads the answer finds the registration already settled.
                     let id = req["id"].as_str().unwrap_or_default();
                     let parent = req["parent"].as_str().filter(|p| *p != id);
                     let gates: Vec<_> = std::iter::once(id)
@@ -428,12 +429,15 @@ pub fn serve(
                                     {
                                         uses().remove(id);
                                         nested.keep();
+                                    } else {
+                                        drop(nested);
                                     }
                                     let _ = writeln!(client, "{reply}");
                                 }
                             }
                         }
                         Err(e) => {
+                            drop(nested);
                             let _ = writeln!(
                                 client,
                                 "{}",
