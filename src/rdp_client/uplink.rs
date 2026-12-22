@@ -194,8 +194,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::Instant;
 
-    use tokio::io::AsyncReadExt;
-    use tokio::net::{TcpSocket, TcpStream};
+    use tokio::io::{AsyncReadExt, DuplexStream};
 
     use super::*;
     use crate::ssh::runtime;
@@ -219,16 +218,11 @@ mod tests {
         vec![4, 4, 0, n]
     }
 
-    /// Both ends of a localhost connection that holds little on the way.
-    async fn narrow_link() -> (TcpStream, TcpStream) {
-        let listener = TcpSocket::new_v4().unwrap();
-        listener.set_recv_buffer_size(16 * 1024).unwrap();
-        listener.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        let listener = listener.listen(1).unwrap();
-        let client = TcpSocket::new_v4().unwrap();
-        client.set_send_buffer_size(16 * 1024).unwrap();
-        let client = client.connect(listener.local_addr().unwrap()).await.unwrap();
-        (client, listener.accept().await.unwrap().0)
+    /// Both ends of a link that holds 16 KiB on the way. Not a localhost
+    /// socket: macOS lets one hold far more than it is asked to, and what it
+    /// holds goes before any input.
+    fn narrow_link() -> (DuplexStream, DuplexStream) {
+        tokio::io::duplex(16 * 1024)
     }
 
     #[derive(Debug, PartialEq)]
@@ -237,7 +231,7 @@ mod tests {
         Key(u8),
     }
 
-    async fn next_seen(peer: &mut TcpStream) -> Seen {
+    async fn next_seen(peer: &mut DuplexStream) -> Seen {
         let mut head = [0; 4];
         peer.read_exact(&mut head).await.unwrap();
         if head[0] == 4 {
@@ -250,13 +244,13 @@ mod tests {
 
     /// R2: a paste that takes far longer than the deadline goes through as
     /// long as the link moves, with its packets in order and the input typed
-    /// meanwhile in between, long before the end.
+    /// meanwhile in between, after little more than what was on its way.
     #[test]
     fn a_slow_link_takes_a_large_message_and_the_input_with_it() {
         const PACKETS: u32 = 400;
         let stalled = Duration::from_millis(250);
         runtime().block_on(async {
-            let (client, mut peer) = narrow_link().await;
+            let (client, mut peer) = narrow_link();
             let uplink = Arc::new(Uplink::default());
             uplink.push(Lane::Channels, message(0..PACKETS));
             let sender = tokio::spawn({
@@ -285,7 +279,8 @@ mod tests {
             }
             assert!(start.elapsed() > stalled * 3, "{:?}", start.elapsed());
             let at = key_at.expect("the key never arrived");
-            assert!(at < PACKETS - 100, "the key waited for {at} packets");
+            // Pushed at 50; before it, what the link holds and the batch being written.
+            assert!(at < 80, "the key waited for {at} packets");
             assert_eq!(uplink.backlog(), 0);
             assert!(!sender.is_finished());
             sender.abort();
@@ -295,7 +290,7 @@ mod tests {
     #[test]
     fn a_link_that_takes_nothing_ends_the_session() {
         runtime().block_on(async {
-            let (client, _peer) = narrow_link().await;
+            let (client, _peer) = narrow_link();
             let uplink = Uplink::default();
             uplink.push(Lane::Channels, message(0..2000));
             let e = uplink.send(client, Duration::from_millis(100)).await;
