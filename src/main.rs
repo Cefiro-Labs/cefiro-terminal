@@ -1,3 +1,7 @@
+//! Startup: what the command line or a link asks for, the settings, the
+//! fonts, the menus and shortcuts, and the windows (those of the saved session,
+//! if any). `cefiro-terminal --vmd` runs the gateway VM's daemon instead.
+
 // First, so that `tr!` is defined for every module below.
 #[macro_use]
 mod i18n;
