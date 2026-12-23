@@ -11,8 +11,12 @@ use gpui::*;
 use crate::forward::{Forward, ForwardKind, Forwards, Status};
 use crate::ssh::HandleSlot;
 use crate::text_input::{InputEvent, TextInput};
-use crate::theme::{hairline, hairline_strong, mono_font, theme, to_hsla};
+use crate::theme::{chrome_text, hairline, mono_font, theme, to_hsla};
+use crate::ui::SHEET_X;
 use crate::workspace::Workspace;
+
+/// Width of the first column of the list: "Remote", "SOCKS".
+const KIND_W: f32 = 56.;
 
 pub struct ForwardsDialog {
     title: String,
@@ -100,26 +104,35 @@ impl Render for ForwardsDialog {
         let t = theme();
         let muted = to_hsla(t.muted);
         let connected = self.slot.lock().unwrap_or_else(|e| e.into_inner()).is_some();
-        // Scrolls by itself, so many forwards never push the buttons out.
+        // Scrolls by itself, so many forwards never push the buttons out. The
+        // margin is inside it, or it would cut the hover of the last button.
         let mut list = div()
             .id("fw-list")
+            .px(px(SHEET_X))
             .flex()
             .flex_col()
             .max_h(px(260.))
             .overflow_y_scroll();
         let entries = self.forwards.list();
         if entries.is_empty() {
-            list = list.child(div().text_size(px(12.)).text_color(muted).child(tr!("No forwarding.")));
-        } else {
-            list = list.border_t_1().border_color(hairline(t));
+            list = list.child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(muted)
+                    .child(tr!("No port forwarding")),
+            );
         }
-        for e in entries {
+        for (ix, e) in entries.into_iter().enumerate() {
             // A dot and a short word; a failure says why on its own line.
             let (dot, label, error) = match &e.status {
-                Status::Active => (Some(to_hsla(t.ansi[2])), Some(tr!("active")), None),
-                Status::Pending if connected => (Some(to_hsla(t.ansi[3])), Some(tr!("starting…")), None),
-                Status::Pending => (None, Some(tr!("on connect")), None),
-                Status::Failed(err) => (Some(to_hsla(t.ansi[1])), None, Some(tr!("error: {err}", err = err))),
+                Status::Active => (Some(to_hsla(t.ansi[2])), tr!("active"), None),
+                Status::Pending if connected => (Some(to_hsla(t.ansi[3])), tr!("starting…"), None),
+                Status::Pending => (None, tr!("on connect"), None),
+                Status::Failed(err) => (
+                    Some(to_hsla(t.ansi[1])),
+                    tr!("failed"),
+                    Some(tr!("error: {err}", err = err)),
+                ),
             };
             let (tag, tag_tip) = if e.saved {
                 (tr!("Saved"), tr!("Part of the connection: every tab of it starts it."))
@@ -135,8 +148,9 @@ impl Render for ForwardsDialog {
                     .flex_none()
                     .flex()
                     .flex_col()
-                    .gap(px(3.))
-                    .py(px(6.))
+                    .gap(px(4.))
+                    .py(px(8.))
+                    .when(ix == 0, |d| d.border_t_1())
                     .border_b_1()
                     .border_color(hairline(t))
                     .child(
@@ -147,8 +161,8 @@ impl Render for ForwardsDialog {
                             .child(
                                 div()
                                     .flex_none()
-                                    .w(px(54.))
-                                    .text_size(px(11.))
+                                    .w(px(KIND_W))
+                                    .text_size(px(12.))
                                     .text_color(muted)
                                     .child(e.forward.kind.label()),
                             )
@@ -166,34 +180,31 @@ impl Render for ForwardsDialog {
                                 div()
                                     .id(("fw-tag", id as usize))
                                     .flex_none()
-                                    .px(px(6.))
-                                    .py(px(1.))
-                                    .rounded(px(4.))
-                                    .border_1()
-                                    .text_size(px(10.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .when(e.saved, |d| d.border_color(hairline_strong(t)).text_color(muted))
-                                    .when(!e.saved, |d| {
-                                        d.border_color(to_hsla(t.accent).opacity(0.45))
-                                            .bg(to_hsla(t.accent).opacity(0.10))
-                                            .text_color(to_hsla(t.foreground))
-                                    })
                                     .tooltip(crate::ui::tooltip(tag_tip))
-                                    .child(tag),
+                                    .child(
+                                        crate::ui::badge(t, tag, None)
+                                            .when(!e.saved, |d| d.text_color(to_hsla(t.foreground))),
+                                    ),
                             )
                             .child(
+                                // As wide as the longest state, so the dots and the
+                                // tags stay in columns.
                                 div()
                                     .flex_none()
+                                    .w(px(92.))
                                     .flex()
                                     .items_center()
-                                    .gap(px(5.))
-                                    .text_size(px(11.))
+                                    .gap(px(6.))
+                                    .whitespace_nowrap()
+                                    .text_size(px(12.))
                                     .text_color(muted)
-                                    .child(crate::ui::status_dot(dot, 7.))
-                                    .when_some(label, |d, l| d.child(l)),
+                                    .child(crate::ui::status_dot(dot, 8.))
+                                    .child(label),
                             )
                             .child(
-                                crate::ui::icon_btn(("fw-del", id as usize), "trash", 24., false)
+                                crate::ui::icon_btn(("fw-del", id as usize), "trash", 26., false)
+                                    // Its icon, not its hover, ends on the sheet's margin.
+                                    .mr(px(-6.))
                                     .tooltip(crate::ui::tooltip(tr!("Remove from this tab")))
                                     .on_click(cx.listener(move |d, _, window, cx| {
                                         let handle = d.slot.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -207,9 +218,9 @@ impl Render for ForwardsDialog {
                     .when_some(error, |d, err| {
                         d.child(
                             div()
-                                .pl(px(62.))
-                                .text_size(px(11.5))
-                                .text_color(to_hsla(t.ansi[1]))
+                                .pl(px(KIND_W + 8.))
+                                .text_size(px(12.))
+                                .text_color(chrome_text(t.ansi[1], t))
                                 .child(err),
                         )
                     }),
@@ -218,11 +229,14 @@ impl Render for ForwardsDialog {
 
         let kinds = [ForwardKind::Local, ForwardKind::Remote, ForwardKind::Dynamic]
             .into_iter()
-            .fold(div().flex().flex_none().gap(px(4.)), |d, k| {
+            .fold(div().flex().flex_none().gap(px(6.)), |d, k| {
                 let on = self.kind == k;
                 d.child(
-                    crate::ui::chip(("fw-kind", k as usize), k.label(), on).on_click(cx.listener(
-                        move |d, _, window, cx| {
+                    // As tall and as round as the field beside them.
+                    crate::ui::chip(("fw-kind", k as usize), k.label(), on)
+                        .h(px(32.))
+                        .rounded(px(8.))
+                        .on_click(cx.listener(move |d, _, window, cx| {
                             d.kind = k;
                             d.error = None;
                             d.input.update(cx, |i, cx| {
@@ -232,8 +246,7 @@ impl Render for ForwardsDialog {
                             // Back to the field, so typing and Return keep working.
                             d.input.read(cx).focus(window);
                             cx.notify();
-                        },
-                    )),
+                        })),
                 )
             });
 
@@ -246,25 +259,24 @@ impl Render for ForwardsDialog {
             ))
             .child(
                 div()
-                    .px(px(16.))
-                    .pt(px(12.))
-                    .pb(px(10.))
-                    .text_size(px(11.5))
+                    .px(px(SHEET_X))
+                    .py(px(12.))
+                    .text_size(px(12.))
                     .text_color(muted)
                     .child(tr!("Only for this tab; to keep them, add them to the connection.")),
             )
-            .child(div().px(px(16.)).pb(px(12.)).child(list))
+            .child(div().pb(px(12.)).child(list))
             .child(
                 div()
-                    .px(px(16.))
+                    .px(px(SHEET_X))
                     .pb(px(12.))
                     .flex()
                     .items_center()
-                    .gap(px(6.))
+                    .gap(px(8.))
                     .child(kinds)
                     .child(div().flex_1().min_w_0().child(self.input.clone()))
                     .child(
-                        crate::ui::btn("fw-add", tr!("Add"), crate::ui::ButtonKind::Primary)
+                        crate::ui::field_btn("fw-add", tr!("Add"), crate::ui::ButtonKind::Primary)
                             .on_click(cx.listener(|d, _, _, cx| d.add(cx))),
                     ),
             )

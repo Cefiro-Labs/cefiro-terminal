@@ -59,8 +59,10 @@ use crate::profiles::{COLORS, Group, Store};
 use crate::proxy::{Proxy, ProxyKind};
 use crate::text_input::{InputEvent, TextInput};
 use crate::theme::{
-    accent_text, color_by_name, hairline, hairline_strong, surface_elevated, surface_input, theme, to_hsla,
+    accent_text, chrome_text, color_by_name, hairline, hairline_strong, surface_elevated, surface_elevated_hover,
+    theme, to_hsla, tone_text,
 };
+use crate::ui::{OneLine, SHEET_X, Stop, field, field_hint, note};
 use crate::vmd::TunnelState;
 use crate::workspace::Workspace;
 
@@ -147,7 +149,7 @@ impl Kind {
 
     fn page_label(self, p: Page) -> &'static str {
         match (self, p) {
-            (_, Page::General) => "General",
+            (_, Page::General) => tr!("General"),
             (Kind::Wireguard, Page::Server) => tr!("Interface"),
             (Kind::Openvpn, Page::Server) => tr!("Profile"),
             (Kind::Openvpn, Page::Advanced) => tr!("Connection"),
@@ -696,14 +698,26 @@ fn inherited_by(store: &Store, id: &str) -> Vec<String> {
         .collect()
 }
 
-/// The way out of a connection through gateway `name`: the Mac, the
-/// gateways above it (`outer`, as `Store::gateway_chain` resolves it) and
-/// the gateway itself.
-fn route_line(outer: Option<&Gateway>, name: &str) -> String {
-    let mut hops = vec![tr!("This Mac").to_string()];
-    hops.extend(outer.map(Gateway::route_label));
-    hops.push(name.to_string());
-    hops.join(" → ")
+/// The way out of a connection through gateway `name`, for [`crate::ui::route`],
+/// which starts it at the Mac: the gateways above it (`outer`, as
+/// `Store::gateway_chain` resolves it), outermost first, and the gateway
+/// itself. One that can't be used as it is is drawn red.
+fn route_stops(outer: Option<&Gateway>, name: &str, vpn: bool) -> Vec<Stop> {
+    let stop = |name: &str, vpn: bool, broken: bool| Stop {
+        icon: if vpn { "shield" } else { "gateway" },
+        name: name.to_string().into(),
+        tone: broken.then(|| theme().ansi[1]),
+    };
+    outer
+        .map(Gateway::hops)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|g| {
+            let name = if g.name.trim().is_empty() { &g.id } else { &g.name };
+            stop(name, g.kind.in_vm(), g.problem().is_some())
+        })
+        .chain([stop(name, vpn, false)])
+        .collect()
 }
 
 /// Dot color (`None`: a hollow ring) and label of a VM gateway's tunnel state.
@@ -717,24 +731,18 @@ fn state_badge(state: &TunnelState) -> (Option<Hsla>, &'static str) {
     }
 }
 
-/// A small read-only pill of the title bar.
-fn title_pill() -> Div {
-    let t = theme();
+/// What the title bar says besides the title: a mark and a word or two, as
+/// plain text so it doesn't look like a button.
+fn title_note() -> Div {
     div()
         .flex_none()
-        .h(px(22.))
-        .px(px(8.))
         .flex()
         .items_center()
         .gap(px(6.))
-        .rounded_full()
-        .bg(surface_elevated(t))
-        .border_1()
-        .border_color(hairline_strong(t))
         .whitespace_nowrap()
-        .text_size(px(11.5))
+        .text_size(px(12.))
         .font_weight(FontWeight::MEDIUM)
-        .text_color(to_hsla(t.muted))
+        .text_color(to_hsla(theme().muted))
 }
 
 impl GatewayDialog {
@@ -859,7 +867,7 @@ impl GatewayDialog {
         let user_hint = kind.user_field(cert_id_mode).1;
         let user = cx.new(|cx| TextInput::new(user_hint, cx).with_text(user));
         let extra = cx.new(|cx| TextInput::new(kind.extra_field().map_or("", |(_, p)| p), cx).with_text(extra));
-        let keychain_filter = cx.new(|cx| TextInput::new(tr!("Filter certificates…"), cx));
+        let keychain_filter = cx.new(|cx| TextInput::new(tr!("Filter certificates"), cx));
         let mut subs = vec![
             cx.subscribe_in(&name, window, on_event),
             cx.subscribe_in(&value, window, on_event),
@@ -2051,12 +2059,7 @@ impl GatewayDialog {
         let query = self.keychain_filter.read(cx).text().trim().to_lowercase();
         let der = match self.keychain.as_ref() {
             Some(Some(Ok(ids))) => {
-                let mut matches = ids.iter().filter(|id| {
-                    query.is_empty()
-                        || id.label.to_lowercase().contains(&query)
-                        || id.detail.to_lowercase().contains(&query)
-                        || id.expires.contains(&query)
-                });
+                let mut matches = ids.iter().filter(|id| id.matches(&query));
                 match (matches.next(), matches.next()) {
                     (Some(only), None) => Some(only.der.clone()),
                     _ => None,
@@ -2265,14 +2268,14 @@ impl GatewayDialog {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
-                    .px(px(18.))
-                    .pt(px(15.))
+                    .px(px(SHEET_X))
+                    .pt(px(16.))
                     .flex()
                     .flex_col()
                     .gap(px(2.))
                     .child(
                         div()
-                            .text_size(px(14.5))
+                            .text_size(px(15.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(to_hsla(t.foreground))
                             .child(tr!("WireGuard QR code")),
@@ -2532,49 +2535,14 @@ fn close(ws: &WeakEntity<Workspace>, window: &mut Window, cx: &mut App) {
     }
 }
 
-fn field(label: impl Into<SharedString>, child: impl IntoElement) -> Div {
+/// A group of fields in a card, under its title. The first group of a page
+/// goes without one (`None`) when it would only repeat the page's name.
+fn section(title: impl Into<Option<&'static str>>, body: Div) -> Div {
     div()
         .flex()
         .flex_col()
-        .gap(px(6.))
-        .child(
-            div()
-                .text_size(px(12.))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(to_hsla(theme().muted))
-                .child(label.into()),
-        )
-        .child(child)
-}
-
-/// A field with a short explanation under it.
-fn field_hint(label: impl Into<SharedString>, child: impl IntoElement, hint: &'static str) -> Div {
-    field(
-        label,
-        div().flex().flex_col().gap(px(6.)).child(child).child(note(hint)),
-    )
-}
-
-fn note(text: impl Into<SharedString>) -> Div {
-    div()
-        .text_size(px(11.5))
-        .text_color(to_hsla(theme().muted))
-        .child(text.into())
-}
-
-/// A titled group of fields, like the cards of the settings sheet.
-fn section(title: &'static str, body: Div) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(2.))
-        .child(crate::ui::section_heading(title))
-        .child(
-            crate::ui::card()
-                .p(px(14.))
-                .gap(px(14.))
-                .child(body.flex().flex_col().gap(px(14.))),
-        )
+        .children(title.into().map(crate::ui::section_heading))
+        .child(crate::ui::card().p(px(16.)).child(body.flex().flex_col().gap(px(16.))))
 }
 
 impl Focusable for GatewayDialog {
@@ -2691,7 +2659,7 @@ impl GatewayDialog {
                 .child(div().flex_1().min_w_0().child(self.password.clone()))
                 .when(has_saved, |d| {
                     d.child(
-                        crate::ui::btn("gw-pw-clear", tr!("Clear"), crate::ui::ButtonKind::Secondary)
+                        crate::ui::field_btn("gw-pw-clear", tr!("Clear"), crate::ui::ButtonKind::Secondary)
                             .tooltip(crate::ui::tooltip(tr!("Delete the password saved in the Keychain")))
                             .on_click(cx.listener(|d, _, _, cx| {
                                 d.clear_password = true;
@@ -2725,12 +2693,7 @@ impl GatewayDialog {
                 crate::ui::btn(id, label, crate::ui::ButtonKind::Secondary)
                     .on_click(cx.listener(move |d, _, _, cx| d.import_file_into(target, cx))),
             )
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(to_hsla(theme().muted))
-                    .child(status),
-            )
+            .child(note(status))
     }
 
     /// The client certificate: where it comes from, and the buttons to choose
@@ -2750,13 +2713,9 @@ impl GatewayDialog {
         let status_label = div()
             .id("cert-status-label")
             .flex_1()
-            .min_w_0()
-            .overflow_hidden()
-            .text_ellipsis()
-            .whitespace_nowrap()
-            .text_size(px(12.5))
+            .one_line(status.clone())
+            .text_size(px(13.))
             .text_color(to_hsla(if has { t.foreground } else { t.muted }))
-            .child(status.clone())
             .when(has, |d| d.tooltip(crate::ui::tooltip(status)));
         let keychain_btn = crate::ui::btn(
             "cert-keychain",
@@ -2770,10 +2729,10 @@ impl GatewayDialog {
         .tooltip(crate::ui::tooltip(tr!(
             "Digital certificates installed on the Mac (FNMT, your company's…)"
         )))
-        .when(busy, |d| d.opacity(0.55).cursor_default())
+        .when(busy, crate::ui::disabled)
         .on_click(cx.listener(|d, _, window, cx| d.toggle_keychain(window, cx)));
         let file_btn = crate::ui::btn("cert-file", file_label, crate::ui::ButtonKind::Ghost)
-            .when(busy, |d| d.opacity(0.55).cursor_default())
+            .when(busy, crate::ui::disabled)
             .on_click(cx.listener(move |d, _, _, cx| d.import_file_into(file, cx)));
         div()
             .flex()
@@ -2786,8 +2745,8 @@ impl GatewayDialog {
                     .gap(px(8.))
                     .child(crate::ui::icon(
                         "key",
-                        13.,
-                        to_hsla(if has { t.accent } else { t.muted }),
+                        14.,
+                        to_hsla(if has { t.foreground } else { t.muted }),
                     ))
                     .child(status_label),
             )
@@ -2801,7 +2760,7 @@ impl GatewayDialog {
                     .when(has, |d| {
                         d.child(
                             crate::ui::btn("cert-clear", tr!("Remove"), crate::ui::ButtonKind::Ghost)
-                                .when(busy, |d| d.opacity(0.55).cursor_default())
+                                .when(busy, crate::ui::disabled)
                                 .on_click(cx.listener(|d, _, _, cx| d.clear_client_cert(cx))),
                         )
                     }),
@@ -2818,19 +2777,19 @@ impl GatewayDialog {
 
         let body: AnyElement = match list {
             None => div()
-                .px(px(18.))
+                .px(px(SHEET_X))
                 .py(px(16.))
                 .child(note(tr!("Reading the Keychain…")))
                 .into_any_element(),
             Some(Err(e)) => div()
-                .px(px(18.))
+                .px(px(SHEET_X))
                 .py(px(16.))
                 .text_size(px(12.))
-                .text_color(to_hsla(t.ansi[1]))
+                .text_color(chrome_text(t.ansi[1], t))
                 .child(e.clone())
                 .into_any_element(),
             Some(Ok(ids)) if ids.is_empty() => div()
-                .px(px(18.))
+                .px(px(SHEET_X))
                 .py(px(16.))
                 .child(note(
                     tr!("There are no certificates with a private key in the Keychain. Install yours (double-click the .p12) and open the list again."),
@@ -2840,17 +2799,14 @@ impl GatewayDialog {
                 let filtered: Vec<_> = ids
                     .iter()
                     .filter(|id| {
-                        query.is_empty()
-                            || id.label.to_lowercase().contains(&query)
-                            || id.detail.to_lowercase().contains(&query)
-                            || id.expires.contains(&query)
+                        id.matches(&query)
                     })
                     .collect();
                 if filtered.is_empty() {
                     div()
-                        .px(px(18.))
+                        .px(px(SHEET_X))
                         .py(px(16.))
-                        .child(note(tr!("No certificate matches the filter.")))
+                        .child(note(tr!("No certificate matches the filter")))
                         .into_any_element()
                 } else {
                     filtered
@@ -2863,18 +2819,19 @@ impl GatewayDialog {
                                 .min_h(px(120.))
                                 .max_h(px(320.))
                                 .overflow_y_scroll()
-                                .py(px(6.))
+                                .py(px(4.))
                                 .flex()
                                 .flex_col(),
                             |d, (i, id)| {
                                 let der = id.der.clone();
-                                let expiry = if id.expires.is_empty() {
-                                    None
-                                } else if id.expired {
-                                    Some((tr!("Expired · {}", id.expires), to_hsla(t.ansi[1])))
-                                } else {
-                                    Some((tr!("Valid until {}", id.expires), to_hsla(t.muted)))
-                                };
+                                let expiry = id.expires.map(|date| {
+                                    let day = crate::units::day(date);
+                                    if id.expired {
+                                        (tr!("Expired · {}", day), chrome_text(t.ansi[1], t))
+                                    } else {
+                                        (tr!("Valid until {}", day), to_hsla(t.muted))
+                                    }
+                                });
                                 let subtitle = match (id.detail.is_empty(), expiry) {
                                     (false, Some((exp, color))) => Some(
                                         div()
@@ -2884,44 +2841,36 @@ impl GatewayDialog {
                                             .child(
                                                 div()
                                                     .flex_1()
-                                                    .min_w_0()
-                                                    .overflow_hidden()
-                                                    .whitespace_nowrap()
-                                                    .text_ellipsis()
-                                                    .text_size(px(11.5))
-                                                    .text_color(to_hsla(t.muted))
-                                                    .child(id.detail.clone()),
+                                                    .one_line(id.detail.clone())
+                                                    .text_size(px(12.))
+                                                    .text_color(to_hsla(t.muted)),
                                             )
-                                            .child(div().flex_none().text_size(px(11.)).text_color(color).child(exp)),
+                                            .child(div().flex_none().text_size(px(12.)).text_color(color).child(exp)),
                                     ),
                                     (false, None) => Some(note(id.detail.clone())),
                                     (true, Some((exp, color))) => {
-                                        Some(div().text_size(px(11.)).text_color(color).child(exp))
+                                        Some(div().text_size(px(12.)).text_color(color).child(exp))
                                     }
                                     (true, None) => None,
                                 };
                                 d.when(i > 0, |d| d.child(crate::ui::divider())).child(
                                     div()
                                         .id(("cert-id", i))
-                                        .px(px(18.))
-                                        .py(px(9.))
+                                        .px(px(SHEET_X))
+                                        .py(px(8.))
                                         .flex()
                                         .flex_col()
                                         .gap(px(2.))
                                         .when(!busy, |d| d.cursor_pointer().hover(|d| d.bg(to_hsla(t.surface_hover))))
-                                        .when(busy, |d| d.opacity(0.55).cursor_default())
                                         .child(
                                             div()
                                                 .w_full()
-                                                .min_w_0()
-                                                .overflow_hidden()
-                                                .whitespace_nowrap()
-                                                .text_ellipsis()
-                                                .text_size(px(12.5))
-                                                .text_color(to_hsla(if id.expired { t.muted } else { t.foreground }))
-                                                .child(id.label.clone()),
+                                                .one_line(id.label.clone())
+                                                .text_size(px(13.))
+                                                .text_color(to_hsla(if id.expired { t.muted } else { t.foreground })),
                                         )
                                         .when_some(subtitle, |d, sub| d.child(sub))
+                                        .when(busy, crate::ui::disabled)
                                         .on_click(cx.listener(move |d, _, window, cx| {
                                             d.use_keychain_cert(der.clone(), window, cx);
                                         })),
@@ -2937,11 +2886,11 @@ impl GatewayDialog {
             .id("cert-picker-dialog")
             .child(
                 div()
-                    .px(px(18.))
-                    .pt(px(15.))
-                    .pb(px(11.))
+                    .px(px(SHEET_X))
+                    .pt(px(16.))
+                    .pb(px(12.))
                     .border_b_1()
-                    .border_color(crate::theme::hairline(t))
+                    .border_color(hairline(t))
                     .flex()
                     .flex_col()
                     .gap(px(8.))
@@ -2952,7 +2901,7 @@ impl GatewayDialog {
                             .gap(px(2.))
                             .child(
                                 div()
-                                    .text_size(px(14.5))
+                                    .text_size(px(15.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(tr!("Keychain certificates")),
                             )
@@ -2969,7 +2918,7 @@ impl GatewayDialog {
             .child(
                 crate::ui::sheet_footer().child(div().flex_1()).child(
                     crate::ui::btn("cert-picker-cancel", tr!("Cancel"), crate::ui::ButtonKind::Ghost)
-                        .when(busy, |d| d.opacity(0.55).cursor_default())
+                        .when(busy, crate::ui::disabled)
                         .on_click(cx.listener(|d, _, window, cx| {
                             if !d.exporting {
                                 d.keychain = None;
@@ -3016,12 +2965,12 @@ impl GatewayDialog {
                 .border_color(if self.color.is_none() {
                     to_hsla(t.foreground)
                 } else {
-                    crate::theme::hairline_strong(t)
+                    hairline_strong(t)
                 })
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(crate::ui::icon("close", 11., to_hsla(t.muted)))
+                .child(crate::ui::icon("close", 12., to_hsla(t.muted)))
                 .on_click(cx.listener(|d, _, _, cx| {
                     d.color = None;
                     cx.notify();
@@ -3042,7 +2991,7 @@ impl GatewayDialog {
                     .when(on, |d| {
                         d.border_2().border_color(to_hsla(t.foreground)).child(crate::ui::icon(
                             "check",
-                            11.,
+                            12.,
                             to_hsla(t.background),
                         ))
                     })
@@ -3083,13 +3032,16 @@ impl GatewayDialog {
             })
             .when(is_vpn, |d| d.child(self.idle_field(cx)))
             .child(field(tr!("Color"), colors));
-        let route = div().child(field(tr!("Location"), folder)).child(self.route_card(cx));
+        let route = div()
+            .child(field(tr!("Location"), folder))
+            .child(crate::ui::divider())
+            .child(self.route_summary(cx));
         div()
             .flex()
             .flex_col()
-            .gap(px(16.))
-            .child(section(tr!("GENERAL"), general))
-            .child(section(tr!("ROUTE"), route))
+            .gap(px(20.))
+            .child(section(None, general))
+            .child(section(tr!("Route"), route))
     }
 
     /// The family (VPN or jump) and the types of that family.
@@ -3102,10 +3054,10 @@ impl GatewayDialog {
                 .flex_1()
                 .min_w_0()
                 .px(px(12.))
-                .py(px(9.))
+                .py(px(8.))
                 .flex()
                 .items_center()
-                .gap(px(10.))
+                .gap(px(8.))
                 .rounded(px(8.))
                 .border_1()
                 .cursor_pointer()
@@ -3116,41 +3068,34 @@ impl GatewayDialog {
                 .when(!on, |d| {
                     d.border_color(hairline(t))
                         .bg(surface_elevated(t))
-                        .hover(|d| d.bg(to_hsla(t.surface_hover)))
+                        .hover(|d| d.bg(surface_elevated_hover(t)))
                 })
                 .child(crate::ui::icon(
                     icon,
                     16.,
-                    if on { to_hsla(t.accent) } else { to_hsla(t.muted) },
+                    to_hsla(if on { t.foreground } else { t.muted }),
                 ))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
                         .flex()
                         .flex_col()
-                        .min_w_0()
                         .child(
                             div()
                                 .text_size(px(13.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(if on { to_hsla(t.foreground) } else { to_hsla(t.muted) })
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(to_hsla(if on { t.foreground } else { t.muted }))
                                 .child(title),
                         )
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(to_hsla(t.muted))
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_ellipsis()
-                                .child(sub),
-                        ),
+                        .child(crate::ui::note_line(sub)),
                 )
         };
         let families = div()
             .flex()
             .gap(px(8.))
             .child(
-                family("gw-family-vpn", "key", "VPN", tr!("Isolated in the micro-VM"), is_vpn).on_click(cx.listener(
+                family("gw-family-vpn", "key", "VPN", tr!("Isolated in the gateway VM"), is_vpn).on_click(cx.listener(
                     |d, _, window, cx| {
                         let k = d.last_vpn;
                         d.switch_kind(k, window, cx)
@@ -3188,9 +3133,9 @@ impl GatewayDialog {
         (families, kinds)
     }
 
-    /// Which connections go out through this gateway, the whole way out from
-    /// the chosen location, and why it can't hang there if it can't.
-    fn route_card(&self, cx: &App) -> Div {
+    /// The whole way out from the chosen location, why it can't hang there if
+    /// it can't, and which connections go out through this gateway.
+    fn route_summary(&self, cx: &App) -> Div {
         let t = theme();
         let n = self.inherits.len();
         let title = match n {
@@ -3219,7 +3164,7 @@ impl GatewayDialog {
         };
         let explanation = if self.kind.is_vpn() {
             tr!(
-                "The tunnel runs isolated in the micro-VM. Everything that hangs from it in the sidebar goes out through it; the rest keeps its route."
+                "The tunnel runs isolated in the gateway VM. Everything that hangs from it in the sidebar goes out through it; the rest keeps its route."
             )
         } else {
             tr!("Everything that hangs from it in the sidebar goes out through it; the rest keeps its route.")
@@ -3228,42 +3173,37 @@ impl GatewayDialog {
             .w_full()
             .min_w_0()
             .flex()
-            .items_start()
-            .gap(px(10.))
-            .p(px(12.))
-            .rounded(px(8.))
-            .bg(surface_input(t))
-            .border_1()
-            .border_color(hairline(t))
-            .child(div().pt(px(1.)).child(crate::ui::icon("shield", 16., accent_text(t))))
+            .flex_col()
+            .gap(px(12.))
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(crate::ui::route(
+                        t,
+                        route_stops(outer.as_ref(), name, self.kind.is_vpn()),
+                    ))
+                    .when_some(problem, |d, p| {
+                        d.child(div().text_size(px(12.)).text_color(tone_text(t.ansi[1], t)).child(p))
+                    }),
+            )
+            .child(
+                div()
                     .flex()
                     .flex_col()
                     .gap(px(4.))
                     .child(
                         div()
                             .text_size(px(13.))
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(to_hsla(t.foreground))
                             .child(title),
                     )
                     .when_some(names, |d, s| {
                         d.child(div().text_size(px(12.)).text_color(to_hsla(t.foreground)).child(s))
                     })
-                    .child(
-                        div()
-                            .font_family(crate::theme::mono_font())
-                            .text_size(px(11.5))
-                            .text_color(to_hsla(t.muted))
-                            .child(route_line(outer.as_ref(), name)),
-                    )
-                    .child(note(explanation))
-                    .when_some(problem, |d, p| {
-                        d.child(div().text_size(px(11.5)).text_color(to_hsla(t.ansi[1])).child(p))
-                    }),
+                    .child(note(explanation)),
             )
     }
 
@@ -3286,7 +3226,7 @@ impl GatewayDialog {
         } else if let Some((_, s)) = saved {
             (tr!("Saved: {s}", s = s), true)
         } else {
-            (tr!("No configuration yet.").to_string(), false)
+            (tr!("No configuration yet").to_string(), false)
         };
         let busy = self.loading_secrets || self.picking;
         let export_busy = self.loading_secrets || self.exporting_conf;
@@ -3296,7 +3236,7 @@ impl GatewayDialog {
             .gap(px(8.))
             .child(
                 crate::ui::btn("gw-import", tr!("Import file…"), crate::ui::ButtonKind::Secondary)
-                    .when(busy, |b| b.opacity(0.55).cursor_default())
+                    .when(busy, crate::ui::disabled)
                     .on_click(cx.listener(|d, _, window, cx| {
                         if !d.loading_secrets {
                             d.import_config_file(window, cx)
@@ -3305,7 +3245,7 @@ impl GatewayDialog {
             )
             .child(
                 crate::ui::btn("gw-paste", tr!("Paste"), crate::ui::ButtonKind::Ghost)
-                    .when(busy, |b| b.opacity(0.55).cursor_default())
+                    .when(busy, crate::ui::disabled)
                     .on_click(cx.listener(|d, _, window, cx| {
                         if !d.loading_secrets {
                             d.paste_config(window, cx)
@@ -3315,12 +3255,12 @@ impl GatewayDialog {
             .when(wg && !self.peers.is_empty(), |d| {
                 d.child(
                     crate::ui::btn("gw-export-conf", tr!("Export .conf…"), crate::ui::ButtonKind::Ghost)
-                        .when(export_busy, |b| b.opacity(0.55).cursor_default())
+                        .when(export_busy, crate::ui::disabled)
                         .on_click(cx.listener(|d, _, window, cx| d.export_wireguard(false, window, cx))),
                 )
                 .child(
                     crate::ui::btn("gw-export-qr", tr!("QR code…"), crate::ui::ButtonKind::Ghost)
-                        .when(export_busy, |b| b.opacity(0.55).cursor_default())
+                        .when(export_busy, crate::ui::disabled)
                         .on_click(cx.listener(|d, _, window, cx| d.export_wireguard(true, window, cx))),
                 )
             })
@@ -3354,21 +3294,16 @@ impl GatewayDialog {
             .min_w_0()
             .flex()
             .flex_col()
-            .gap(px(10.))
-            .p(px(12.))
-            .rounded(px(8.))
-            .bg(surface_input(t))
-            .border_1()
-            .border_color(hairline(t))
+            .gap(px(12.))
             .child(
                 div()
                     .flex()
                     .items_start()
-                    .gap(px(10.))
+                    .gap(px(8.))
                     .child(div().pt(px(1.)).child(crate::ui::icon(
                         "file",
                         16.,
-                        if present { accent_text(t) } else { to_hsla(t.muted) },
+                        to_hsla(if present { t.foreground } else { t.muted }),
                     )))
                     .child(
                         div()
@@ -3379,7 +3314,7 @@ impl GatewayDialog {
                             .gap(px(2.))
                             .child(
                                 div()
-                                    .text_size(px(12.5))
+                                    .text_size(px(13.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(to_hsla(if present { t.foreground } else { t.muted }))
                                     .child(status),
@@ -3401,7 +3336,7 @@ impl GatewayDialog {
             .gap(px(8.))
             .child(div().flex_1().min_w_0().child(self.input("wg_private")))
             .child(
-                crate::ui::btn("wg-genkey", tr!("Generate"), crate::ui::ButtonKind::Secondary)
+                crate::ui::field_btn("wg-genkey", tr!("Generate"), crate::ui::ButtonKind::Secondary)
                     .tooltip(crate::ui::tooltip(tr!("Creates a new key pair, like wg genkey")))
                     .on_click(
                         cx.listener(|d, _, window, cx| match cefiro_terminal_vmm::vpn::wg_generate_key() {
@@ -3422,14 +3357,10 @@ impl GatewayDialog {
             .child(
                 div()
                     .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .whitespace_nowrap()
+                    .one_line(public.clone().unwrap_or_else(|| "—".into()))
                     .font_family(crate::theme::mono_font())
                     .text_size(px(12.))
-                    .text_color(to_hsla(if public.is_some() { t.foreground } else { t.muted }))
-                    .child(public.clone().unwrap_or_else(|| "—".into())),
+                    .text_color(to_hsla(if public.is_some() { t.foreground } else { t.muted })),
             )
             .when_some(public, |d, k| {
                 d.child(
@@ -3438,7 +3369,7 @@ impl GatewayDialog {
                         if copied { tr!("Copied") } else { tr!("Copy") },
                         crate::ui::ButtonKind::Ghost,
                     )
-                    .when(copied, |d| d.text_color(to_hsla(t.accent)))
+                    .when(copied, |d| d.text_color(accent_text(t)))
                     .tooltip(crate::ui::tooltip(tr!(
                         "Copies the public key to register it on the server"
                     )))
@@ -3462,10 +3393,10 @@ impl GatewayDialog {
         div()
             .flex()
             .flex_col()
-            .gap(px(16.))
-            .child(section(tr!("CONFIGURATION"), div().child(self.config_import(cx))))
+            .gap(px(20.))
+            .child(section(tr!("Configuration"), div().child(self.config_import(cx))))
             .child(section(
-                tr!("INTERFACE"),
+                tr!("Interface"),
                 div()
                     .child(field(tr!("Private key"), key_row))
                     .child(field(tr!("Public key"), public_row))
@@ -3491,14 +3422,14 @@ impl GatewayDialog {
 
     fn page_wg_peers(&mut self, cx: &mut Context<Self>) -> Div {
         let t = theme();
-        let mut col = div().flex().flex_col().gap(px(16.));
+        let mut col = div().flex().flex_col().gap(px(20.));
         if self.peers.is_empty() {
             col = col.child(note(tr!("No peers yet. Import a configuration or add one.")));
         }
         for (i, p) in self.peers.iter().enumerate() {
             let card = crate::ui::card()
-                .p(px(14.))
-                .gap(px(12.))
+                .p(px(16.))
+                .gap(px(16.))
                 .child(
                     div()
                         .flex()
@@ -3544,15 +3475,15 @@ impl GatewayDialog {
             col = col.child(card);
         }
         col.child(div().child(
-            crate::ui::btn("wg-peer-add", tr!("Add peer"), crate::ui::ButtonKind::Secondary).on_click(cx.listener(
-                |d, _, window, cx| {
+            crate::ui::btn_icon("wg-peer-add", "plus", tr!("Add peer"), crate::ui::ButtonKind::Secondary).on_click(
+                cx.listener(|d, _, window, cx| {
                     let peer = PeerInputs::new(&WgPeer::default(), cx);
                     d.subscribe_peer(&peer, window, cx);
                     peer.public_key.read(cx).focus(window);
                     d.peers.push(peer);
                     cx.notify();
-                },
-            )),
+                }),
+            ),
         ))
     }
 
@@ -3570,9 +3501,9 @@ impl GatewayDialog {
         div()
             .flex()
             .flex_col()
-            .gap(px(16.))
+            .gap(px(20.))
             .child(section(
-                tr!("SPLIT TUNNEL"),
+                tr!("Split tunnel"),
                 div()
                     .child(field_hint(
                         tr!("Networks through the tunnel"),
@@ -3606,10 +3537,10 @@ impl GatewayDialog {
         div()
             .flex()
             .flex_col()
-            .gap(px(16.))
-            .child(section(tr!("PROFILE"), div().child(self.config_import(cx))))
+            .gap(px(20.))
+            .child(section(None, div().child(self.config_import(cx))))
             .child(section(
-                tr!("CREDENTIALS"),
+                tr!("Credentials"),
                 div()
                     .child(field(tr!("User"), self.value.clone()))
                     .child(self.password_field(tr!("Password"), cx))
@@ -3621,7 +3552,7 @@ impl GatewayDialog {
                         ))
                     }),
             ))
-            .child(section(tr!("CERTIFICATE"), {
+            .child(section(tr!("Certificate"), {
                 let mut cert = div().child(self.toggle(
                     "ovpn-cert",
                     self.ovpn.cert,
@@ -3666,9 +3597,9 @@ impl GatewayDialog {
         div()
             .flex()
             .flex_col()
-            .gap(px(16.))
+            .gap(px(20.))
             .child(section(
-                tr!("SERVER"),
+                tr!("Server"),
                 div()
                     .child(field_hint(
                         tr!("Server"),
@@ -3679,7 +3610,7 @@ impl GatewayDialog {
                     .child(field(tr!("Timeout per server (s)"), self.input("ovpn_timeout"))),
             ))
             .child(section(
-                tr!("TUNNEL"),
+                tr!("Tunnel"),
                 div()
                     .child(field(tr!("Tunnel MTU"), self.input("ovpn_mtu")))
                     .child(ipv6),
@@ -3743,7 +3674,7 @@ impl GatewayDialog {
             },
         );
         section(
-            tr!("SERVER"),
+            None,
             div()
                 .child(field(tr!("Protocol"), protocols))
                 .child(field(tr!("Server"), self.value.clone()))
@@ -3828,10 +3759,10 @@ impl GatewayDialog {
         div()
             .flex()
             .flex_col()
-            .gap(px(16.))
-            .child(section(tr!("SIGN-IN"), login))
-            .child(section("TOKEN OTP", otp))
-            .child(section(tr!("CERTIFICATE"), cert))
+            .gap(px(20.))
+            .child(section(tr!("Sign-in"), login))
+            .child(section(tr!("OTP token"), otp))
+            .child(section(tr!("Certificate"), cert))
     }
 
     fn page_oc_security(&mut self, cx: &mut Context<Self>) -> Div {
@@ -3844,7 +3775,7 @@ impl GatewayDialog {
             cx,
         );
         section(
-            tr!("SERVER CERTIFICATE"),
+            tr!("Server certificate"),
             div()
                 .child(field_hint(
                     tr!("Trusted certificate"),
@@ -3885,9 +3816,9 @@ impl GatewayDialog {
         div()
             .flex()
             .flex_col()
-            .gap(px(16.))
+            .gap(px(20.))
             .child(section(
-                tr!("CLIENT IDENTITY"),
+                tr!("Client identity"),
                 div()
                     .child(field_hint(
                         tr!("Operating system"),
@@ -3903,7 +3834,7 @@ impl GatewayDialog {
                     .child(field(tr!("Computer name"), self.input("local_hostname"))),
             ))
             .child(section(
-                tr!("TUNNEL"),
+                tr!("Tunnel"),
                 div().child(dtls).child(field("MTU", self.input("oc_mtu"))).child(ipv6),
             ))
     }
@@ -3912,7 +3843,7 @@ impl GatewayDialog {
 
     fn page_forti_server(&mut self, _cx: &mut Context<Self>) -> Div {
         section(
-            tr!("SERVER"),
+            None,
             div()
                 .child(field_hint(
                     tr!("Server"),
@@ -3995,27 +3926,20 @@ impl GatewayDialog {
                                 tr!("Private key (.key or .pem)…"),
                                 crate::ui::ButtonKind::Ghost,
                             )
-                            .when(busy, |d| d.opacity(0.55).cursor_default())
+                            .when(busy, crate::ui::disabled)
                             .on_click(cx.listener(|d, _, _, cx| d.import_file_into(FileTarget::ClientKey, cx))),
                         )
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(to_hsla(if has_cert && !has_key {
-                                    theme().ansi[1]
-                                } else {
-                                    theme().muted
-                                }))
-                                .child(key_status),
-                        ),
+                        .child(note(key_status).when(has_cert && !has_key, |d| {
+                            d.text_color(tone_text(theme().ansi[1], theme()))
+                        })),
                 );
         }
         div()
             .flex()
             .flex_col()
-            .gap(px(16.))
-            .child(section(tr!("SIGN-IN"), login))
-            .child(section(tr!("CERTIFICATE"), cert))
+            .gap(px(20.))
+            .child(section(tr!("Sign-in"), login))
+            .child(section(tr!("Certificate"), cert))
     }
 
     fn page_forti_security(&mut self, cx: &mut Context<Self>) -> Div {
@@ -4049,7 +3973,7 @@ impl GatewayDialog {
             cx,
         );
         section(
-            tr!("CERTIFICATE AND TLS"),
+            tr!("Certificate and TLS"),
             div()
                 .child(field_hint(
                     tr!("Trusted certificate (optional)"),
@@ -4086,7 +4010,7 @@ impl GatewayDialog {
             },
         );
         section(
-            tr!("SERVER"),
+            None,
             div()
                 .child(field_hint(
                     tr!("Type"),
@@ -4127,8 +4051,8 @@ impl GatewayDialog {
                 )
             });
         if self.ipsec.ikev1 {
-            return div().flex().flex_col().gap(px(16.)).child(section(
-                tr!("GROUP AND USER"),
+            return div().flex().flex_col().gap(px(20.)).child(section(
+                tr!("Group and user"),
                 div()
                     .child(field_hint(
                         tr!("Group name"),
@@ -4222,11 +4146,11 @@ impl GatewayDialog {
         let mut col = div()
             .flex()
             .flex_col()
-            .gap(px(16.))
-            .child(section(tr!("CREDENTIALS"), creds));
+            .gap(px(20.))
+            .child(section(tr!("Credentials"), creds));
         if mode != "psk" {
             col = col.child(section(
-                tr!("SERVER CERTIFICATE"),
+                tr!("Server certificate"),
                 div().child(field_hint(
                     tr!("Certificate authority"),
                     ca,
@@ -4258,9 +4182,9 @@ impl GatewayDialog {
         div()
             .flex()
             .flex_col()
-            .gap(px(16.))
+            .gap(px(20.))
             .child(section(
-                tr!("ENCRYPTION"),
+                tr!("Encryption"),
                 div()
                     .child(field_hint(
                         tr!("IKE proposals"),
@@ -4273,7 +4197,7 @@ impl GatewayDialog {
                         tr!("The data tunnel's (aes256gcm16, aes256-sha256…)."),
                     )),
             ))
-            .child(section(tr!("TUNNEL"), tunnel))
+            .child(section(tr!("Tunnel"), tunnel))
     }
 
     // -- Logs
@@ -4312,11 +4236,9 @@ impl GatewayDialog {
                 d.child(
                     div()
                         .flex_1()
-                        .min_w_0()
-                        .truncate()
+                        .one_line(r)
                         .text_size(px(12.))
-                        .text_color(to_hsla(t.ansi[1]))
-                        .child(r),
+                        .text_color(chrome_text(t.ansi[1], t)),
                 )
             });
         let lines = match &self.log {
@@ -4325,7 +4247,7 @@ impl GatewayDialog {
                 .text_color(to_hsla(t.muted))
                 .child(tr!("This VPN isn't running in the VM, so it has no log now.")),
             Some(Some(lines)) if lines.is_empty() => {
-                div().text_color(to_hsla(t.muted)).child(tr!("Nothing logged yet."))
+                div().text_color(to_hsla(t.muted)).child(tr!("Nothing logged yet"))
             }
             Some(Some(lines)) => lines.iter().fold(div().flex().flex_col(), |d, l| {
                 d.child(div().whitespace_nowrap().child(SharedString::from(l.clone())))
@@ -4347,7 +4269,7 @@ impl GatewayDialog {
                 d.child(
                     crate::ui::btn(
                         "gw-log-copy",
-                        if copied { tr!("Copied!") } else { tr!("Copy") },
+                        if copied { tr!("Copied") } else { tr!("Copy") },
                         crate::ui::ButtonKind::Ghost,
                     )
                     .when(copied, |b| b.text_color(accent_text(t)))
@@ -4356,28 +4278,30 @@ impl GatewayDialog {
             })
             .child(div().flex_1())
             .child(
-                crate::ui::btn("gw-log-all", tr!("All VM logs…"), crate::ui::ButtonKind::Secondary)
-                    .when(!clean, |b| {
-                        b.opacity(0.55)
-                            .cursor_default()
-                            .tooltip(crate::ui::tooltip(tr!("Save or discard your changes first")))
-                    })
-                    .on_click(cx.listener(move |d, _, window, cx| {
-                        if d.saving || d.fingerprint(cx) != d.initial_fp {
-                            return;
-                        }
-                        let gateway = (d.id.clone(), name.clone());
-                        window.defer(cx, move |window, cx| {
-                            crate::logs_dialog::open(Some(gateway), window, cx)
-                        });
-                    })),
+                match clean {
+                    true => crate::ui::btn("gw-log-all", tr!("All VM logs"), crate::ui::ButtonKind::Secondary),
+                    false => crate::ui::with_tip(
+                        crate::ui::btn("gw-log-all", tr!("All VM logs"), crate::ui::ButtonKind::Secondary),
+                        true,
+                        tr!("Save or discard your changes first"),
+                    ),
+                }
+                .on_click(cx.listener(move |d, _, window, cx| {
+                    if d.saving || d.fingerprint(cx) != d.initial_fp {
+                        return;
+                    }
+                    let gateway = (d.id.clone(), name.clone());
+                    window.defer(cx, move |window, cx| {
+                        crate::logs_dialog::open(Some(gateway), window, cx)
+                    });
+                })),
             );
         div()
             .flex_1()
             .min_h_0()
             .flex()
             .flex_col()
-            .gap(px(10.))
+            .gap(px(12.))
             .child(status)
             .child(
                 div()
@@ -4387,13 +4311,13 @@ impl GatewayDialog {
                     .flex_1()
                     // Small enough for the status and the buttons to fit a short window.
                     .min_h(px(48.))
-                    .p(px(10.))
-                    .rounded(px(6.))
+                    .p(px(12.))
+                    .rounded(px(8.))
                     .border_1()
                     .border_color(hairline(t))
                     .bg(to_hsla(t.background))
                     .font_family(crate::theme::mono_font())
-                    .text_size(px(11.5))
+                    .text_size(px(12.))
                     .line_height(px(17.))
                     .child(lines),
             )
@@ -4489,7 +4413,7 @@ impl Render for GatewayDialog {
                         }
                     }))
                     .child(crate::ui::sheet_title_bar(
-                        "gateway",
+                        "shield",
                         tr!("Loading…"),
                         crate::ui::sheet_close_btn("gw-loading-close")
                             .on_click(cx.listener(|d, _, window, cx| d.request_close(window, cx))),
@@ -4533,35 +4457,35 @@ impl Render for GatewayDialog {
             None => tr!("New gateway").to_string(),
         };
         // The client stays in sight on every page, and a saved VPN shows its tunnel.
-        let kind_pill = title_pill()
+        let kind_note = title_note()
             .child(crate::ui::icon(
                 if kind.is_vpn() { "key" } else { "link" },
-                12.,
+                14.,
                 to_hsla(t.muted),
             ))
             .child(kind.label());
-        let state_pill = self.initial_was_vpn.then(|| {
+        let state_note = self.initial_was_vpn.then(|| {
             let state = crate::vmd::state(&self.id);
             let (dot, label) = state_badge(&state);
-            let pill = title_pill()
+            let note = title_note()
                 .id("gw-state")
-                .child(crate::ui::status_dot(dot, 7.))
+                .child(crate::ui::status_dot(dot, 8.))
                 .child(label);
             match state {
-                TunnelState::Down(reason) if !reason.is_empty() => pill.tooltip(crate::ui::tooltip(reason)),
-                _ => pill,
+                TunnelState::Down(reason) if !reason.is_empty() => note.tooltip(crate::ui::tooltip(reason)),
+                _ => note,
             }
         });
         let title_bar = crate::ui::sheet_title_bar(
-            "gateway",
+            if self.kind.is_vpn() { "shield" } else { "gateway" },
             title,
             div()
                 .flex_none()
                 .flex()
                 .items_center()
-                .gap(px(8.))
-                .child(kind_pill)
-                .children(state_pill)
+                .gap(px(12.))
+                .child(kind_note)
+                .children(state_note)
                 .child(
                     crate::ui::sheet_close_btn("gw-close")
                         .on_click(cx.listener(|d, _, window, cx| d.request_close(window, cx))),
@@ -4660,10 +4584,9 @@ impl Render for GatewayDialog {
                                 d.overflow_y_scroll()
                             }
                         })
-                        .p(px(18.))
+                        .p(px(SHEET_X))
                         .flex()
                         .flex_col()
-                        .gap(px(14.))
                         .child(body),
                 ),
             )
@@ -4675,7 +4598,7 @@ impl Render for GatewayDialog {
                     .when_some(delete_gw, |d, g| {
                         d.child(
                             crate::ui::btn("gw-delete", tr!("Delete…"), crate::ui::ButtonKind::Danger)
-                                .when(self.saving, |b| b.opacity(0.55).cursor_default())
+                                .when(self.saving, crate::ui::disabled)
                                 .on_click(cx.listener(move |d, _, window, cx| {
                                     if d.saving {
                                         return;
@@ -4695,12 +4618,12 @@ impl Render for GatewayDialog {
                     }))
                     .child(
                         crate::ui::btn("gw-cancel", tr!("Cancel"), crate::ui::ButtonKind::Ghost)
-                            .when(self.saving, |d| d.opacity(0.55).cursor_default())
+                            .when(self.saving, crate::ui::disabled)
                             .on_click(cx.listener(|d, _, window, cx| d.request_close(window, cx))),
                     )
                     .child(
                         crate::ui::btn("gw-save", save_label, crate::ui::ButtonKind::Primary)
-                            .when(save_busy, |d| d.opacity(0.55).cursor_default())
+                            .when(save_busy, crate::ui::disabled)
                             .on_click(cx.listener(|d, _, window, cx| d.save(window, cx))),
                     ),
             );
@@ -4749,7 +4672,7 @@ fn vpn_config_change(
 mod tests {
     use super::{
         Config, Kind, Page, Problem, Routing, VpnFields, check_vpn, conf_file_name, inherited_by, qr_code, read_config,
-        route_line, routing_text, sentence, vpn_config_change,
+        route_stops, routing_text, sentence, vpn_config_change,
     };
     use crate::profiles::Store;
     use cefiro_terminal_vmm::vpn::{self, VpnField};
@@ -4834,20 +4757,30 @@ host = "printer"
         assert!(inherited_by(&s, "gwnew").is_empty());
     }
 
+    /// `ui::route` draws the Mac; what comes right after it is the gateway
+    /// reached from it, and the last stop is the one being edited.
     #[test]
     fn the_route_starts_at_the_mac() {
         let s = store();
-        assert_eq!(route_line(None, "Office VPN"), "This Mac → Office VPN");
-        let outer = s.gateway_chain(Some("g1"));
-        assert_eq!(route_line(outer.as_ref(), "Bastion"), "This Mac → Office VPN → Bastion");
-        let outer = s.gateway_chain(Some("gwjump"));
+        let route = |container: Option<&str>, name: &str, vpn: bool| -> Vec<(String, &str)> {
+            route_stops(s.gateway_chain(container).as_ref(), name, vpn)
+                .into_iter()
+                .map(|stop| (stop.name.to_string(), stop.icon))
+                .collect()
+        };
+        let stops = |v: &[(&str, &'static str)]| v.iter().map(|&(n, i)| (n.to_string(), i)).collect::<Vec<_>>();
+        assert_eq!(route(None, "Office VPN", true), stops(&[("Office VPN", "shield")]));
         assert_eq!(
-            route_line(outer.as_ref(), "Jump 2"),
-            "This Mac → Office VPN → Bastion → Jump 2"
+            route(Some("g1"), "Bastion", false),
+            stops(&[("Office VPN", "shield"), ("Bastion", "gateway")])
         );
         assert_eq!(
-            route_line(s.gateway_chain(Some("g2")).as_ref(), "Lab proxy"),
-            "This Mac → Lab proxy"
+            route(Some("gwjump"), "Jump 2", false),
+            stops(&[("Office VPN", "shield"), ("Bastion", "gateway"), ("Jump 2", "gateway")])
+        );
+        assert_eq!(
+            route(Some("g2"), "Lab proxy", false),
+            stops(&[("Lab proxy", "gateway")])
         );
     }
 

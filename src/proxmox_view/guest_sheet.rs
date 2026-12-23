@@ -1,5 +1,6 @@
 //! Snapshots and CD/DVD media of one Proxmox guest, in a sheet over the
-//! window. The account's privileges on the guest decide what is offered.
+//! window: two pages with a rail for a VM, only the snapshots for a container.
+//! The account's privileges on the guest decide what is offered.
 //! Taking, rolling back and deleting a snapshot, and inserting or ejecting
 //! an ISO image, each ask first in an alert that names the guest, its node and
 //! what they act on; they are sent once and their server task is followed to
@@ -16,8 +17,9 @@ use crate::proxmox::{
     Snapshot, TaskOutcome, valid_snapshot_name,
 };
 use crate::text_input::{InputEvent, TextInput};
-use crate::theme::{accent_text, hairline, hairline_strong, mono_font, on_accent, theme, to_hsla};
+use crate::theme::{hairline, mono_font, surface_elevated_hover, theme, to_hsla, tone_text};
 use crate::ui::ButtonKind;
+use crate::ui::OneLine;
 use crate::workspace::Workspace;
 
 /// The page the sheet shows.
@@ -31,6 +33,8 @@ pub enum Page {
 const TASK_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 /// ISO images listed at once (the filter finds the rest).
 const ISO_LIMIT: usize = 60;
+/// Width of the column with the slot of each drive.
+const SLOT_COL_W: f32 = 64.;
 
 pub struct GuestSheet {
     dashboard: WeakEntity<ProxmoxView>,
@@ -75,7 +79,7 @@ pub fn open(
     ws.update(cx, |ws, cx| ws.open_modal(sheet.into(), cx));
 }
 
-/// `YYYY-MM-DD HH:MM` in local time.
+/// The day ([`crate::units::day`]) and `HH:MM`, in local time.
 fn fmt_taken(secs: i64) -> String {
     let t = secs as libc::time_t;
     // SAFETY: localtime_r fills the struct we own.
@@ -84,23 +88,8 @@ fn fmt_taken(secs: i64) -> String {
         libc::localtime_r(&t, &mut tm);
         tm
     };
-    format!(
-        "{:04}-{:02}-{:02} {:02}:{:02}",
-        tm.tm_year + 1900,
-        tm.tm_mon + 1,
-        tm.tm_mday,
-        tm.tm_hour,
-        tm.tm_min
-    )
-}
-
-fn fmt_size(bytes: u64) -> String {
-    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
-    if bytes as f64 >= GIB {
-        format!("{:.1} GB", bytes as f64 / GIB)
-    } else {
-        format!("{:.0} MB", bytes as f64 / (1024.0 * 1024.0))
-    }
+    let day = crate::units::day(((tm.tm_year + 1900) as u32, (tm.tm_mon + 1) as u32, tm.tm_mday as u32));
+    format!("{day} {:02}:{:02}", tm.tm_hour, tm.tm_min)
 }
 
 /// The file name of an image (`local:iso/debian.iso` → `debian.iso`).
@@ -108,18 +97,29 @@ fn volid_name(volid: &str) -> &str {
     volid.rsplit(['/', ':']).next().unwrap_or(volid)
 }
 
-/// A button that does nothing (and looks it) unless `on`.
-fn enabled(b: Stateful<Div>, on: bool) -> Stateful<Div> {
-    if on { b } else { b.opacity(0.5).cursor_default() }
+/// `rows` in a card under `title`, with a line between them.
+fn list_section(title: String, rows: Vec<Div>) -> Div {
+    let last = rows.len().saturating_sub(1);
+    div()
+        .child(crate::ui::section_heading(title))
+        .child(crate::ui::card().children(rows.into_iter().enumerate().map(|(i, row)| {
+            crate::ui::card_row()
+                .when(i < last, |d| d.border_b_1().border_color(hairline(theme())))
+                .child(row)
+        })))
 }
 
+/// `body`, a column of controls, in a card under `title`.
 fn section(title: String, body: Div) -> Div {
+    list_section(title, vec![body.flex().flex_col().gap(px(12.))])
+}
+
+/// Why something can't be read, in the place where it would be.
+fn failure(why: String) -> Div {
     div()
-        .flex()
-        .flex_col()
-        .gap(px(2.))
-        .child(crate::ui::section_heading(title))
-        .child(crate::ui::card().p(px(14.)).child(body.flex().flex_col().gap(px(12.))))
+        .text_size(px(12.))
+        .text_color(tone_text(theme().ansi[1], theme()))
+        .child(why)
 }
 
 impl GuestSheet {
@@ -134,7 +134,7 @@ impl GuestSheet {
     ) -> Self {
         let name = cx.new(|cx| TextInput::new(tr!("Name (letters, digits, - and _)"), cx));
         let description = cx.new(|cx| TextInput::new(tr!("Description (optional)"), cx));
-        let iso_filter = cx.new(|cx| TextInput::new(tr!("Filter images…"), cx).with_icon("search"));
+        let iso_filter = cx.new(|cx| TextInput::new(tr!("Filter images"), cx).with_icon("search"));
         let mut subs = Vec::new();
         for input in [&name, &description] {
             subs.push(
@@ -364,7 +364,7 @@ impl GuestSheet {
                 } else {
                     tr!("{who} on node {node}.", who = who, node = node)
                 },
-                tr!("Take Snapshot").into(),
+                tr!("Take snapshot").into(),
             ),
             GuestOp::Rollback { name } => (
                 tr!("Roll back “{guest}” to “{snap}”?", guest = guest, snap = name),
@@ -374,7 +374,7 @@ impl GuestSheet {
                     node = node,
                     snap = name
                 ),
-                tr!("Roll Back").into(),
+                tr!("Roll back").into(),
             ),
             GuestOp::DeleteSnapshot { name } => (
                 tr!("Delete snapshot “{snap}” of “{guest}”?", snap = name, guest = guest),
@@ -429,20 +429,20 @@ impl GuestSheet {
         match op {
             GuestOp::CreateSnapshot { name, .. } => (
                 tr!("Taking snapshot “{}”…", name),
-                tr!("Snapshot “{snap}” of “{guest}” taken.", snap = name, guest = guest),
+                tr!("Snapshot “{snap}” of “{guest}” taken", snap = name, guest = guest),
             ),
             GuestOp::Rollback { name } => (
                 tr!("Rolling back to “{}”…", name),
-                tr!("“{guest}” rolled back to “{snap}”.", guest = guest, snap = name),
+                tr!("“{guest}” rolled back to “{snap}”", guest = guest, snap = name),
             ),
             GuestOp::DeleteSnapshot { name } => (
                 tr!("Deleting snapshot “{}”…", name),
-                tr!("Snapshot “{snap}” of “{guest}” deleted.", snap = name, guest = guest),
+                tr!("Snapshot “{snap}” of “{guest}” deleted", snap = name, guest = guest),
             ),
             GuestOp::Insert { slot, volid } => (
                 tr!("Inserting “{}”…", volid_name(volid)),
                 tr!(
-                    "“{iso}” is in {slot} of “{guest}”.",
+                    "“{iso}” is in {slot} of “{guest}”",
                     iso = volid_name(volid),
                     slot = slot,
                     guest = guest
@@ -450,7 +450,7 @@ impl GuestSheet {
             ),
             GuestOp::Eject { slot } => (
                 tr!("Ejecting {}…", slot),
-                tr!("{slot} of “{guest}” ejected.", slot = slot, guest = guest),
+                tr!("{slot} of “{guest}” ejected", slot = slot, guest = guest),
             ),
         }
     }
@@ -592,18 +592,17 @@ impl GuestSheet {
 
     fn render_snapshots(&self, d: Option<&GuestDetails>, cx: &mut Context<Self>) -> Div {
         let t = theme();
-        let muted = to_hsla(t.muted);
         let idle = self.running.is_none();
         let can = d.is_some_and(|d| d.perms.snapshot());
         let can_roll = d.is_some_and(|d| d.perms.rollback());
         let running_vm = self.is_vm() && d.is_some_and(|d| d.status == "running");
-        let mut page = div().flex().flex_col().gap(px(16.));
+        let mut page = div().flex().flex_col().gap(px(20.));
 
         if let Some(d) = d
             && d.perms.known
             && !d.perms.snapshot()
         {
-            page = page.child(div().text_size(px(12.)).text_color(muted).child(if d.perms.rollback() {
+            page = page.child(crate::ui::note(if d.perms.rollback() {
                 tr!("This account may roll back the snapshots of this guest, but not take or delete them (VM.Snapshot).")
             } else {
                 tr!("This account may see the snapshots of this guest, but not take, roll back or delete them (VM.Snapshot).")
@@ -614,58 +613,38 @@ impl GuestSheet {
             .child(self.name.clone())
             .child(self.description.clone())
             .when(running_vm, |c| {
-                let on = self.vmstate;
                 c.child(
-                    div()
-                        .id("pve-snap-ram")
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .cursor_pointer()
-                        .text_size(px(12.))
-                        .on_click(cx.listener(|s, _, _, cx| {
-                            s.vmstate = !s.vmstate;
-                            cx.notify();
-                        }))
-                        .child(
-                            div()
-                                .size(px(16.))
-                                .rounded(px(4.))
-                                .border_1()
-                                .border_color(if on { to_hsla(t.accent) } else { hairline_strong(t) })
-                                .when(on, |d| {
-                                    d.bg(to_hsla(t.accent))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .child(crate::ui::icon("check", 10., on_accent(t)))
-                                }),
-                        )
-                        .child(tr!("Include the VM's memory (it resumes where it was)")),
+                    crate::ui::checkbox(
+                        "pve-snap-ram",
+                        self.vmstate,
+                        tr!("Include the VM's memory (it resumes where it was)"),
+                    )
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        s.vmstate = !s.vmstate;
+                        cx.notify();
+                    })),
                 )
             })
             .child(
                 div().flex().justify_end().child(
-                    enabled(
-                        crate::ui::btn("pve-snap-take", tr!("Take Snapshot"), ButtonKind::Primary),
-                        idle && can,
-                    )
-                    .when(idle && can, |b| {
-                        b.on_click(cx.listener(|s, _, window, cx| s.take_snapshot(window, cx)))
-                    }),
+                    crate::ui::btn("pve-snap-take", tr!("Take snapshot"), ButtonKind::Primary)
+                        .when(idle && can, |b| {
+                            b.on_click(cx.listener(|s, _, window, cx| s.take_snapshot(window, cx)))
+                        })
+                        .when(!(idle && can), crate::ui::disabled),
                 ),
             );
-        page = page.child(section(tr!("NEW SNAPSHOT").into(), create));
+        page = page.child(section(tr!("New snapshot").into(), create));
 
         let snaps: &[Snapshot] = d.map(|d| d.snapshots.as_slice()).unwrap_or_default();
-        let mut list = div();
+        let mut list = Vec::new();
         if let Some(e) = d.and_then(|d| d.snapshots_error.clone()) {
-            list = list.child(div().text_size(px(12.)).text_color(to_hsla(t.ansi[1])).child(e));
+            list.push(failure(e));
         } else if snaps.is_empty() {
-            list = list.child(div().text_size(px(12.)).text_color(muted).child(if d.is_none() {
+            list.push(crate::ui::note(if d.is_none() {
                 tr!("Reading snapshots…")
             } else {
-                tr!("No snapshots yet.")
+                tr!("No snapshots yet")
             }));
         }
         let current = d.and_then(|d| d.current.clone());
@@ -679,13 +658,11 @@ impl GuestSheet {
             }
             let here = current.as_deref() == Some(snap.name.as_str());
             let (roll, del) = (snap.name.clone(), snap.name.clone());
-            list = list.child(
+            list.push(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(10.))
-                    .py(px(4.))
-                    .when(i > 0, |d| d.border_b_1().border_color(hairline(t)).pb(px(10.)))
+                    .gap(px(8.))
                     .child(
                         div()
                             .flex_1()
@@ -700,64 +677,39 @@ impl GuestSheet {
                                     .gap(px(8.))
                                     .child(
                                         div()
-                                            .min_w_0()
-                                            .truncate()
+                                            .one_line(snap.name.clone())
                                             .font_family(mono_font())
-                                            .text_size(px(12.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child(snap.name.clone()),
+                                            .text_size(px(13.))
+                                            .font_weight(FontWeight::MEDIUM),
                                     )
-                                    .when(here, |d| {
-                                        d.child(
-                                            div()
-                                                .flex_none()
-                                                .px(px(6.))
-                                                .rounded(px(4.))
-                                                .bg(to_hsla(t.accent).opacity(0.14))
-                                                .text_size(px(10.5))
-                                                .text_color(accent_text(t))
-                                                .child(tr!("Current")),
-                                        )
-                                    }),
+                                    .when(here, |d| d.child(crate::ui::badge(t, tr!("Current"), None))),
                             )
-                            .when(!meta.is_empty(), |d| {
-                                d.child(div().text_size(px(11.5)).text_color(muted).child(meta.join(" · ")))
-                            })
+                            .when(!meta.is_empty(), |d| d.child(crate::ui::note(meta.join(" · "))))
                             .when(!snap.description.trim().is_empty(), |d| {
-                                d.child(
-                                    div()
-                                        .text_size(px(11.5))
-                                        .text_color(muted)
-                                        .child(snap.description.clone()),
-                                )
+                                d.child(crate::ui::note(snap.description.clone()))
                             }),
                     )
                     .child(
-                        enabled(
-                            crate::ui::btn(("pve-snap-roll", i), tr!("Roll Back…"), ButtonKind::Secondary),
-                            idle && can_roll,
-                        )
-                        .when(idle && can_roll, |b| {
-                            b.on_click(cx.listener(move |s, _, window, cx| {
-                                s.confirm(GuestOp::Rollback { name: roll.clone() }, window, cx)
-                            }))
-                        }),
+                        crate::ui::btn(("pve-snap-roll", i), tr!("Roll back…"), ButtonKind::Secondary)
+                            .when(idle && can_roll, |b| {
+                                b.on_click(cx.listener(move |s, _, window, cx| {
+                                    s.confirm(GuestOp::Rollback { name: roll.clone() }, window, cx)
+                                }))
+                            })
+                            .when(!(idle && can_roll), crate::ui::disabled),
                     )
-                    .child(
-                        enabled(
-                            crate::ui::icon_btn(("pve-snap-del", i), "trash", 26., false),
-                            idle && can,
-                        )
-                        .tooltip(crate::ui::tooltip(tr!("Delete snapshot…")))
-                        .when(idle && can, |b| {
+                    .child(crate::ui::with_tip(
+                        crate::ui::icon_btn(("pve-snap-del", i), "trash", 28., false).when(idle && can, |b| {
                             b.on_click(cx.listener(move |s, _, window, cx| {
                                 s.confirm(GuestOp::DeleteSnapshot { name: del.clone() }, window, cx)
                             }))
                         }),
-                    ),
+                        !(idle && can),
+                        tr!("Delete snapshot…"),
+                    )),
             );
         }
-        page.child(section(tr!("SNAPSHOTS ({n})", n = snaps.len()), list))
+        page.child(list_section(tr!("Snapshots ({n})", n = snaps.len()), list))
     }
 
     fn render_media(&self, d: Option<&GuestDetails>, cx: &mut Context<Self>) -> Div {
@@ -765,24 +717,19 @@ impl GuestSheet {
         let muted = to_hsla(t.muted);
         let idle = self.running.is_none();
         let can = d.is_some_and(|d| d.perms.cdrom());
-        let mut page = div().flex().flex_col().gap(px(16.));
+        let mut page = div().flex().flex_col().gap(px(20.));
         let Some(d) = d else {
-            return page.child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(muted)
-                    .child(tr!("Reading the drives…")),
-            );
+            return page.child(crate::ui::note(tr!("Reading the drives…")));
         };
         if d.perms.known && !can {
-            page = page.child(div().text_size(px(12.)).text_color(muted).child(tr!(
+            page = page.child(crate::ui::note(tr!(
                 "This account may not change the CD/DVD drives of this VM (VM.Config.CDROM)."
             )));
         }
 
-        let mut drives = div();
+        let mut drives = Vec::new();
         if d.drives.is_empty() {
-            drives = drives.child(div().text_size(px(12.)).text_color(muted).child(tr!(
+            drives.push(crate::ui::note(tr!(
                 "This VM has no CD/DVD drive. Add one in Proxmox (Hardware › Add › CD/DVD Drive)."
             )));
         }
@@ -796,54 +743,45 @@ impl GuestSheet {
             };
             let ejectable = drive.media.is_some() && !drive.physical;
             let pick = slot.clone();
-            drives = drives.child(
+            let slot_name: AnyElement = if d.drives.len() > 1 && !drive.physical {
+                crate::ui::chip(("pve-drive", i), slot.clone(), picked)
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.drive = Some(pick.clone());
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            } else {
+                div()
+                    .font_family(mono_font())
+                    .text_size(px(11.))
+                    .child(slot.clone())
+                    .into_any_element()
+            };
+            drives.push(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(10.))
-                    .when(d.drives.len() > 1 && !drive.physical, |row| {
-                        row.child(
-                            crate::ui::chip(("pve-drive", i), slot.clone(), picked).on_click(cx.listener(
-                                move |s, _, _, cx| {
-                                    s.drive = Some(pick.clone());
-                                    cx.notify();
-                                },
-                            )),
-                        )
-                    })
-                    .when(d.drives.len() <= 1 || drive.physical, |row| {
-                        row.child(
-                            div()
-                                .flex_none()
-                                .w(px(52.))
-                                .font_family(mono_font())
-                                .text_size(px(12.))
-                                .child(slot.clone()),
-                        )
-                    })
+                    .gap(px(8.))
+                    .child(div().flex_none().w(px(SLOT_COL_W)).flex().child(slot_name))
                     .child(
                         div()
                             .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(12.5))
-                            .when(drive.media.is_none() || drive.physical, |d| d.text_color(muted))
-                            .child(what),
+                            .one_line(what)
+                            .text_size(px(13.))
+                            .when(drive.media.is_none() || drive.physical, |d| d.text_color(muted)),
                     )
                     .child(
-                        enabled(
-                            crate::ui::btn(("pve-eject", i), tr!("Eject…"), ButtonKind::Secondary),
-                            idle && can && ejectable,
-                        )
-                        .when(idle && can && ejectable, |b| {
-                            b.on_click(cx.listener(move |s, _, window, cx| {
-                                s.confirm(GuestOp::Eject { slot: slot.clone() }, window, cx)
-                            }))
-                        }),
+                        crate::ui::btn(("pve-eject", i), tr!("Eject…"), ButtonKind::Secondary)
+                            .when(idle && can && ejectable, |b| {
+                                b.on_click(cx.listener(move |s, _, window, cx| {
+                                    s.confirm(GuestOp::Eject { slot: slot.clone() }, window, cx)
+                                }))
+                            })
+                            .when(!(idle && can && ejectable), crate::ui::disabled),
                     ),
             );
         }
-        page = page.child(section(tr!("CD/DVD DRIVES ({n})", n = d.drives.len()), drives));
+        page = page.child(list_section(tr!("CD/DVD drives ({n})", n = d.drives.len()), drives));
 
         if d.drives.iter().any(|dr| !dr.physical) {
             let query = self.iso_filter.read(cx).text().trim().to_ascii_lowercase();
@@ -859,38 +797,46 @@ impl GuestSheet {
             let mut isos = div().child(self.iso_filter.clone());
             let mut rows = div().flex().flex_col();
             if let Some(e) = &d.isos_error {
-                rows = rows.child(div().text_size(px(12.)).text_color(to_hsla(t.ansi[1])).child(e.clone()));
+                rows = rows.child(failure(e.clone()));
             } else if d.isos.is_empty() {
-                rows = rows.child(div().text_size(px(12.)).text_color(muted).child(tr!(
+                rows = rows.child(crate::ui::note(tr!(
                     "No ISO images on the storages of this node that this account can read."
                 )));
             } else if hits.is_empty() {
-                rows = rows.child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(muted)
-                        .child(tr!("No matching images.")),
-                );
+                rows = rows.child(crate::ui::note(tr!("No matching images")));
             }
             for (i, iso) in hits.iter().take(ISO_LIMIT).enumerate() {
                 let picked = self.iso.as_deref() == Some(iso.volid.as_str());
                 let volid = iso.volid.clone();
                 let meta = match iso.size {
-                    Some(b) => format!("{} · {}", iso.storage, fmt_size(b)),
+                    Some(b) => format!("{} · {}", iso.storage, crate::units::size(b)),
                     None => iso.storage.clone(),
                 };
                 rows = rows.child(
                     div()
                         .id(("pve-iso", i))
+                        .relative()
+                        .h(px(32.))
+                        .px(px(12.))
                         .flex()
                         .items_center()
-                        .gap(px(10.))
-                        .px(px(8.))
-                        .py(px(5.))
+                        .gap(px(8.))
                         .rounded(px(6.))
                         .cursor_pointer()
-                        .when(picked, |d| d.bg(to_hsla(t.accent).opacity(0.14)))
-                        .when(!picked, |d| d.hover(|d| d.bg(to_hsla(t.surface_hover))))
+                        // Its stripe, so the choice isn't told by color alone.
+                        .when(picked, |d| {
+                            d.bg(to_hsla(t.accent).opacity(0.14)).child(
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .top(px(6.))
+                                    .bottom(px(6.))
+                                    .w(px(2.))
+                                    .rounded_full()
+                                    .bg(to_hsla(t.accent)),
+                            )
+                        })
+                        .when(!picked, |d| d.hover(|d| d.bg(surface_elevated_hover(t))))
                         .on_click(cx.listener(move |s, _, _, cx| {
                             s.iso = Some(volid.clone());
                             s.error = None;
@@ -899,22 +845,16 @@ impl GuestSheet {
                         .child(
                             div()
                                 .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(12.5))
-                                .when(picked, |d| d.text_color(accent_text(t)))
-                                .child(iso.name.clone()),
+                                .one_line(iso.name.clone())
+                                .text_size(px(13.))
+                                .when(picked, |d| d.text_color(tone_text(t.accent, t))),
                         )
                         .child(div().flex_none().text_size(px(11.)).text_color(muted).child(meta)),
                 );
             }
             if hits.len() > ISO_LIMIT {
                 rows = rows.child(
-                    div()
-                        .pt(px(4.))
-                        .text_size(px(11.5))
-                        .text_color(muted)
-                        .child(tr!("{n} more: filter to find them.", n = hits.len() - ISO_LIMIT)),
+                    crate::ui::note(tr!("{n} more: filter to find them.", n = hits.len() - ISO_LIMIT)).pt(px(8.)),
                 );
             }
             let ready = idle && can && self.iso.is_some() && self.drive.is_some();
@@ -922,12 +862,16 @@ impl GuestSheet {
                 Some(slot) => tr!("Insert into {}…", slot),
                 None => tr!("Insert…").to_string(),
             };
-            isos = isos.child(rows).child(div().flex().justify_end().child(
-                enabled(crate::ui::btn("pve-iso-insert", label, ButtonKind::Primary), ready).when(ready, |b| {
-                    b.on_click(cx.listener(|s, _, window, cx| s.insert_iso(window, cx)))
-                }),
-            ));
-            page = page.child(section(tr!("ISO IMAGES ({n})", n = d.isos.len()), isos));
+            isos = isos.child(rows).child(
+                div().flex().justify_end().child(
+                    crate::ui::btn("pve-iso-insert", label, ButtonKind::Primary)
+                        .when(ready, |b| {
+                            b.on_click(cx.listener(|s, _, window, cx| s.insert_iso(window, cx)))
+                        })
+                        .when(!ready, crate::ui::disabled),
+                ),
+            );
+            page = page.child(section(tr!("ISO images ({n})", n = d.isos.len()), isos));
         }
         page
     }
@@ -960,34 +904,36 @@ impl Render for GuestSheet {
             state = state
         );
 
-        let mut rail = crate::ui::nav_rail("pve-guest-rail").child(
-            crate::ui::nav_item(
-                "pve-guest-snaps",
-                "layers",
-                tr!("Snapshots"),
-                self.page == Page::Snapshots,
-                d.as_ref().map(|d| d.snapshots.len()),
-            )
-            .on_click(cx.listener(|s, _, _, cx| {
-                s.page = Page::Snapshots;
-                cx.notify();
-            })),
-        );
-        if is_vm {
-            rail = rail.child(
-                crate::ui::nav_item(
-                    "pve-guest-media",
-                    "folder",
-                    tr!("CD/DVD"),
-                    self.page == Page::Media,
-                    d.as_ref().map(|d| d.drives.len()),
+        // A container only has snapshots: one page needs no rail.
+        let rail = is_vm.then(|| {
+            crate::ui::nav_rail("pve-guest-rail")
+                .child(
+                    crate::ui::nav_item(
+                        "pve-guest-snaps",
+                        "layers",
+                        tr!("Snapshots"),
+                        self.page == Page::Snapshots,
+                        d.as_ref().map(|d| d.snapshots.len()),
+                    )
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        s.page = Page::Snapshots;
+                        cx.notify();
+                    })),
                 )
-                .on_click(cx.listener(|s, _, _, cx| {
-                    s.page = Page::Media;
-                    cx.notify();
-                })),
-            );
-        }
+                .child(
+                    crate::ui::nav_item(
+                        "pve-guest-media",
+                        "disc",
+                        tr!("CD/DVD"),
+                        self.page == Page::Media,
+                        d.as_ref().map(|d| d.drives.len()),
+                    )
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        s.page = Page::Media;
+                        cx.notify();
+                    })),
+                )
+        });
         let page = match self.page {
             Page::Snapshots => self.render_snapshots(d.as_ref(), cx),
             Page::Media => self.render_media(d.as_ref(), cx),
@@ -1001,7 +947,7 @@ impl Render for GuestSheet {
             .min_w_0()
             .h_full()
             .overflow_y_scroll()
-            .p(px(18.))
+            .p(px(crate::ui::SHEET_X))
             .flex()
             .flex_col()
             .child(page);
@@ -1014,7 +960,7 @@ impl Render for GuestSheet {
         };
         let idle = self.running.is_none() && !self.loading;
 
-        crate::ui::sheet_frame(720.)
+        crate::ui::sheet_frame(if is_vm { 720. } else { 560. })
             .id("pve-guest-sheet")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|_, ev: &KeyDownEvent, window, cx| {
@@ -1024,23 +970,35 @@ impl Render for GuestSheet {
             }))
             .child(crate::ui::sheet_title_bar(
                 "layers",
-                tr!("Snapshots and media · {}", self.guest.name),
+                if is_vm {
+                    tr!("Snapshots and media · {}", self.guest.name)
+                } else {
+                    tr!("Snapshots · {}", self.guest.name)
+                },
                 crate::ui::sheet_close_btn("pve-guest-x")
                     .on_click(|_, window, cx| crate::ui::close_active_modal(window, cx)),
             ))
             .child(
                 div()
                     .flex_none()
-                    .px(px(18.))
+                    .px(px(crate::ui::SHEET_X))
                     .py(px(8.))
                     .border_b_1()
                     .border_color(hairline(t))
                     .font_family(mono_font())
-                    .text_size(px(11.5))
+                    .text_size(px(11.))
                     .text_color(muted)
                     .child(identity),
             )
-            .child(div().flex().h(px(470.)).flex_shrink().min_h_0().child(rail).child(body))
+            .child(
+                div()
+                    .flex()
+                    .h(px(470.))
+                    .flex_shrink()
+                    .min_h_0()
+                    .children(rail)
+                    .child(body),
+            )
             .when_some(self.error.clone(), |d, e| d.child(crate::ui::error_bar(e)))
             .child(
                 crate::ui::sheet_footer()
@@ -1053,18 +1011,17 @@ impl Render for GuestSheet {
                             .gap(px(8.))
                             .when_some(status, |d, s| {
                                 d.child(crate::ui::status_dot(Some(to_hsla(t.ansi[3])), 7.))
-                                    .child(div().min_w_0().truncate().text_size(px(12.)).text_color(muted).child(s))
+                                    .child(div().one_line(s).text_size(px(12.)).text_color(muted))
                             })
                             .when_some(self.notice.as_ref().map(|(_, n)| n.clone()), |d, n| {
-                                d.child(crate::ui::notice_pill(n))
+                                d.child(crate::ui::icon("check", 12., to_hsla(t.ansi[2])))
+                                    .child(div().one_line(n).text_size(px(12.)).text_color(muted))
                             }),
                     )
                     .child(
-                        enabled(
-                            crate::ui::btn("pve-guest-reload", tr!("Reload"), ButtonKind::Secondary),
-                            idle,
-                        )
-                        .when(idle, |b| b.on_click(cx.listener(|s, _, _, cx| s.load(cx)))),
+                        crate::ui::btn("pve-guest-reload", tr!("Refresh"), ButtonKind::Secondary)
+                            .when(idle, |b| b.on_click(cx.listener(|s, _, _, cx| s.load(cx))))
+                            .when(!idle, crate::ui::disabled),
                     )
                     .child(
                         crate::ui::btn("pve-guest-close", tr!("Close"), ButtonKind::Secondary)
@@ -1076,14 +1033,12 @@ impl Render for GuestSheet {
 
 #[cfg(test)]
 mod tests {
-    use super::{fmt_size, volid_name};
+    use super::volid_name;
 
     #[test]
     fn image_names_and_sizes() {
         assert_eq!(volid_name("local:iso/debian-12.iso"), "debian-12.iso");
         assert_eq!(volid_name("nfs:iso/sub/alpine.iso"), "alpine.iso");
         assert_eq!(volid_name("cdrom"), "cdrom");
-        assert_eq!(fmt_size(650 * 1024 * 1024), "650 MB");
-        assert_eq!(fmt_size(5 * 1024 * 1024 * 1024), "5.0 GB");
     }
 }

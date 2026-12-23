@@ -25,14 +25,14 @@ use gpui::*;
 
 use crate::profiles::Store;
 use crate::text_input::{InputEvent, TextInput};
-use crate::theme::{accent_text, hairline_strong, on_accent, theme, to_hsla};
+use crate::theme::{surface_elevated_hover, theme, to_hsla};
 use crate::transfer::{self, Bundle, Exported, Fate, Outcome, Policy, Secret, TreeItem};
-use crate::ui::{self, ButtonKind};
+use crate::ui::{self, ButtonKind, OneLine};
 use crate::workspace::Workspace;
 
 const SHEET_H: f32 = 560.;
 /// Height of a list row, with the line above it.
-const ROW_H: f32 = 35.;
+const ROW_H: f32 = 36.;
 /// Rows drawn beyond each edge of what is in sight.
 const OVERSCAN: usize = 8;
 
@@ -588,8 +588,14 @@ impl TransferDialog {
                     .h(px(ROW_H))
                     .flex()
                     .flex_col()
-                    .child(ui::divider().when(ix == 0, |d| d.invisible()))
-                    .child(row(ix).flex_1()),
+                    .when(ix > 0, |d| d.child(ui::divider()))
+                    // The hover follows the corners of the card, which don't clip it.
+                    .child(
+                        row(ix)
+                            .flex_1()
+                            .when(ix == 0, |d| d.rounded_t(px(7.)))
+                            .when(ix + 1 == total, |d| d.rounded_b(px(7.))),
+                    ),
             );
         }
         card.child(div().flex_none().h(px((total - range.end) as f32 * ROW_H)))
@@ -599,9 +605,9 @@ impl TransferDialog {
         let t = theme();
         let busy = self.busy.is_some();
         let what = if self.items.is_empty() {
-            note(tr!("There are no saved connections yet."))
+            empty_card(tr!("There are no saved connections yet."))
         } else if self.shown.is_empty() {
-            note(tr!("Nothing matches “{}”.", self.query(cx)))
+            empty_card(tr!("Nothing matches “{}”", self.query(cx)))
         } else {
             self.rows_card(&self.item_list, self.shown.len(), |ix| {
                 let item = &self.items[self.shown[ix]];
@@ -610,7 +616,7 @@ impl TransferDialog {
                 let id = item.id.clone();
                 item_row(
                     ("tx-item", ix),
-                    Some(tick(on, with)),
+                    Some(ui::check_box(on, with)),
                     item.icon,
                     &item.name,
                     &item.detail,
@@ -634,8 +640,8 @@ impl TransferDialog {
         let heading = div()
             .flex()
             .items_center()
-            .gap(px(6.))
-            .child(div().flex_1().child(ui::section_heading(tr!("WHAT TO EXPORT"))))
+            .gap(px(8.))
+            .child(ui::heading_text(tr!("What to export")).flex_1())
             .when(!self.items.is_empty(), |d| {
                 d.child(
                     ui::btn("tx-all", tr!("Select all"), ButtonKind::Ghost).when(!busy, |b| {
@@ -658,14 +664,14 @@ impl TransferDialog {
             });
 
         let secret_list = if self.secrets.is_empty() {
-            note(tr!("Nothing you're exporting has a saved secret."))
+            empty_card(tr!("Nothing you're exporting has a saved secret."))
         } else {
             self.rows_card(&self.secret_list, self.secrets.len(), |ix| {
                 let s = &self.secrets[ix];
                 let account = s.account.clone();
                 item_row(
                     ("tx-secret", ix),
-                    Some(tick(self.chosen.contains(&s.account), false)),
+                    Some(ui::check_box(self.chosen.contains(&s.account), false)),
                     "key",
                     &s.name,
                     s.kind.label(),
@@ -680,41 +686,33 @@ impl TransferDialog {
         div()
             .flex()
             .flex_col()
-            .gap(px(18.))
+            .gap(px(20.))
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(6.))
+                    .gap(px(8.))
                     .child(heading)
                     .when(self.items.len() > 10, |d| d.child(self.filter.clone()))
                     .child(what),
             )
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .child(ui::section_heading(tr!("SAVED SECRETS")))
-                    .child(muted(tr!(
+                group(tr!("Saved secrets"))
+                    .child(ui::note(tr!(
                         "Passwords and keys go in the file only if you tick them, encrypted like the rest."
                     )))
                     .child(secret_list),
             )
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .child(ui::section_heading(tr!("FILE PASSWORD")))
+                group(tr!("File password"))
                     .child(
                         ui::card()
-                            .p(px(12.))
+                            .p(px(16.))
                             .gap(px(8.))
                             .child(self.password.clone())
                             .child(self.confirm.clone()),
                     )
-                    .child(muted(tr!(
+                    .child(ui::note(tr!(
                         "The file can't be opened without it, and there's no way to recover it."
                     ))),
             )
@@ -732,37 +730,29 @@ impl TransferDialog {
             let file_row = div()
                 .flex()
                 .items_center()
-                .gap(px(9.))
-                .child(ui::icon("file", 15., to_hsla(t.muted)))
+                .gap(px(8.))
+                .child(ui::icon("file", 14., to_hsla(t.muted)))
                 .child(
                     div()
                         .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(12.5))
-                        .when(file_name.is_none(), |d| d.text_color(to_hsla(t.muted)))
-                        .child(file_name.clone().unwrap_or_else(|| tr!("No file chosen").into())),
+                        .one_line(file_name.clone().unwrap_or_else(|| tr!("No file chosen").into()))
+                        .text_size(px(13.))
+                        .when(file_name.is_none(), |d| d.text_color(to_hsla(t.muted))),
                 )
                 .child(
                     ui::btn("tx-choose", tr!("Choose…"), ButtonKind::Secondary)
-                        .when(busy, |b| b.opacity(0.5))
-                        .when(!busy, |b| {
-                            b.on_click(cx.listener(|d, _, window, cx| d.choose_file(window, cx)))
-                        }),
+                        .on_click(cx.listener(|d, _, window, cx| d.choose_file(window, cx)))
+                        .when(busy, ui::disabled),
                 );
-            return div()
-                .flex()
-                .flex_col()
-                .gap(px(6.))
-                .child(ui::section_heading(tr!("FILE")))
+            return group(tr!("File"))
                 .child(
                     ui::card()
-                        .p(px(12.))
-                        .gap(px(10.))
+                        .p(px(16.))
+                        .gap(px(12.))
                         .child(file_row)
                         .child(self.password.clone()),
                 )
-                .child(muted(tr!("Nothing changes until you confirm the import.")));
+                .child(ui::note(tr!("Nothing changes until you confirm the import.")));
         };
         let Some(plan) = &self.plan else {
             return div();
@@ -770,7 +760,7 @@ impl TransferDialog {
 
         let rows = self.rows_card(&self.plan_list, plan.rows.len(), |ix| {
             let row = &plan.rows[ix];
-            item_row(("tx-row", ix), None, row.icon, &row.name, "", row.depth).child(fate_pill(row.fate))
+            item_row(("tx-row", ix), None, row.icon, &row.name, "", row.depth).child(fate_badge(row.fate))
         });
         let locked = busy && self.busy != Some(Busy::Checking);
         let policy_chip = |id: &'static str, label: &'static str, p: Policy| {
@@ -791,13 +781,12 @@ impl TransferDialog {
                 notices = notices.child(ui::divider());
             }
             notices = notices.child(
-                div()
+                ui::card_row()
                     .flex()
                     .items_start()
-                    .gap(px(9.))
-                    .px(px(12.))
-                    .py(px(8.))
-                    .child(div().pt(px(1.)).child(ui::icon("alert", 14., to_hsla(t.ansi[3]))))
+                    .gap(px(8.))
+                    // On the middle of the first line of the text.
+                    .child(div().pt(px(3.)).child(ui::icon("alert", 14., to_hsla(t.ansi[3]))))
                     .child(div().flex_1().min_w_0().text_size(px(12.)).child(n.clone())),
             );
         }
@@ -814,20 +803,15 @@ impl TransferDialog {
         div()
             .flex()
             .flex_col()
-            .gap(px(18.))
-            .when_some(made, |d, m| d.child(muted(m)))
+            .gap(px(20.))
+            .when_some(made, |d, m| d.child(ui::note(m)))
             .when(plan.conflicts > 0, |d| {
                 d.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.))
-                        .child(ui::section_heading(tr!("ALREADY HERE")))
-                        .child(
-                            div()
-                                .text_size(px(12.5))
-                                .child(tr!("{} item(s) of the file are already here.", plan.conflicts)),
-                        )
+                    group(tr!("Already here"))
+                        .child(div().text_size(px(13.)).child(match plan.conflicts {
+                            1 => tr!("1 item of the file is already here.").to_string(),
+                            n => tr!("{} items of the file are already here.", n),
+                        }))
                         .child(
                             div()
                                 .flex()
@@ -836,29 +820,21 @@ impl TransferDialog {
                                 .child(policy_chip("tx-replace", tr!("Replace them"), Policy::Replace))
                                 .child(policy_chip("tx-copy", tr!("Import copies"), Policy::Copy)),
                         )
-                        .child(muted(policy_note)),
+                        .child(ui::note(policy_note)),
                 )
             })
             // Before the list, which may be long: nothing here goes unread.
             .when(!plan.notices.is_empty(), |d| {
-                d.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.))
-                        .child(ui::section_heading(tr!("TO CHECK")))
-                        .child(notices),
-                )
+                d.child(group(tr!("To check")).child(notices))
             })
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .child(ui::section_heading(tr!("WHAT THE IMPORT DOES")))
+                group(tr!("What the import does"))
                     .child(rows)
                     .when(plan.secrets > 0, |d| {
-                        d.child(muted(tr!("{} saved secret(s) go to the macOS Keychain.", plan.secrets)))
+                        d.child(ui::note(match plan.secrets {
+                            1 => tr!("1 saved secret goes to the macOS Keychain.").to_string(),
+                            n => tr!("{} saved secrets go to the macOS Keychain.", n),
+                        }))
                     }),
             )
     }
@@ -872,7 +848,7 @@ impl TransferDialog {
                     .map(|n| n.to_string_lossy().to_string())
                     .unwrap_or_default();
                 let mut detail = tr!(
-                    "“{file}”: {items} item(s) and {secrets} secret(s).",
+                    "“{file}” · Items: {items} · Secrets: {secrets}.",
                     file = name,
                     items = s.folders + s.gateways + s.connections,
                     secrets = s.secrets
@@ -880,7 +856,10 @@ impl TransferDialog {
                 if s.not_found > 0 {
                     detail = format!(
                         "{detail} {}",
-                        tr!("{} ticked secret(s) weren't in the Keychain.", s.not_found)
+                        match s.not_found {
+                            1 => tr!("1 ticked secret wasn't in the Keychain.").to_string(),
+                            n => tr!("{} ticked secrets weren't in the Keychain.", n),
+                        }
                     );
                 }
                 (tr!("Exported"), detail)
@@ -955,11 +934,11 @@ fn item_row(
         .min_w_0()
         .flex()
         .items_center()
-        .gap(px(9.))
-        .pr(px(12.))
-        .pl(px(12. + 16. * depth.min(8) as f32))
+        .gap(px(8.))
+        .pr(px(16.))
+        .pl(px(16. + 16. * depth.min(8) as f32))
         .when(lead.is_some(), |d| {
-            d.cursor_pointer().hover(|d| d.bg(to_hsla(t.surface_hover)))
+            d.cursor_pointer().hover(|d| d.bg(surface_elevated_hover(t)))
         })
         .children(lead)
         .child(ui::icon(icon, 14., to_hsla(t.muted)))
@@ -970,72 +949,41 @@ fn item_row(
                 .flex()
                 .items_center()
                 .gap(px(8.))
-                .child(div().min_w_0().truncate().text_size(px(12.5)).child(name.to_string()))
+                .child(div().one_line(name.to_string()).text_size(px(13.)))
                 .when(!detail.is_empty(), |d| {
                     d.child(
                         div()
                             .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(11.5))
-                            .text_color(to_hsla(t.muted))
-                            .child(detail.to_string()),
+                            .one_line(detail.to_string())
+                            .text_size(px(12.))
+                            .text_color(to_hsla(t.muted)),
                     )
                 }),
         )
 }
 
-/// A check box: ticked, ticked because something else needs it (`with`), or empty.
-fn tick(on: bool, with: bool) -> Div {
+/// What the import does with an item. Only a replacement has a color: it is
+/// the one that changes what is already here. In a column of its own, so the
+/// tags of the list line up.
+fn fate_badge(fate: Fate) -> Div {
     let t = theme();
-    let accent = to_hsla(t.accent);
-    div()
-        .flex_none()
-        .size(px(17.))
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px(5.))
-        .border_1()
-        .border_color(if on || with { accent } else { hairline_strong(t) })
-        .when(on, |d| d.bg(accent))
-        .when(with, |d| d.bg(accent.opacity(0.4)))
-        .when(on || with, |d| d.child(ui::icon("check", 11., on_accent(t))))
-}
-
-fn fate_pill(fate: Fate) -> Div {
-    let t = theme();
-    let (label, color) = match fate {
-        Fate::New => (tr!("New"), to_hsla(t.ansi[2])),
-        Fate::Replace => (tr!("Replaces"), to_hsla(t.ansi[3])),
-        Fate::Copy => (tr!("Copy"), accent_text(t)),
-        Fate::Skip => (tr!("Kept"), to_hsla(t.muted)),
+    let (label, tone) = match fate {
+        Fate::New => (tr!("New"), None),
+        Fate::Replace => (tr!("Replaces"), Some(t.ansi[3])),
+        Fate::Copy => (tr!("Copy"), None),
+        Fate::Skip => (tr!("Kept"), None),
     };
-    div()
-        .flex_none()
-        .px(px(7.))
-        .h(px(19.))
-        .flex()
-        .items_center()
-        .rounded_full()
-        .border_1()
-        .border_color(color.opacity(0.45))
-        .text_size(px(11.))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(color)
-        .child(label)
+    div().flex_none().w(px(88.)).flex().child(ui::badge(t, label, tone))
 }
 
-fn muted(text: impl Into<SharedString>) -> Div {
-    div()
-        .text_size(px(11.5))
-        .text_color(to_hsla(theme().muted))
-        .child(text.into())
+/// A heading; the caller adds what goes under it.
+fn group(title: &'static str) -> Div {
+    div().flex().flex_col().gap(px(8.)).child(ui::heading_text(title))
 }
 
 /// A card with one muted line, where a list has nothing to show.
-fn note(text: impl Into<SharedString>) -> Div {
-    ui::card().px(px(12.)).py(px(10.)).child(muted(text))
+fn empty_card(text: impl Into<SharedString>) -> Div {
+    ui::card().child(ui::card_row().child(ui::note(text)))
 }
 
 impl Focusable for TransferDialog {
@@ -1084,12 +1032,18 @@ impl Render for TransferDialog {
                 busy.is_none() && self.plan.as_ref().is_some_and(Outcome::changes_anything),
             ),
         };
+        // Once done it only closes the sheet.
+        let kind = if self.done.is_some() {
+            ButtonKind::Secondary
+        } else {
+            ButtonKind::Primary
+        };
         let summary = (self.done.is_none() && self.mode == Mode::Export).then(|| {
             let secrets = (self.secrets.iter())
                 .filter(|s| self.chosen.contains(&s.account))
                 .count();
             tr!(
-                "{items} item(s) · {secrets} secret(s)",
+                "Items: {items} · Secrets: {secrets}",
                 items = self.needed.len(),
                 secrets = secrets
             )
@@ -1104,20 +1058,16 @@ impl Render for TransferDialog {
             .when(back, |f| {
                 f.child(
                     ui::btn("tx-back", tr!("Choose another file"), ButtonKind::Ghost)
-                        .when(busy.is_some(), |b| b.opacity(0.5))
-                        .when(busy.is_none(), |b| {
-                            b.on_click(cx.listener(|d, _, window, cx| d.choose_file(window, cx)))
-                        }),
+                        .on_click(cx.listener(|d, _, window, cx| d.choose_file(window, cx)))
+                        .when(busy.is_some(), ui::disabled),
                 )
             })
             .child(
                 div()
                     .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(11.5))
-                    .text_color(to_hsla(t.muted))
-                    .children(summary),
+                    .one_line(summary.unwrap_or_default())
+                    .text_size(px(12.))
+                    .text_color(to_hsla(t.muted)),
             )
             .when_some(reveal, |f, path| {
                 f.child(
@@ -1132,11 +1082,11 @@ impl Render for TransferDialog {
                 )
             })
             .child(
-                ui::btn("tx-primary", label, ButtonKind::Primary)
-                    .when(!enabled, |b| b.opacity(0.5).cursor_default())
+                ui::btn("tx-primary", label, kind)
                     .when(enabled, |b| {
                         b.on_click(cx.listener(|d, _, window, cx| d.primary(window, cx)))
-                    }),
+                    })
+                    .when(!enabled, ui::disabled),
             );
 
         ui::sheet_frame(600.)
@@ -1165,7 +1115,7 @@ impl Render for TransferDialog {
                     .min_h_0()
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
-                    .p(px(18.))
+                    .p(px(ui::SHEET_X))
                     .child(body),
             )
             .when_some(self.error.clone(), |d, e| d.child(ui::error_bar(e)))

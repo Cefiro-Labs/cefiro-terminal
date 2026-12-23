@@ -190,7 +190,7 @@ where
             )
         } else {
             tr!(
-                "the server's encryption ({}) doesn't fit this profile (a user signs in with X509Plain, a VNC password with X509Vnc)",
+                "the server's encryption ({}) doesn't fit this connection (a user signs in with X509Plain, a VNC password with X509Vnc)",
                 names
             )
         };
@@ -264,7 +264,7 @@ where
 }
 
 fn no_encryption() -> &'static str {
-    tr!("The server doesn't offer encryption (VeNCrypt), and the profile requires it.")
+    tr!("The server doesn't offer encryption (VeNCrypt), and the connection requires it.")
 }
 
 /// A reason text from the server (u32 length, then the text).
@@ -786,7 +786,7 @@ m9u3dEwFU8QdrP125CFGLtKkieHhnGcwvX1Tn4yjvC0ZlALebA1z5ib2
         };
         let (port, rx) = serve(vec![classic, Plan::vencrypt(&[258, 2])]);
         let s = connect_session(target(port, "", VncEncryption::Required));
-        let screen = wait_for(&s, "the profile requires it");
+        let screen = wait_for(&s, "the connection requires");
         assert!(screen.contains("doesn't offer encryption (VeNCrypt)"), "{screen}");
         assert!(!screen.contains("VNC password"), "{screen}");
         assert_eq!(next(&rx).outer, None);

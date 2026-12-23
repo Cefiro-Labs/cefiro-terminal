@@ -15,6 +15,11 @@
 //! refused), shows where links really go before opening or copying them, and
 //! drives the incremental find bar. Selection anchors are tracked references
 //! and every handle is rebuilt if the terminal underneath is replaced.
+//!
+//! What floats over a pane (search bar, pills, notices, the clipboard
+//! question, the link under the pointer) goes in one of two columns, at its
+//! head and at its foot ([`pane_foot`]), and never on a position of its own:
+//! so nothing covers anything else. It is drawn in the pane's theme.
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -35,6 +40,7 @@ use crate::settings::RightClick;
 use crate::term_options::{Bell, TermOptions};
 use crate::text_input::{InputEvent, TextInput};
 use crate::theme::{Rgb, Theme, to_hsla};
+use crate::ui::OneLine;
 use crate::vt::sys;
 use crate::vt::{
     CellWide, ClipboardPolicy, ClipboardWrite, CompressionResult, CursorShape, ImageLayer, ImagePlacement, KeyEncoder,
@@ -1116,7 +1122,7 @@ impl TerminalView {
                                             } else {
                                                 cmd.as_str()
                                             };
-                                            let dur = fmt_cmd_duration(elapsed);
+                                            let dur = crate::units::duration(elapsed);
                                             let body = match exit_code {
                                                 Some(c) if c != 0 => {
                                                     tr!("Failed (exit {c}) in {dur}", c = c, dur = dur)
@@ -1484,32 +1490,23 @@ impl TerminalView {
         }
     }
 
-    /// Card asking whether a program in a pane that was not focused may copy.
-    fn render_clipboard_ask(
-        &self,
-        p: &PendingClipboard,
-        bottom: Pixels,
-        th: &Theme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    /// Card asking whether a program in a pane that was not focused may copy,
+    /// for [`pane_foot`].
+    fn render_clipboard_ask(&self, p: &PendingClipboard, th: &Theme, cx: &mut Context<Self>) -> AnyElement {
         div()
-            .absolute()
-            .bottom(bottom)
-            .left_0()
-            .right_0()
             .flex()
             .justify_center()
             .child(
                 div()
                     .id("clipboard-ask")
-                    .max_w(relative(0.92))
+                    .max_w_full()
                     .w(px(460.))
                     .px(px(12.))
                     .py(px(8.))
                     .flex()
                     .items_center()
-                    .gap(px(10.))
-                    .rounded(px(10.))
+                    .gap(px(8.))
+                    .rounded(px(12.))
                     .bg(crate::theme::surface_elevated(th))
                     .border_1()
                     .border_color(crate::theme::hairline_strong(th))
@@ -1534,11 +1531,10 @@ impl TerminalView {
                             )
                             .child(
                                 div()
-                                    .truncate()
+                                    .one_line(p.preview.clone())
                                     .font_family(crate::theme::mono_font())
                                     .text_size(px(11.))
-                                    .text_color(to_hsla(th.muted))
-                                    .child(p.preview.clone()),
+                                    .text_color(to_hsla(th.muted)),
                             ),
                     )
                     .child(
@@ -2261,7 +2257,8 @@ impl TerminalView {
         }
     }
 
-    fn render_clipboard_notice(&self, bottom: Pixels, th: &Theme) -> Option<AnyElement> {
+    /// The brief clipboard confirmation, for [`pane_foot`].
+    fn render_clipboard_notice(&self, th: &Theme) -> Option<Div> {
         let (_, kind) = self.clipboard_notice.as_ref()?;
         let (icon_name, icon_color, text): (_, _, SharedString) = match kind {
             ClipboardNotice::Copied => ("check", to_hsla(th.ansi[2]), tr!("Copied to clipboard").into()),
@@ -2282,7 +2279,7 @@ impl TerminalView {
                 tr!("The text couldn't be read: {}", e).into(),
             ),
             ClipboardNotice::PasteReadOnly => ("lock", to_hsla(th.ansi[3]), tr!("Read-only: paste blocked").into()),
-            ClipboardNotice::PasteOffline => ("alert", to_hsla(th.ansi[1]), tr!("Disconnected: paste blocked").into()),
+            ClipboardNotice::PasteOffline => ("alert", to_hsla(th.ansi[1]), tr!("No connection: paste blocked").into()),
             ClipboardNotice::ProgramCopyBlocked => (
                 "lock",
                 to_hsla(th.ansi[3]),
@@ -2290,35 +2287,11 @@ impl TerminalView {
             ),
         };
         Some(
-            div()
-                .absolute()
-                .bottom(bottom)
-                .left_0()
-                .right_0()
-                .flex()
-                .justify_center()
-                .child(
-                    div()
-                        .id("clipboard-notice")
-                        .max_w(relative(0.94))
-                        .px(px(10.))
-                        .h(px(26.))
-                        .flex()
-                        .items_center()
-                        .gap(px(5.))
-                        .rounded_full()
-                        .bg(crate::theme::surface_elevated(th))
-                        .border_1()
-                        .border_color(crate::theme::hairline_strong(th))
-                        .shadow_md()
-                        .font_family(".SystemUIFont")
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(to_hsla(th.foreground))
-                        .child(crate::ui::icon(icon_name, 12., icon_color))
-                        .child(div().min_w_0().truncate().child(text)),
-                )
-                .into_any_element(),
+            div().flex().justify_center().child(
+                crate::ui::floating_pill(th)
+                    .child(crate::ui::icon(icon_name, 12., icon_color))
+                    .child(div().one_line(text)),
+            ),
         )
     }
 
@@ -2875,7 +2848,7 @@ impl TerminalView {
                 act(|v, w, cx| v.toggle_input_lock(w, cx)),
             )
             .shortcut("⇧⌘L"),
-            Entry::item(tr!("Clear Buffer"), act(|v, _, cx| v.clear(cx)))
+            Entry::item(tr!("Clear buffer"), act(|v, _, cx| v.clear(cx)))
                 .shortcut("⌘K")
                 .enabled(!self.read_only),
             Entry::item(tr!("Close pane"), |w, cx| w.dispatch_action(Box::new(CloseActive), cx))
@@ -3296,20 +3269,17 @@ impl TerminalView {
                 div()
                     .flex_shrink_0()
                     .max_w(relative(0.6))
-                    .truncate()
+                    .one_line(tr!("Destination: {dest_label}", dest_label = p.dest_name))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(to_hsla(th.foreground))
-                    .child(tr!("Destination: {dest_label}", dest_label = p.dest_name)),
+                    .text_color(to_hsla(th.foreground)),
             )
             .child(
                 div()
                     .flex_1()
-                    .min_w_0()
-                    .truncate()
+                    .one_line(p.dest_address.clone())
                     .font_family(crate::theme::mono_font())
-                    .text_size(px(11.5))
-                    .text_color(to_hsla(th.muted))
-                    .child(p.dest_address.clone()),
+                    .text_size(px(11.))
+                    .text_color(to_hsla(th.muted)),
             );
         div()
             .id("paste-confirm-backdrop")
@@ -3335,7 +3305,7 @@ impl TerminalView {
                     .p(px(16.))
                     .flex()
                     .flex_col()
-                    .gap(px(10.))
+                    .gap(px(12.))
                     .rounded(px(12.))
                     .bg(crate::theme::surface_elevated(th))
                     .border_1()
@@ -3345,7 +3315,7 @@ impl TerminalView {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         div()
-                            .text_size(px(14.))
+                            .text_size(px(15.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(to_hsla(th.foreground))
                             .child(title),
@@ -3357,20 +3327,20 @@ impl TerminalView {
                             .w_full()
                             .max_h(px(130.))
                             .overflow_hidden()
-                            .p(px(10.))
-                            .rounded(px(7.))
+                            .p(px(12.))
+                            .rounded(px(8.))
                             .bg(to_hsla(th.background))
                             .border_1()
                             .border_color(crate::theme::hairline(th))
                             .font_family(crate::theme::mono_font())
-                            .text_size(px(11.5))
+                            .text_size(px(12.))
                             .line_height(px(16.))
                             .text_color(to_hsla(th.foreground))
                             .child(preview),
                     )
                     .child(
                         div()
-                            .pt(px(2.))
+                            .pt(px(4.))
                             .flex()
                             .items_center()
                             .justify_end()
@@ -3502,11 +3472,11 @@ impl TerminalView {
                 .flex_none()
                 .w_full()
                 .min_h(px(48.))
-                .px(px(14.))
+                .px(px(PADDING_X))
                 .py(px(8.))
                 .flex()
                 .items_center()
-                .gap(px(10.))
+                .gap(px(12.))
                 .bg(crate::theme::surface_elevated(th).blend(tone.opacity(0.12)))
                 .border_t_1()
                 .border_color(tone.opacity(0.45))
@@ -3517,7 +3487,7 @@ impl TerminalView {
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                 .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
-                .child(crate::ui::icon(icon_name, 15., tone))
+                .child(crate::ui::icon(icon_name, 16., tone))
                 .child(
                     div()
                         .id("incident-text")
@@ -3525,7 +3495,7 @@ impl TerminalView {
                         .min_w_0()
                         .flex()
                         .flex_col()
-                        .gap(px(1.))
+                        .gap(px(2.))
                         .when(!info.reason.is_empty(), |d| {
                             d.tooltip(crate::ui::tooltip(info.reason.clone()))
                         })
@@ -3533,32 +3503,18 @@ impl TerminalView {
                             div()
                                 .flex()
                                 .min_w_0()
-                                .text_size(px(12.5))
+                                .text_size(px(13.))
                                 .child(
                                     div()
                                         .flex_shrink_0()
                                         .max_w(relative(0.75))
-                                        .truncate()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(to_hsla(th.foreground))
-                                        .child(title),
+                                        .one_line(title)
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(to_hsla(th.foreground)),
                                 )
-                                .children(route.map(|r| {
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_color(to_hsla(th.muted))
-                                        .child(r)
-                                })),
+                                .children(route.map(|r| div().flex_1().one_line(r).text_color(to_hsla(th.muted)))),
                         )
-                        .child(
-                            div()
-                                .truncate()
-                                .text_size(px(11.5))
-                                .text_color(to_hsla(th.muted))
-                                .child(body),
-                        ),
+                        .child(div().one_line(body).text_size(px(12.)).text_color(to_hsla(th.muted))),
                 )
                 .child(actions.flex_none().flex().items_center().gap(px(8.)))
                 .into_any_element(),
@@ -4307,19 +4263,6 @@ struct PaintFrame {
     effective_font_size: f32,
     kitty_placements: Vec<ImagePlacement>,
     kitty_images: Vec<(KittyImageKey, Arc<RenderImage>)>,
-}
-
-/// Format a command elapsed time compactly (e.g. `"14s"`, `"2m 15s"`, `"1h 4m"`).
-fn fmt_cmd_duration(secs: u64) -> String {
-    if secs < 60 {
-        format!("{secs}s")
-    } else if secs < 3600 {
-        let (m, s) = (secs / 60, secs % 60);
-        if s == 0 { format!("{m}m") } else { format!("{m}m {s}s") }
-    } else {
-        let (h, m) = (secs / 3600, (secs % 3600) / 60);
-        if m == 0 { format!("{h}h") } else { format!("{h}h {m}m") }
-    }
 }
 
 /// Sanitize and truncate clipboard text for the unsafe-paste confirmation preview.
@@ -5434,108 +5377,48 @@ impl Render for TerminalView {
         });
         // The status bar shows the lock; floating here only while it is hidden.
         let read_only_pill = (self.read_only && !crate::settings::get().show_status_bar).then(|| {
-            div()
-                .id("read-only-pill")
-                .absolute()
-                .top(px(if self.search.is_some() { 58. } else { 12. }))
-                .right(px(16.))
-                .px(px(10.))
-                .h(px(26.))
-                .flex()
-                .items_center()
-                .gap(px(5.))
-                .rounded_full()
-                .bg(crate::theme::surface_elevated(th))
-                .border_1()
-                .border_color(to_hsla(th.ansi[3]).opacity(0.5))
-                .shadow_md()
-                .font_family(".SystemUIFont")
-                .text_size(px(11.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(to_hsla(th.foreground))
-                .cursor_pointer()
-                .occlude()
-                .hover(|d| d.bg(to_hsla(th.surface_hover)))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(crate::ui::icon("lock", 12., to_hsla(th.ansi[3])))
-                .child(tr!("Read-only"))
-                .tooltip(crate::ui::tooltip(tr!("Read-only · ⇧⌘L to allow typing")))
-                .on_click(cx.listener(|v, _, _, cx| v.toggle_read_only(cx)))
+            div().flex().justify_end().child(
+                crate::ui::floating_pill(th)
+                    .id("read-only-pill")
+                    .border_color(to_hsla(th.ansi[3]).opacity(0.5))
+                    .cursor_pointer()
+                    .occlude()
+                    .hover(|d| d.bg(crate::theme::surface_elevated_hover(th)))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(crate::ui::icon("lock", 12., to_hsla(th.ansi[3])))
+                    .child(div().one_line(tr!("Read-only")))
+                    .tooltip(crate::ui::tooltip(tr!("Read-only · ⇧⌘L to allow typing")))
+                    .on_click(cx.listener(|v, _, _, cx| v.toggle_read_only(cx))),
+            )
         });
         let secure_input_pill = self.secure_input_on.then(|| {
-            let top_px =
-                if self.search.is_some() { 58. } else { 12. } + if read_only_pill.is_some() { 34. } else { 0. };
-            div()
-                .id("secure-input-pill")
-                .absolute()
-                .top(px(top_px))
-                .right(px(16.))
-                .px(px(10.))
-                .h(px(26.))
-                .flex()
-                .items_center()
-                .gap(px(5.))
-                .rounded_full()
-                .bg(crate::theme::surface_elevated(th))
-                .border_1()
-                .border_color(to_hsla(th.ansi[2]).opacity(0.5))
-                .shadow_md()
-                .font_family(".SystemUIFont")
-                .text_size(px(11.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(to_hsla(th.foreground))
-                .child(crate::ui::icon("key", 12., to_hsla(th.ansi[2])))
-                .child(tr!("Secure input"))
-                .tooltip(crate::ui::tooltip(tr!(
-                    "macOS Secure Keyboard Input is on: other apps can't read what you type here."
-                )))
+            div().flex().justify_end().child(
+                crate::ui::floating_pill(th)
+                    .id("secure-input-pill")
+                    .child(crate::ui::icon("key", 12., to_hsla(th.ansi[2])))
+                    .child(div().one_line(tr!("Secure input")))
+                    .tooltip(crate::ui::tooltip(tr!(
+                        "macOS Secure Keyboard Input is on: other apps can't read what you type here."
+                    ))),
+            )
         });
         let font_zoom_pill = (self.font_size_delta.abs() > 0.01).then(|| {
             let st = crate::settings::get();
             let (_, eff_size) = self.effective_font(&st);
-            div()
+            crate::ui::floating_pill(th)
                 .id("font-zoom-pill")
-                .absolute()
-                .bottom(px(14.))
-                .left(px(16.))
-                .px(px(9.))
-                .h(px(24.))
-                .flex()
-                .items_center()
-                .gap(px(5.))
-                .rounded_full()
-                .bg(crate::theme::surface_elevated(th))
-                .border_1()
-                .border_color(crate::theme::hairline_strong(th))
-                .shadow_md()
-                .font_family(".SystemUIFont")
-                .text_size(px(11.))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(to_hsla(th.muted))
                 .cursor_pointer()
                 .occlude()
-                .hover(|d| d.bg(to_hsla(th.surface_hover)).text_color(to_hsla(th.foreground)))
+                .hover(|d| d.bg(crate::theme::surface_elevated_hover(th)))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(format!("{} pt · ⌘0", eff_size.round() as i32))
+                .child(div().one_line(format!("{} pt · ⌘0", eff_size.round() as i32)))
                 .on_click(cx.listener(|v, _, _, cx| v.zoom_reset(cx)))
         });
-        let notice_bottom = if scrolled_up || self.font_size_delta.abs() > 0.01 {
-            px(48.)
-        } else {
-            px(14.)
-        };
         let clipboard_ask = self
             .pending_clipboard
             .as_ref()
-            .map(|p| self.render_clipboard_ask(p, notice_bottom, th, cx));
-        let clipboard_notice = self.render_clipboard_notice(
-            if clipboard_ask.is_some() {
-                notice_bottom + px(58.)
-            } else {
-                notice_bottom
-            },
-            th,
-        );
+            .map(|p| self.render_clipboard_ask(p, th, cx));
+        let clipboard_notice = self.render_clipboard_notice(th);
         let paste_modal = self
             .pending_paste
             .as_ref()
@@ -5558,17 +5441,21 @@ impl Render for TerminalView {
                     None => format!("{}", s.total),
                 }
             };
-            div()
+            let ink = if s.total == 0 && !s.searching {
+                crate::theme::tone_text(th.ansi[1], th)
+            } else {
+                to_hsla(th.muted)
+            };
+            let bar = div()
                 .id("search-bar")
-                .absolute()
-                .top(px(12.))
-                .right(px(16.))
                 .w(px(340.))
+                .max_w_full()
+                .min_w_0()
                 .flex()
                 .items_center()
                 .gap(px(4.))
-                .p(px(6.))
-                .rounded(px(10.))
+                .p(px(4.))
+                .rounded(px(12.))
                 .bg(crate::theme::surface_elevated(th))
                 .border_1()
                 .border_color(crate::theme::hairline_strong(th))
@@ -5580,61 +5467,44 @@ impl Render for TerminalView {
                 .when(!status.is_empty(), |d| {
                     d.child(
                         div()
-                            .px(px(6.))
-                            .py(px(2.))
-                            .rounded(px(5.))
-                            .bg(to_hsla(th.surface_hover))
+                            .flex_none()
+                            .px(px(4.))
+                            .whitespace_nowrap()
                             .text_size(px(11.))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(to_hsla(if s.total == 0 && !s.searching {
-                                th.ansi[1]
-                            } else {
-                                th.muted
-                            }))
+                            .text_color(ink)
                             .child(status),
                     )
                 })
                 .child(
-                    crate::ui::icon_btn("s-up", "arrow-up", 26., false).on_click(cx.listener(|v, _, _, cx| {
-                        v.search_step(true);
-                        cx.notify();
-                    })),
+                    pane_icon_btn(th, "s-up", "arrow-up", tr!("Previous match (↑)")).on_click(cx.listener(
+                        |v, _, _, cx| {
+                            v.search_step(true);
+                            cx.notify();
+                        },
+                    )),
                 )
                 .child(
-                    crate::ui::icon_btn("s-down", "arrow-down", 26., false).on_click(cx.listener(|v, _, _, cx| {
-                        v.search_step(false);
-                        cx.notify();
-                    })),
+                    pane_icon_btn(th, "s-down", "arrow-down", tr!("Next match (↓)")).on_click(cx.listener(
+                        |v, _, _, cx| {
+                            v.search_step(false);
+                            cx.notify();
+                        },
+                    )),
                 )
                 .child(
-                    crate::ui::icon_btn("s-close", "close", 26., false)
+                    pane_icon_btn(th, "s-close", "close", tr!("Close (Esc)"))
                         .on_click(cx.listener(|v, _, window, cx| v.close_search(window, cx))),
-                )
+                );
+            div().flex().justify_end().child(bar)
         });
         let scroll_bottom_pill = scrolled_up.then(|| {
-            div()
+            crate::ui::floating_pill(th)
                 .id("scroll-bottom")
-                .absolute()
-                .bottom(px(14.))
-                .right(px(16.))
-                .px(px(10.))
-                .h(px(28.))
-                .flex()
-                .items_center()
-                .gap(px(5.))
-                .rounded_full()
-                .bg(crate::theme::surface_elevated(th))
-                .border_1()
-                .border_color(crate::theme::hairline_strong(th))
-                .shadow_md()
-                .font_family(".SystemUIFont")
-                .text_size(px(11.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(to_hsla(th.foreground))
                 .cursor_pointer()
-                .hover(|d| d.bg(to_hsla(th.surface_hover)))
-                .child(crate::ui::icon("arrow-down", 13., to_hsla(th.accent)))
-                .child(tr!("Jump to bottom"))
+                .hover(|d| d.bg(crate::theme::surface_elevated_hover(th)))
+                .child(crate::ui::icon("arrow-down", 12., to_hsla(th.muted)))
+                .child(div().one_line(tr!("Jump to bottom")))
                 .on_click(cx.listener(|v, _, _, cx| {
                     v.session
                         .term
@@ -5654,30 +5524,48 @@ impl Render for TerminalView {
             } else {
                 shown
             };
-            // In a row of the pane's width: placed on its own, a text that can
-            // be cut is measured without any width and shows only «…».
-            div()
-                .absolute()
-                .bottom(px(8.))
-                .left(px(10.))
-                .right(px(10.))
-                .flex()
-                .child(
-                    div()
-                        .min_w_0()
-                        .max_w(px(520.))
-                        .px(px(8.))
-                        .py(px(3.))
-                        .rounded(px(6.))
-                        .bg(crate::theme::surface_elevated(th))
-                        .border_1()
-                        .border_color(crate::theme::hairline_strong(th))
-                        .text_size(px(11.5))
-                        .text_color(to_hsla(th.foreground))
-                        .truncate()
-                        .child(uri),
-                )
+            // In a row of its own: straight in the column it would stretch
+            // instead of fitting its text.
+            div().flex().child(
+                div()
+                    .max_w(px(520.))
+                    .px(px(8.))
+                    .py(px(4.))
+                    .rounded(px(6.))
+                    .bg(crate::theme::surface_elevated(th))
+                    .border_1()
+                    .border_color(crate::theme::hairline_strong(th))
+                    .text_size(px(12.))
+                    .text_color(to_hsla(th.foreground))
+                    .one_line(uri),
+            )
         });
+        let head = div()
+            .absolute()
+            .top(px(PADDING_Y))
+            .left(px(PADDING_X))
+            .right(px(PADDING_X))
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .children(search_bar)
+            .children(read_only_pill)
+            .children(secure_input_pill);
+        let last_row = (font_zoom_pill.is_some() || scroll_bottom_pill.is_some()).then(|| {
+            div()
+                .flex()
+                .items_center()
+                .children(font_zoom_pill)
+                .child(div().flex_1().min_w(px(8.)))
+                .children(scroll_bottom_pill)
+        });
+        // The clipboard question stays where it is while a notice or a link
+        // shows up over it.
+        let foot = pane_foot()
+            .children(clipboard_notice)
+            .children(hover_uri_pill)
+            .children(clipboard_ask)
+            .children(last_row);
         let incident_band = self.render_incident_band(th, cx);
 
         div()
@@ -5820,20 +5708,47 @@ impl Render for TerminalView {
                         d.child(div().absolute().inset_0().bg(to_hsla(th.foreground).opacity(0.18)))
                     })
                     .children(progress_bar)
-                    .children(read_only_pill)
-                    .children(secure_input_pill)
-                    .children(font_zoom_pill)
-                    .children(clipboard_ask)
-                    .children(clipboard_notice)
-                    .children(search_bar)
-                    .children(scroll_bottom_pill)
-                    .children(hover_uri_pill),
+                    .child(foot)
+                    .child(head),
             )
             .children(incident_band)
             .children(paste_modal)
             .children(menu)
             .into_any_element()
     }
+}
+
+/// What floats at the foot of a pane, one over the other, on the margins of
+/// the terminal's own text.
+fn pane_foot() -> Div {
+    div()
+        .absolute()
+        .bottom(px(PADDING_Y))
+        .left(px(PADDING_X))
+        .right(px(PADDING_X))
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+}
+
+/// A 26 px `ui::icon_btn` on a raised surface of a pane, in the colors of the
+/// pane: it can have a theme of its own.
+fn pane_icon_btn(t: &Theme, id: &'static str, icon_name: &'static str, tip: &'static str) -> Stateful<Div> {
+    let fg = to_hsla(t.foreground);
+    let hover_bg = crate::theme::surface_elevated_hover(t);
+    div()
+        .id(id)
+        .group(id)
+        .flex_none()
+        .size(px(26.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(6.))
+        .cursor_pointer()
+        .hover(move |d| d.bg(hover_bg))
+        .tooltip(crate::ui::tooltip(tip))
+        .child(crate::ui::icon(icon_name, 14., to_hsla(t.muted)).group_hover(id, move |s| s.text_color(fg)))
 }
 
 /// What a key means to a dropped link (see `session::reconnect_choice`):
@@ -5916,44 +5831,19 @@ impl TerminalView {
             crate::remote::restore_local_cursor();
         }
         let accent = to_hsla(th.accent);
-        let accent_fg = crate::theme::accent_text(th);
-        let fg = to_hsla(th.foreground);
         let muted = to_hsla(th.muted);
-        let red = to_hsla(th.ansi[1]);
-        let tool_btn = |id: &'static str, active: bool, danger: bool| {
-            let hover_bg = to_hsla(th.surface_hover);
-            div()
-                .id(id)
-                .flex_none()
-                .h(px(26.))
-                .px(px(9.))
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .rounded(px(6.))
-                .whitespace_nowrap()
-                .text_size(px(12.))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(if danger {
-                    red
-                } else if active {
-                    accent_fg
-                } else {
-                    fg
-                })
-                .when(danger, |d| d.bg(red.opacity(0.14)))
-                .when(active && !danger, |d| d.bg(accent.opacity(0.14)))
-                .cursor_pointer()
-                .hover(move |d| d.bg(hover_bg))
-        };
         // Pane width of the last frame: narrow panes leave out the shortcut
         // hints (⇧⌘C, ⇧⌘V), and the band wraps rather than spill over the
         // pane next to it.
         let band_w = r.viewport.lock().unwrap_or_else(|e| e.into_inner()).0;
         let hints = band_w == 0. || band_w >= 460.;
-        let shortcut = |keys: &'static str| hints.then(|| div().text_size(px(10.5)).text_color(muted).child(keys));
+        let shortcut = |keys: &'static str| hints.then(|| div().text_size(px(11.)).text_color(muted).child(keys));
         let r_paste = r.clone();
         let r_cad = r.clone();
+        let red = to_hsla(th.ansi[1]);
+        let tool = |id: &'static str, icon: &'static str, label: &'static str, on: bool| {
+            crate::ui::toggle_btn(id, icon, Some(label.into()), on)
+        };
         // Which part of the way is encrypted: a quiet shield when all of it,
         // a word when not.
         let encryption = r.encryption.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -5971,7 +5861,7 @@ impl TerminalView {
                 .px(px(6.))
                 .flex()
                 .items_center()
-                .gap(px(5.))
+                .gap(px(6.))
                 .text_size(px(12.))
                 .text_color(muted)
                 .child(crate::ui::icon("shield", 14., color))
@@ -6008,27 +5898,46 @@ impl TerminalView {
             .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
             .on_mouse_move(|_, _, cx| cx.stop_propagation())
             .child(
-                tool_btn("remote-ocr", ocr_mode, false)
-                    .when(ocr_busy, |d| d.opacity(0.6).cursor_default())
-                    .child(crate::ui::icon("scan-text", 14., if ocr_mode { accent_fg } else { fg }))
-                    .child(if ocr_busy { tr!("Reading…") } else { tr!("Copy text") })
-                    .children(shortcut("⇧⌘C"))
-                    .on_click(cx.listener(|v, _, window, cx| {
-                        if v.ocr_busy {
-                            return;
-                        }
-                        v.ocr_mode = !v.ocr_mode;
-                        v.ocr_drag = None;
-                        if let Some(r) = v.active_remote() {
-                            v.sync_remote_cursor(&r, window.mouse_position(), window.is_window_active(), cx);
-                        }
-                        window.focus(&v.focus);
-                        cx.notify();
-                    })),
+                tool(
+                    "remote-ocr",
+                    "scan-text",
+                    if ocr_busy { tr!("Reading…") } else { tr!("Copy text") },
+                    ocr_mode,
+                )
+                .children(shortcut("⇧⌘C"))
+                .when(ocr_busy, crate::ui::disabled)
+                .on_click(cx.listener(|v, _, window, cx| {
+                    if v.ocr_busy {
+                        return;
+                    }
+                    v.ocr_mode = !v.ocr_mode;
+                    v.ocr_drag = None;
+                    if let Some(r) = v.active_remote() {
+                        v.sync_remote_cursor(&r, window.mouse_position(), window.is_window_active(), cx);
+                    }
+                    window.focus(&v.focus);
+                    cx.notify();
+                })),
             )
             .when(!view_only, |d| {
                 let paste = if typing_paste {
-                    tool_btn("remote-cancel-paste", false, true)
+                    // As big as the tools beside it, in the color of what it stops.
+                    div()
+                        .id("remote-cancel-paste")
+                        .flex_none()
+                        .h(px(26.))
+                        .px(px(8.))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .rounded(px(6.))
+                        .whitespace_nowrap()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(crate::theme::tone_text(th.ansi[1], th))
+                        .bg(red.opacity(0.14))
+                        .cursor_pointer()
+                        .hover(move |d| d.bg(red.opacity(0.20)))
                         .child(crate::ui::icon("close", 14., red))
                         .child(tr!("Stop pasting"))
                         .on_click(cx.listener(move |v, _, window, cx| {
@@ -6037,9 +5946,7 @@ impl TerminalView {
                             cx.notify();
                         }))
                 } else {
-                    tool_btn("remote-paste", false, false)
-                        .child(crate::ui::icon("clipboard", 14., fg))
-                        .child(tr!("Paste"))
+                    tool("remote-paste", "clipboard", tr!("Paste"), false)
                         .children(shortcut("⇧⌘V"))
                         .on_click(cx.listener(move |v, _, window, cx| {
                             v.type_clipboard_to_remote(&r_paste, cx);
@@ -6047,9 +5954,7 @@ impl TerminalView {
                         }))
                 };
                 d.child(paste).child(crate::ui::vsep()).child(
-                    tool_btn("remote-cad", false, false)
-                        .child(crate::ui::icon("keyboard", 14., fg))
-                        .child(tr!("Ctrl+Alt+Del"))
+                    tool("remote-cad", "keyboard", tr!("Ctrl+Alt+Del"), false)
                         .tooltip(crate::ui::tooltip(tr!("Send Ctrl+Alt+Del to “{}”", self.origin)))
                         .on_click(cx.listener(move |v, _, window, _| {
                             Self::send_remote(&r_cad, RemoteInput::CtrlAltDel);
@@ -6088,10 +5993,10 @@ impl TerminalView {
                             .px(px(6.))
                             .flex()
                             .items_center()
-                            .gap(px(5.))
+                            .gap(px(6.))
                             .text_size(px(12.))
                             .text_color(muted)
-                            .child(crate::ui::icon("eye", 14., muted))
+                            .child(crate::ui::icon("lock", 14., muted))
                             .child(tr!("View only"))
                             .tooltip(crate::ui::tooltip("⇧⌘L")),
                     )
@@ -6106,55 +6011,41 @@ impl TerminalView {
                         .on_click(cx.listener(|v, _, _, cx| v.request_edit_profile(cx))),
                 )
             });
-        let pill = |id: &'static str, border: Hsla| {
-            div()
-                .id(id)
-                .px(px(10.))
-                .h(px(26.))
-                .flex()
-                .items_center()
-                .gap(px(5.))
-                .rounded_full()
-                .bg(crate::theme::surface_elevated(th))
-                .border_1()
-                .border_color(border)
-                .shadow_md()
-                .font_family(".SystemUIFont")
-                .text_size(px(11.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(fg)
+        let hint = |id: &'static str, border: Hsla, mark: Option<(&'static str, Hsla)>, text: SharedString| {
+            div().flex().justify_center().child(
+                crate::ui::floating_pill(th)
+                    .id(id)
+                    .border_color(border)
+                    .children(mark.map(|(name, color)| crate::ui::icon(name, 12., color)))
+                    .child(div().one_line(text)),
+            )
         };
-        let bottom_center = || {
-            div()
-                .absolute()
-                .bottom(px(14.))
-                .left_0()
-                .right_0()
-                .flex()
-                .justify_center()
-        };
+        let quiet = crate::theme::hairline_strong(th);
         let ocr_hint = (ocr_active && self.clipboard_notice.is_none()).then(|| {
-            bottom_center().child(
-                pill("ocr-hint", accent.opacity(0.55))
-                    .child(crate::ui::icon("scan-text", 12., accent))
-                    .child(tr!("Drag over text to copy · Esc to cancel")),
+            hint(
+                "ocr-hint",
+                quiet,
+                Some(("scan-text", accent)),
+                tr!("Drag over text to copy · Esc to cancel").into(),
             )
         });
         // macOS prepares its text recognition the first time an app uses it.
         let ocr_slow = (self.ocr_slow && !ocr_active && !typing_paste && self.clipboard_notice.is_none()).then(|| {
-            bottom_center().child(
-                pill("ocr-slow", crate::theme::hairline(th))
-                    .child(crate::ui::icon("scan-text", 12., muted))
-                    .child(tr!("macOS is preparing text recognition · Only the first time")),
+            hint(
+                "ocr-slow",
+                quiet,
+                Some(("scan-text", muted)),
+                tr!("macOS is preparing text recognition · Only the first time").into(),
             )
         });
         // Where the clipboard is being typed, and how to stop it.
         let typing_hint = (typing_paste && !ocr_active && self.clipboard_notice.is_none()).then(|| {
             let amber = to_hsla(th.ansi[3]);
-            bottom_center().child(
-                pill("typing-hint", amber.opacity(0.55))
-                    .child(crate::ui::icon("clipboard", 12., amber))
-                    .child(tr!("Typing the clipboard into “{}”… · Esc to stop", self.origin)),
+            hint(
+                "typing-hint",
+                amber.opacity(0.5),
+                Some(("clipboard", amber)),
+                tr!("Typing the clipboard into “{}”… · Esc to stop", self.origin).into(),
             )
         });
         // What an input method is composing: the desktop only gets the result.
@@ -6163,10 +6054,14 @@ impl TerminalView {
             .marked
             .clone()
             .filter(|m| m.chars().any(char::is_alphanumeric) && !ocr_active)
-            .map(|m| bottom_center().child(pill("composing", accent.opacity(0.55)).child(m)));
-        let clipboard_notice = self
-            .render_clipboard_notice(px(14.), th)
-            .filter(|_| composing.is_none());
+            .map(|m| hint("composing", quiet, None, m.into()));
+        let clipboard_notice = self.render_clipboard_notice(th).filter(|_| composing.is_none());
+        let foot = pane_foot()
+            .children(ocr_hint)
+            .children(ocr_slow)
+            .children(typing_hint)
+            .children(composing)
+            .children(clipboard_notice);
         div()
             .id("remote")
             .track_focus(&self.focus)
@@ -6337,11 +6232,7 @@ impl TerminalView {
                         )
                         .size_full(),
                     )
-                    .children(ocr_hint)
-                    .children(ocr_slow)
-                    .children(typing_hint)
-                    .children(composing)
-                    .children(clipboard_notice),
+                    .child(foot),
             )
             .into_any_element()
     }

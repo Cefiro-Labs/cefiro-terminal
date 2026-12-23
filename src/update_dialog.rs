@@ -1,5 +1,5 @@
-//! The Software Update sheet (the header's Update button, Settings ›
-//! Updates › View Update…): what [`crate::updater`] found, with
+//! The Software update sheet (the header's Update button, Settings ›
+//! Updates › View update…): what [`crate::updater`] found, with
 //! its release notes, the download's progress and the way to install it:
 //! restart to update ([`crate::workspace::restart_to_update`]) or, when this
 //! copy can't replace itself, get it from GitHub; once installed, if Cefiro Terminal
@@ -9,8 +9,7 @@
 //! sheet (Later, Esc, ×) never stops what runs, not even an install.
 //!
 //! Also what the header and Settings show of it ([`offer`], [`status`],
-//! [`last_checked`]), the release date in the interface's language
-//! ([`format_day`]), and the release notes' Markdown reduced to headings,
+//! [`last_checked`]), and the release notes' Markdown reduced to headings,
 //! list items, quotes, code and plain text the way GitHub reads it
 //! ([`parse_notes`]).
 
@@ -150,17 +149,7 @@ pub fn status(st: &State) -> (Tone, String) {
 pub fn last_checked(st: &State, now: SystemTime) -> Option<String> {
     let at = st.checked_at?;
     let secs = now.duration_since(at).map_or(0, |d| d.as_secs());
-    Some(tr!("Last checked {when}", when = ago(secs)))
-}
-
-/// How long ago, roughly: "just now", "5 min ago", "3 h ago", "2 d ago".
-fn ago(secs: u64) -> String {
-    match secs {
-        0..60 => tr!("just now").into(),
-        60..3600 => tr!("{n} min ago", n = secs / 60),
-        3600..86400 => tr!("{n} h ago", n = secs / 3600),
-        _ => tr!("{n} d ago", n = secs / 86400),
-    }
+    Some(tr!("Last checked {when}", when = crate::units::ago(secs)))
 }
 
 /// Whole percent of `done` out of `total` (0 when the total is unknown).
@@ -187,28 +176,6 @@ fn published_day(iso: &str) -> Option<(u32, u32, u32)> {
     }
     let (year, month, day) = (day[..4].parse().ok()?, day[5..7].parse().ok()?, day[8..].parse().ok()?);
     ((1..=12).contains(&month) && (1..=31).contains(&day)).then_some((year, month, day))
-}
-
-/// The months' abbreviations, in English (translated where shown).
-const MONTHS: [&str; 12] = [
-    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-];
-
-/// A [`published_day`] as written in the interface's language, which `tr`
-/// translates to ([`crate::i18n::tr`]): `Dec 15, 2026`, `15 dic 2026`.
-fn format_day((year, month, day): (u32, u32, u32), tr: impl Fn(&'static str) -> &'static str) -> String {
-    let month = month
-        .checked_sub(1)
-        .and_then(|m| MONTHS.get(m as usize))
-        .map_or("", |m| tr(m));
-    crate::i18n::fill(
-        tr("{month} {day}, {year}"),
-        &[
-            ("month", month.to_string()),
-            ("day", day.to_string()),
-            ("year", year.to_string()),
-        ],
-    )
 }
 
 /// The release's page, or the list of releases if it has none on GitHub.
@@ -641,29 +608,29 @@ fn notes_view(notes: &[Note], t: &Theme) -> Div {
             .flex()
             .flex_col()
             .gap(px(2.))
-            .text_size(px(12.5))
+            .text_size(px(13.))
             .line_height(px(18.))
             .text_color(to_hsla(t.foreground)),
         |col, note| {
             col.child(match note {
                 Note::Heading(level, text) => div()
-                    .pt(px(if *level <= 3 { 6. } else { 3. }))
-                    .text_size(px(if *level <= 2 { 14. } else { 13. }))
+                    .pt(px(if *level <= 3 { 8. } else { 4. }))
+                    .text_size(px(if *level <= 2 { 15. } else { 13. }))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(text.clone()),
                 Note::Item { depth, marker, text } => div()
                     .w_full()
                     .min_w_0()
                     .flex()
-                    .gap(px(7.))
-                    .pl(px(*depth as f32 * 14.))
+                    .gap(px(8.))
+                    .pl(px(*depth as f32 * 16.))
                     .child(div().flex_none().text_color(muted).child(marker.clone()))
                     .child(div().flex_1().min_w_0().child(text.clone())),
                 Note::Text(text) => div().w_full().min_w_0().child(text.clone()),
                 Note::Quote(text) => div()
                     .w_full()
                     .min_w_0()
-                    .pl(px(10.))
+                    .pl(px(12.))
                     .border_l_2()
                     .border_color(hairline_strong(t))
                     .text_color(muted)
@@ -672,10 +639,10 @@ fn notes_view(notes: &[Note], t: &Theme) -> Div {
                     .w_full()
                     .min_w_0()
                     .font_family(mono_font())
-                    .text_size(px(11.5))
+                    .text_size(px(12.))
                     .text_color(muted)
                     .child(text.clone()),
-                Note::Gap => div().h(px(6.)),
+                Note::Gap => div().h(px(8.)),
             })
         },
     )
@@ -798,18 +765,6 @@ fn headline(text: impl Into<SharedString>) -> Div {
         .child(text.into())
 }
 
-fn muted(text: impl Into<SharedString>) -> Div {
-    div()
-        .text_size(px(12.))
-        .text_color(to_hsla(theme().muted))
-        .child(text.into())
-}
-
-/// A button that looks off and does nothing while `off`.
-fn inert(b: Stateful<Div>, off: bool) -> Stateful<Div> {
-    b.when(off, |b| b.opacity(0.55).cursor_default())
-}
-
 /// Closes the sheet (Later, Done). Never off: closing doesn't stop what
 /// runs, not even an install, whose outcome the header's button shows.
 fn close_btn(id: &'static str, label: &'static str, kind: ButtonKind) -> Stateful<Div> {
@@ -819,11 +774,13 @@ fn close_btn(id: &'static str, label: &'static str, kind: ButtonKind) -> Statefu
 /// A button that starts an update task (check, download): off while
 /// another one runs ([`updater::busy`]), until it ends.
 fn task_btn(id: &'static str, label: &'static str, kind: ButtonKind, busy: bool, run: fn()) -> Stateful<Div> {
-    inert(ui::btn(id, label, kind), busy).on_click(move |_, _, _| {
-        if !busy {
-            run();
-        }
-    })
+    ui::btn(id, label, kind)
+        .on_click(move |_, _, _| {
+            if !busy {
+                run();
+            }
+        })
+        .when(busy, ui::disabled)
 }
 
 impl Render for UpdateDialog {
@@ -836,16 +793,15 @@ impl Render for UpdateDialog {
         // A check the user asked for, also while an update is on offer.
         let checking = st.checking || st.phase == Phase::Checking;
 
-        let mut head = div()
+        let mut head = div().flex_none().p(px(ui::SHEET_X)).flex().flex_col().gap(px(4.));
+        let mut notes = None;
+        let mut below = div()
             .flex_none()
-            .px(px(18.))
-            .pt(px(16.))
-            .pb(px(14.))
+            .px(px(ui::SHEET_X))
+            .pb(px(16.))
             .flex()
             .flex_col()
-            .gap(px(4.));
-        let mut notes = None;
-        let mut below = div().flex_none().px(px(18.)).pb(px(14.)).flex().flex_col().gap(px(8.));
+            .gap(px(8.));
         let mut has_below = false;
         let mut footer = ui::sheet_footer();
 
@@ -858,12 +814,12 @@ impl Render for UpdateDialog {
                                 "Cefiro Terminal {} is available but there is no build for this Mac",
                                 v
                             )))
-                            .child(muted(tr!("You have Cefiro Terminal {}.", current))),
+                            .child(ui::note(tr!("You have Cefiro Terminal {}.", current))),
                         None => head.child(headline(tr!("Cefiro Terminal {} is up to date", current))),
                     }
-                    .children(last_checked(&st, SystemTime::now()).map(muted));
+                    .children(last_checked(&st, SystemTime::now()).map(ui::note));
                     footer = footer
-                        .child(task_btn("upd-check", tr!("Check Now"), ButtonKind::Ghost, busy, || {
+                        .child(task_btn("upd-check", tr!("Check now"), ButtonKind::Ghost, busy, || {
                             updater::check(true)
                         }))
                         .when(st.no_build.is_some(), |f| {
@@ -873,12 +829,12 @@ impl Render for UpdateDialog {
                             )
                         })
                         .child(div().flex_1())
-                        .child(close_btn("upd-done", tr!("Done"), ButtonKind::Primary));
+                        .child(close_btn("upd-done", tr!("Done"), ButtonKind::Secondary));
                 }
                 Phase::Failed => {
                     head = head
                         .child(headline(tr!("Couldn't check for updates")))
-                        .child(muted(tr!("You have Cefiro Terminal {}.", current)));
+                        .child(ui::note(tr!("You have Cefiro Terminal {}.", current)));
                     footer = footer
                         .child(div().flex_1())
                         .child(close_btn("upd-done", tr!("Done"), ButtonKind::Secondary))
@@ -888,11 +844,11 @@ impl Render for UpdateDialog {
                 }
                 // Idle (a check is on its way) or checking.
                 _ => {
-                    head = head.child(muted(tr!("Checking for updates…")).text_size(px(13.)));
+                    head = head.child(ui::note(tr!("Checking for updates…")).text_size(px(13.)));
                     footer =
                         footer
                             .child(div().flex_1())
-                            .child(close_btn("upd-done", tr!("Done"), ButtonKind::Primary));
+                            .child(close_btn("upd-done", tr!("Done"), ButtonKind::Secondary));
                 }
             },
             Some(r) => {
@@ -906,9 +862,9 @@ impl Render for UpdateDialog {
 
                 let mut meta = Vec::new();
                 if let Some(day) = published_day(&r.published_at) {
-                    meta.push(tr!("Published {date}", date = format_day(day, crate::i18n::tr)));
+                    meta.push(tr!("Published {date}", date = crate::units::day(day)));
                 }
-                meta.push(format!("{} MB", mb(r.asset.size)));
+                meta.push(crate::units::size(r.asset.size));
                 if r.prerelease {
                     meta.push(tr!("Pre-release").into());
                 }
@@ -921,29 +877,30 @@ impl Render for UpdateDialog {
                         tr!("Cefiro Terminal {} is installed", r.version)
                     } else {
                         tr!(
-                            "Cefiro Terminal {new} is available — you have {current}",
+                            "Cefiro Terminal {new} is available · you have {current}",
                             new = r.version,
                             current = current
                         )
                     }))
-                    .child(muted(meta.join(" · ")));
+                    .child(ui::note(meta.join(" · ")));
 
                 let parsed = self.notes_of(r);
                 let body = if parsed.is_empty() {
-                    muted(tr!("This release has no notes."))
+                    ui::note(tr!("This release has no notes."))
                 } else {
                     notes_view(parsed, t)
                 };
                 notes = Some(
                     div()
                         .id("update-notes")
-                        .mx(px(18.))
-                        .mb(px(14.))
+                        .mx(px(ui::SHEET_X))
+                        .mb(px(16.))
                         // Shrinks in a small window, so the buttons below stay in view.
                         .max_h(px(280.))
                         .min_h(px(64.))
                         .overflow_y_scroll()
-                        .p(px(12.))
+                        .px(px(16.))
+                        .py(px(12.))
                         .rounded(px(8.))
                         .border_1()
                         .border_color(hairline(t))
@@ -954,18 +911,20 @@ impl Render for UpdateDialog {
                 match st.phase {
                     Phase::Downloading { done, total } => {
                         let frac = if total > 0 { done as f32 / total as f32 } else { 0. };
-                        below = below.child(ui::progress_bar(frac, to_hsla(t.accent))).child(muted(tr!(
-                            "{pct}% · {done} of {total} MB",
-                            pct = percent(done, total),
-                            done = mb(done),
-                            total = mb(total)
-                        )));
+                        below = below
+                            .child(ui::progress_bar(frac, to_hsla(t.accent)))
+                            .child(ui::note(tr!(
+                                "{pct}% · {done} of {total} MB",
+                                pct = percent(done, total),
+                                done = mb(done),
+                                total = mb(total)
+                            )));
                         has_below = true;
                     }
                     Phase::Verifying => {
                         below = below
                             .child(ui::progress_bar(1., to_hsla(t.accent)))
-                            .child(muted(tr!("Verifying…")));
+                            .child(ui::note(tr!("Verifying…")));
                         has_below = true;
                     }
                     Phase::Ready if blocker.is_none() => {
@@ -984,7 +943,7 @@ impl Render for UpdateDialog {
                             }
                             _ => {}
                         }
-                        below = below.child(muted(note).text_size(px(11.5)));
+                        below = below.child(ui::note(note));
                         has_below = true;
                     }
                     _ => {}
@@ -1032,7 +991,7 @@ impl Render for UpdateDialog {
                     // Closing the sheet leaves the download running.
                     Phase::Downloading { .. } => footer
                         .child(
-                            ui::btn("upd-cancel", tr!("Cancel Download"), ButtonKind::Ghost)
+                            ui::btn("upd-cancel", tr!("Cancel download"), ButtonKind::Ghost)
                                 .on_click(|_, _, _| updater::cancel()),
                         )
                         .child(later()),
@@ -1051,20 +1010,18 @@ impl Render for UpdateDialog {
                     }
                     Phase::Ready | Phase::Installing => {
                         let footer = footer
-                            .when(st.phase == Phase::Installing, |f| f.child(muted(tr!("Installing…"))))
+                            .when(st.phase == Phase::Installing, |f| f.child(ui::note(tr!("Installing…"))))
                             .child(later());
                         match blocker {
                             Some(_) if !installing => footer.child(get(page)),
                             _ => footer.child(
-                                inert(
-                                    ui::btn("upd-restart", tr!("Restart to Update"), ButtonKind::Primary),
-                                    installing,
-                                )
-                                .on_click(move |_, window, cx| {
-                                    if !installing {
-                                        window.defer(cx, crate::workspace::restart_to_update);
-                                    }
-                                }),
+                                ui::btn("upd-restart", tr!("Restart to update"), ButtonKind::Primary)
+                                    .on_click(move |_, window, cx| {
+                                        if !installing {
+                                            window.defer(cx, crate::workspace::restart_to_update);
+                                        }
+                                    })
+                                    .when(installing, ui::disabled),
                             ),
                         }
                     }
@@ -1103,7 +1060,7 @@ impl Render for UpdateDialog {
             })
             .child(ui::sheet_title_bar(
                 "download",
-                tr!("Software Update"),
+                tr!("Software update"),
                 ui::sheet_close_btn("upd-x").on_click(|_, window, cx| ui::close_active_modal(window, cx)),
             ))
             .child(head)
@@ -1118,10 +1075,9 @@ impl Render for UpdateDialog {
 mod tests {
     // Not `super::*`: gpui's `test` attribute would shadow the built-in one.
     use super::{
-        MONTHS, Note, OfferKind, RELEASES_PAGE, Tone, ago, format_day, inline_text, last_checked, mb, offer,
-        parse_notes, percent, published_day, release_page, status,
+        Note, OfferKind, RELEASES_PAGE, Tone, inline_text, last_checked, mb, offer, parse_notes, percent,
+        published_day, release_page, status,
     };
-    use crate::i18n::{Lang, tr_in};
     use crate::updater::{Asset, Phase, Release, State};
     use std::time::{Duration, SystemTime};
 
@@ -1241,13 +1197,6 @@ mod tests {
 
     #[test]
     fn times_sizes_and_dates() {
-        assert_eq!(ago(0), tr!("just now"));
-        assert_eq!(ago(59), tr!("just now"));
-        assert_eq!(ago(60), tr!("{n} min ago", n = 1));
-        assert_eq!(ago(3599), tr!("{n} min ago", n = 59));
-        assert_eq!(ago(7200), tr!("{n} h ago", n = 2));
-        assert_eq!(ago(3 * 86400 + 5), tr!("{n} d ago", n = 3));
-
         let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
         let checked = State {
             checked_at: Some(t0),
@@ -1291,22 +1240,6 @@ mod tests {
         assert_eq!(release_page(&r), r.html_url);
         r.html_url = "javascript:alert(1)".into();
         assert_eq!(release_page(&r), RELEASES_PAGE);
-    }
-
-    #[test]
-    fn dates_in_each_language() {
-        let en = |s| tr_in(Lang::English, s);
-        let es = |s| tr_in(Lang::Spanish, s);
-        assert_eq!(format_day((2026, 12, 15), en), "Dec 15, 2026");
-        assert_eq!(format_day((2026, 12, 15), es), "15 dic 2026");
-        assert_eq!(format_day((2027, 1, 5), en), "Jan 5, 2027");
-        assert_eq!(format_day((2027, 1, 5), es), "5 ene 2027");
-        assert_eq!(format_day((2026, 9, 1), es), "1 sept 2026");
-        // Every month has its Spanish abbreviation.
-        for m in MONTHS {
-            let t = es(m);
-            assert!(t != m && t.chars().all(char::is_lowercase), "{m} → {t}");
-        }
     }
 
     #[test]

@@ -26,12 +26,21 @@ pub struct IdentityInfo {
     pub label: String,
     /// E-mail addresses in the certificate, if any.
     pub detail: String,
-    /// Expiration date (`YYYY-MM-DD`), if parsed from the certificate.
-    pub expires: String,
+    /// Expiration date (year, month, day), if parsed from the certificate.
+    pub expires: Option<(u32, u32, u32)>,
     /// Whether the certificate's `notAfter` date is in the past.
     pub expired: bool,
     /// The certificate, DER: how the identity is found again to export it.
     pub der: Vec<u8>,
+}
+
+impl IdentityInfo {
+    /// Whether what its row shows contains `query`, in lower case.
+    pub fn matches(&self, query: &str) -> bool {
+        self.label.to_lowercase().contains(query)
+            || self.detail.to_lowercase().contains(query)
+            || (self.expires).is_some_and(|d| crate::units::day(d).to_lowercase().contains(query))
+    }
 }
 
 /// A Keychain identity, exported.
@@ -177,10 +186,8 @@ pub fn list() -> Result<Vec<IdentityInfo>, String> {
             continue;
         }
         let not_after = cert_not_after(&der);
-        let (expires, expired) = match not_after {
-            Some((y, m, d)) => (format!("{y:04}-{m:02}-{d:02}"), (y, m, d) < today),
-            None => (String::new(), false),
-        };
+        let expires = not_after.map(|(y, m, d)| (y as u32, u32::from(m), u32::from(d)));
+        let expired = not_after.is_some_and(|date| date < today);
         out.push(IdentityInfo {
             label: cert.subject_summary(),
             detail: cert.email_addresses().unwrap_or_default().join(", "),

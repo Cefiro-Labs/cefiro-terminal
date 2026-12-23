@@ -13,12 +13,24 @@ use crate::settings::{self, CursorKind, FontWeightChoice, RightClick, Settings};
 use crate::text_input::{InputEvent, TextInput};
 use crate::theme::{
     Rgb, THEMES, Theme, ensure_min_contrast, hairline, hairline_strong, is_light, surface_elevated, theme, to_hsla,
+    tone_text,
 };
-use crate::ui::{self, ButtonKind};
+use crate::ui::{self, ButtonKind, OneLine};
 
 /// Window height (points) from which the preview stays pinned above the page;
 /// below it the sheet is too short and the preview scrolls with the page.
 const PINNED_PREVIEW_MIN_H: f32 = 560.;
+
+/// Width of the sheet: the page beside the rail is 510 wide without its
+/// margins, so the three columns of the theme gallery are 162 exactly.
+const SHEET_W: f32 = 744.;
+/// Tall enough for the VPN gateways page without scrolling (see
+/// [`crate::vm_monitor`]).
+const SHEET_H: f32 = 632.;
+/// Margin around a page and the preview.
+const PAGE_X: f32 = 20.;
+/// Gap between the cards of the theme gallery.
+const THEME_GAP: f32 = 12.;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -136,7 +148,7 @@ pub struct SettingsDialog {
     /// Saved connections with a theme of their own (read when the sheet opens).
     profile_themes: usize,
     /// The updater's state last drawn ([`crate::updater::generation`]), and
-    /// whether an update was on offer then (the rail's badge).
+    /// whether an update was on offer then (the rail's dot).
     updates_seen: u64,
     update_offered: bool,
     focus: FocusHandle,
@@ -153,9 +165,9 @@ fn change(f: impl FnOnce(&mut Settings), cx: &mut App) {
 fn confirm_clear_history(window: &mut Window, cx: &mut App) {
     let answer = window.prompt(
         PromptLevel::Warning,
-        tr!("Delete all saved terminal snapshots?"),
+        tr!("Clear the saved terminal history?"),
         Some(tr!("Open terminals and text logs are unaffected.")),
-        &[tr!("Delete"), tr!("Cancel")],
+        &[tr!("Clear history"), tr!("Cancel")],
         cx,
     );
     window
@@ -168,90 +180,73 @@ fn confirm_clear_history(window: &mut Window, cx: &mut App) {
                 .spawn(async { crate::state::clear_history() })
                 .await;
             let _ = cx.update(|window, cx| {
-                let msg = result.err().unwrap_or_else(|| tr!("Saved history cleared.").into());
+                let msg = result.err().unwrap_or_else(|| tr!("Saved history cleared").into());
                 let _answer = window.prompt(PromptLevel::Info, &msg, None, &[tr!("OK")], cx);
             });
         })
         .detach();
 }
 
-fn setting_row(title: &'static str, subtitle: Option<&'static str>, control: impl IntoElement) -> Div {
-    let t = theme();
+/// The page of a tab: its groups in a column.
+fn page() -> Div {
+    div().w_full().min_w_0().p(px(PAGE_X)).flex().flex_col().gap(px(20.))
+}
+
+/// A heading and what goes under it.
+fn group(title: impl Into<SharedString>, body: impl IntoElement) -> Div {
+    div().w_full().min_w_0().child(ui::section_heading(title)).child(body)
+}
+
+/// Name and explanation of a setting.
+fn setting_label(title: &'static str, subtitle: Option<&'static str>) -> Div {
     div()
-        .w_full()
         .min_w_0()
-        .px(px(14.))
-        .py(px(11.))
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .child(
+            div()
+                .w_full()
+                .text_size(px(13.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(to_hsla(theme().foreground))
+                .child(title),
+        )
+        .when_some(subtitle, |d, sub| d.child(ui::note(sub).w_full()))
+}
+
+fn setting_row(title: &'static str, subtitle: Option<&'static str>, control: impl IntoElement) -> Div {
+    ui::card_row()
         .flex()
         .items_center()
         .justify_between()
-        .gap(px(14.))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap(px(2.))
-                .child(
-                    div()
-                        .w_full()
-                        .text_size(px(13.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(to_hsla(t.foreground))
-                        .child(title),
-                )
-                .when_some(subtitle, |d, sub| {
-                    d.child(
-                        div()
-                            .w_full()
-                            .text_size(px(11.5))
-                            .text_color(to_hsla(t.muted))
-                            .child(sub),
-                    )
-                }),
-        )
+        .gap(px(16.))
+        .child(setting_label(title, subtitle).flex_1())
         .child(div().flex_none().child(control))
 }
 
 fn setting_row_stacked(title: &'static str, subtitle: Option<&'static str>, control: impl IntoElement) -> Div {
-    let t = theme();
-    div()
-        .w_full()
-        .min_w_0()
-        .px(px(14.))
-        .py(px(11.))
+    ui::card_row()
         .flex()
         .flex_col()
-        .gap(px(9.))
-        .child(
-            div()
-                .w_full()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap(px(2.))
-                .child(
-                    div()
-                        .w_full()
-                        .text_size(px(13.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(to_hsla(t.foreground))
-                        .child(title),
-                )
-                .when_some(subtitle, |d, sub| {
-                    d.child(
-                        div()
-                            .w_full()
-                            .text_size(px(11.5))
-                            .text_color(to_hsla(t.muted))
-                            .child(sub),
-                    )
-                }),
-        )
+        .gap(px(8.))
+        .child(setting_label(title, subtitle).w_full())
         .child(div().w_full().min_w_0().child(control))
 }
 
+/// A setting that is on or off; `flip` changes it.
+fn setting_switch(
+    id: &'static str,
+    on: bool,
+    title: &'static str,
+    subtitle: &'static str,
+    flip: impl Fn(&mut Settings) + 'static,
+) -> Div {
+    ui::card_row().child(ui::switch_row(id, on, title, Some(subtitle)).on_click(move |_, _, cx| change(&flip, cx)))
+}
+
+/// A value between its − and + buttons. As wide as the longest value there
+/// is, so the steppers of a card line up.
 fn stepper(
     id: &'static str,
     value: String,
@@ -262,37 +257,57 @@ fn stepper(
     let step_btn = |bid: SharedString, icon_name: &'static str| {
         div()
             .id(bid)
-            .size(px(28.))
+            .size(px(26.))
             .flex()
             .items_center()
             .justify_center()
             .cursor_pointer()
             .hover(|d| d.bg(to_hsla(t.surface_hover)))
-            .child(ui::icon(icon_name, 13., to_hsla(t.foreground)))
+            .child(ui::icon(icon_name, 14., to_hsla(t.foreground)))
     };
+    // The hover of the buttons is rounded like the box: it isn't clipped to it.
     div()
         .flex()
         .items_center()
-        .rounded(px(7.))
-        .overflow_hidden()
+        .rounded(px(6.))
         .bg(to_hsla(t.surface))
         .border_1()
         .border_color(hairline_strong(t))
-        .child(step_btn(format!("{id}-minus").into(), "minus").on_click(move |_, _, cx| minus(cx)))
+        .child(
+            step_btn(format!("{id}-minus").into(), "minus")
+                .rounded_l(px(5.))
+                .on_click(move |_, _, cx| minus(cx)),
+        )
         .child(div().w(px(1.)).h(px(16.)).bg(hairline(t)))
         .child(
             div()
-                .min_w(px(48.))
+                .min_w(px(76.))
                 .px(px(8.))
                 .flex()
                 .justify_center()
-                .text_size(px(12.5))
+                .text_size(px(13.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(to_hsla(t.foreground))
                 .child(value),
         )
         .child(div().w(px(1.)).h(px(16.)).bg(hairline(t)))
-        .child(step_btn(format!("{id}-plus").into(), "plus").on_click(move |_, _, cx| plus(cx)))
+        .child(
+            step_btn(format!("{id}-plus").into(), "plus")
+                .rounded_r(px(5.))
+                .on_click(move |_, _, cx| plus(cx)),
+        )
+}
+
+/// Goes over a card with a gradient in it, as its next sibling: gpui clips to
+/// the square, not to the rounded corners, so this ring of the sheet's own
+/// color covers what sticks out of them.
+fn corner_cover() -> Div {
+    div()
+        .absolute()
+        .inset(px(-4.))
+        .rounded(px(12.))
+        .border_4()
+        .border_color(to_hsla(theme().surface))
 }
 
 /// The theme the Appearance page is choosing: with automatic light/dark,
@@ -349,12 +364,13 @@ fn terminal_preview(th: &'static Theme, st: &Settings) -> Div {
             .size_full(),
         )
     });
-    div()
+    let cover = gradient.is_some().then(corner_cover);
+    let sample = div()
         .relative()
         .w_full()
         .max_h(px(160.))
         .overflow_hidden()
-        .rounded(px(10.))
+        .rounded(px(8.))
         .border_1()
         .border_color(hairline_strong(theme()))
         .bg(to_hsla(th.background))
@@ -399,11 +415,164 @@ fn terminal_preview(th: &'static Theme, st: &Settings) -> Div {
                         .child(cursor),
                 )
                 .child(
-                    div().pt(px(6.)).flex().gap(px(3.)).children(
+                    div().pt(px(6.)).flex().gap(px(4.)).children(
                         th.ansi
                             .iter()
                             .map(|c| div().w(px(14.)).h(px(6.)).rounded(px(2.)).bg(to_hsla(*c))),
                     ),
+                ),
+        );
+    div().relative().w_full().child(sample).children(cover)
+}
+
+/// A theme of the gallery: a picture of it, its name and, with a gradient,
+/// the name of its effect. The chosen one has a ring and a check.
+fn theme_card(
+    ix: usize,
+    th: &'static Theme,
+    gradient: Option<&'static crate::gradients::GradientPreset>,
+    on: bool,
+    st: &Settings,
+    choose: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Div {
+    let t = theme();
+    let caption = div()
+        .px(px(12.))
+        .py(px(8.))
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .border_t_1()
+        .border_color(hairline(t))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex_1()
+                        .one_line(th.name)
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(to_hsla(if on { t.foreground } else { t.muted })),
+                )
+                .child(div().size(px(6.)).flex_none().rounded_full().bg(to_hsla(th.accent))),
+        )
+        .when_some(gradient, |d, g| {
+            d.child(
+                div()
+                    .one_line(crate::i18n::tr(g.effect_label))
+                    .text_size(px(11.))
+                    .text_color(to_hsla(t.muted)),
+            )
+        });
+    let card = div()
+        .id(("theme", ix))
+        .w_full()
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .rounded(px(8.))
+        .cursor_pointer()
+        .border_1()
+        .border_color(hairline_strong(t))
+        .bg(surface_elevated(t))
+        .when(!on, |d| d.hover(|d| d.border_color(to_hsla(t.foreground).opacity(0.3))))
+        .child(match gradient {
+            Some(g) => gradient_picture(g, th, st),
+            None => solid_picture(th),
+        })
+        .child(caption)
+        .on_click(choose);
+    let accent = to_hsla(t.accent);
+    div()
+        .relative()
+        .w_full()
+        .min_w_0()
+        .child(card)
+        .when(gradient.is_some(), |d| d.child(corner_cover()))
+        .when(on, |d| {
+            // Over the border and one point around it, so choosing a theme moves nothing.
+            d.child(
+                div()
+                    .absolute()
+                    .inset(px(-1.))
+                    .rounded(px(9.))
+                    .border_2()
+                    .border_color(accent),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top(px(8.))
+                    .right(px(8.))
+                    .size(px(16.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .bg(accent)
+                    .child(ui::icon("check", 12., crate::theme::on_accent(t))),
+            )
+        })
+}
+
+fn gradient_picture(preset: &'static crate::gradients::GradientPreset, th: &'static Theme, st: &Settings) -> Div {
+    let paint = crate::gradients::GradientPaint {
+        preset,
+        dir: st.gradient_direction,
+        with_effect: st.gradient_effect,
+        base_bg: th.background,
+        intensity: 1.0,
+        scale: 0.55,
+    };
+    div()
+        .w_full()
+        .h(px(76.))
+        .overflow_hidden()
+        .rounded_t(px(7.))
+        .bg(to_hsla(th.background))
+        .child(
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, cx| crate::gradients::paint_gradient(bounds, paint, window, cx),
+            )
+            .size_full(),
+        )
+}
+
+/// A tiny terminal in the colors of `th`.
+fn solid_picture(th: &'static Theme) -> Div {
+    let dot = |c: Rgb| div().size(px(6.)).rounded_full().bg(to_hsla(c));
+    let word = |w: f32, c: Rgb| div().w(px(w)).h(px(4.)).rounded_full().bg(to_hsla(c));
+    let row = || div().flex().gap(px(4.));
+    div()
+        .w_full()
+        .h(px(56.))
+        .p(px(12.))
+        .flex()
+        .flex_col()
+        .justify_between()
+        .rounded_t(px(7.))
+        .bg(to_hsla(th.background))
+        .child(
+            row()
+                .child(dot(th.ansi[1]))
+                .child(dot(th.ansi[3]))
+                .child(dot(th.ansi[2])),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(row().child(word(26., th.ansi[2])).child(word(46., th.foreground)))
+                .child(
+                    row()
+                        .child(word(18., th.ansi[4]))
+                        .child(word(34., th.ansi[5]))
+                        .child(word(22., th.muted)),
                 ),
         )
 }
@@ -448,31 +617,6 @@ fn query_vm_state() -> VmState {
         })
         .collect();
     VmState::Running { status: st, tunnels }
-}
-
-fn format_uptime(secs: u64) -> String {
-    let mins = secs / 60;
-    if mins == 0 {
-        tr!("less than a minute").into()
-    } else if mins < 60 {
-        format!("{mins} min")
-    } else if mins < 24 * 60 {
-        let h = mins / 60;
-        let m = mins % 60;
-        if m == 0 {
-            format!("{h} h")
-        } else {
-            format!("{h} h {m} min")
-        }
-    } else {
-        let d = mins / (24 * 60);
-        let h = (mins % (24 * 60)) / 60;
-        if h == 0 {
-            format!("{d} d")
-        } else {
-            format!("{d} d {h} h")
-        }
-    }
 }
 
 impl SettingsDialog {
@@ -634,7 +778,7 @@ impl SettingsDialog {
     }
 
     /// Redraws when the update state changed and it shows: on the Updates
-    /// page, or in the rail's badge. On that page also every 30 s, for
+    /// page, or in the rail's dot. On that page also every 30 s, for
     /// "Last checked …".
     fn sync_updates(&mut self, tick: u32, cx: &mut Context<Self>) {
         let generation = crate::updater::generation();
@@ -671,25 +815,17 @@ impl SettingsDialog {
             t.name
         };
 
-        let auto_mode_card = div()
-            .w_full()
-            .min_w_0()
-            .child(ui::section_heading(tr!("APPEARANCE MODE")))
-            .child(
+        let auto_mode_card =
+            group(
+                tr!("Appearance mode"),
                 ui::card()
-                    .child(
-                        div().w_full().min_w_0().px(px(14.)).py(px(11.)).child(
-                            ui::switch_row(
-                                "auto-theme",
-                                st.auto_theme,
-                                tr!("Match macOS appearance"),
-                                Some(tr!(
-                                    "Automatically switches between a dark and a light theme with macOS"
-                                )),
-                            )
-                            .on_click(|_, _, cx| change(|s| s.auto_theme = !s.auto_theme, cx)),
-                        ),
-                    )
+                    .child(setting_switch(
+                        "auto-theme",
+                        st.auto_theme,
+                        tr!("Match macOS appearance"),
+                        tr!("Automatically switches between a dark and a light theme with macOS"),
+                        |s| s.auto_theme = !s.auto_theme,
+                    ))
                     .when(st.auto_theme, |card| {
                         let dark_label = tr!("Dark: {}", st.dark_theme);
                         let light_label = tr!("Light: {}", st.light_theme);
@@ -750,7 +886,7 @@ impl SettingsDialog {
                     let pct = (v * 100.0).round() as u8;
                     let on = (st.gradient_intensity - v).abs() < 0.03;
                     d.child(
-                        ui::chip(SharedString::from(format!("gi-{pct}")), format!("{pct}%"), on)
+                        ui::chip(SharedString::from(format!("gi-{pct}")), crate::units::percent(pct), on)
                             .on_click(move |_, _, cx| change(|s| s.gradient_intensity = v, cx)),
                     )
                 },
@@ -770,355 +906,104 @@ impl SettingsDialog {
                         )
                     });
 
-            let active_meta = format!(
-                "{:02}/{} · {} · {}",
-                g.index,
-                crate::gradients::GRADIENTS.len(),
-                g.name,
-                crate::i18n::tr(g.effect_label)
-            );
+            let active_meta = format!("{} · {}", g.name, crate::i18n::tr(g.effect_label));
+            let last = g.stops.len() - 1;
+            let stops = g.stops.into_iter().enumerate().map(|(i, c)| {
+                div()
+                    .flex_1()
+                    .h_full()
+                    .when(i == 0, |d| d.rounded_l(px(4.)))
+                    .when(i == last, |d| d.rounded_r(px(4.)))
+                    .bg(to_hsla(c))
+            });
 
-            div()
-                .w_full()
-                .min_w_0()
-                .child(ui::section_heading(tr!("GRADIENT SETTINGS")))
-                .child(
-                    ui::card()
-                        .child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .px(px(14.))
-                                .py(px(10.))
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(12.))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(8.))
-                                        .child(div().size(px(8.)).flex_none().rounded_full().bg(to_hsla(t.accent)))
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .overflow_hidden()
-                                                .whitespace_nowrap()
-                                                .text_ellipsis()
-                                                .font_family(crate::theme::mono_font())
-                                                .text_size(px(11.))
-                                                .text_color(to_hsla(t.muted))
-                                                .child(active_meta),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .flex()
-                                        .h(px(10.))
-                                        .w(px(68.))
-                                        .rounded(px(3.))
-                                        .overflow_hidden()
-                                        .children(g.stops.into_iter().map(|c| div().flex_1().h_full().bg(to_hsla(c)))),
-                                ),
-                        )
-                        .child(ui::divider())
-                        .child(setting_row_stacked(
-                            tr!("Intensity in the terminal"),
-                            Some(tr!(
-                                "Blends the gradient over the theme background to keep contrast while typing"
-                            )),
-                            intensities,
-                        ))
-                        .child(ui::divider())
-                        .child(setting_row(tr!("Direction"), None, dirs))
-                        .child(ui::divider())
-                        .child(
-                            div().w_full().min_w_0().px(px(14.)).py(px(11.)).child(
-                                ui::switch_row(
-                                    "grad-effect",
-                                    st.gradient_effect,
-                                    tr!("Procedural texture effect"),
-                                    Some(tr!(
-                                        "Each theme's native vector pattern (fluted glass, CRT, dither, lines…)"
-                                    )),
-                                )
-                                .on_click(|_, _, cx| change(|s| s.gradient_effect = !s.gradient_effect, cx)),
-                            ),
-                        ),
-                )
-        });
-
-        let mut grad_grid = div().flex().flex_wrap().gap(px(10.));
-        let mut solid_dark_grid = div().flex().flex_wrap().gap(px(10.));
-        let mut solid_light_grid = div().flex().flex_wrap().gap(px(10.));
-
-        for (i, th) in THEMES.iter().enumerate() {
-            let on = th.name == selected_name;
-            let name = th.name;
-
-            if let Some(g) = th.gradient.and_then(crate::gradients::by_id) {
-                if self.theme_filter == ThemeFilter::Solid {
-                    continue;
-                }
-                let paint_cfg = crate::gradients::GradientPaint {
-                    preset: g,
-                    dir: st.gradient_direction,
-                    with_effect: st.gradient_effect,
-                    base_bg: th.background,
-                    intensity: 1.0,
-                    scale: 0.55,
-                };
-
-                let mut swatch_bar = div().w_full().h(px(3.5)).flex().flex_row();
-                for c in g.stops {
-                    swatch_bar = swatch_bar.child(div().flex_1().h_full().bg(to_hsla(c)));
-                }
-
-                let preview = div()
-                    .relative()
-                    .w_full()
-                    .h(px(76.))
-                    .overflow_hidden()
-                    .bg(to_hsla(th.background))
+            group(
+                tr!("Gradient settings"),
+                ui::card()
                     .child(
-                        canvas(
-                            |_, _, _| {},
-                            move |bounds, _, window, cx| {
-                                crate::gradients::paint_gradient(bounds, paint_cfg, window, cx);
-                            },
-                        )
-                        .size_full(),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .top(px(6.))
-                            .left(px(6.))
-                            .px(px(5.))
-                            .py(px(1.))
-                            .rounded(px(4.))
-                            .bg(black().opacity(0.46))
-                            .font_family(crate::theme::mono_font())
-                            .text_size(px(9.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(white().opacity(0.92))
-                            .child(format!("{:02}", g.index)),
-                    )
-                    .when(on, |d| {
-                        d.child(
-                            div()
-                                .absolute()
-                                .top(px(6.))
-                                .right(px(6.))
-                                .size(px(16.))
-                                .rounded_full()
-                                .bg(to_hsla(t.accent))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(ui::icon("check", 10., crate::theme::on_accent(t))),
-                        )
-                    });
-
-                let card = div()
-                    .id(("theme", i))
-                    .w(px(154.))
-                    .flex()
-                    .flex_col()
-                    .overflow_hidden()
-                    .rounded(px(10.))
-                    .cursor_pointer()
-                    .border_1()
-                    .border_color(if on { to_hsla(t.accent) } else { hairline_strong(t) })
-                    .bg(surface_elevated(t))
-                    .hover(|d| d.border_color(to_hsla(t.accent).opacity(0.68)))
-                    .child(preview)
-                    .child(swatch_bar)
-                    .child(
-                        div()
-                            .px(px(9.))
-                            .py(px(7.))
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(6.))
-                                    .child(
-                                        div()
-                                            .text_size(px(12.))
-                                            .font_weight(if on { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
-                                            .text_color(to_hsla(if on { t.foreground } else { t.muted }))
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .text_ellipsis()
-                                            .child(name),
-                                    )
-                                    .child(div().size(px(6.)).flex_shrink_0().rounded_full().bg(to_hsla(th.accent))),
-                            )
-                            .child(
-                                div()
-                                    .font_family(crate::theme::mono_font())
-                                    .text_size(px(11.))
-                                    .text_color(to_hsla(t.muted))
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .child(crate::i18n::tr(g.effect_label)),
-                            ),
-                    )
-                    .on_click(move |_, _, cx| {
-                        change(
-                            |s| {
-                                if auto_theme {
-                                    match slot {
-                                        ThemeSlot::Dark => s.dark_theme = name.to_string(),
-                                        ThemeSlot::Light => s.light_theme = name.to_string(),
-                                    }
-                                } else {
-                                    s.theme = name.to_string();
-                                }
-                            },
-                            cx,
-                        )
-                    });
-
-                grad_grid = grad_grid.child(card);
-            } else {
-                if self.theme_filter == ThemeFilter::Gradient {
-                    continue;
-                }
-                let card = div()
-                    .id(("theme", i))
-                    .w(px(154.))
-                    .flex()
-                    .flex_col()
-                    .overflow_hidden()
-                    .rounded(px(10.))
-                    .cursor_pointer()
-                    .border_1()
-                    .border_color(if on { to_hsla(t.accent) } else { hairline_strong(t) })
-                    .bg(surface_elevated(t))
-                    .hover(|d| d.border_color(to_hsla(t.accent).opacity(0.65)))
-                    // Mini terminal preview
-                    .child(
-                        div()
-                            .w_full()
-                            .h(px(54.))
-                            .px(px(10.))
-                            .py(px(8.))
-                            .bg(to_hsla(th.background))
-                            .flex()
-                            .flex_col()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .gap(px(4.))
-                                            .child(div().size(px(6.)).rounded_full().bg(to_hsla(th.ansi[1])))
-                                            .child(div().size(px(6.)).rounded_full().bg(to_hsla(th.ansi[3])))
-                                            .child(div().size(px(6.)).rounded_full().bg(to_hsla(th.ansi[2]))),
-                                    )
-                                    .when(on, |d| {
-                                        d.child(
-                                            div()
-                                                .size(px(16.))
-                                                .rounded_full()
-                                                .bg(to_hsla(t.accent))
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .child(ui::icon("check", 10., crate::theme::on_accent(t))),
-                                        )
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(4.))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .gap(px(4.))
-                                            .child(div().w(px(26.)).h(px(4.)).rounded_full().bg(to_hsla(th.ansi[2])))
-                                            .child(
-                                                div().w(px(46.)).h(px(4.)).rounded_full().bg(to_hsla(th.foreground)),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .gap(px(4.))
-                                            .child(div().w(px(18.)).h(px(4.)).rounded_full().bg(to_hsla(th.ansi[4])))
-                                            .child(div().w(px(34.)).h(px(4.)).rounded_full().bg(to_hsla(th.ansi[5])))
-                                            .child(div().w(px(22.)).h(px(4.)).rounded_full().bg(to_hsla(th.muted))),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .px(px(10.))
-                            .py(px(7.))
+                        ui::card_row()
                             .flex()
                             .items_center()
-                            .justify_between()
-                            .border_t_1()
-                            .border_color(hairline(t))
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .font_weight(if on { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
-                                    .text_color(to_hsla(if on { t.foreground } else { t.muted }))
-                                    .child(name),
-                            )
-                            .child(div().size(px(6.)).rounded_full().bg(to_hsla(th.accent))),
+                            .gap(px(12.))
+                            .child(ui::note_line(active_meta).flex_1())
+                            .child(div().flex_none().flex().h(px(8.)).w(px(68.)).children(stops)),
                     )
-                    .on_click(move |_, _, cx| {
-                        change(
-                            |s| {
-                                if auto_theme {
-                                    match slot {
-                                        ThemeSlot::Dark => s.dark_theme = name.to_string(),
-                                        ThemeSlot::Light => s.light_theme = name.to_string(),
-                                    }
-                                } else {
-                                    s.theme = name.to_string();
-                                }
-                            },
-                            cx,
-                        )
-                    });
+                    .child(ui::divider())
+                    .child(setting_row_stacked(
+                        tr!("Intensity in the terminal"),
+                        Some(tr!(
+                            "Blends the gradient over the theme background to keep contrast while typing"
+                        )),
+                        intensities,
+                    ))
+                    .child(ui::divider())
+                    .child(setting_row(tr!("Direction"), None, dirs))
+                    .child(ui::divider())
+                    .child(setting_switch(
+                        "grad-effect",
+                        st.gradient_effect,
+                        tr!("Procedural texture effect"),
+                        tr!("Each theme's native vector pattern (fluted glass, CRT, dither, lines…)"),
+                        |s| s.gradient_effect = !s.gradient_effect,
+                    )),
+            )
+        });
 
-                if is_light(th) {
-                    solid_light_grid = solid_light_grid.child(card);
-                } else {
-                    solid_dark_grid = solid_dark_grid.child(card);
-                }
+        let grid = || div().w_full().min_w_0().grid().grid_cols(3).gap(px(THEME_GAP));
+        let (mut grad_grid, mut solid_dark_grid, mut solid_light_grid) = (grid(), grid(), grid());
+        for (i, th) in THEMES.iter().enumerate() {
+            let gradient = th.gradient.and_then(crate::gradients::by_id);
+            let shown = match self.theme_filter {
+                ThemeFilter::All => true,
+                ThemeFilter::Gradient => gradient.is_some(),
+                ThemeFilter::Solid => gradient.is_none(),
+            };
+            if !shown {
+                continue;
+            }
+            let name = th.name;
+            let card = theme_card(i, th, gradient, name == selected_name, st, move |_, _, cx| {
+                change(
+                    |s| {
+                        let kept = match (auto_theme, slot) {
+                            (false, _) => &mut s.theme,
+                            (true, ThemeSlot::Dark) => &mut s.dark_theme,
+                            (true, ThemeSlot::Light) => &mut s.light_theme,
+                        };
+                        *kept = name.to_string();
+                    },
+                    cx,
+                )
+            });
+            if gradient.is_some() {
+                grad_grid = grad_grid.child(card);
+            } else if is_light(th) {
+                solid_light_grid = solid_light_grid.child(card);
+            } else {
+                solid_dark_grid = solid_dark_grid.child(card);
             }
         }
+        let mut galleries = Vec::new();
+        if self.theme_filter != ThemeFilter::Solid {
+            galleries.push(group(
+                tr!("Gradient themes · {}", crate::gradients::GRADIENTS.len()),
+                grad_grid,
+            ));
+        }
+        if self.theme_filter != ThemeFilter::Gradient {
+            galleries.push(group(tr!("Solid colors · dark"), solid_dark_grid));
+            galleries.push(group(tr!("Solid colors · light"), solid_light_grid));
+        }
+        let mut galleries = galleries.into_iter();
 
         let opacity = [1.0f32, 0.95, 0.9, 0.85, 0.8, 0.7].into_iter().fold(
             div().w_full().flex().flex_wrap().gap(px(6.)),
             |d, o| {
-                let label = format!("{}%", (o * 100.0).round());
+                let pct = (o * 100.0).round() as u8;
                 d.child(
                     ui::chip(
-                        SharedString::from(format!("op-{label}")),
-                        label,
+                        SharedString::from(format!("op-{pct}")),
+                        crate::units::percent(pct),
                         (st.opacity - o).abs() < 0.01,
                     )
                     .on_click(move |_, _, cx| change(|s| s.opacity = o, cx)),
@@ -1151,132 +1036,73 @@ impl SettingsDialog {
             n => format!("{hint} {}", tr!("{n} connections use their own theme.", n = n)),
         };
 
-        div()
-            .w_full()
-            .min_w_0()
-            .p(px(22.))
-            .flex()
-            .flex_col()
-            .gap(px(18.))
+        page()
             .child(auto_mode_card)
-            .child(filter_bar)
-            .when_some(grad_controls, |d, c| d.child(c))
-            .when(self.theme_filter != ThemeFilter::Solid, |d| {
-                d.child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .child(ui::section_heading(tr!(
-                            "GRADIENT THEMES · {}",
-                            crate::gradients::GRADIENTS.len()
-                        )))
-                        .child(grad_grid),
-                )
-            })
-            .when(self.theme_filter != ThemeFilter::Gradient, |d| {
-                d.child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .child(ui::section_heading(tr!("SOLID COLORS · DARK")))
-                        .child(solid_dark_grid),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .child(ui::section_heading(tr!("SOLID COLORS · LIGHT")))
-                        .child(solid_light_grid),
-                )
-            })
+            .children(grad_controls)
+            // The filter goes right above the list it filters.
             .child(
                 div()
                     .w_full()
                     .min_w_0()
-                    .child(ui::section_heading(tr!("TERMINAL OUTPUT")))
-                    .child(
-                        ui::card()
-                            .child(setting_row_stacked(
-                                tr!("Minimum text contrast"),
-                                Some(tr!("Raises low-contrast ANSI colors to meet WCAG readability")),
-                                min_contrast,
-                            ))
-                            .child(ui::divider())
-                            .child(
-                                div()
-                                    .w_full()
-                                    .min_w_0()
-                                    .px(px(14.))
-                                    .py(px(10.))
-                                    .flex()
-                                    .items_start()
-                                    .gap(px(8.))
-                                    .child(div().pt(px(1.)).child(ui::icon("palette", 13., to_hsla(t.muted))))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .text_size(px(11.5))
-                                            .text_color(to_hsla(t.muted))
-                                            .child(profile_overrides),
-                                    ),
-                            ),
-                    ),
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.))
+                    .child(filter_bar)
+                    .children(galleries.next()),
             )
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .child(ui::section_heading(tr!("WINDOW")))
+            .children(galleries)
+            .child(group(
+                tr!("Terminal output"),
+                ui::card()
+                    .child(setting_row_stacked(
+                        tr!("Minimum text contrast"),
+                        Some(tr!("Raises low-contrast ANSI colors to meet WCAG readability")),
+                        min_contrast,
+                    ))
+                    .child(ui::divider())
                     .child(
-                        ui::card()
-                            .child(setting_row_stacked(
-                                tr!("Opacity"),
-                                Some(tr!("Below 100% turns on the native macOS blur")),
-                                opacity,
-                            ))
-                            .child(ui::divider())
-                            .child(
-                                div().w_full().min_w_0().px(px(14.)).py(px(11.)).child(
-                                    ui::switch_row(
-                                        "dim-panes",
-                                        st.dim_inactive_panes,
-                                        tr!("Dim unfocused panes"),
-                                        Some(tr!("With a split tab, highlights the pane you are typing in")),
-                                    )
-                                    .on_click(|_, _, cx| change(|s| s.dim_inactive_panes = !s.dim_inactive_panes, cx)),
-                                ),
-                            )
-                            .child(ui::divider())
-                            .child(
-                                div().w_full().min_w_0().px(px(14.)).py(px(11.)).child(
-                                    ui::switch_row(
-                                        "status-bar",
-                                        st.show_status_bar,
-                                        tr!("Show status bar"),
-                                        Some(tr!(
-                                            "Connection, route and read-only lock of the focused pane, at the bottom of the window"
-                                        )),
-                                    )
-                                    .on_click(|_, _, cx| change(|s| s.show_status_bar = !s.show_status_bar, cx)),
-                                ),
-                            )
-                            .child(ui::divider())
-                            .child(
-                                div().w_full().min_w_0().px(px(14.)).py(px(11.)).child(
-                                    ui::switch_row(
-                                        "sidebar-compact",
-                                        st.sidebar_compact,
-                                        tr!("Use compact rows in the sidebar"),
-                                        Some(tr!(
-                                            "Hides the address under each connection; search results still show it"
-                                        )),
-                                    )
-                                    .on_click(|_, _, cx| change(|s| s.sidebar_compact = !s.sidebar_compact, cx)),
-                                ),
-                            ),
+                        ui::card_row()
+                            .flex()
+                            .items_start()
+                            .gap(px(8.))
+                            // On the middle of the first line of the text.
+                            .child(div().pt(px(3.)).child(ui::icon("palette", 14., to_hsla(t.muted))))
+                            .child(ui::note(profile_overrides).flex_1().min_w_0()),
                     ),
-            )
+            ))
+            .child(group(
+                tr!("Window"),
+                ui::card()
+                    .child(setting_row_stacked(
+                        tr!("Opacity"),
+                        Some(tr!("Below 100% turns on the native macOS blur")),
+                        opacity,
+                    ))
+                    .child(ui::divider())
+                    .child(setting_switch(
+                        "dim-panes",
+                        st.dim_inactive_panes,
+                        tr!("Dim unfocused panes"),
+                        tr!("With a split tab, highlights the pane you are typing in"),
+                        |s| s.dim_inactive_panes = !s.dim_inactive_panes,
+                    ))
+                    .child(ui::divider())
+                    .child(setting_switch(
+                        "status-bar",
+                        st.show_status_bar,
+                        tr!("Show status bar"),
+                        tr!("Connection, route and read-only lock of the focused pane, at the bottom of the window"),
+                        |s| s.show_status_bar = !s.show_status_bar,
+                    ))
+                    .child(ui::divider())
+                    .child(setting_switch(
+                        "sidebar-compact",
+                        st.sidebar_compact,
+                        tr!("Use compact rows in the sidebar"),
+                        tr!("Hides the address under each connection; search results still show it"),
+                        |s| s.sidebar_compact = !s.sidebar_compact,
+                    )),
+            ))
     }
 
     fn render_typography(&self, st: &Settings, cx: &mut Context<Self>) -> Div {
@@ -1337,67 +1163,51 @@ impl SettingsDialog {
             d.child(ui::chip(l, l, st.cursor == k).on_click(move |_, _, cx| change(|s| s.cursor = k, cx)))
         });
 
-        div()
-            .w_full()
-            .min_w_0()
-            .p(px(22.))
-            .flex()
-            .flex_col()
-            .gap(px(16.))
-            .child(
-                div().w_full().min_w_0().child(ui::section_heading(tr!("FONT"))).child(
-                    ui::card()
-                        .p(px(14.))
-                        .gap(px(10.))
-                        .child(self.font.clone())
-                        .when_some(self.font_error.clone(), |d, e| {
-                            d.child(div().text_size(px(12.)).text_color(to_hsla(t.ansi[1])).child(e))
-                        })
-                        .child(font_chips),
-                ),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .child(ui::section_heading(tr!("METRICS AND CURSOR")))
-                    .child(
-                        ui::card()
-                            .child(setting_row(
-                                tr!("Font size"),
-                                None,
-                                stepper(
-                                    "size",
-                                    format!("{:.1} pt", st.font_size),
-                                    |cx| change(|s| s.font_size = ((s.font_size - 0.5) * 2.0).round() / 2.0, cx),
-                                    |cx| change(|s| s.font_size = ((s.font_size + 0.5) * 2.0).round() / 2.0, cx),
-                                ),
-                            ))
-                            .child(ui::divider())
-                            .child(setting_row(
-                                tr!("Line spacing"),
-                                None,
-                                stepper(
-                                    "lh",
-                                    format!("{:.2}", st.line_height),
-                                    |cx| {
-                                        change(|s| s.line_height = ((s.line_height - 0.05) * 100.0).round() / 100.0, cx)
-                                    },
-                                    |cx| {
-                                        change(|s| s.line_height = ((s.line_height + 0.05) * 100.0).round() / 100.0, cx)
-                                    },
-                                ),
-                            ))
-                            .child(ui::divider())
-                            .child(setting_row_stacked(
-                                tr!("Stroke weight"),
-                                Some(tr!("“Medium” is recommended for the best contrast on dark screens")),
-                                weight,
-                            ))
-                            .child(ui::divider())
-                            .child(setting_row(tr!("Cursor"), None, cursor)),
-                    ),
-            )
+        page()
+            .child(group(
+                tr!("Font"),
+                ui::card()
+                    .p(px(16.))
+                    .gap(px(12.))
+                    .child(self.font.clone())
+                    .when_some(self.font_error.clone(), |d, e| {
+                        d.child(ui::note(e).text_color(tone_text(t.ansi[1], t)))
+                    })
+                    .child(font_chips),
+            ))
+            .child(group(
+                tr!("Metrics and cursor"),
+                ui::card()
+                    .child(setting_row(
+                        tr!("Font size"),
+                        None,
+                        stepper(
+                            "size",
+                            format!("{:.1} pt", st.font_size),
+                            |cx| change(|s| s.font_size = ((s.font_size - 0.5) * 2.0).round() / 2.0, cx),
+                            |cx| change(|s| s.font_size = ((s.font_size + 0.5) * 2.0).round() / 2.0, cx),
+                        ),
+                    ))
+                    .child(ui::divider())
+                    .child(setting_row(
+                        tr!("Line spacing"),
+                        None,
+                        stepper(
+                            "lh",
+                            format!("{:.2}", st.line_height),
+                            |cx| change(|s| s.line_height = ((s.line_height - 0.05) * 100.0).round() / 100.0, cx),
+                            |cx| change(|s| s.line_height = ((s.line_height + 0.05) * 100.0).round() / 100.0, cx),
+                        ),
+                    ))
+                    .child(ui::divider())
+                    .child(setting_row_stacked(
+                        tr!("Stroke weight"),
+                        Some(tr!("“Medium” is recommended for the best contrast on dark screens")),
+                        weight,
+                    ))
+                    .child(ui::divider())
+                    .child(setting_row(tr!("Cursor"), None, cursor)),
+            ))
     }
 
     fn render_behavior(&self, st: &Settings) -> Div {
@@ -1444,7 +1254,6 @@ impl SettingsDialog {
                 )
             });
 
-        let t = theme();
         let sys_shell = settings::system_shell();
         let sys_label = tr!("System ({})", crate::profiles::shell_short_name(&sys_shell));
         let mut shell_chips = div().flex().flex_wrap().gap(px(6.)).child(
@@ -1480,211 +1289,133 @@ impl SettingsDialog {
             )
         });
 
-        div()
-            .w_full()
-            .min_w_0()
-            .p(px(22.))
-            .flex()
-            .flex_col()
-            .gap(px(18.))
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .child(ui::section_heading(tr!("LANGUAGE")))
-                    .child(ui::card().child(setting_row(tr!("Interface language"), None, languages))),
-            )
-            .child(
-                div().w_full().min_w_0().child(ui::section_heading(tr!("LOCAL TERMINAL"))).child(
-                    ui::card()
-                        .child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .p(px(14.))
-                                .flex()
-                                .flex_col()
-                                .gap(px(10.))
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .min_w_0()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(2.))
-                                        .child(
-                                            div()
-                                                .w_full()
-                                                .text_size(px(13.))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(to_hsla(t.foreground))
-                                                .child(tr!("Default shell")),
-                                        )
-                                        .child(
-                                            div()
-                                                .w_full()
-                                                .text_size(px(11.5))
-                                                .text_color(to_hsla(t.muted))
-                                                .child(tr!("Used when opening new local tabs (⌘T, + or Local terminal)")),
-                                        ),
-                                )
-                                .child(shell_chips),
-                        )
-                        .child(ui::divider())
-                        .child(
-                            div().w_full().min_w_0().px(px(14.)).py(px(11.)).child(
-                                ui::switch_row(
-                                    "shell-integration",
-                                    st.shell_integration,
-                                    tr!("Automatic shell integration"),
-                                    Some(tr!(
-                                        "Adds OSC 7 folder tracking and OSC 133 prompt marks to zsh, bash and fish"
-                                    )),
-                                )
-                                .on_click(|_, _, cx| change(|s| s.shell_integration = !s.shell_integration, cx)),
-                            ),
-                        )
-                        .child(ui::divider())
-                        .child(setting_row_stacked(
-                            tr!("Notify after long commands"),
-                            Some(tr!("Sends a macOS notification when a command in an unfocused tab finishes")),
-                            notify_secs,
+        page()
+            .child(group(
+                tr!("Language"),
+                ui::card().child(setting_row(tr!("Interface language"), None, languages)),
+            ))
+            .child(group(
+                tr!("Local terminal"),
+                ui::card()
+                    .child(setting_row_stacked(
+                        tr!("Default shell"),
+                        Some(tr!("Used when opening new local tabs (⌘T, + or Local terminal)")),
+                        shell_chips,
+                    ))
+                    .child(ui::divider())
+                    .child(setting_switch(
+                        "shell-integration",
+                        st.shell_integration,
+                        tr!("Automatic shell integration"),
+                        tr!("Adds OSC 7 folder tracking and OSC 133 prompt marks to zsh, bash and fish"),
+                        |s| s.shell_integration = !s.shell_integration,
+                    ))
+                    .child(ui::divider())
+                    .child(setting_row_stacked(
+                        tr!("Notify after long commands"),
+                        Some(tr!(
+                            "Sends a macOS notification when a command in an unfocused tab finishes"
                         )),
-                ),
-            )
-            .child(
-                div().w_full().min_w_0().child(ui::section_heading(tr!("MOUSE AND CLIPBOARD"))).child(
-                    ui::card()
-                        .child(
-                            div().w_full().min_w_0().px(px(14.)).py(px(11.)).child(
-                                ui::switch_row(
-                                    "copy-sel",
-                                    st.copy_on_select,
-                                    tr!("Copy on select"),
-                                    Some(tr!("Copies any text selected in the terminal automatically")),
-                                )
-                                .on_click(|_, _, cx| change(|s| s.copy_on_select = !s.copy_on_select, cx)),
-                            ),
-                        )
-                        .child(ui::divider())
-                        .child(
-                            div().w_full().min_w_0().px(px(14.)).py(px(11.)).child(
-                                ui::switch_row(
-                                    "hide-mouse",
-                                    st.mouse_hide_while_typing,
-                                    tr!("Hide pointer while typing"),
-                                    Some(tr!("Hides the mouse cursor over the terminal until you move it")),
-                                )
-                                .on_click(|_, _, cx| {
-                                    change(|s| s.mouse_hide_while_typing = !s.mouse_hide_while_typing, cx)
-                                }),
-                            ),
-                        )
-                        .child(ui::divider())
-                        .child(
-                            div().w_full().min_w_0().px(px(14.)).py(px(11.)).child(
-                                ui::switch_row(
-                                    "clip-background",
-                                    st.clipboard_write_background,
-                                    tr!("Let background panes copy"),
-                                    Some(tr!(
-                                        "Programs in panes without focus copy without asking (OSC 52); read-only panes never can"
-                                    )),
-                                )
-                                .on_click(|_, _, cx| {
-                                    change(|s| s.clipboard_write_background = !s.clipboard_write_background, cx)
-                                }),
-                            ),
-                        )
-                        .child(ui::divider())
-                        .child(setting_row(
-                            tr!("Right click"),
-                            Some(tr!("“Copy / Paste” copies selection or pastes; ⇧ or ⌘ + right click opens the menu")),
-                            right_click,
+                        notify_secs,
+                    )),
+            ))
+            .child(group(
+                tr!("Mouse and clipboard"),
+                ui::card()
+                    .child(setting_switch(
+                        "copy-sel",
+                        st.copy_on_select,
+                        tr!("Copy on select"),
+                        tr!("Copies any text selected in the terminal automatically"),
+                        |s| s.copy_on_select = !s.copy_on_select,
+                    ))
+                    .child(ui::divider())
+                    .child(setting_switch(
+                        "hide-mouse",
+                        st.mouse_hide_while_typing,
+                        tr!("Hide pointer while typing"),
+                        tr!("Hides the mouse cursor over the terminal until you move it"),
+                        |s| s.mouse_hide_while_typing = !s.mouse_hide_while_typing,
+                    ))
+                    .child(ui::divider())
+                    .child(setting_switch(
+                        "clip-background",
+                        st.clipboard_write_background,
+                        tr!("Let background panes copy"),
+                        tr!("Programs in panes without focus copy without asking (OSC 52); read-only panes never can"),
+                        |s| s.clipboard_write_background = !s.clipboard_write_background,
+                    ))
+                    .child(ui::divider())
+                    .child(setting_row(
+                        tr!("Right click"),
+                        Some(tr!(
+                            "“Copy / Paste” copies selection or pastes; ⇧ or ⌘ + right click opens the menu"
                         )),
-                ),
-            )
-            .child(
-                div().w_full().min_w_0().child(ui::section_heading(tr!("SESSION AND SCROLLBACK"))).child(
-                    ui::card()
-                        .child(
-                            div().w_full().min_w_0().px(px(14.)).py(px(11.)).child(
-                                ui::switch_row(
-                                    "restore",
-                                    st.restore_session,
-                                    tr!("Restore previous session"),
-                                    Some(tr!("Reopens windows, tabs, splits and folders on launch")),
-                                )
-                                .on_click(|_, _, cx| change(|s| s.restore_session = !s.restore_session, cx)),
-                            ),
-                        )
-                        .child(ui::divider())
-                        .child(
-                            div().w_full().min_w_0().px(px(14.)).py(px(11.)).child(
-                                ui::switch_row(
-                                    "save-history",
-                                    !st.disable_history,
-                                    tr!("Save terminal history"),
-                                    Some(tr!("Keep screen contents and scrollback across restarts")),
-                                )
-                                .on_click(|_, _, cx| change(|s| s.disable_history = !s.disable_history, cx)),
-                            ),
-                        )
-                        .child(ui::divider())
-                        .child(setting_row(
-                            tr!("Saved history"),
-                            None,
-                            ui::btn("clear-history", tr!("Clear saved history…"), ButtonKind::Secondary)
-                                .on_click(|_, window, cx| confirm_clear_history(window, cx)),
-                        ))
-                        .child(ui::divider())
-                        .child(div().w_full().min_w_0().px(px(14.)).py(px(11.)).child(
-                                ui::switch_row(
-                                    "confirm-close",
-                                    st.confirm_close,
-                                    tr!("Confirm before closing"),
-                                    Some(tr!("Asks before closing a tab, window or Cefiro Terminal with connections or programs running")),
-                                )
-                                .on_click(|_, _, cx| change(|s| s.confirm_close = !s.confirm_close, cx)),
-                            ),
-                        )
-                        .child(ui::divider())
-                        .child(
-                            div().w_full().min_w_0().px(px(14.)).py(px(11.)).child(
-                                ui::switch_row(
-                                    "fit-serial",
-                                    st.fit_serial,
-                                    tr!("Fit serial consoles to the pane"),
-                                    Some(tr!(
-                                        "Types stty at an empty shell prompt when the size changes, in VM consoles and serial ports"
-                                    )),
-                                )
-                                .on_click(|_, _, cx| change(|s| s.fit_serial = !s.fit_serial, cx)),
-                            ),
-                        )
-                        .child(ui::divider())
-                        .child(setting_row_stacked(
-                            tr!("Scrollback lines"),
-                            Some(tr!("Scrollback memory per pane")),
-                            scrollback,
-                        )),
-                ),
-            )
-            .child(
-                div().w_full().min_w_0().child(ui::section_heading(tr!("KEYBOARD"))).child(
-                    ui::card().child(
-                        div().w_full().min_w_0().px(px(14.)).py(px(11.)).child(
-                            ui::switch_row(
-                                "option-meta",
-                                st.option_as_meta,
-                                tr!("Option as Meta key"),
-                                Some(tr!("⌥B, ⌥F, ⌥. in bash, zsh, emacs or tmux. Turn it off to type @ # | with Option")),
-                            )
-                            .on_click(|_, _, cx| change(|s| s.option_as_meta = !s.option_as_meta, cx)),
+                        right_click,
+                    )),
+            ))
+            .child(group(
+                tr!("Session and scrollback"),
+                ui::card()
+                    .child(setting_switch(
+                        "restore",
+                        st.restore_session,
+                        tr!("Restore previous session"),
+                        tr!("Reopens windows, tabs, splits and folders on launch"),
+                        |s| s.restore_session = !s.restore_session,
+                    ))
+                    .child(ui::divider())
+                    .child(setting_switch(
+                        "save-history",
+                        !st.disable_history,
+                        tr!("Save terminal history"),
+                        tr!("Keep screen contents and scrollback across restarts"),
+                        |s| s.disable_history = !s.disable_history,
+                    ))
+                    .child(ui::divider())
+                    .child(setting_row(
+                        tr!("Saved history"),
+                        None,
+                        ui::btn("clear-history", tr!("Clear saved history…"), ButtonKind::Secondary)
+                            .on_click(|_, window, cx| confirm_clear_history(window, cx)),
+                    ))
+                    .child(ui::divider())
+                    .child(setting_switch(
+                        "confirm-close",
+                        st.confirm_close,
+                        tr!("Confirm before closing"),
+                        tr!(
+                            "Asks before closing a tab, window or Cefiro Terminal with connections or programs running"
                         ),
-                    ),
-                ),
-            )
+                        |s| s.confirm_close = !s.confirm_close,
+                    ))
+                    .child(ui::divider())
+                    .child(setting_switch(
+                        "fit-serial",
+                        st.fit_serial,
+                        tr!("Fit serial consoles to the pane"),
+                        tr!(
+                            "Types stty at an empty shell prompt when the size changes, in VM consoles and serial ports"
+                        ),
+                        |s| s.fit_serial = !s.fit_serial,
+                    ))
+                    .child(ui::divider())
+                    .child(setting_row_stacked(
+                        tr!("Scrollback lines"),
+                        Some(tr!("Scrollback memory per pane")),
+                        scrollback,
+                    )),
+            ))
+            .child(group(
+                tr!("Keyboard"),
+                ui::card().child(setting_switch(
+                    "option-meta",
+                    st.option_as_meta,
+                    tr!("Option as Meta key"),
+                    tr!("⌥B, ⌥F, ⌥. in bash, zsh, emacs or tmux. Turn it off to type @ # | with Option"),
+                    |s| s.option_as_meta = !s.option_as_meta,
+                )),
+            ))
     }
 }
 
@@ -1706,22 +1437,10 @@ impl SettingsDialog {
         let error = up.error.clone().filter(|_| up.phase != Phase::Failed);
         let can_check = can_check(&up, crate::workspace::restart_pending());
         let offered = crate::update_dialog::offer(&up).is_some();
-        let muted = |text: String| {
-            div()
-                .w_full()
-                .min_w_0()
-                .text_size(px(11.5))
-                .text_color(to_hsla(t.muted))
-                .child(text)
-        };
 
         let version_card = ui::card()
             .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .px(px(14.))
-                    .py(px(12.))
+                ui::card_row()
                     .flex()
                     .items_center()
                     .gap(px(12.))
@@ -1732,10 +1451,10 @@ impl SettingsDialog {
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .gap(px(3.))
+                            .gap(px(2.))
                             .child(
                                 div()
-                                    .text_size(px(13.5))
+                                    .text_size(px(13.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(to_hsla(t.foreground))
                                     .child(format!("Cefiro Terminal {}", crate::updater::current_version())),
@@ -1745,40 +1464,41 @@ impl SettingsDialog {
                                     .w_full()
                                     .min_w_0()
                                     .flex()
-                                    .items_center()
-                                    .gap(px(7.))
-                                    .child(ui::status_dot(crate::update_dialog::tone_color(tone, t), 7.))
-                                    .child(muted(status).flex_1()),
+                                    .items_start()
+                                    .gap(px(8.))
+                                    // On the first line, also when an error takes several.
+                                    .child(
+                                        div()
+                                            .h(px(19.))
+                                            .flex()
+                                            .items_center()
+                                            .child(ui::status_dot(crate::update_dialog::tone_color(tone, t), 8.)),
+                                    )
+                                    .child(ui::note(status).flex_1().min_w_0()),
                             )
-                            .children(last.map(muted))
-                            .when_some(error, |d, e| {
-                                d.child(div().text_size(px(11.5)).text_color(to_hsla(t.ansi[1])).child(e))
-                            }),
+                            .children(last.map(ui::note))
+                            .children(error.map(|e| ui::note(e).text_color(tone_text(t.ansi[1], t)))),
                     ),
             )
             .child(ui::divider())
             .child(
-                div()
-                    .w_full()
-                    .min_w_0()
+                ui::card_row()
                     .flex()
                     .flex_wrap()
                     .gap(px(8.))
-                    .px(px(14.))
-                    .py(px(11.))
                     .child(
                         ui::btn(
                             "upd-check",
-                            if checking { tr!("Checking…") } else { tr!("Check Now") },
+                            if checking { tr!("Checking…") } else { tr!("Check now") },
                             ButtonKind::Secondary,
                         )
                         // What the check finds shows on this page.
-                        .when(!can_check, |b| b.opacity(0.55).cursor_default())
-                        .on_click(|_, _, _| check_now()),
+                        .on_click(|_, _, _| check_now())
+                        .when(!can_check, ui::disabled),
                     )
                     .when(offered, |d| {
                         d.child(
-                            ui::btn("upd-view", tr!("View Update…"), ButtonKind::Secondary).on_click(
+                            ui::btn("upd-view", tr!("View update…"), ButtonKind::Secondary).on_click(
                                 |_, window, cx| {
                                     window.defer(cx, crate::update_dialog::open);
                                 },
@@ -1789,38 +1509,34 @@ impl SettingsDialog {
 
         let checks = st.check_updates;
         let prefs_card = ui::card()
-            .child(
-                div().w_full().min_w_0().px(px(14.)).py(px(11.)).child(
-                    ui::switch_row(
-                        "upd-auto-check",
-                        st.check_updates,
-                        tr!("Check for updates automatically"),
-                        Some(tr!("Shortly after launch and every 6 hours")),
-                    )
-                    .on_click(|_, _, cx| change(|s| s.check_updates = !s.check_updates, cx)),
-                ),
-            )
+            .child(setting_switch(
+                "upd-auto-check",
+                st.check_updates,
+                tr!("Check for updates automatically"),
+                tr!("Shortly after launch and every 6 hours"),
+                |s| s.check_updates = !s.check_updates,
+            ))
             .child(ui::divider())
             .child(
-                div().w_full().min_w_0().px(px(14.)).py(px(11.)).child(
+                ui::card_row().child(
                     ui::switch_row(
                         "upd-auto-download",
                         st.download_updates,
                         tr!("Download updates automatically"),
                         Some(tr!("In the background, so installing one is just a restart")),
                     )
-                    // Nothing is found to download without checking.
-                    .when(!checks, |r| r.opacity(0.5).cursor_default())
                     .on_click(move |_, _, cx| {
                         if checks {
                             change(|s| s.download_updates = !s.download_updates, cx);
                         }
-                    }),
+                    })
+                    // Nothing is found to download without checking.
+                    .when(!checks, ui::disabled),
                 ),
             )
             .child(ui::divider())
             .child(
-                div().w_full().min_w_0().px(px(14.)).py(px(11.)).child(
+                ui::card_row().child(
                     ui::switch_row(
                         "upd-prereleases",
                         st.update_prereleases,
@@ -1835,27 +1551,9 @@ impl SettingsDialog {
                 ),
             );
 
-        div()
-            .w_full()
-            .min_w_0()
-            .p(px(22.))
-            .flex()
-            .flex_col()
-            .gap(px(18.))
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .child(ui::section_heading(tr!("SOFTWARE UPDATE")))
-                    .child(version_card),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .child(ui::section_heading(tr!("AUTOMATIC UPDATES")))
-                    .child(prefs_card),
-            )
+        page()
+            .child(group(tr!("Software update"), version_card))
+            .child(group(tr!("Automatic updates"), prefs_card))
     }
 }
 
@@ -1866,7 +1564,7 @@ impl SettingsDialog {
             PromptLevel::Warning,
             tr!("Reset all settings to their defaults?"),
             Some(tr!(
-                "Theme, font, behavior and micro-VM resources go back to their initial values. Connections and gateways are not touched."
+                "Theme, font, behavior and gateway VM resources go back to their initial values. Connections and gateways are not touched."
             )),
             &[tr!("Reset"), tr!("Cancel")],
             cx,
@@ -1925,7 +1623,7 @@ impl SettingsDialog {
                 active_count = n
             ),
             (false, 0) => {
-                tr!("No VPN gateway is connected. The micro-VM starts again by itself when a connection needs a VPN.")
+                tr!("No VPN gateway is connected. The gateway VM starts again by itself when a connection needs a VPN.")
                     .to_string()
             }
             (false, 1) => {
@@ -1937,9 +1635,9 @@ impl SettingsDialog {
             ),
         };
         let (title, confirm) = if restart {
-            (tr!("Restart the gateway micro-VM?"), tr!("Restart VM"))
+            (tr!("Restart the gateway VM?"), tr!("Restart VM"))
         } else {
-            (tr!("Shut down the gateway micro-VM?"), tr!("Shut down VM"))
+            (tr!("Shut down the gateway VM?"), tr!("Shut down VM"))
         };
         let answer = window.prompt(
             PromptLevel::Warning,
@@ -1991,7 +1689,7 @@ impl SettingsDialog {
         let t = theme();
         let (status, dot, running, active_tunnels, resources_changed) = match &self.vm {
             VmState::Loading => (
-                tr!("Checking the micro-VM status…").to_string(),
+                tr!("Checking the gateway VM…").to_string(),
                 ui::status_dot(Some(to_hsla(t.ansi[3])), 8.),
                 false,
                 Vec::new(),
@@ -2006,19 +1704,19 @@ impl SettingsDialog {
             ),
             VmState::Running { status: v, tunnels } => {
                 let n = tunnels.len();
-                let up = format_uptime(v["uptime_s"].as_u64().unwrap_or(0));
+                let up = crate::units::uptime(v["uptime_s"].as_u64().unwrap_or(0));
                 let cur_cpus = v["cpus"].as_u64().unwrap_or(st.vm_cpus as u64) as usize;
                 let cur_mem = v["memory_mib"].as_u64().unwrap_or(st.vm_memory_mib);
                 let text = if n == 1 {
                     tr!(
-                        "Running for {up} · 1 tunnel · {cur_cpus} CPU · {cur_mem} MiB",
+                        "Running for {up} · 1 tunnel · {cur_cpus} CPU · {cur_mem} MB",
                         up = up,
                         cur_cpus = cur_cpus,
                         cur_mem = cur_mem
                     )
                 } else {
                     tr!(
-                        "Running for {up} · {n} tunnels · {cur_cpus} CPU · {cur_mem} MiB",
+                        "Running for {up} · {n} tunnels · {cur_cpus} CPU · {cur_mem} MB",
                         up = up,
                         n = n,
                         cur_cpus = cur_cpus,
@@ -2047,18 +1745,14 @@ impl SettingsDialog {
         );
         let memory = stepper(
             "vm-mem",
-            format!("{} MiB", st.vm_memory_mib),
+            format!("{} MB", st.vm_memory_mib),
             |cx| change(|s| s.vm_memory_mib = s.vm_memory_mib.saturating_sub(256).max(256), cx),
             |cx| change(|s| s.vm_memory_mib = (s.vm_memory_mib + 256).min(4096), cx),
         );
-        let actions = div()
-            .w_full()
-            .min_w_0()
+        let actions = ui::card_row()
             .flex()
             .flex_wrap()
             .gap(px(8.))
-            .px(px(14.))
-            .py(px(11.))
             // Also while restarting, when the VM is off for a moment.
             .when(running || task.is_some(), |d| {
                 d.child(
@@ -2067,14 +1761,14 @@ impl SettingsDialog {
                         if task == Some(VmTask::Restarting) {
                             tr!("Restarting…")
                         } else {
-                            tr!("Restart VM")
+                            tr!("Restart VM…")
                         },
                         ButtonKind::Secondary,
                     )
-                    .when(task.is_some(), |b| b.opacity(0.55).cursor_default())
                     .on_click(
                         cx.listener(move |d, _, window, cx| d.vm_action(VmTask::Restarting, active_count, window, cx)),
-                    ),
+                    )
+                    .when(task.is_some(), ui::disabled),
                 )
                 .child(
                     ui::btn(
@@ -2082,67 +1776,59 @@ impl SettingsDialog {
                         if task == Some(VmTask::Stopping) {
                             tr!("Shutting down…")
                         } else {
-                            tr!("Shut down VM")
+                            tr!("Shut down VM…")
                         },
                         ButtonKind::Danger,
                     )
-                    .when(task.is_some(), |b| b.opacity(0.55).cursor_default())
                     .on_click(
                         cx.listener(move |d, _, window, cx| d.vm_action(VmTask::Stopping, active_count, window, cx)),
-                    ),
+                    )
+                    .when(task.is_some(), ui::disabled),
                 )
             })
             .child(
-                ui::btn("vm-logs", tr!("Logs…"), ButtonKind::Secondary).on_click(|_, window, cx| {
+                ui::btn("vm-logs", tr!("Logs"), ButtonKind::Secondary).on_click(|_, window, cx| {
                     window.defer(cx, |window, cx| crate::logs_dialog::open(None, window, cx));
                 }),
             );
 
+        // The dots of the VM and of its tunnels share a column, and so do their names.
         let mut vm_card = ui::card().child(
-            div()
-                .w_full()
-                .min_w_0()
-                .px(px(14.))
-                .py(px(11.))
+            ui::card_row()
                 .flex()
-                .flex_col()
-                .gap(px(4.))
-                .child(
-                    div().flex().items_center().gap(px(8.)).child(dot).child(
-                        div()
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(to_hsla(t.foreground))
-                            .child(match self.vm_task {
-                                Some(VmTask::Stopping) => tr!("Shutting down…"),
-                                Some(VmTask::Restarting) => tr!("Restarting…"),
-                                None => tr!("Status"),
-                            }),
-                    ),
-                )
+                .items_start()
+                .gap(px(8.))
+                .child(div().h(px(21.)).flex().items_center().child(dot))
                 .child(
                     div()
-                        .w_full()
+                        .flex_1()
                         .min_w_0()
-                        .text_size(px(11.5))
-                        .text_color(to_hsla(t.muted))
-                        .child(status),
-                )
-                .when_some(self.vm_error.clone(), |d, err| {
-                    d.child(div().text_size(px(11.5)).text_color(to_hsla(t.ansi[1])).child(err))
-                }),
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(to_hsla(t.foreground))
+                                .child(match self.vm_task {
+                                    Some(VmTask::Stopping) => tr!("Shutting down…"),
+                                    Some(VmTask::Restarting) => tr!("Restarting…"),
+                                    None => tr!("Status"),
+                                }),
+                        )
+                        .child(ui::note(status))
+                        .children(
+                            self.vm_error
+                                .clone()
+                                .map(|e| ui::note(e).text_color(tone_text(t.ansi[1], t))),
+                        ),
+                ),
         );
 
         if !active_tunnels.is_empty() {
             vm_card = vm_card.child(ui::divider());
-            let mut list = div()
-                .w_full()
-                .min_w_0()
-                .px(px(14.))
-                .py(px(8.))
-                .flex()
-                .flex_col()
-                .gap(px(6.));
+            let mut list = ui::card_row().flex().flex_col().gap(px(8.));
             for (idx, (gid, name, state)) in active_tunnels.into_iter().enumerate() {
                 let st_state = crate::vmd::human_state(&state);
                 let st_label = crate::i18n::tr(st_state);
@@ -2158,28 +1844,23 @@ impl SettingsDialog {
                         .flex()
                         .items_center()
                         .gap(px(8.))
-                        .child(ui::status_dot(Some(to_hsla(dot_color)), 7.))
+                        .child(ui::status_dot(Some(to_hsla(dot_color)), 8.))
                         .child(
                             div()
                                 .flex_1()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_ellipsis()
-                                .text_size(px(12.5))
-                                .text_color(to_hsla(t.foreground))
-                                .child(format!("{name} · {st_label}")),
+                                .one_line(format!("{name} · {st_label}"))
+                                .text_size(px(13.))
+                                .text_color(to_hsla(t.foreground)),
                         )
                         .child(
                             ui::btn(
                                 SharedString::from(format!("vm-disc-{idx}")),
                                 tr!("Disconnect"),
-                                ButtonKind::Ghost,
+                                ButtonKind::Secondary,
                             )
-                            .h(px(24.))
+                            .h(px(26.))
                             .px(px(8.))
-                            .text_size(px(11.5))
-                            .when(self.vm_task.is_some(), |b| b.opacity(0.55).cursor_default())
+                            .text_size(px(12.))
                             .on_click(cx.listener(move |d, _, _, cx| {
                                 if d.vm_task.is_some() {
                                     return;
@@ -2205,7 +1886,8 @@ impl SettingsDialog {
                                 })
                                 .detach();
                                 d.vm_error = None;
-                            })),
+                            }))
+                            .when(self.vm_task.is_some(), ui::disabled),
                         ),
                 );
             }
@@ -2214,46 +1896,25 @@ impl SettingsDialog {
 
         vm_card = vm_card.child(ui::divider()).child(actions);
 
-        div()
-            .w_full()
-            .min_w_0()
-            .p(px(22.))
-            .flex()
-            .flex_col()
-            .gap(px(18.))
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .child(ui::section_heading(tr!("GATEWAY MICRO-VM")))
-                    .child(vm_card),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .child(ui::section_heading(tr!("RESOURCES")))
-                    .child(
-                        ui::card()
-                            .child(setting_row(tr!("Processors"), None, cpus))
-                            .child(ui::divider())
-                            .child(setting_row(tr!("Memory"), None, memory))
-                            .when(resources_changed, |d| {
-                                d.child(ui::divider()).child(
-                                div()
-                                    .w_full()
-                                    .min_w_0()
-                                    .px(px(14.))
-                                    .py(px(9.))
-                                    .text_size(px(11.5))
-                                    .text_color(to_hsla(t.ansi[3]))
-                                    .child(tr!(
-                                        "The resources differ from the running VM. Restart it to apply the new values."
-                                    )),
-                            )
-                            }),
-                    ),
-            )
+        page()
+            .child(group(tr!("Gateway VM"), vm_card))
+            .child(group(
+                tr!("Resources"),
+                ui::card()
+                    .child(setting_row(tr!("Processors"), None, cpus))
+                    .child(ui::divider())
+                    .child(setting_row(tr!("Memory"), None, memory))
+                    .when(resources_changed, |d| {
+                        d.child(ui::divider()).child(
+                            ui::card_row()
+                                .text_size(px(12.))
+                                .text_color(tone_text(t.ansi[3], t))
+                                .child(tr!(
+                                    "The resources differ from the running VM. Restart it to apply the new values."
+                                )),
+                        )
+                    }),
+            ))
             .children(crate::vm_monitor::section(&self.vm_monitor, running))
     }
 }
@@ -2288,26 +1949,27 @@ impl Render for SettingsDialog {
         .map(|th| {
             div()
                 .flex_none()
-                .px(px(22.))
-                .pt(px(16.))
-                .pb(px(14.))
+                .px(px(PAGE_X))
+                .py(px(16.))
                 .border_b_1()
                 .border_color(hairline(t))
-                .child(ui::section_heading(format!("{} · {}", tr!("PREVIEW"), th.name)))
+                .child(ui::section_heading(format!("{} · {}", tr!("Preview"), th.name)))
                 .child(terminal_preview(th, &st))
         });
         let (band, inline) = if pinned { (preview, None) } else { (None, preview) };
 
         let nav_item = |id: &'static str, tab: Tab, icon_name: &'static str, label: &'static str| {
-            // Updates: a badge while one is on offer.
-            let count = (tab == Tab::Updates && self.update_offered).then_some(1);
-            ui::nav_item(id, icon_name, label, self.tab == tab, count)
+            ui::nav_item(id, icon_name, label, self.tab == tab, None)
+                // One is on offer: the accent dot of its status line.
+                .when(tab == Tab::Updates && self.update_offered, |d| {
+                    d.child(ui::status_dot(Some(to_hsla(t.accent)), 8.))
+                })
                 .on_click(cx.listener(move |d, _, _, cx| d.show_tab(tab, cx)))
         };
 
-        ui::sheet_frame(740.)
+        ui::sheet_frame(SHEET_W)
             .id("settings-dialog")
-            .h(px(600.))
+            .h(px(SHEET_H))
             .track_focus(&self.focus)
             .on_key_down(|ev: &KeyDownEvent, window, cx| {
                 if ev.keystroke.key == "escape" {
@@ -2337,12 +1999,11 @@ impl Render for SettingsDialog {
                             .child(div().flex_1())
                             .child(
                                 div()
-                                    .px(px(10.))
-                                    .py(px(6.))
+                                    .px(px(8.))
                                     .flex()
                                     .items_center()
-                                    .gap(px(7.))
-                                    .child(ui::cefiro_terminal_icon(22.))
+                                    .gap(px(8.))
+                                    .child(ui::cefiro_terminal_icon(16.))
                                     .child(
                                         div()
                                             .font_family(crate::theme::mono_font())
@@ -2387,14 +2048,14 @@ impl Render for SettingsDialog {
                     )
                     .child(div().flex_1())
                     .child(
-                        ui::btn("close", tr!("Done"), ButtonKind::Primary)
+                        ui::btn("close", tr!("Done"), ButtonKind::Secondary)
                             .on_click(|_, window, cx| ui::close_active_modal(window, cx)),
                     ),
             )
     }
 }
 
-/// Whether Check Now starts a check: not while one the user asked for runs,
+/// Whether Check now starts a check: not while one the user asked for runs,
 /// nor while an update downloads, is verified or installs (the page shows
 /// it), nor once a restart to update is under way. Another task (the
 /// cleanup at launch, an automatic check) doesn't stop it: the check waits
@@ -2410,7 +2071,7 @@ fn can_check(up: &crate::updater::State, restarting: bool) -> bool {
         ))
 }
 
-/// Settings › Updates › Check Now, which Cefiro Terminal › Check for Updates… also
+/// Settings › Updates › Check now, which Cefiro Terminal › Check for Updates… also
 /// presses ([`crate::workspace::Workspace::open_updates_page`]): a check the
 /// user asked for, when one can start ([`can_check`]).
 pub fn check_now() {
@@ -2443,7 +2104,7 @@ mod tests {
         assert_eq!(edited_theme(&st, ThemeSlot::Dark).name, theme().name);
     }
 
-    /// Check Now is off only while a check would be pointless: one the user
+    /// Check now is off only while a check would be pointless: one the user
     /// asked for runs, or an update downloads, is verified or installs. An
     /// automatic check or the cleanup at launch doesn't turn it off.
     #[test]

@@ -10,13 +10,13 @@ use gpui::prelude::FluentBuilder;
 use gpui::*;
 
 use crate::text_input::{InputEvent, TextInput};
-use crate::theme::{accent_text, hairline, theme, to_hsla};
-use crate::ui;
+use crate::theme::{hairline, hairline_strong, theme, to_hsla};
+use crate::ui::{self, OneLine};
 use crate::workspace::Workspace;
 
 /// At most this many results are listed.
 const MAX_SHOWN: usize = 300;
-const ROW_H: f32 = 34.;
+const ROW_H: f32 = 32.;
 
 // ---- matching -----------------------------------------------------------------
 
@@ -277,9 +277,7 @@ impl Palette {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let input = cx.new(|cx| {
-            TextInput::new(tr!("Search tabs, panes, actions, settings, gateways and snippets"), cx).with_icon("search")
-        });
+        let input = cx.new(|cx| TextInput::new(tr!("Search"), cx).with_icon("search"));
         input.read(cx).focus(window);
         let sub = cx.subscribe_in(&input, window, |p, _, ev: &InputEvent, window, cx| match ev {
             InputEvent::Changed => p.refilter(cx),
@@ -407,7 +405,8 @@ impl Render for Palette {
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
             .px(px(8.))
-            .py(px(6.));
+            .pt(px(4.))
+            .pb(px(8.));
         for (pos, &ix) in self.shown.iter().enumerate() {
             let item = &self.items[ix];
             let on = pos == self.selected;
@@ -421,40 +420,41 @@ impl Render for Palette {
                     .id(("palette-row", pos))
                     .flex_none()
                     .h(px(ROW_H))
-                    .px(px(10.))
+                    // With the list's margin and the border, the icon lands
+                    // under the edge of the field (`SHEET_X`).
+                    .px(px(7.))
                     .flex()
                     .items_center()
-                    .gap(px(10.))
+                    .gap(px(8.))
                     .rounded(px(6.))
                     .cursor_pointer()
+                    .border_1()
+                    .border_color(if on {
+                        hairline_strong(t)
+                    } else {
+                        gpui::transparent_black()
+                    })
                     .when(on, |d| d.bg(to_hsla(t.surface_hover)))
-                    .hover(|d| d.bg(to_hsla(t.surface_hover).opacity(0.7)))
+                    .when(!on, |d| d.hover(|d| d.bg(to_hsla(t.surface_hover).opacity(0.5))))
                     .child(ui::icon(
                         item.icon,
                         14.,
-                        if on && item.enabled {
-                            accent_text(t)
-                        } else {
-                            to_hsla(t.muted)
-                        },
+                        to_hsla(if on && item.enabled { t.foreground } else { t.muted }),
                     ))
                     .child(
                         div()
                             .flex_shrink_0()
                             .max_w(relative(0.6))
-                            .truncate()
+                            .one_line(item.title.clone())
                             .text_size(px(13.))
-                            .text_color(fg)
-                            .child(item.title.clone()),
+                            .text_color(fg),
                     )
                     .child(
                         div()
                             .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(11.5))
-                            .text_color(to_hsla(t.muted))
-                            .child(item.detail.clone()),
+                            .one_line(item.detail.clone())
+                            .text_size(px(12.))
+                            .text_color(to_hsla(t.muted)),
                     )
                     .when(!item.enabled, |d| {
                         d.child(
@@ -473,7 +473,7 @@ impl Render for Palette {
                             .flex_none()
                             .w(px(64.))
                             .text_right()
-                            .text_size(px(10.5))
+                            .text_size(px(11.))
                             .text_color(to_hsla(t.muted))
                             .child(item.kind.label()),
                     )
@@ -484,13 +484,18 @@ impl Render for Palette {
             );
         }
         if self.shown.is_empty() {
-            list = list.child(div().p(px(12.)).text_size(px(12.5)).text_color(to_hsla(t.muted)).child(
-                if query_empty {
-                    tr!("Nothing to show")
-                } else {
-                    tr!("No matches")
-                },
-            ));
+            list = list.child(
+                div()
+                    .px(px(8.))
+                    .py(px(12.))
+                    .text_size(px(13.))
+                    .text_color(to_hsla(t.muted))
+                    .child(if query_empty {
+                        tr!("Nothing to show")
+                    } else {
+                        tr!("No matches")
+                    }),
+            );
         }
         ui::sheet_frame(640.)
             .id("command-palette")
@@ -510,15 +515,15 @@ impl Render for Palette {
             }))
             .child(ui::sheet_title_bar(
                 "search",
-                tr!("Command Palette"),
+                tr!("Command palette"),
                 ui::sheet_close_btn("palette-close").on_click(cx.listener(|p, _, window, cx| p.cancel(window, cx))),
             ))
             .child(
                 div()
                     .flex_none()
-                    .px(px(14.))
+                    .px(px(ui::SHEET_X))
                     .pt(px(12.))
-                    .pb(px(6.))
+                    .pb(px(8.))
                     .child(self.input.clone()),
             )
             .child(list)
@@ -526,7 +531,7 @@ impl Render for Palette {
             .child(
                 div()
                     .flex_none()
-                    .px(px(16.))
+                    .px(px(ui::SHEET_X))
                     .py(px(8.))
                     .border_t_1()
                     .border_color(hairline(t))

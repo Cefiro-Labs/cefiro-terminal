@@ -1011,7 +1011,7 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(20), "{}", s.screen_text());
         };
         s.zmodem_answer(id, Some(vec![file]));
-        wait("file(s) sent");
+        wait("Files sent");
         let got = remote.join().unwrap().unwrap();
         assert!(std::fs::read(&got[0]).unwrap() == data);
         // And Return is still what the port asks for.

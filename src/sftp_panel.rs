@@ -10,6 +10,10 @@
 //! route or a deleted connection) and the transfers, which name the host they
 //! go to.
 //!
+//! All of it shares two lines at each side: [`EDGE`] for icons, buttons and
+//! headings, and the names of the files, the edits and the transfers
+//! [`NAME_X`] further in.
+//!
 //! Transfers run a few at a time ([`TRANSFER_SLOTS`]); the rest wait queued and
 //! take the SFTP session there is when their turn comes, so they outlive a drop.
 //! What fails in a folder, or before anything was copied, can be retried.
@@ -32,11 +36,21 @@ use crate::profiles::Launch;
 use crate::ssh::{HandleSlot, SshHandle, runtime};
 use crate::terminal_view::TerminalView;
 use crate::text_input::{InputEvent, TextInput};
-use crate::theme::{accent_text, hairline, mono_font, theme, to_hsla};
-use crate::ui::ButtonKind;
+use crate::theme::{Rgb, accent_text, chrome_text, hairline, mono_font, theme, to_hsla};
+use crate::ui::{ButtonKind, OneLine};
+use crate::units;
 use crate::workspace::Workspace;
 
 const CHUNK: usize = 256 * 1024;
+
+/// Side margin of everything in the panel. A button with no border at either
+/// end goes out by its own padding (a negative margin), so that its icon or
+/// its text ends on this line and not its hover. The margin goes on the item of
+/// the row itself: inside a wrapper it breaks the size the row sees.
+const EDGE: f32 = 12.;
+
+/// From the icon of a row to its name: the icon (14) and the gap (8).
+const NAME_X: f32 = 22.;
 
 /// How long a confirmation ("Path copied") stays on screen.
 const NOTICE_TIME: Duration = Duration::from_millis(2400);
@@ -461,22 +475,7 @@ pub struct SftpPanel {
 
 type PendingOp = Box<dyn FnOnce(&mut SftpPanel, &mut Context<SftpPanel>)>;
 
-pub fn human_size(n: u64) -> String {
-    const U: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
-    let mut v = n as f64;
-    let mut i = 0;
-    while v >= 1024.0 && i < U.len() - 1 {
-        v /= 1024.0;
-        i += 1;
-    }
-    if i == 0 {
-        format!("{n} B")
-    } else {
-        format!("{v:.1} {}", U[i])
-    }
-}
-
-/// "50% · 512.0 KB · 256.0 KB/s · 2 s left" for a transfer `secs` seconds in;
+/// "50% · 512 KB · 256 KB/s · 2 s left" for a transfer `secs` seconds in;
 /// the percentage and the time left only once the total is known. When resumed
 /// from `resumed_from` bytes, rate and ETA measure only the newly copied bytes.
 fn progress_text(done: u64, total: u64, resumed_from: u64, secs: f32) -> String {
@@ -489,21 +488,14 @@ fn progress_text(done: u64, total: u64, resumed_from: u64, secs: f32) -> String 
         String::new()
     };
     let eta = if total > done && rate > 1.0 && secs > 1.0 {
-        tr!(" · {} left", human_duration((total - done) as f32 / rate))
+        tr!(
+            " · {} left",
+            units::duration(((total - done) as f32 / rate).round() as u64)
+        )
     } else {
         String::new()
     };
-    format!("{pct}{} · {}/s{eta}", human_size(done), human_size(rate as u64))
-}
-
-/// "3 s", "2 min 5 s", "1 h 4 min".
-pub fn human_duration(secs: f32) -> String {
-    let s = secs.max(0.0).round() as u64;
-    match s {
-        0..=59 => format!("{s} s"),
-        60..=3599 => format!("{} min {} s", s / 60, s % 60),
-        _ => format!("{} h {} min", s / 3600, (s % 3600) / 60),
-    }
+    format!("{pct}{} · {}/s{eta}", units::size(done), units::size(rate as u64))
 }
 
 pub fn join_remote(dir: &str, name: &str) -> String {
@@ -1159,7 +1151,7 @@ async fn upload_core_inner(
         .map_err(|e| format!("{}: {e}", local.display()))?;
     if !local_meta.is_file() {
         return Err(Fail::Plain(tr!(
-            "Cannot upload this path. Symbolic links are skipped. {}",
+            "Can't upload this path. Symbolic links are skipped. {}",
             local.display()
         )));
     }
@@ -1175,7 +1167,7 @@ async fn upload_core_inner(
     };
     if x.expected.is_some() && existing.as_ref().map(|a| (a.size, a.mtime)) != x.expected {
         return Err(Fail::Changed(
-            tr!("Remote file changed. Reveal your copy and compare before uploading.").into(),
+            tr!("Remote file changed. Compare it with your copy before uploading.").into(),
         ));
     }
     if let Some(m) = existing.as_ref().filter(|_| resume.is_none()) {
@@ -1359,7 +1351,7 @@ async fn upload_core_inner(
     {
         let _ = sftp.remove_file(tmp).await;
         return Err(Fail::Plain(tr!(
-            "Could not restore restrictive file permissions: {e}",
+            "Couldn't restore restrictive file permissions: {e}",
             e = e
         )));
     }
@@ -1395,7 +1387,7 @@ async fn upload_core_inner(
                 .is_some_and(|have| &have != want)
         {
             return Err(Fail::Changed(
-                tr!("Remote file changed. Reveal your copy and compare before uploading.").into(),
+                tr!("Remote file changed. Compare it with your copy before uploading.").into(),
             ));
         }
         cancel.check()?;
@@ -1415,7 +1407,7 @@ async fn upload_core_inner(
                 "The server can't replace a file with another one, so “{name}” can't be updated in one step.",
                 name = shown(remote.rsplit('/').next().unwrap_or_default())
             ))),
-            Err(e) => Err(Fail::Plain(tr!("Could not rename the upload. Try a new name. {}", e))),
+            Err(e) => Err(Fail::Plain(tr!("Couldn't rename the upload. Try a new name. {}", e))),
         }
     }
     .await;
@@ -1451,7 +1443,7 @@ async fn write_in_place(
             .is_some_and(|have| &have != want)
     {
         return Err(Fail::Changed(
-            tr!("Remote file changed. Reveal your copy and compare before uploading.").into(),
+            tr!("Remote file changed. Compare it with your copy before uploading.").into(),
         ));
     }
     // From here on a cancel would leave the file cut short: it goes on.
@@ -1515,7 +1507,7 @@ fn walk_local(root: &Path, cancel: &Cancel) -> Result<LocalTree, String> {
             .is_dir()
         {
             return Err(tr!(
-                "Cannot upload this path. Symbolic links are skipped. {}",
+                "Can't upload this path. Symbolic links are skipped. {}",
                 d.display()
             ));
         }
@@ -1799,10 +1791,10 @@ impl DirDownload {
     fn finish(self, root: &Path, idx: usize, tx: &flume::Sender<Progress>) -> Result<(), String> {
         let mut notes = Vec::new();
         if self.symlinks > 0 {
-            notes.push(tr!("{} symbolic link(s) not downloaded", self.symlinks));
+            notes.push(tr!("Symbolic links not downloaded: {}", self.symlinks));
         }
         if self.skipped > 0 {
-            notes.push(tr!("{} file(s) skipped (already present or unsupported)", self.skipped));
+            notes.push(tr!("Files skipped: {} (already present or unsupported)", self.skipped));
         }
         if !self.renamed.is_empty() {
             let mut lines: Vec<String> = self
@@ -2479,6 +2471,7 @@ impl SftpPanel {
                                     refresh |= t.dir == Dir::Up && r.is_ok();
                                     t.queued = false;
                                     t.status = Some(r);
+                                    p.remeasure_transfer(i);
                                     ended = true;
                                 }
                             }
@@ -3024,6 +3017,19 @@ impl SftpPanel {
         }
     }
 
+    /// The row of a transfer that ended has another height, and the list only
+    /// measures again by itself the rows in view.
+    fn remeasure_transfer(&self, id: usize) {
+        let Ok(i) = self.transfers.binary_search_by_key(&id, |t| t.id) else {
+            return;
+        };
+        let row = self.transfers.len() - 1 - i;
+        // Always in view, and splicing it would scroll to its start.
+        if self.transfer_list.logical_scroll_top().item_ix != row {
+            self.transfer_list.splice(row..row + 1, 1);
+        }
+    }
+
     fn new_transfer(
         &mut self,
         name: String,
@@ -3151,7 +3157,7 @@ impl SftpPanel {
         for (local, kind) in paths {
             let Some((is_dir, size)) = kind else {
                 self.error = Some(tr!(
-                    "Cannot upload this path. Symbolic links are skipped. {}",
+                    "Can't upload this path. Symbolic links are skipped. {}",
                     local.display()
                 ));
                 continue;
@@ -4232,11 +4238,10 @@ impl SftpPanel {
         let mut out = Vec::new();
         let active_xfers = self.transfers.iter().filter(|t| t.status.is_none()).count();
         if active_xfers > 0 {
-            out.push(tr!(
-                "{n} active SFTP transfer(s) on “{host}”",
-                n = active_xfers,
-                host = self.label
-            ));
+            out.push(match active_xfers {
+                1 => tr!("1 active SFTP transfer on “{}”", self.label),
+                n => tr!("{n} active SFTP transfers on “{host}”", n = n, host = self.label),
+            });
         }
         let dirty_edits = self
             .editing
@@ -4244,11 +4249,10 @@ impl SftpPanel {
             .filter(|e| e.origin == Origin::Here && (e.busy || e.paused || e.dirty()))
             .count();
         if dirty_edits > 0 {
-            out.push(tr!(
-                "{n} unsaved SFTP file edit(s) on “{host}”",
-                n = dirty_edits,
-                host = self.label
-            ));
+            out.push(match dirty_edits {
+                1 => tr!("1 unsaved SFTP file on “{}”", self.label),
+                n => tr!("{n} unsaved SFTP files on “{host}”", n = n, host = self.label),
+            });
         }
         out
     }
@@ -4352,26 +4356,24 @@ impl SftpPanel {
             .flex()
             .items_center()
             .gap(px(8.))
-            .pl(px(14.))
-            .pr(px(9.))
+            .px(px(EDGE))
             .border_b_1()
             .border_color(hairline(t))
-            .child(crate::ui::icon("folder", 15., accent_text(t)))
+            .child(crate::ui::icon("folder", 16., to_hsla(t.muted)))
             .child(
                 div()
                     .id("sftp-title")
                     .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(13.))
+                    .one_line(title)
+                    .text_size(px(15.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(title)
                     .when(!self.address.is_empty(), |d| {
                         d.tooltip(crate::ui::tooltip(self.address.clone()))
                     }),
             )
             .child(
                 crate::ui::icon_btn("sftp-close", "close", 26., false)
+                    .mr(px(-6.))
                     .tooltip(crate::ui::tooltip(tr!("Close files (⇧⌘F)")))
                     .on_click(cx.listener(|_, _, window, cx| {
                         // The panel only shows while open, so toggling closes it.
@@ -4389,11 +4391,12 @@ impl SftpPanel {
             .flex()
             .items_center()
             .gap(px(4.))
-            .px(px(10.))
-            .pt(px(10.))
-            .pb(px(6.))
+            .px(px(EDGE))
+            .pt(px(12.))
+            .pb(px(8.))
             .child(
                 crate::ui::icon_btn("parent", "arrow-left", 28., false)
+                    .ml(px(-7.))
                     .tooltip(crate::ui::tooltip(tr!("Parent folder")))
                     .on_click(cx.listener(|p, _, _, cx| {
                         let parent = parent_remote(&p.cwd);
@@ -4417,6 +4420,7 @@ impl SftpPanel {
             )
             .child(
                 crate::ui::icon_btn("term-dir", "target", 28., false)
+                    .mr(px(-7.))
                     .tooltip(crate::ui::tooltip(tr!("Go to the terminal's folder")))
                     .on_click(cx.listener(|p, _, _, cx| match p.terminal_dir(cx) {
                         Some(d) => p.cd(d, cx),
@@ -4430,7 +4434,7 @@ impl SftpPanel {
             )
     }
 
-    /// Upload and New folder, then the view controls: hidden files and refresh.
+    /// Upload and New folder, then the view controls: filter, hidden files and refresh.
     fn render_actions(&self, cx: &mut Context<Self>) -> Div {
         let hidden = self.show_hidden;
         let filtering = self.filter_open || !self.query.is_empty();
@@ -4439,10 +4443,9 @@ impl SftpPanel {
             .flex()
             .flex_wrap()
             .items_center()
-            .gap(px(6.))
-            .px(px(10.))
-            .pt(px(2.))
-            .pb(px(10.))
+            .gap(px(8.))
+            .px(px(EDGE))
+            .pb(px(12.))
             .border_b_1()
             .border_color(hairline(theme()))
             .child(
@@ -4455,11 +4458,15 @@ impl SftpPanel {
                     .on_click(cx.listener(|p, _, window, cx| p.mkdir(window, cx))),
             )
             .child(
+                // It grows instead of taking an auto margin, which would drop
+                // the gaps of its line.
                 div()
-                    .ml_auto()
+                    .flex_auto()
                     .flex()
                     .items_center()
+                    .justify_end()
                     .gap(px(2.))
+                    .mr(px(-6.))
                     .child(
                         crate::ui::toggle_btn("filter", "search", None, filtering)
                             .tooltip(crate::ui::tooltip(tr!("Filter this folder (/)")))
@@ -4486,7 +4493,7 @@ impl SftpPanel {
                             })),
                     )
                     .child(
-                        crate::ui::icon_btn("refresh", "refresh", 26., false)
+                        crate::ui::toggle_btn("refresh", "refresh", None, false)
                             .tooltip(crate::ui::tooltip(tr!("Refresh")))
                             .on_click(cx.listener(|p, _, _, cx| p.cd(p.cwd.clone(), cx))),
                     ),
@@ -4501,9 +4508,9 @@ impl SftpPanel {
             .flex_none()
             .flex()
             .items_center()
-            .gap(px(6.))
-            .px(px(10.))
-            .py(px(6.))
+            .gap(px(8.))
+            .px(px(EDGE))
+            .py(px(8.))
             .border_b_1()
             .border_color(hairline(t))
             .child(div().flex_1().min_w_0().child(self.filter.clone()))
@@ -4517,7 +4524,8 @@ impl SftpPanel {
                 )
             })
             .child(
-                crate::ui::icon_btn("close-filter", "close", 22., false)
+                crate::ui::icon_btn("close-filter", "close", 28., false)
+                    .mr(px(-7.))
                     .tooltip(crate::ui::tooltip(tr!("Clear filter (Esc)")))
                     .on_click(cx.listener(|p, _, window, cx| p.close_filter(window, cx))),
             )
@@ -4534,8 +4542,7 @@ impl SftpPanel {
             .flex_1()
             .min_h_0()
             .overflow_hidden()
-            .py(px(6.))
-            .gap(px(1.))
+            .py(px(4.))
             // The current folder stays dimmed while another one loads (not on
             // a refresh, which runs after every upload and change).
             .when(self.loading && self.navigating && !self.entries.is_empty(), |d| {
@@ -4570,19 +4577,21 @@ impl SftpPanel {
             list =
                 list.child(
                     div()
-                        .m(px(14.))
+                        .mx(px(EDGE))
+                        .my(px(8.))
                         .p(px(20.))
-                        .rounded(px(10.))
+                        .rounded(px(8.))
                         .border_1()
                         .border_color(hairline(t))
                         .flex()
                         .flex_col()
                         .items_center()
-                        .gap(px(6.))
-                        .child(crate::ui::icon("upload", 20., to_hsla(t.muted)))
+                        .text_center()
+                        .gap(px(4.))
+                        .child(crate::ui::icon("upload", 16., to_hsla(t.muted)).mb(px(4.)))
                         .child(
                             div()
-                                .text_size(px(12.5))
+                                .text_size(px(13.))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(to_hsla(t.muted))
                                 .child(if self.entries.is_empty() {
@@ -4593,7 +4602,7 @@ impl SftpPanel {
                                     tr!("Only hidden files")
                                 }),
                         )
-                        .child(div().text_size(px(11.5)).text_color(to_hsla(t.muted)).child(
+                        .child(div().text_size(px(12.)).text_color(to_hsla(t.muted)).child(
                             if !self.query.is_empty() {
                                 tr!("Press Esc to clear it")
                             } else {
@@ -4620,7 +4629,8 @@ impl SftpPanel {
                 )
                 .track_scroll(self.scroll.clone())
                 .size_full()
-                .px(px(6.)),
+                // With the 8 of each row, its icon is on the panel's edge.
+                .px(px(EDGE - 8.)),
             );
         }
         list
@@ -4633,22 +4643,22 @@ impl SftpPanel {
         let is_selected = self.selected.contains(&e.name);
         let is_cursor = self.cursor.as_deref() == Some(e.name.as_str()) && self.selected.len() > 1;
         let (icon_name, icon_color) = if e.is_dir {
-            ("folder", accent)
+            ("folder", to_hsla(t.foreground))
         } else if e.is_link {
-            ("link", to_hsla(t.ansi[6]))
+            ("link", to_hsla(t.muted))
         } else {
             ("file", to_hsla(t.muted))
         };
-        let trailing = if e.is_dir {
-            crate::ui::icon("chevron-right", 12., to_hsla(t.muted)).into_any_element()
-        } else {
-            div()
-                .flex_none()
-                .text_size(px(11.))
-                .text_color(to_hsla(t.muted))
-                .child(human_size(e.size))
-                .into_any_element()
-        };
+        // Hidden under the pointer: ⋯ takes its place.
+        let trailing = div().flex_none().group_hover("row", |s| s.invisible()).map(|d| {
+            if e.is_dir {
+                d.child(crate::ui::icon("chevron-right", 12., to_hsla(t.muted)))
+            } else {
+                d.text_size(px(11.))
+                    .text_color(to_hsla(t.muted))
+                    .child(units::size(e.size))
+            }
+        });
         div()
             .id(("entry", i))
             .group("row")
@@ -4656,58 +4666,68 @@ impl SftpPanel {
             .flex_none()
             .h(px(30.))
             .w_full()
-            .px(px(9.))
+            .px(px(8.))
             .rounded(px(6.))
             .cursor_pointer()
             .flex()
             .items_center()
-            .gap(px(9.))
-            .text_size(px(12.5))
+            .gap(px(8.))
+            .text_size(px(13.))
             // Selected: an accent tint and a stripe, so it isn't told by color alone.
             .when(is_selected, |d| {
                 d.bg(to_hsla(t.accent).opacity(0.14)).text_color(accent).child(
                     div()
                         .absolute()
                         .left_0()
-                        .top(px(7.))
-                        .bottom(px(7.))
+                        .top(px(6.))
+                        .bottom(px(6.))
                         .w(px(2.))
-                        .rounded(px(1.))
+                        .rounded_full()
                         .bg(to_hsla(t.accent)),
                 )
             })
             .when(!is_selected, |d| d.hover(|d| d.bg(to_hsla(t.surface_hover))))
             // Where ⇧-arrows go on from, among several picked rows.
             .when(is_cursor, |d| {
-                d.border_1().border_color(to_hsla(t.accent).opacity(0.45))
+                // 7 and the border: its icon stays in the column.
+                d.px(px(7.)).border_1().border_color(to_hsla(t.accent).opacity(0.45))
             })
             .child(crate::ui::icon(
                 icon_name,
-                15.,
+                14.,
                 if is_selected { accent } else { icon_color },
             ))
             .child(
                 div()
                     .flex_1()
-                    .min_w_0()
-                    .truncate()
+                    .one_line(shown(&e.name).into_owned())
                     .font_weight(if e.is_dir || is_selected {
                         FontWeight::MEDIUM
                     } else {
                         FontWeight::NORMAL
-                    })
-                    .child(shown(&e.name).into_owned()),
+                    }),
             )
             .child(trailing)
+            // Out of the flow, so it doesn't keep a column for itself.
             .child(
-                crate::ui::icon_btn(("more", i), "more", 22., false)
-                    .invisible()
-                    .group_hover("row", |s| s.visible())
-                    .on_click(cx.listener(move |p, ev: &ClickEvent, _, cx| {
-                        cx.stop_propagation();
-                        p.menu = Some((p.menu_for(&entry_menu), ev.position(), Corner::TopLeft));
-                        cx.notify();
-                    })),
+                div()
+                    .absolute()
+                    .right(px(3.))
+                    .top_0()
+                    .bottom_0()
+                    .flex()
+                    .items_center()
+                    .child(
+                        crate::ui::icon_btn(("more", i), "more", 22., false)
+                            .invisible()
+                            .group_hover("row", |s| s.visible())
+                            .tooltip(crate::ui::tooltip(tr!("More actions")))
+                            .on_click(cx.listener(move |p, ev: &ClickEvent, _, cx| {
+                                cx.stop_propagation();
+                                p.menu = Some((p.menu_for(&entry_menu), ev.position(), Corner::TopLeft));
+                                cx.notify();
+                            })),
+                    ),
             )
             .on_mouse_down(
                 MouseButton::Right,
@@ -4747,11 +4767,11 @@ impl SftpPanel {
     fn render_error(&self, message: String, cx: &mut Context<Self>) -> Div {
         // The bar keeps its block layout, so a long message wraps; the close
         // button sits in the right padding, where the text can't push it out.
-        crate::ui::error_bar(message).relative().pl(px(12.)).pr(px(36.)).child(
-            crate::ui::icon_btn("dismiss-error", "close", 18., false)
+        crate::ui::error_bar(message).relative().pl(px(EDGE)).pr(px(36.)).child(
+            crate::ui::icon_btn("dismiss-error", "close", 20., false)
                 .absolute()
                 .top(px(8.))
-                .right(px(10.))
+                .right(px(EDGE - 4.))
                 .tooltip(crate::ui::tooltip(tr!("Close")))
                 .on_click(cx.listener(|p, _, _, cx| {
                     p.error = None;
@@ -4773,27 +4793,23 @@ impl SftpPanel {
             (1, _) => tr!("Download").to_string(),
             (n, _) => tr!("Download {} items", n),
         };
+        // A long label ends in "…" in a narrow panel.
         let download = crate::ui::btn_icon("sel-download", "download", label, ButtonKind::Secondary)
             .flex_1()
             .min_w_0();
-        let copy = crate::ui::icon_btn("sel-copy", "clipboard", 29., false);
-        let more = crate::ui::icon_btn("sel-more", "more", 29., false);
+        let copy = crate::ui::icon_btn("sel-copy", "clipboard", 28., false);
+        let more = crate::ui::icon_btn("sel-more", "more", 28., false).mr(px(-7.));
         let row = div()
             .flex_none()
             .flex()
             .items_center()
-            .gap(px(6.))
-            .px(px(10.))
-            .py(px(9.))
+            .gap(px(4.))
+            .px(px(EDGE))
+            .py(px(8.))
             .border_t_1()
             .border_color(hairline(theme()));
         if picked == 0 {
-            // A cover on top takes the pointer, so the dimmed buttons don't
-            // light up on hover either.
-            return row
-                .relative()
-                .children([download, copy, more].map(|b| b.opacity(0.55).cursor_default()))
-                .child(div().absolute().inset_0().occlude());
+            return row.children([download, copy, more].map(crate::ui::disabled));
         }
         let many = picked > 1;
         // A second press (the end of a double click on a row) isn't meant for them.
@@ -4849,21 +4865,13 @@ impl SftpPanel {
             .flex_none()
             .flex()
             .flex_col()
-            .gap(px(6.))
-            .px(px(12.))
-            .py(px(8.))
+            .gap(px(8.))
+            .px(px(EDGE))
+            .pt(px(8.))
+            .pb(px(12.))
             .border_t_1()
             .border_color(hairline(t))
-            .child(caption(tr!("EDITING LOCALLY")));
-        let link = |id: (&'static str, usize), label: &str, color: Hsla| {
-            div()
-                .id(id)
-                .flex_none()
-                .cursor_pointer()
-                .text_color(color)
-                .hover(|d| d.underline())
-                .child(label.to_string())
-        };
+            .child(section_line(tr!("Editing locally")));
         for (i, e) in self.editing.iter().enumerate() {
             let name = e
                 .local
@@ -4907,70 +4915,50 @@ impl SftpPanel {
                 .flex_none()
                 .flex()
                 .items_center()
-                .gap(px(6.))
-                .child(crate::ui::icon("edit", 12., to_hsla(t.muted)))
+                .gap(px(8.))
+                .child(crate::ui::icon("edit", 14., to_hsla(t.muted)))
                 .child(
                     div()
                         .id(("edit-open", i))
                         .flex_1()
-                        .min_w_0()
-                        .truncate()
+                        .one_line(name)
                         .cursor_pointer()
                         .hover(|d| d.text_color(accent_text(theme())))
                         .tooltip(crate::ui::tooltip(where_tip))
-                        .child(name)
                         .on_click(move |_, _, _| open_in_editor(&local)),
                 )
                 .when_some(tag, |d, (label, color)| {
-                    d.child(
-                        div()
-                            .flex_none()
-                            .px(px(6.))
-                            .py(px(1.))
-                            .rounded(px(4.))
-                            .text_size(px(10.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(to_hsla(color))
-                            .bg(to_hsla(color).opacity(0.12))
-                            .child(label),
-                    )
+                    d.child(crate::ui::badge(t, label, Some(color)))
                 });
             let discard_label = if e.paused || e.dirty() || !here {
                 tr!("Discard")
             } else {
                 tr!("Stop")
             };
-            let discard = div()
-                .id(("edit-stop", i))
-                .flex_none()
-                .px(px(7.))
-                .py(px(2.))
-                .rounded(px(5.))
-                .cursor_pointer()
-                .text_size(px(11.))
-                .text_color(to_hsla(t.muted))
-                .hover(|d| d.bg(to_hsla(t.surface_hover)).text_color(to_hsla(t.foreground)))
-                .child(discard_label)
+            let discard = line_btn(("edit-stop", i), discard_label)
                 .on_click(cx.listener(move |p, _, window, cx| p.discard(i, window, cx)));
-            let reveal_link =
-                link(("edit-show", i), tr!("Reveal"), accent_text(t)).on_click(move |_, _, cx| cx.reveal_path(&reveal));
+            let reveal_link = link(("edit-show", i), tr!("Show in Finder"), accent_text(t))
+                .on_click(move |_, _, cx| cx.reveal_path(&reveal));
             if !two_lines {
                 col = col.child(
-                    head.text_size(px(12.))
+                    // As tall with the button as without it, while it uploads.
+                    head.min_h(px(24.))
+                        .text_size(px(12.))
                         .child(reveal_link)
-                        .when(!e.busy, |d| d.child(discard)),
+                        .when(!e.busy, |d| d.child(discard.mr(px(-6.)))),
                 );
                 continue;
             }
             let actions = div()
                 .flex_none()
+                .min_h(px(24.))
                 .flex()
                 .flex_wrap()
                 .items_center()
-                .gap_x(px(10.))
+                .gap_x(px(12.))
                 .gap_y(px(2.))
-                .pl(px(18.))
-                .text_size(px(11.5))
+                .pl(px(NAME_X))
+                .text_size(px(12.))
                 .child(reveal_link)
                 .when(!e.busy, |d| {
                     d.child(
@@ -4989,13 +4977,13 @@ impl SftpPanel {
                 })
                 .when(here && e.paused && e.conflict && !e.busy, |d| {
                     d.child(
-                        link(("edit-overwrite", i), tr!("Overwrite remote"), to_hsla(t.ansi[3]))
+                        link(("edit-overwrite", i), tr!("Overwrite remote…"), chrome_text(t.ansi[3], t))
                             .on_click(cx.listener(move |p, _, window, cx| p.overwrite_edit(i, window, cx))),
                     )
                 })
                 .when(here && e.paused && e.no_room && !e.busy, |d| {
                     d.child(
-                        link(("edit-in-place", i), tr!("Write in place…"), to_hsla(t.ansi[3]))
+                        link(("edit-in-place", i), tr!("Write in place…"), chrome_text(t.ansi[3], t))
                             .on_click(cx.listener(move |p, _, window, cx| p.write_edit_in_place(i, window, cx))),
                     )
                 })
@@ -5018,13 +5006,15 @@ impl SftpPanel {
                         )),
                     )
                 })
-                .when(!e.busy, |d| d.child(div().ml_auto().child(discard)));
+                // Not an auto margin, which would drop the gaps between the links.
+                .when(!e.busy, |d| {
+                    d.child(div().flex_auto().flex().justify_end().mr(px(-6.)).child(discard))
+                });
             col = col.child(
                 div()
                     .flex_none()
                     .flex()
                     .flex_col()
-                    .gap(px(3.))
                     .text_size(px(12.))
                     .child(head)
                     .child(actions),
@@ -5119,37 +5109,22 @@ impl SftpPanel {
             .border_t_1()
             .border_color(hairline(t))
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .px(px(12.))
-                    .pt(px(12.))
-                    .pb(px(5.))
-                    .child(caption(tr!("TRANSFERS")))
+                section_line(tr!("Transfers"))
+                    .mx(px(EDGE))
+                    .mt(px(8.))
+                    .mb(px(4.))
                     .child(
                         div()
                             .flex_1()
-                            .min_w_0()
-                            .truncate()
                             .font_family(mono_font())
                             .text_size(px(11.))
                             .text_color(to_hsla(t.muted))
-                            .when(!host.is_empty(), |d| d.child(format!("· {host}"))),
+                            .when(!host.is_empty(), |d| d.one_line(format!("· {host}"))),
                     )
                     .when(finished, |d| {
                         d.child(
-                            div()
-                                .id("clear-transfers")
-                                .flex_none()
-                                .px(px(6.))
-                                .py(px(1.))
-                                .rounded(px(4.))
-                                .cursor_pointer()
-                                .text_size(px(11.))
-                                .text_color(accent_text(t))
-                                .hover(|d| d.bg(to_hsla(t.surface_hover)))
-                                .child(tr!("Clear"))
+                            line_btn("clear-transfers", tr!("Clear"))
+                                .mr(px(-6.))
                                 .on_click(cx.listener(|p, _, _, cx| p.clear_transfers(cx))),
                         )
                     }),
@@ -5159,7 +5134,7 @@ impl SftpPanel {
                     .w_full()
                     .max_h(px(160.)),
             )
-            .pb(px(7.))
+            .pb(px(8.))
     }
 
     fn render_transfer(&self, tr: &Transfer, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -5173,46 +5148,52 @@ impl SftpPanel {
         } else {
             0.0
         };
-        let (label, color) = match &tr.status {
-            // Without a session it waits for one, not for its turn.
-            None if tr.queued && self.sftp.is_none() => {
-                (tr!("Queued · waiting for the connection").to_string(), t.muted)
-            }
-            None if tr.queued => (tr!("Queued").to_string(), t.muted),
-            None => (
-                progress_text(tr.done, tr.total, tr.resumed_from, tr.started.elapsed().as_secs_f32()),
-                t.accent,
-            ),
-            Some(Ok(())) => {
-                let done = if tr.dir == Dir::Down && tr.local.is_some() {
-                    tr!("Show in Finder")
-                } else {
-                    tr!("Done")
-                };
-                match &tr.note {
-                    Some(note) => (format!("{done} · {note}"), t.ansi[3]),
-                    None => (done.to_string(), t.ansi[2]),
-                }
-            }
-            Some(Err(e)) if e == CANCELLED => (tr!("Cancelled").to_string(), t.muted),
-            Some(Err(e)) if tr.partial.is_some() => (
-                tr!(
-                    "Stopped at {done} of {total}: {e}",
-                    done = human_size(tr.partial.as_ref().map_or(0, |p| p.offset)),
-                    total = human_size(tr.total),
-                    e = e
-                ),
-                t.ansi[3],
-            ),
-            Some(Err(e)) => (tr!("Error: {e}", e = e), t.ansi[1]),
-        };
-        let resumable = !running && tr.partial.is_some();
         let reveal = tr
             .local
             .clone()
             .filter(|_| tr.dir == Dir::Down && matches!(tr.status, Some(Ok(()))));
         let is_link = reveal.is_some();
-        let ink = if running { accent_text(t) } else { to_hsla(color) };
+        // What it says and, when it needs attention, the color of its state.
+        let (label, tone) = match &tr.status {
+            // Without a session it waits for one, not for its turn.
+            None if tr.queued && self.sftp.is_none() => (tr!("Queued · waiting for the connection").to_string(), None),
+            None if tr.queued => (tr!("Queued").to_string(), None),
+            None => (
+                progress_text(tr.done, tr.total, tr.resumed_from, tr.started.elapsed().as_secs_f32()),
+                None,
+            ),
+            // Its link says it is done.
+            Some(Ok(())) if is_link => (tr.note.clone().unwrap_or_default(), Some(t.ansi[3])),
+            Some(Ok(())) => match &tr.note {
+                Some(note) => (format!("{} · {note}", tr!("Done")), Some(t.ansi[3])),
+                None => (tr!("Done").to_string(), None),
+            },
+            Some(Err(e)) if e == CANCELLED => (tr!("Cancelled").to_string(), None),
+            Some(Err(e)) if tr.partial.is_some() => (
+                tr!(
+                    "Stopped at {done} of {total}: {e}",
+                    done = units::size(tr.partial.as_ref().map_or(0, |p| p.offset)),
+                    total = units::size(tr.total),
+                    e = e
+                ),
+                Some(t.ansi[3]),
+            ),
+            Some(Err(e)) => (tr!("Error: {e}", e = e), Some(t.ansi[1])),
+        };
+        let resumable = !running && tr.partial.is_some();
+        // Only what is under way, or can go on, has a bar.
+        let bar: Option<Rgb> = if running {
+            Some(if tr.queued { t.muted } else { t.accent })
+        } else {
+            resumable.then(|| tone.unwrap_or(t.muted))
+        };
+        let (icon_name, icon_color) = if matches!(tr.status, Some(Ok(()))) && tr.note.is_none() {
+            ("check", to_hsla(t.ansi[2]))
+        } else if tr.dir == Dir::Up {
+            ("upload", to_hsla(t.muted))
+        } else {
+            ("download", to_hsla(t.muted))
+        };
         // Where it goes or comes from: the host, then the path there.
         let remote = shown(&tr.remote);
         let location = if self.address.is_empty() {
@@ -5227,66 +5208,81 @@ impl SftpPanel {
             .flex_none()
             .flex()
             .flex_col()
-            .gap(px(5.))
-            .px(px(12.))
-            .py(px(5.))
+            .gap(px(4.))
+            .px(px(EDGE))
+            .py(px(4.))
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(6.))
-                    .child(crate::ui::icon(
-                        if tr.dir == Dir::Up { "upload" } else { "download" },
-                        14.,
-                        ink,
-                    ))
+                    .gap(px(8.))
+                    .child(crate::ui::icon(icon_name, 14., icon_color))
                     .child(
                         div()
                             .id(("transfer-name", i))
                             .flex_1()
-                            .min_w_0()
-                            .truncate()
+                            .one_line(tr.name.clone())
                             .text_size(px(12.))
                             .font_weight(FontWeight::MEDIUM)
-                            .tooltip(crate::ui::tooltip(location))
-                            .child(tr.name.clone()),
+                            .tooltip(crate::ui::tooltip(location)),
                     )
                     .when(running, |d| {
                         d.child(
                             crate::ui::icon_btn(("cancel-transfer", i), "close", 20., false)
+                                .mr(px(-4.))
                                 .tooltip(crate::ui::tooltip(tr!("Cancel")))
                                 .on_click(cx.listener(move |p, _, _, cx| p.cancel_transfer(i, cx))),
                         )
                     }),
             )
-            .child(crate::ui::progress_bar(frac, to_hsla(color)))
-            .child(
-                div()
-                    .text_size(px(11.))
-                    .when(running, |d| d.truncate().text_color(to_hsla(t.muted)))
-                    .when(!running, |d| {
-                        d.font_weight(FontWeight::MEDIUM)
-                            .text_color(if is_link { accent_text(t) } else { ink })
-                    })
-                    .when(is_link, |d| d.underline())
-                    .child(label),
-            )
+            // The rest sits under the name.
+            .when_some(bar, |d, color| {
+                d.child(
+                    div()
+                        .pl(px(NAME_X))
+                        .child(crate::ui::progress_bar(frac, to_hsla(color))),
+                )
+            })
+            .when(is_link, |d| {
+                let accent = accent_text(t);
+                d.group("transfer")
+                    .child(
+                        div().pl(px(NAME_X)).flex().text_size(px(12.)).child(
+                            link_text(tr!("Show in Finder"), accent)
+                                .group_hover("transfer", move |s| s.border_color(accent)),
+                        ),
+                    )
+            })
+            .when(!label.is_empty(), |d| {
+                d.child(
+                    div()
+                        .pl(px(NAME_X))
+                        .text_size(px(12.))
+                        .text_color(tone.map_or(to_hsla(t.muted), |c| chrome_text(c, t)))
+                        .when(tone.is_some(), |d| d.font_weight(FontWeight::MEDIUM))
+                        .map(|d| if running { d.one_line(label) } else { d.child(label) }),
+                )
+            })
             .when_some(tr.retry.as_ref().filter(|_| !running), |d, job| {
                 let label = match job {
                     Job::UploadFiles(_) | Job::DownloadFiles(..) => tr!("Retry failed files"),
                     _ => tr!("Retry"),
                 };
                 d.child(
-                    crate::ui::btn(("retry-failed", i), label, ButtonKind::Secondary)
-                        .on_click(cx.listener(move |p, _, w, cx| p.retry(i, w, cx))),
+                    div().pl(px(NAME_X)).flex().child(
+                        crate::ui::btn(("retry-failed", i), label, ButtonKind::Secondary)
+                            .on_click(cx.listener(move |p, _, w, cx| p.retry(i, w, cx))),
+                    ),
                 )
             })
             // What it already copied is checked again before going on.
             .when(resumable, |d| {
                 d.child(
                     div()
+                        .pl(px(NAME_X))
                         .flex()
-                        .gap(px(6.))
+                        .flex_wrap()
+                        .gap(px(8.))
                         .child(
                             crate::ui::btn_icon(("resume", i), "refresh", tr!("Resume"), ButtonKind::Secondary)
                                 .tooltip(crate::ui::tooltip(tr!(
@@ -5350,22 +5346,62 @@ fn trim_finished(rows: &mut Vec<Transfer>) -> Vec<usize> {
     gone
 }
 
-/// Small muted caption over a section of the panel.
-fn caption(text: impl Into<SharedString>) -> Div {
+/// First line of a section under the list: its heading and, for the caller to
+/// add, what goes beside it. As tall with a [`line_btn`] as without it.
+fn section_line(title: impl Into<SharedString>) -> Div {
     div()
         .flex_none()
-        .text_size(px(11.))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(to_hsla(theme().muted))
-        .child(text.into())
+        .h(px(24.))
+        .flex()
+        .items_center()
+        .gap(px(4.))
+        .child(crate::ui::heading_text(title).flex_none())
+}
+
+/// Quiet button at the end of a line of text ("Stop", "Clear"), with 6 at each
+/// side of its label.
+fn line_btn(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
+    let t = theme();
+    div()
+        .id(id)
+        .flex_none()
+        .px(px(6.))
+        .h(px(24.))
+        .flex()
+        .items_center()
+        .rounded(px(6.))
+        .cursor_pointer()
+        .text_size(px(12.))
+        .text_color(to_hsla(t.muted))
+        .hover(|d| d.bg(to_hsla(t.surface_hover)).text_color(to_hsla(t.foreground)))
+        .child(label.into())
+}
+
+/// Text of a link. Its underline is a border the caller colors on hover: gpui
+/// doesn't draw the text again with the style of the hover.
+fn link_text(label: impl Into<SharedString>, color: Hsla) -> Div {
+    div()
+        .flex_none()
+        .border_b_1()
+        .border_color(transparent_black())
+        .text_color(color)
+        .child(label.into())
+}
+
+/// A link among others ("Save a copy…"), underlined under the pointer.
+fn link(id: impl Into<ElementId>, label: impl Into<SharedString>, color: Hsla) -> Stateful<Div> {
+    link_text(label, color)
+        .id(id)
+        .cursor_pointer()
+        .hover(move |d| d.border_color(color))
 }
 
 /// Progress shown in place of the file list ("Opening SFTP…").
 fn list_progress(text: impl Into<SharedString>) -> Div {
     div()
-        .px(px(16.))
-        .py(px(14.))
-        .text_size(px(12.5))
+        .px(px(EDGE))
+        .py(px(8.))
+        .text_size(px(13.))
         .text_color(to_hsla(theme().muted))
         .child(text.into())
 }
@@ -5376,7 +5412,7 @@ fn list_error(text: impl Into<SharedString>) -> Div {
     let t = theme();
     let red = to_hsla(t.ansi[1]);
     div()
-        .mx(px(12.))
+        .mx(px(EDGE))
         .my(px(8.))
         .p(px(12.))
         .rounded(px(8.))
@@ -5386,18 +5422,19 @@ fn list_error(text: impl Into<SharedString>) -> Div {
         .flex()
         .flex_col()
         .items_start()
-        .gap(px(10.))
+        .gap(px(12.))
         .child(
             div()
                 .flex()
                 .items_start()
                 .gap(px(8.))
-                .child(crate::ui::icon("alert", 15., red))
+                // Down to the middle of the first line.
+                .child(crate::ui::icon("alert", 16., red).mt(px(2.)))
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .text_size(px(12.5))
+                        .text_size(px(13.))
                         .text_color(to_hsla(t.foreground))
                         .child(text.into()),
                 ),
@@ -5454,20 +5491,30 @@ impl Render for SftpPanel {
             .children(path_row)
             .children(actions)
             .children(filter)
-            .child(list)
+            // The notice floats over the end of the list, not over the buttons
+            // that were just used.
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .child(list)
+                    .children(notice),
+            )
             .children(error)
             .children(footer)
             .children(editing)
             .children(transfers)
             .children(menu)
-            .children(notice)
     }
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::{Cancel, Job, Progress, XferOpts};
-    use super::{dir_from_title, human_size, join_remote, mode_string, parent_remote};
+    use super::{dir_from_title, join_remote, mode_string, parent_remote};
     use russh_sftp::protocol::*;
     use std::sync::Arc;
     use tokio::sync::watch::channel;
@@ -6680,38 +6727,25 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn durations() {
-        assert_eq!(super::human_duration(4.4), "4 s");
-        assert_eq!(super::human_duration(125.0), "2 min 5 s");
-        assert_eq!(super::human_duration(3840.0), "1 h 4 min");
-    }
-
-    #[test]
-    fn sizes() {
-        assert_eq!(human_size(512), "512 B");
-        assert_eq!(human_size(1536), "1.5 KB");
-    }
-
-    #[test]
     fn transfer_progress() {
         use super::progress_text;
         assert_eq!(
             progress_text(512 * 1024, 1024 * 1024, 0, 2.0),
-            "50% · 512.0 KB · 256.0 KB/s · 2 s left"
+            "50% · 512 KB · 256 KB/s · 2 s left"
         );
         // A folder before its size is known: no percentage nor time left.
-        assert_eq!(progress_text(1536, 0, 0, 0.5), "1.5 KB · 3.0 KB/s");
+        assert_eq!(progress_text(1536, 0, 0, 0.5), "1.5 KB · 3 KB/s");
         // Done but not reported yet: no time left.
-        assert_eq!(progress_text(2048, 2048, 0, 2.0), "100% · 2.0 KB · 1.0 KB/s");
+        assert_eq!(progress_text(2048, 2048, 0, 2.0), "100% · 2 KB · 1 KB/s");
         // Resumed transfer: displays total done and %, while rate/ETA exclude resumed_from.
         assert_eq!(
             progress_text(768 * 1024, 1024 * 1024, 512 * 1024, 2.0),
-            "75% · 768.0 KB · 128.0 KB/s · 2 s left"
+            "75% · 768 KB · 128 KB/s · 2 s left"
         );
         // Right after resuming before new bytes arrive: no inflated speed or ETA.
         assert_eq!(
             progress_text(512 * 1024, 1024 * 1024, 512 * 1024, 2.0),
-            "50% · 512.0 KB · 0 B/s"
+            "50% · 512 KB · 0 B/s"
         );
     }
 

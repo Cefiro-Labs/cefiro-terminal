@@ -40,6 +40,9 @@ pub struct Group {
     /// the tree on load (see [`Store::migrate_gateway_choices`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gateway: Option<String>,
+    /// Its icon when it stands for a gateway (see [`Store::containers`]).
+    #[serde(skip)]
+    pub icon: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1494,9 +1497,11 @@ impl Store {
         ).count());
         if linked == 0 {
             tr!("This can't be undone.").into()
+        } else if linked == 1 {
+            tr!("1 linked machine will keep its connection settings. You may need to enter credentials again.").into()
         } else {
             tr!(
-                "{} linked machine(s) will keep their connection settings. You may need to enter credentials again.",
+                "{} linked machines will keep their connection settings. You may need to enter credentials again.",
                 linked
             )
         }
@@ -1965,6 +1970,7 @@ impl Store {
             name: g.name.clone(),
             parent: g.group.clone(),
             gateway: None,
+            icon: Some(g.kind.icon()),
         }));
         v
     }
@@ -2147,6 +2153,7 @@ impl Store {
             name: name.to_string(),
             parent: valid_parent,
             gateway: None,
+            icon: None,
         });
         id
     }
@@ -3363,6 +3370,7 @@ resource = "host"
                     name: "loop".into(),
                     parent: Some(id.into()),
                     gateway: None,
+                    icon: None,
                 });
             }
             let l = store.launch(&p, &Default::default());
@@ -3738,6 +3746,7 @@ resource = "host"
                     name: format!("Folder {g}"),
                     parent: None,
                     gateway: None,
+                    icon: None,
                 });
             }
             s.save().unwrap();

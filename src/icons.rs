@@ -67,6 +67,8 @@ fn icon_bytes(path: &str) -> Option<&'static [u8]> {
         "icons/scan-text.svg" => svg_icon!(r#"<path d="M2.5 5.2V3.5a1 1 0 0 1 1-1h1.7"/><path d="M10.8 2.5h1.7a1 1 0 0 1 1 1v1.7"/><path d="M13.5 10.8v1.7a1 1 0 0 1-1 1h-1.7"/><path d="M5.2 13.5H3.5a1 1 0 0 1-1-1v-1.7"/><line x1="5.2" y1="6.4" x2="10.8" y2="6.4"/><line x1="5.2" y1="9.6" x2="9.2" y2="9.6"/>"#),
         "icons/split.svg" => svg_icon!(r#"<rect x="1.5" y="2" width="13" height="12" rx="2"/><path d="M8 2v12"/>"#),
         "icons/shield.svg" => svg_icon!(r#"<path d="M8 1.5 14 4v3q0 5-6 7.5Q2 12 2 7V4z"/><path d="m5.5 7.5 1.8 1.8 3.2-3.2"/>"#),
+        "icons/log-out.svg" => svg_icon!(r#"<path d="M6.5 13.5H4a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1h2.5"/><polyline points="10 5 13 8 10 11"/><line x1="13" y1="8" x2="6.5" y2="8"/>"#),
+        "icons/disc.svg" => svg_icon!(r#"<circle cx="8" cy="8" r="5.5"/><circle cx="8" cy="8" r="1.5"/>"#),
         "icons/unlock.svg" => svg_icon!(r#"<rect x="3.2" y="7.2" width="9.6" height="6.3" rx="1.4"/><path d="M5.2 7.2V5.3a2.8 2.8 0 0 1 5.4-1"/>"#),
         "icons/download.svg" => svg_icon!(r#"<path d="M3 10.5v2a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1v-2"/><polyline points="5 7 8 10 11 7"/><line x1="8" y1="3" x2="8" y2="10"/>"#),
         "icons/alert.svg" => svg_icon!(r#"<path d="M7.1 2.9a1 1 0 0 1 1.8 0l5.2 9.3a1 1 0 0 1-.9 1.5H2.8a1 1 0 0 1-.9-1.5z"/><line x1="8" y1="6.3" x2="8" y2="9.2"/><circle cx="8" cy="11.5" r=".8" fill="black" stroke="none"/>"#),

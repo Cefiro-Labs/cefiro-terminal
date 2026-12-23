@@ -93,7 +93,7 @@ pub struct Io<'a> {
 }
 
 fn human(n: u64) -> String {
-    crate::sftp_panel::human_size(n)
+    crate::units::size(n)
 }
 
 /// Throttled progress line.

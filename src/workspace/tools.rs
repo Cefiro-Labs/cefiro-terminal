@@ -4,7 +4,7 @@ use super::*;
 use crate::proxy::{Proxy, ProxyKind};
 use crate::ssh_config::SshConfig;
 use crate::text_input::{InputEvent, TextInput};
-use crate::ui::{self, ButtonKind};
+use crate::ui::{self, ButtonKind, OneLine};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 
@@ -227,9 +227,9 @@ impl Workspace {
 impl Tools {
     fn new(ws: WeakEntity<Workspace>, mode: Mode, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let hint = if mode == Mode::Search {
-            tr!("Search all terminal panes in this window")
+            tr!("Search")
         } else {
-            tr!("Name for the current layout")
+            tr!("Layout name")
         };
         let input = cx.new(|cx| TextInput::new(hint, cx));
         input.read(cx).focus(window);
@@ -496,13 +496,16 @@ impl Tools {
     }
 }
 
+/// Side padding of a row of the list.
+const ROW_X: f32 = 8.;
+
 impl Render for Tools {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let searching = self.mode == Mode::Search;
         let (icon, title) = if searching {
-            ("search", tr!("Find in All Panes…"))
+            ("search", tr!("Find in all panes"))
         } else {
-            ("layers", tr!("Saved Layouts…"))
+            ("layers", tr!("Saved layouts"))
         };
         let t = theme();
         let mut list = div()
@@ -511,21 +514,25 @@ impl Render for Tools {
             .flex()
             .flex_col()
             .overflow_y_scroll()
-            .gap(px(6.))
-            .px(px(16.))
+            .gap(px(2.))
+            // With the padding of its rows, their text starts at SHEET_X.
+            .px(px(ui::SHEET_X - ROW_X))
             .pb(px(12.))
             .text_size(px(13.));
         let row = |i: usize| {
             div()
                 .id(("tool-row", i))
                 .flex_none()
+                .min_h(px(36.))
+                .px(px(ROW_X))
+                .py(px(4.))
                 .flex()
                 .items_center()
-                .p(px(8.))
+                .gap(px(8.))
                 .rounded(px(6.))
-                .bg(crate::theme::surface_elevated(t))
-                .hover(|d| d.bg(to_hsla(t.surface_hover)))
         };
+        let clickable = |row: Stateful<Div>| row.cursor_pointer().hover(|d| d.bg(to_hsla(t.surface_hover)));
+        let hint = |text: &'static str| ui::note(text).flex_none().px(px(ROW_X));
         if searching {
             list = list.child(
                 ui::switch_row(
@@ -534,6 +541,9 @@ impl Render for Tools {
                     tr!("Group by command output"),
                     Some(tr!("With shell integration, up to 256 matches per pane")),
                 )
+                .flex_none()
+                .px(px(ROW_X))
+                .mb(px(8.))
                 .on_click(cx.listener(|d, _, _, cx| {
                     d.by_command = !d.by_command;
                     d.search(cx);
@@ -543,16 +553,15 @@ impl Render for Tools {
             for (i, (id, index, label)) in self.hits.iter().enumerate() {
                 let (id, index) = (*id, *index);
                 list = list.child(
-                    row(i)
-                        .cursor_pointer()
-                        .child(label.clone())
+                    clickable(row(i))
+                        .child(div().flex_1().one_line(label.clone()))
                         .on_click(cx.listener(move |d, _, w, cx| d.jump(id, index, w, cx))),
                 );
             }
             if self.searching {
-                list = list.child(tr!("Searching…"));
+                list = list.child(hint(tr!("Searching…")));
             } else if self.hits.is_empty() && !self.input.read(cx).text().is_empty() {
-                list = list.child(tr!("No matches"));
+                list = list.child(hint(tr!("No matches")));
             }
         } else {
             for (i, name) in self.layouts.keys().enumerate() {
@@ -560,7 +569,7 @@ impl Render for Tools {
                 let remove = name.clone();
                 list = list.child(
                     row(i)
-                        .child(div().flex_1().min_w_0().truncate().child(name.clone()))
+                        .child(div().flex_1().one_line(name.clone()))
                         .child(
                             ui::btn(("layout-show", i), tr!("Preview"), ButtonKind::Secondary)
                                 .on_click(cx.listener(move |d, _, _, cx| d.show(show.clone(), cx))),
@@ -576,39 +585,40 @@ impl Render for Tools {
                     .child(
                         div()
                             .flex_none()
+                            .px(px(ROW_X))
+                            .pt(px(16.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(tr!("{} · Disconnected preview", name)),
                     )
-                    .child(
-                        div()
-                            .flex_none()
-                            .child(tr!("Only selected panes will connect in the new window.")),
-                    );
+                    .child(hint(tr!("Only selected panes will connect in the new window.")).pb(px(4.)));
                 for p in items {
                     let index = p.index;
-                    let mark = if !p.available {
-                        "—"
-                    } else if self.selected.contains(&index) {
-                        "☑"
+                    let on = self.selected.contains(&index);
+                    let label = tr!("Tab {} · {}", p.tab, p.label);
+                    let row = row(self.layouts.len() + index);
+                    list = list.child(if p.available {
+                        clickable(row)
+                            .child(ui::check_box(on, false))
+                            .child(div().flex_1().one_line(label))
+                            .on_click(cx.listener(move |d, _, _, cx| {
+                                if !d.selected.insert(index) {
+                                    d.selected.remove(&index);
+                                }
+                                cx.notify();
+                            }))
                     } else {
-                        "☐"
-                    };
-                    list = list.child(
-                        row(self.layouts.len() + index)
-                            .child(tr!("{}  Tab {} · {}", mark, p.tab, p.label))
-                            .when(!p.available, |d| d.text_color(chrome_text(t.ansi[3], t)))
-                            .when(p.available, |d| {
-                                d.cursor_pointer().on_click(cx.listener(move |d, _, _, cx| {
-                                    if !d.selected.insert(index) {
-                                        d.selected.remove(&index);
-                                    }
-                                    cx.notify();
-                                }))
-                            }),
-                    );
+                        // Its label says why it can't be opened: whole, even on two lines.
+                        row.child(ui::check_box(false, false).opacity(0.4)).child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_color(chrome_text(t.ansi[3], t))
+                                .child(label),
+                        )
+                    });
                 }
             } else {
-                list = list.child(tr!("Preview a layout to choose which panes to connect."));
+                list = list.child(hint(tr!("Preview a layout to choose which panes to connect.")));
             }
         }
         ui::sheet_frame(570.)
@@ -630,11 +640,11 @@ impl Render for Tools {
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .p(px(16.))
+                    .p(px(ui::SHEET_X))
                     .child(div().flex_1().min_w_0().child(self.input.clone()))
                     .when(!searching, |d| {
                         d.child(
-                            ui::btn("layout-save", tr!("Save current window"), ButtonKind::Secondary)
+                            ui::field_btn("layout-save", tr!("Save current window"), ButtonKind::Secondary)
                                 .on_click(cx.listener(|d, _, _, cx| d.save(cx))),
                         )
                     }),

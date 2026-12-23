@@ -4,8 +4,11 @@
 //! with quick connect. Gateways sit in the same tree as profiles (in folders
 //! or at the root). Rows are compact (one line) or detailed (with the
 //! address) per Settings, and mark the sessions open in their window: a dot
-//! per open connection and an accent stripe on the focused one. The footer
-//! creates connections, folders and gateways and opens Settings.
+//! per open connection and an accent stripe on the focused one. Icons are
+//! neutral: only a color the user gave a connection or a gateway tints its
+//! icon. Every row comes from [`list_row`] and [`row_label`], so chevrons,
+//! icons, names, marks and counts share the same columns at every level. The
+//! footer creates connections, folders and gateways and opens Settings.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
@@ -14,6 +17,7 @@ use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
 use crate::theme::Rgb;
+use crate::ui::{OneLine, heading_text};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 
@@ -23,8 +27,8 @@ use crate::ssh::SshTarget;
 use crate::ssh_config::SshConfig;
 use crate::text_input::{InputEvent, TextInput};
 use crate::theme::{
-    accent_text, color_by_name, ensure_min_contrast, hairline, hairline_strong, kind_color, mono_font,
-    surface_elevated, theme, to_hsla,
+    chrome_text, color_by_name, ensure_min_contrast, hairline, hairline_strong, mono_font, surface_elevated,
+    surface_elevated_hover, theme, to_hsla,
 };
 use crate::workspace::{OpenSessions, SessionLink, SessionOrigin, Workspace};
 
@@ -36,6 +40,18 @@ const AUTO_RELOAD_INTERVAL: Duration = Duration::from_secs(5);
 const ROW_H: f32 = 32.;
 /// Height of a connection with its address under the name.
 const ROW_H_DETAILED: f32 = 44.;
+/// Margin on both sides of the search box, the rows and the footer.
+const SIDE: f32 = 8.;
+/// Where what a row holds starts, and ends on the other side: its margin,
+/// its border and its padding. Captions and messages line up with it.
+const TEXT_X: f32 = SIDE + 1. + 8.;
+/// What a level of the tree moves its rows.
+const INDENT: f32 = 16.;
+/// The column of the chevrons: one of 12 and the gap after it. Rows with no
+/// chevron skip it, so their icons line up with those of folders.
+const CHEVRON_COL: f32 = 20.;
+/// Accent over the chrome that marks the row of the active session.
+const ACTIVE_TINT: f32 = 0.14;
 
 type WatchStamp = Vec<(PathBuf, Option<(SystemTime, u64, u64)>)>;
 
@@ -92,19 +108,16 @@ struct Item {
     launch: Launch,
 }
 
-/// The icon color of a row: the profile's color, else its protocol's; the
-/// generic "Local terminal" is muted. Resolved when drawn, so it follows
+/// The icon color of a row: the one the user gave its profile, else neutral
+/// (brighter for the active session). Resolved when drawn, so it follows
 /// theme changes.
-fn item_color(item: &Item) -> Rgb {
-    match &item.profile {
-        Some(p) => p
-            .color
-            .as_deref()
-            .map(color_by_name)
-            .unwrap_or_else(|| kind_color(item.kind)),
-        None if item.group == SSH_CONFIG => kind_color(item.kind),
-        None => theme().muted,
-    }
+fn item_color(item: &Item, active: bool) -> Rgb {
+    let t = theme();
+    let neutral = if active { t.foreground } else { t.muted };
+    item.profile
+        .as_ref()
+        .and_then(|p| p.color.as_deref())
+        .map_or(neutral, color_by_name)
 }
 
 /// The sessions a profile's row stands for. `default_cover` is the root
@@ -141,7 +154,7 @@ impl RowSession {
     fn describe(&self) -> Option<String> {
         let (n, link) = self.open?;
         Some(match link {
-            SessionLink::Down => tr!("Session down").to_string(),
+            SessionLink::Down => tr!("No connection").to_string(),
             SessionLink::Connecting => tr!("Connecting…").to_string(),
             SessionLink::Up if n > 1 => tr!("{n} sessions open", n = n),
             SessionLink::Up => tr!("Session open").to_string(),
@@ -259,9 +272,19 @@ fn import_entry() -> MenuEntry {
 
 #[derive(Clone)]
 enum DraggedNode {
-    Profile { id: String, label: String },
-    Folder { id: String, label: String },
-    Gateway { id: String, label: String },
+    Profile {
+        id: String,
+        label: String,
+    },
+    Folder {
+        id: String,
+        label: String,
+    },
+    Gateway {
+        id: String,
+        label: String,
+        icon: &'static str,
+    },
 }
 
 impl Render for DraggedNode {
@@ -270,24 +293,24 @@ impl Render for DraggedNode {
         let (icon_name, label) = match self {
             DraggedNode::Profile { label, .. } => ("server", label.clone()),
             DraggedNode::Folder { label, .. } => ("folder", label.clone()),
-            DraggedNode::Gateway { label, .. } => ("gateway", label.clone()),
+            DraggedNode::Gateway { label, icon, .. } => (*icon, label.clone()),
         };
         div()
             .px(px(10.))
-            .py(px(6.))
+            .h(px(28.))
             .flex()
             .items_center()
             .gap(px(6.))
-            .rounded(px(8.))
+            .rounded(px(6.))
             .bg(surface_elevated(t))
             .border_1()
-            .border_color(to_hsla(t.accent).opacity(0.6))
+            .border_color(hairline_strong(t))
             .shadow_md()
             .text_size(px(12.))
             .font_weight(FontWeight::MEDIUM)
             .text_color(to_hsla(t.foreground))
             .font_family(".SystemUIFont")
-            .child(crate::ui::icon(icon_name, 13., to_hsla(t.accent)))
+            .child(crate::ui::icon(icon_name, 14., to_hsla(t.muted)))
             .child(label)
     }
 }
@@ -362,7 +385,7 @@ impl Sidebar {
     pub fn new(workspace: WeakEntity<Workspace>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         // The ⌘P hint and the clear button sit over the end of the field.
         let search = cx.new(|cx| {
-            TextInput::new(tr!("Search or user@host…"), cx)
+            TextInput::new(tr!("Search or user@host"), cx)
                 .with_icon("search")
                 .with_trailing_room(26.)
         });
@@ -982,7 +1005,7 @@ impl Sidebar {
                         MenuEntry::item(tr!("Connect"), move |window, cx| {
                             let _ = w1.update(cx, |sb, cx| sb.with_ws(cx, |ws, cx| ws.open_profile(&p1, window, cx)));
                         }),
-                        MenuEntry::item(tr!("Open in split pane"), move |window, cx| {
+                        MenuEntry::item(tr!("Open in a split"), move |window, cx| {
                             let _ = w2.update(cx, |sb, cx| {
                                 sb.with_ws(cx, |ws, cx| ws.open_profile_in_split(&p2, window, cx))
                             });
@@ -1018,7 +1041,7 @@ impl Sidebar {
                         MenuEntry::item(tr!("Connect"), move |window, cx| {
                             let _ = w1.update(cx, |sb, cx| sb.open(&i1, window, cx));
                         }),
-                        MenuEntry::item(tr!("Open in split pane"), move |window, cx| {
+                        MenuEntry::item(tr!("Open in a split"), move |window, cx| {
                             let launch = i2.launch.clone();
                             let title = Some(i2.name.clone());
                             let _ = w2.update(cx, |sb, cx| {
@@ -1045,7 +1068,7 @@ impl Sidebar {
                                 sb.with_ws(cx, |ws, cx| ws.open_tab(Launch::local(), window, cx))
                             });
                         }),
-                        MenuEntry::item(tr!("Open in split pane"), move |window, cx| {
+                        MenuEntry::item(tr!("Open in a split"), move |window, cx| {
                             let _ = w2.update(cx, |sb, cx| {
                                 sb.with_ws(cx, |ws, cx| {
                                     ws.open_in_split(Launch::local(), None, None, Default::default(), window, cx)
@@ -1084,7 +1107,7 @@ impl Sidebar {
                         MenuEntry::item(tr!("Open new tab"), move |window, cx| {
                             let _ = w1.update(cx, |sb, cx| sb.with_ws(cx, |ws, cx| ws.open_profile(&p1, window, cx)));
                         }),
-                        MenuEntry::item(tr!("Open in split pane"), move |window, cx| {
+                        MenuEntry::item(tr!("Open in a split"), move |window, cx| {
                             let _ = w2.update(cx, |sb, cx| {
                                 sb.with_ws(cx, |ws, cx| ws.open_profile_in_split(&p2, window, cx))
                             });
@@ -1179,7 +1202,7 @@ impl Sidebar {
                     });
                 }));
                 if in_vm {
-                    entries.push(MenuEntry::item(tr!("Logs…"), move |window, cx| {
+                    entries.push(MenuEntry::item(tr!("Logs"), move |window, cx| {
                         let log_of = log_of.clone();
                         window.defer(cx, move |window, cx| crate::logs_dialog::open(log_of, window, cx));
                     }));
@@ -1219,7 +1242,7 @@ impl Sidebar {
             ContextTarget::Create(parent) => {
                 let (w1, w2, w3, w4) = (weak.clone(), weak.clone(), weak.clone(), weak.clone());
                 let (in_prof, in_dir, in_gw) = (parent.clone(), parent.clone(), parent.clone());
-                // Names where the first three go; local terminals live under "ON THIS MAC".
+                // Names where the first three go; local terminals live under "On this Mac".
                 let caption = parent
                     .as_deref()
                     .and_then(|id| self.container_name(id))
@@ -1273,7 +1296,6 @@ impl Sidebar {
         detailed: bool,
         show_path: bool,
     ) -> Stateful<Div> {
-        let t = theme();
         let subtitle = if show_path && !item.folder_path.is_empty() {
             format!("{} · {}", item.folder_path, item.subtitle)
         } else {
@@ -1292,89 +1314,26 @@ impl Sidebar {
             tip
         });
         let active = st.session.active;
-        let row = div()
-            .id(id)
-            .when_some(tip, |d, tip| d.tooltip(crate::ui::tooltip(tip)))
-            .flex_none()
-            .mx(px(8.))
-            .pl(px(10. + indent_px))
-            .pr(px(8.))
-            .h(px(if detailed { ROW_H_DETAILED } else { ROW_H }))
-            .rounded(px(6.))
-            .flex()
-            .items_center()
-            .gap(px(9.))
-            .cursor_pointer();
+        let row = list_row(id, indent_px, detailed).when_some(tip, |d, tip| d.tooltip(crate::ui::tooltip(tip)));
+        let fill = row_fill(st.selected, active);
         row_state(row, st.selected, st.ring, active)
-            .child(kind_icon(item.kind, item_color(item)))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(1.))
-                    .flex_1()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .text_size(px(12.5))
-                            .font_weight(if active {
-                                FontWeight::SEMIBOLD
-                            } else {
-                                FontWeight::MEDIUM
-                            })
-                            .text_color(if active { accent_text(t) } else { to_hsla(t.foreground) })
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .child(item.name.clone()),
-                    )
-                    .when(detailed, |d| {
-                        d.child(
-                            div()
-                                .font_family(mono_font())
-                                .text_size(px(11.))
-                                .text_color(to_hsla(t.muted))
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_ellipsis()
-                                .child(subtitle),
-                        )
-                    }),
-            )
-            .when_some(st.session.open, |d, (_, link)| d.child(session_mark(link)))
+            .child(crate::ui::icon(
+                item.kind.icon(),
+                14.,
+                to_hsla(item_color(item, active)),
+            ))
+            .child(row_label(item.name.clone(), detailed.then_some(subtitle), fill))
+            .when_some(st.session.open, |d, (_, link)| d.child(session_mark(link, fill)))
     }
 
     /// "SSH · query" at the end of the search results: connects to what was
     /// typed, like Return does when nothing matches.
     fn quick_row(&self, query: &str, highlighted: bool, cx: &mut Context<Self>) -> Stateful<Div> {
-        let accent = accent_text(theme());
-        let row = div()
-            .id("quick-connect")
-            .tooltip(crate::ui::tooltip(tr!("Connect over SSH to “{}”", query)))
-            .flex_none()
-            .mx(px(8.))
-            .pl(px(10.))
-            .pr(px(8.))
-            .h(px(ROW_H))
-            .rounded(px(6.))
-            .flex()
-            .items_center()
-            .gap(px(9.))
-            .cursor_pointer();
+        let row =
+            list_row("quick-connect", 0., false).tooltip(crate::ui::tooltip(tr!("Connect over SSH to “{}”", query)));
         row_state(row, highlighted, highlighted, false)
-            .child(crate::ui::icon("terminal", 14.5, accent))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .text_size(px(12.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(accent)
-                    .child(format!("SSH · {query}")),
-            )
+            .child(crate::ui::icon("terminal", 14., to_hsla(theme().muted)))
+            .child(row_label(format!("SSH · {query}"), None, row_fill(highlighted, false)))
             .when(highlighted, |d| d.child(crate::ui::kbd("↩")))
             .on_click(cx.listener(|sb, _, window, cx| {
                 cx.stop_propagation();
@@ -1407,11 +1366,13 @@ impl Sidebar {
         let is_selected = self.selected_node.as_ref() == Some(&node_id);
         self.rows.borrow_mut().push((node_id.clone(), self.child_count.get()));
         let (sel_click, sel_right) = (node_id.clone(), node_id);
+        let fill = row_fill(is_selected, false);
         let drag = DraggedNode::Gateway {
             id: g.id.clone(),
             label: g.name.clone(),
+            icon: g.kind.icon(),
         };
-        let color = g.color.as_deref().map(color_by_name).unwrap_or(t.accent);
+        let color = g.color.as_deref().map_or(t.muted, color_by_name);
         let (edit, menu) = (g.clone(), g.clone());
         let raw_subtitle = g.subtitle();
         let mut subtitle = raw_subtitle.clone();
@@ -1440,36 +1401,10 @@ impl Sidebar {
                     crate::vmd::TunnelState::Connecting | crate::vmd::TunnelState::Down(_)
                 )
                 && fits_state_word(look.width - indent_px, label, total);
-            div()
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap(px(5.))
-                .when_some(state_color.filter(|_| say), |d, c| {
-                    d.child(
-                        div()
-                            .font_family(mono_font())
-                            .text_size(px(10.5))
-                            .text_color(status_text(c))
-                            .child(label),
-                    )
-                })
-                .child(crate::ui::status_dot(state_color.map(to_hsla), 7.))
+            state_mark(state_color, say.then_some(label), fill)
         });
-        let row = div()
-            .id((if tree { "gateway" } else { "gateway-hit" }, i))
-            .tooltip(crate::ui::tooltip(tip))
-            .flex_none()
-            .mx(px(8.))
-            // In the tree the chevron starts where a folder's does.
-            .pl(px(if tree { 8. } else { 10. } + indent_px))
-            .pr(px(9.))
-            .h(px(if detailed { ROW_H_DETAILED } else { ROW_H }))
-            .rounded(px(6.))
-            .flex()
-            .items_center()
-            .gap(px(9.))
-            .cursor_pointer();
+        let id = (if tree { "gateway" } else { "gateway-hit" }, i);
+        let row = list_row(id, indent_px, detailed).tooltip(crate::ui::tooltip(tip));
         row_state(row, is_selected, is_selected && look.list_focused, false)
             .when(tree, |d| {
                 d.drag_over::<DraggedNode>(move |s, _, _, _| {
@@ -1479,43 +1414,12 @@ impl Sidebar {
                 .on_drop(cx.listener(move |sb, d: &DraggedNode, _, cx| {
                     sb.handle_drop(d, Some(gid_drop.clone()), cx);
                 }))
-                // Pulled in so the icon lines up with a folder's (rows of
-                // folders have a narrower gap).
-                .child(div().flex_none().mr(px(-3.)).child(expander(collapsed, has_children)))
+                .child(expander(collapsed, has_children))
             })
-            .child(crate::ui::icon("gateway", 14.5, to_hsla(color)))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(1.))
-                    .flex_1()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(to_hsla(t.foreground))
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .child(g.name.clone()),
-                    )
-                    .when(detailed, |d| {
-                        d.child(
-                            div()
-                                .font_family(mono_font())
-                                .text_size(px(11.))
-                                .text_color(to_hsla(t.muted))
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_ellipsis()
-                                .child(subtitle),
-                        )
-                    }),
-            )
+            .child(crate::ui::icon(g.kind.icon(), 14., to_hsla(color)))
+            .child(row_label(g.name.clone(), detailed.then_some(subtitle), fill))
             .when_some(badge, |d, badge| d.child(badge))
-            .when(tree, |d| d.child(count_label(total)))
+            .when(tree, |d| d.child(count_label(total, fill)))
             .on_click(cx.listener(move |sb, ev: &ClickEvent, window, cx| {
                 cx.stop_propagation();
                 if !sb.click_arm.click(&sel_click, ev.click_count()) {
@@ -1615,7 +1519,7 @@ impl Sidebar {
         let has_children = self.container_has_children(&g.id);
         let is_selected = self.selected_node.as_ref() == Some(&SelectedNode::Folder(g.id.clone()));
         let total = self.totals.get(&g.id).copied().unwrap_or(0);
-        let indent = (depth as f32) * 14.0;
+        let fill = row_fill(is_selected, false);
         let gid_toggle = g.id.clone();
         let gid_drop = g.id.clone();
         let g_ctx = g.clone();
@@ -1624,18 +1528,8 @@ impl Sidebar {
             label: g.name.clone(),
         };
 
-        let folder_row = div()
-            .id(SharedString::from(format!("folder-{}", g.id)))
-            .flex_none()
-            .mx(px(8.))
-            .pl(px(8. + indent))
-            .pr(px(9.))
-            .h(px(ROW_H))
-            .rounded(px(6.))
-            .flex()
-            .items_center()
-            .gap(px(6.))
-            .cursor_pointer();
+        let id = SharedString::from(format!("folder-{}", g.id));
+        let folder_row = list_row(id, depth as f32 * INDENT, false);
         let folder_row = row_state(folder_row, is_selected, is_selected && look.list_focused, false)
             .drag_over::<DraggedNode>(move |s, _, _, _| {
                 s.bg(to_hsla(t.accent).opacity(0.14))
@@ -1646,24 +1540,9 @@ impl Sidebar {
             }))
             .on_drag(drag_folder, |d, _, _, cx| cx.new(|_| d.clone()))
             .child(expander(collapsed, has_children))
-            .child(crate::ui::icon(
-                "folder",
-                13.5,
-                if collapsed { to_hsla(t.muted) } else { to_hsla(t.accent) },
-            ))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .text_size(px(12.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(to_hsla(t.foreground))
-                    .child(g.name.clone()),
-            )
-            .child(count_label(total))
+            .child(crate::ui::icon("folder", 14., to_hsla(t.muted)))
+            .child(row_label(g.name.clone(), None, fill))
+            .child(count_label(total, fill))
             .on_click(cx.listener(move |sb, ev: &ClickEvent, _, cx| {
                 cx.stop_propagation();
                 let node = SelectedNode::Folder(gid_toggle.clone());
@@ -1710,10 +1589,10 @@ impl Sidebar {
         let shift = if self.groups.is_empty() && self.gateways.is_empty() {
             0.
         } else {
-            15.5
+            CHEVRON_COL
         };
         for (node, depth) in rows {
-            let indent = depth as f32 * 14.0;
+            let indent = depth as f32 * INDENT;
             let row = match node {
                 TreeNode::Folder(i) => self.folder_row(self.groups[i].clone(), depth, look, cx),
                 TreeNode::Gateway(i) => self.gateway_row(i, self.gateways[i].clone(), indent, true, look, cx),
@@ -1747,7 +1626,7 @@ impl Sidebar {
             .id("new-profile")
             .flex_1()
             .min_w_0()
-            .h(px(29.))
+            .h(px(28.))
             .px(px(10.))
             .flex()
             .items_center()
@@ -1757,33 +1636,26 @@ impl Sidebar {
             .bg(surface_elevated(t))
             .border_1()
             .border_color(hairline_strong(t))
-            .text_size(px(12.5))
+            .text_size(px(13.))
             .font_weight(FontWeight::MEDIUM)
             .text_color(to_hsla(t.foreground))
             .cursor_pointer()
-            .hover(|d| d.bg(to_hsla(t.surface_hover)))
+            .hover(|d| d.bg(surface_elevated_hover(t)))
             .tooltip(crate::ui::tooltip(tip))
-            .child(crate::ui::icon("plus", 13., to_hsla(t.foreground)))
-            .child(
-                div()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .child(tr!("New connection")),
-            )
+            .child(crate::ui::icon("plus", 14., to_hsla(t.foreground)))
+            .child(div().one_line(tr!("New connection")))
             .on_click(cx.listener(move |sb, _, window, cx| sb.new_profile(in_new.clone(), window, cx)));
         let menu_btn = div()
             .id("new-menu")
             .flex_none()
             .w(px(26.))
-            .h(px(29.))
+            .h(px(28.))
             .flex()
             .items_center()
             .justify_center()
             .rounded_r(px(6.))
             .bg(if menu_open {
-                to_hsla(t.surface_hover)
+                surface_elevated_hover(t)
             } else {
                 surface_elevated(t)
             })
@@ -1792,7 +1664,7 @@ impl Sidebar {
             .border_b_1()
             .border_color(hairline_strong(t))
             .cursor_pointer()
-            .hover(|d| d.bg(to_hsla(t.surface_hover)))
+            .hover(|d| d.bg(surface_elevated_hover(t)))
             .tooltip(crate::ui::tooltip(tr!("New folder, gateway or local terminal")))
             .child(crate::ui::icon("chevron-down", 12., to_hsla(t.muted)))
             // Runs before the open menu closes itself on this same press
@@ -1819,9 +1691,9 @@ impl Sidebar {
             .overflow_hidden()
             .flex()
             .items_center()
-            .gap(px(6.))
-            .px(px(10.))
-            .py(px(9.))
+            .gap(px(8.))
+            .px(px(SIDE))
+            .py(px(8.))
             .border_t_1()
             .border_color(hairline(t))
             .child(
@@ -1839,7 +1711,7 @@ impl Sidebar {
                     .child(menu_btn),
             )
             .child(
-                crate::ui::icon_btn("sidebar-settings", "settings", 29., false)
+                crate::ui::icon_btn("sidebar-settings", "settings", 28., false)
                     .tooltip(crate::ui::tooltip(tr!("Settings (⌘,)")))
                     .on_click(cx.listener(|sb, _, window, cx| {
                         sb.with_ws(cx, |ws, cx| ws.open_settings(window, cx));
@@ -1949,44 +1821,113 @@ fn expander(collapsed: bool, has_children: bool) -> AnyElement {
     if has_children {
         crate::ui::icon(
             if collapsed { "chevron-right" } else { "chevron-down" },
-            11.5,
+            12.,
             to_hsla(theme().muted),
         )
         .into_any_element()
     } else {
-        div().flex_none().w(px(11.5)).into_any_element()
+        div().flex_none().w(px(12.)).into_any_element()
     }
 }
 
-/// Direct monochrome protocol icon without decorative box clutter.
-fn kind_icon(kind: KindTag, color: Rgb) -> Svg {
-    crate::ui::icon(kind.icon(), 14.5, to_hsla(color))
+/// The box of every row of the list, `indent` points into the tree. Its
+/// children go in this order, so they share columns: chevron (12), icon (14),
+/// [`row_label`], and the state's dot and the count against the right edge.
+fn list_row(id: impl Into<ElementId>, indent: f32, detailed: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .mx(px(SIDE))
+        .pl(px(8. + indent))
+        .pr(px(8.))
+        .h(px(if detailed { ROW_H_DETAILED } else { ROW_H }))
+        .rounded(px(6.))
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .cursor_pointer()
 }
 
-/// The states every row of the list shows alike: the selection (hover
-/// fill, with an accent ring where the keyboard acts), the active session
-/// (accent stripe and tint, kept on hover) and hover.
+/// The name of a row and, close under it so they read as a pair, its
+/// address. Each ends in "…" when it doesn't fit. `fill` is [`row_fill`].
+fn row_label(name: impl Into<SharedString>, address: Option<String>, fill: Option<Rgb>) -> Div {
+    let t = theme();
+    div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .child(
+            div()
+                .one_line(name.into())
+                .text_size(px(13.))
+                .line_height(px(16.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(to_hsla(t.foreground)),
+        )
+        .when_some(address, |d, address| {
+            d.child(
+                div()
+                    .one_line(address)
+                    .font_family(mono_font())
+                    .text_size(px(11.))
+                    .line_height(px(14.))
+                    .text_color(row_ink(t.muted, fill)),
+            )
+        })
+}
+
+/// What [`row_state`] paints a row with, if anything.
+fn row_fill(selected: bool, active: bool) -> Option<Rgb> {
+    let t = theme();
+    let mix = |a: u8, b: u8| (a as f32 * ACTIVE_TINT + b as f32 * (1. - ACTIVE_TINT)).round() as u8;
+    if selected {
+        Some(t.surface_hover)
+    } else if active {
+        Some(Rgb {
+            r: mix(t.accent.r, t.surface.r),
+            g: mix(t.accent.g, t.surface.g),
+            b: mix(t.accent.b, t.surface.b),
+        })
+    } else {
+        None
+    }
+}
+
+/// The small text of a row (address, count, state): `color` readable over the
+/// row's `fill`, where the themes don't guarantee it, or over the chrome.
+fn row_ink(color: Rgb, fill: Option<Rgb>) -> Hsla {
+    match fill {
+        Some(fill) => to_hsla(ensure_min_contrast(color, fill, 4.5)),
+        None => chrome_text(color, theme()),
+    }
+}
+
+/// The states every row of the list shows alike: the selection (hover fill
+/// and a border, in the accent where the keyboard acts), the active session
+/// (accent stripe and tint, kept on hover) and hover, fainter than both.
 fn row_state(row: Stateful<Div>, selected: bool, ring: bool, active: bool) -> Stateful<Div> {
     let t = theme();
     row.relative()
         .border_1()
-        .border_color(if selected && ring {
-            to_hsla(t.accent).opacity(0.5)
-        } else {
-            gpui::transparent_black()
+        .border_color(match (selected, ring) {
+            (true, true) => to_hsla(t.accent).opacity(0.5),
+            (true, false) => hairline_strong(t),
+            (false, _) => gpui::transparent_black(),
         })
         .when(selected, |d| d.bg(to_hsla(t.surface_hover)))
-        .when(!selected && active, |d| d.bg(to_hsla(t.accent).opacity(0.14)))
+        .when(!selected && active, |d| d.bg(to_hsla(t.accent).opacity(ACTIVE_TINT)))
         .when(!selected && !active, |d| {
-            d.hover(|d| d.bg(to_hsla(t.surface_hover).opacity(0.75)))
+            d.hover(|d| d.bg(to_hsla(t.surface_hover).opacity(0.5)))
         })
         .when(active, |d| {
             d.child(
                 div()
                     .absolute()
                     .left_0()
-                    .top(px(7.))
-                    .bottom(px(7.))
+                    .top(px(8.))
+                    .bottom(px(8.))
                     .w(px(2.))
                     .rounded_full()
                     .bg(to_hsla(t.accent)),
@@ -1994,45 +1935,45 @@ fn row_state(row: Stateful<Div>, selected: bool, ring: bool, active: bool) -> St
         })
 }
 
-/// A status color made readable as small text on the sidebar.
-fn status_text(color: Rgb) -> Hsla {
-    to_hsla(ensure_min_contrast(color, theme().surface, 4.5))
-}
-
 /// The mark of a row with sessions open: a dot in the color of their worst
 /// link, after the word "down" when they dropped.
-fn session_mark(link: SessionLink) -> Div {
+fn session_mark(link: SessionLink, fill: Option<Rgb>) -> Div {
     let t = theme();
-    let color = match link {
-        SessionLink::Up => t.ansi[2],
-        SessionLink::Connecting => t.ansi[3],
-        SessionLink::Down => t.ansi[1],
+    let (color, word) = match link {
+        SessionLink::Up => (t.ansi[2], None),
+        SessionLink::Connecting => (t.ansi[3], None),
+        SessionLink::Down => (t.ansi[1], Some(tr!("down"))),
     };
+    state_mark(Some(color), word, fill)
+}
+
+/// The state of a row's sessions or tunnel: a dot (hollow with no `color`:
+/// off), after a `word` when it has to read without color.
+fn state_mark(color: Option<Rgb>, word: Option<&'static str>, fill: Option<Rgb>) -> Div {
     div()
         .flex_none()
         .flex()
         .items_center()
-        .gap(px(5.))
-        .when(link == SessionLink::Down, |d| {
+        .gap(px(6.))
+        .when_some(color.zip(word), |d, (color, word)| {
             d.child(
                 div()
                     .font_family(mono_font())
-                    .text_size(px(10.5))
-                    .text_color(status_text(color))
-                    .child(tr!("down")),
+                    .text_size(px(11.))
+                    .text_color(row_ink(color, fill))
+                    .child(word),
             )
         })
-        .child(crate::ui::status_dot(Some(to_hsla(color)), 6.))
+        .child(crate::ui::status_dot(color.map(to_hsla), 6.))
 }
 
 /// How many connections and gateways a folder or gateway holds.
-fn count_label(total: usize) -> Div {
-    let t = theme();
+fn count_label(total: usize, fill: Option<Rgb>) -> Div {
     div()
         .flex_none()
         .font_family(mono_font())
         .text_size(px(11.))
-        .text_color(to_hsla(t.muted))
+        .text_color(row_ink(theme().muted, fill))
         .child(total.to_string())
 }
 
@@ -2041,23 +1982,23 @@ fn count_label(total: usize) -> Div {
 /// about seven characters of its name, next to the count `total`. When it
 /// does not, the colored dot and the tooltip tell the state alone.
 fn fits_state_word(room: f32, word: &str, total: usize) -> bool {
-    // Margins, borders and paddings (36), chevron and icon (23), gaps (41) and dot (7).
-    const CHROME: f32 = 107.;
+    // Margins, borders and paddings (35), chevron and icon (26), gaps (38) and dot (6).
+    const CHROME: f32 = 105.;
     const MIN_NAME: f32 = 48.;
-    // Mono digits of the count (11 pt) and letters of the word (10.5 pt).
+    // Mono digits of the count and letters of the word, at 11 pt.
     let count = total.to_string().len() as f32 * 6.6;
-    let word = word.chars().count() as f32 * 6.3;
+    let word = word.chars().count() as f32 * 6.6;
     room - CHROME - count - word >= MIN_NAME
 }
 
-/// A caption over a part of the list ("ON THIS MAC", "CONNECTIONS"…),
-/// `top` points below what comes before it.
+/// The box of a caption over a part of the list ("On this Mac",
+/// "Connections"…), in the columns of the rows and `top` points below what
+/// comes before it.
 fn section_label(id: impl Into<ElementId>, top: f32) -> Stateful<Div> {
-    let t = theme();
     div()
         .id(id)
         .flex_none()
-        .mx(px(8.))
+        .mx(px(SIDE))
         .mt(px(top))
         .px(px(8.))
         .h(px(26.))
@@ -2066,11 +2007,7 @@ fn section_label(id: impl Into<ElementId>, top: f32) -> Stateful<Div> {
         .border_color(gpui::transparent_black())
         .flex()
         .items_center()
-        .gap(px(5.))
-        .font_family(mono_font())
-        .text_size(px(11.))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(to_hsla(t.muted))
+        .gap(px(8.))
 }
 
 impl Render for Sidebar {
@@ -2123,7 +2060,7 @@ impl Render for Sidebar {
         if filtering {
             list = self
                 .counted(list)
-                .child(section_label("results-label", 2.).child(tr!("RESULTS")));
+                .child(section_label("results-label", 2.).child(heading_text(tr!("Results"))));
             let vis = self.visible();
             for (i, item) in vis.iter().enumerate() {
                 let it = item.clone();
@@ -2161,8 +2098,8 @@ impl Render for Sidebar {
             if vis.is_empty() && matching_gws.is_empty() {
                 list = self.counted(list).child(
                     div()
-                        .px(px(16.))
-                        .py(px(6.))
+                        .px(px(TEXT_X))
+                        .py(px(8.))
                         .text_size(px(12.))
                         .text_color(to_hsla(t.muted))
                         .child(tr!("No matches")),
@@ -2177,7 +2114,7 @@ impl Render for Sidebar {
             if !matching_gws.is_empty() {
                 list = self
                     .counted(list)
-                    .child(section_label("gateways-label", 10.).child(tr!("GATEWAYS")));
+                    .child(section_label("gateways-label", 10.).child(heading_text(tr!("Gateways"))));
                 for (i, g) in matching_gws.into_iter().enumerate() {
                     let row = self.gateway_row(10_000 + i, g, 0.0, false, look, cx);
                     list = self.counted(list).child(row);
@@ -2195,7 +2132,7 @@ impl Render for Sidebar {
             // Local shells: there is always at least the generic one.
             list = self.counted(list).child(
                 section_label("local-section-header", 2.)
-                    .child(tr!("ON THIS MAC"))
+                    .child(heading_text(tr!("On this Mac")))
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(|sb, ev: &MouseDownEvent, _, cx| {
@@ -2289,7 +2226,7 @@ impl Render for Sidebar {
                 list = self.counted(list).child(row);
             }
 
-            // Root "CONNECTIONS" header — drop zone for moving folders/profiles back to root.
+            // Root "Connections" header — drop zone for moving folders/profiles back to root.
             let has_root_remote = self
                 .items
                 .iter()
@@ -2297,7 +2234,7 @@ impl Render for Sidebar {
             if !self.groups.is_empty() || has_root_remote || !self.gateways.is_empty() {
                 list = self.counted(list).child(
                     section_label("connections-root-header", 10.)
-                        .child(tr!("CONNECTIONS"))
+                        .child(heading_text(tr!("Connections")))
                         .drag_over::<DraggedNode>(move |s, _, _, _| {
                             s.bg(to_hsla(t.accent).opacity(0.18))
                                 .border_color(to_hsla(t.accent).opacity(0.55))
@@ -2331,18 +2268,22 @@ impl Render for Sidebar {
                 let collapsed = self.collapsed.contains(SSH_CONFIG);
                 list = self
                     .counted(list)
-                    .child(div().flex_none().mx(px(16.)).mt(px(8.)).h(px(1.)).bg(hairline(t)));
+                    .child(div().flex_none().mx(px(SIDE)).mt(px(8.)).h(px(1.)).bg(hairline(t)));
                 list = self.counted(list).child(
                     section_label("ssh-config-header", 4.)
                         .cursor_pointer()
-                        .hover(|d| d.bg(to_hsla(t.surface_hover)))
-                        .child(crate::ui::icon(
-                            if collapsed { "chevron-right" } else { "chevron-down" },
-                            12.,
-                            to_hsla(t.muted),
-                        ))
-                        .child(div().flex_1().child("~/.SSH/CONFIG"))
-                        .child(count_label(ssh_items.len()))
+                        .hover(|d| d.bg(to_hsla(t.surface_hover).opacity(0.5)))
+                        .child(expander(collapsed, true))
+                        .child(
+                            div()
+                                .flex_1()
+                                .one_line("~/.ssh/config")
+                                .font_family(mono_font())
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(to_hsla(t.muted)),
+                        )
+                        .child(count_label(ssh_items.len(), None))
                         .on_click(cx.listener(|sb, ev: &ClickEvent, _, cx| {
                             cx.stop_propagation();
                             if !sb
@@ -2357,7 +2298,7 @@ impl Render for Sidebar {
                 );
                 if !collapsed {
                     for (i, item) in ssh_items {
-                        let row = self.profile_row(i, &item, 0.0, look, cx);
+                        let row = self.profile_row(i, &item, CHEVRON_COL, look, cx);
                         list = self.counted(list).child(row);
                     }
                 }
@@ -2370,27 +2311,17 @@ impl Render for Sidebar {
             .relative()
             .flex()
             .items_center()
-            .px(px(10.))
-            .pt(px(10.))
-            .pb(px(6.))
+            .px(px(SIDE))
+            .py(px(8.))
             .child(div().flex_1().min_w_0().child(self.search.clone()))
             .when(self.query.is_empty(), |d| {
-                d.child(div().absolute().right(px(16.)).child(crate::ui::kbd("⌘P")))
+                d.child(div().absolute().right(px(14.)).child(crate::ui::kbd("⌘P")))
             })
             .when(!self.query.is_empty(), |d| {
                 d.child(
-                    div()
-                        .id("clear-search")
+                    crate::ui::icon_btn("clear-search", "close", 20., false)
                         .absolute()
-                        .right(px(16.))
-                        .size(px(20.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(4.))
-                        .cursor_pointer()
-                        .hover(|d| d.bg(to_hsla(t.surface_hover)))
-                        .child(crate::ui::icon("close", 11., to_hsla(t.muted)))
+                        .right(px(14.))
                         .on_click(cx.listener(|sb, _, _, cx| {
                             sb.clear_search(cx);
                             cx.notify();
@@ -2423,10 +2354,10 @@ impl Render for Sidebar {
             .when_some(self.error.clone(), |d, e| {
                 d.child(
                     div()
-                        .px(px(12.))
-                        .pb(px(6.))
-                        .text_size(px(11.5))
-                        .text_color(to_hsla(t.ansi[1]))
+                        .px(px(TEXT_X))
+                        .pb(px(8.))
+                        .text_size(px(12.))
+                        .text_color(chrome_text(t.ansi[1], t))
                         .child(e),
                 )
             })
@@ -2439,7 +2370,7 @@ impl Render for Sidebar {
 #[cfg(test)]
 mod tests {
     use super::{
-        ClickArm, Item, RowSession, SSH_CONFIG, SelectedNode, TreeNode, UNGROUPED, fits_state_word, fuzzy,
+        ClickArm, INDENT, Item, RowSession, SSH_CONFIG, SelectedNode, TreeNode, UNGROUPED, fits_state_word, fuzzy,
         item_origins, session_of, tree_rows, watch_signature,
     };
     use crate::gateway::Gateway;
@@ -2453,6 +2384,7 @@ mod tests {
             name: id.into(),
             parent: parent.map(Into::into),
             gateway: None,
+            icon: None,
         }
     }
 
@@ -2641,7 +2573,7 @@ mod tests {
     fn the_state_word_leaves_room_for_the_name() {
         // Default width: at the root and one level down.
         assert!(fits_state_word(248., "connecting", 3));
-        assert!(fits_state_word(248. - 14., "connecting", 3));
+        assert!(fits_state_word(248. - INDENT, "connecting", 3));
         // Narrowest sidebar: the name would vanish.
         assert!(!fits_state_word(180., "connecting", 3));
         assert!(!fits_state_word(180., "down", 3));

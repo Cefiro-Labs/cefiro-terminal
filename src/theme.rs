@@ -978,6 +978,16 @@ pub fn surface_elevated(t: &Theme) -> Hsla {
     }
 }
 
+/// Hover of whatever rests on [`surface_elevated`]: `surface_hover` is almost
+/// the same color as it in the dark themes.
+pub fn surface_elevated_hover(t: &Theme) -> Hsla {
+    if is_light(t) {
+        to_hsla(t.surface_hover)
+    } else {
+        to_hsla(shift_rgb(t.surface, 24))
+    }
+}
+
 /// Recessed surface for text inputs inside chrome panels and dialogs.
 pub fn surface_input(t: &Theme) -> Hsla {
     if is_light(t) {
@@ -1001,14 +1011,19 @@ pub fn chrome_bg(t: &Theme) -> Hsla {
 const ON_ACCENT_DARK: Rgb = Rgb { r: 18, g: 20, b: 28 };
 const ON_ACCENT_LIGHT: Rgb = Rgb { r: 255, g: 255, b: 255 };
 
-/// Text color on top of `t.accent`: the dark text or white, whichever has
-/// the higher WCAG contrast ratio against the accent.
-pub fn on_accent_rgb(t: &Theme) -> Rgb {
-    if contrast_ratio(ON_ACCENT_DARK, t.accent) >= contrast_ratio(ON_ACCENT_LIGHT, t.accent) {
+/// Text color on top of a solid `fill`: the dark text or white, whichever has
+/// the higher WCAG contrast ratio against it.
+pub fn on_color_rgb(fill: Rgb) -> Rgb {
+    if contrast_ratio(ON_ACCENT_DARK, fill) >= contrast_ratio(ON_ACCENT_LIGHT, fill) {
         ON_ACCENT_DARK
     } else {
         ON_ACCENT_LIGHT
     }
+}
+
+/// Text color on top of `t.accent` (see [`on_color_rgb`]).
+pub fn on_accent_rgb(t: &Theme) -> Rgb {
+    on_color_rgb(t.accent)
 }
 
 /// High-contrast foreground color on top of `t.accent` (see [`on_accent_rgb`]).
@@ -1021,6 +1036,19 @@ pub fn on_accent(t: &Theme) -> Hsla {
 /// too pale for text.
 pub fn accent_text(t: &Theme) -> Hsla {
     to_hsla(ensure_min_contrast(t.accent, t.surface, 4.5))
+}
+
+/// `c` (a state's color: red, amber, green) as small text drawn straight on the
+/// chrome, lifted to WCAG AA when the theme's own is too dim or too pale.
+/// Dots, fills and borders keep the raw color.
+pub fn chrome_text(c: Rgb, t: &Theme) -> Hsla {
+    to_hsla(ensure_min_contrast(c, t.surface, 4.5))
+}
+
+/// Like [`chrome_text`], for text on a card, a raised button or a faint tint
+/// of its own color: the margin over 4.5 is what those surfaces take away.
+pub fn tone_text(c: Rgb, t: &Theme) -> Hsla {
+    to_hsla(ensure_min_contrast(c, t.surface, 5.5))
 }
 
 /// Profile color names -> theme colors.
@@ -1044,20 +1072,6 @@ pub fn mono_font() -> &'static str {
         ".SF NS Mono"
     } else {
         "Menlo"
-    }
-}
-
-/// Default dot color per profile kind.
-pub fn kind_color(kind: crate::profiles::KindTag) -> Rgb {
-    use crate::profiles::KindTag;
-    match kind {
-        KindTag::Local => theme().muted,
-        KindTag::Ssh => theme().ansi[2],
-        KindTag::Telnet => theme().ansi[3],
-        KindTag::Serial => theme().ansi[5],
-        KindTag::Vnc | KindTag::Rdp => theme().ansi[4],
-        KindTag::Proxmox => theme().ansi[6],
-        KindTag::TrueNas => theme().ansi[12],
     }
 }
 
@@ -1127,6 +1141,49 @@ mod tests {
                 t.name,
                 contrast_ratio(c, t.surface)
             );
+        }
+    }
+
+    /// State colors as text keep AA on the chrome, on cards and on the tints
+    /// they are drawn over (up to 12 % of themselves).
+    #[test]
+    fn state_text_reaches_aa_where_it_is_drawn() {
+        let mix = |a: Rgb, b: Rgb, k: f32| {
+            let ch = |a: u8, b: u8| (a as f32 * k + b as f32 * (1. - k)).round() as u8;
+            Rgb {
+                r: ch(a.r, b.r),
+                g: ch(a.g, b.g),
+                b: ch(a.b, b.b),
+            }
+        };
+        for t in THEMES {
+            let elevated = if is_light(t) {
+                t.background
+            } else {
+                shift_rgb(t.surface, 10)
+            };
+            for c in [t.ansi[1], t.ansi[2], t.ansi[3]] {
+                assert!(contrast_ratio(ensure_min_contrast(c, t.surface, 4.5), t.surface) >= 4.5);
+                let tone = ensure_min_contrast(c, t.surface, 5.5);
+                for bg in [elevated, mix(c, t.surface, 0.12)] {
+                    let ratio = contrast_ratio(tone, bg);
+                    assert!(ratio >= 4.45, "{}: {c:?} on {bg:?} is {ratio:.2}", t.name);
+                }
+            }
+        }
+    }
+
+    /// Pointing at a card's button or row shows in every theme.
+    #[test]
+    fn hover_shows_on_elevated_surfaces() {
+        for t in THEMES {
+            let (rest, hover) = if is_light(t) {
+                (t.background, t.surface_hover)
+            } else {
+                (shift_rgb(t.surface, 10), shift_rgb(t.surface, 24))
+            };
+            let ratio = contrast_ratio(rest, hover);
+            assert!(ratio >= 1.15, "{}: {ratio:.2}", t.name);
         }
     }
 

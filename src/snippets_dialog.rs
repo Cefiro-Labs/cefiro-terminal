@@ -56,7 +56,7 @@ impl SnippetsDialog {
         cx: &mut Context<Self>,
     ) -> Self {
         let filter = cx.new(|cx| TextInput::new(tr!("Search snippets"), cx).with_icon("search"));
-        let name = cx.new(|cx| TextInput::new(tr!("For example: Restart the web server"), cx));
+        let name = cx.new(|cx| TextInput::new(tr!("Restart the web server"), cx));
         let text = cx.new(|cx| TextArea::new(tr!("Text to insert, one or more lines"), 13, cx));
         let mut subs = Vec::new();
         subs.push(
@@ -422,21 +422,6 @@ impl Focusable for SnippetsDialog {
     }
 }
 
-fn field(label: &'static str, child: impl IntoElement) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(6.))
-        .child(
-            div()
-                .text_size(px(12.))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(to_hsla(theme().muted))
-                .child(label),
-        )
-        .child(child)
-}
-
 impl Render for SnippetsDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme();
@@ -453,28 +438,24 @@ impl Render for SnippetsDialog {
             .min_h_0()
             .flex()
             .flex_col()
-            .gap(px(2.))
+            .gap(px(4.))
             .overflow_y_scroll();
         for (i, (id, name)) in hits.iter().enumerate() {
             let on = self.editing.as_deref() == Some(id.as_str());
             let id = id.clone();
             list = list.child(
-                ui::nav_item(("snippet-item", i), "clipboard", name.clone(), on, None)
+                ui::nav_item(("snippet-item", i), None, name.clone(), on, None)
                     .on_click(cx.listener(move |d, _, window, cx| d.select(Some(id.clone()), window, cx))),
             );
         }
         if hits.is_empty() {
             list = list.child(
-                div()
-                    .px(px(10.))
-                    .py(px(8.))
-                    .text_size(px(12.))
-                    .text_color(to_hsla(t.muted))
-                    .child(if self.library.snippets.is_empty() {
-                        tr!("No snippets yet")
-                    } else {
-                        tr!("No matches")
-                    }),
+                ui::note(if self.library.snippets.is_empty() {
+                    tr!("No snippets yet")
+                } else {
+                    tr!("No matches")
+                })
+                .p(px(8.)),
             );
         }
         let count = self.library.snippets.len();
@@ -485,7 +466,7 @@ impl Render for SnippetsDialog {
             .flex()
             .flex_col()
             .gap(px(8.))
-            .p(px(12.))
+            .p(px(ui::SHEET_X))
             .bg(to_hsla(t.background).opacity(0.35))
             .border_r_1()
             .border_color(crate::theme::hairline(t))
@@ -493,8 +474,8 @@ impl Render for SnippetsDialog {
             .child(
                 ui::btn_icon("snippet-new", "plus", tr!("New snippet"), ButtonKind::Secondary)
                     .w_full()
-                    .when(self.busy, |b| b.opacity(0.55).cursor_default())
-                    .on_click(cx.listener(|d, _, window, cx| d.select(None, window, cx))),
+                    .on_click(cx.listener(|d, _, window, cx| d.select(None, window, cx)))
+                    .when(self.busy, ui::disabled),
             )
             .child(list)
             .child(
@@ -514,20 +495,18 @@ impl Render for SnippetsDialog {
             .flex_1()
             .min_w_0()
             .min_h_0()
-            .p(px(18.))
+            .p(px(ui::SHEET_X))
             .flex()
             .flex_col()
-            .gap(px(14.))
-            .child(field(tr!("Name"), self.name.clone()))
-            .child(field(tr!("Text"), self.text.clone()))
-            .child(
-                div()
-                    .text_size(px(11.5))
-                    .text_color(to_hsla(t.muted))
-                    .child(tr!(
-                        "Insert types it through the paste preview of the pane, which lists every destination. It never presses Return: line breaks at the end are left out."
-                    )),
-            );
+            .gap(px(16.))
+            .child(ui::field(tr!("Name"), self.name.clone()))
+            .child(ui::field_hint(
+                tr!("Text"),
+                self.text.clone(),
+                tr!(
+                    "Insert types it through the paste preview of the pane, which lists every destination. It never presses Return: line breaks at the end are left out."
+                ),
+            ));
 
         let is_new = self.editing.is_none();
         let dirty = self.is_dirty(cx);
@@ -537,6 +516,25 @@ impl Render for SnippetsDialog {
         } else {
             format!("{} · {}", tr!("Snippets"), self.baseline.0.trim())
         };
+        let insert = div()
+            .flex_none()
+            .relative()
+            .child(
+                ui::btn("snippet-insert", tr!("Insert"), ButtonKind::Secondary)
+                    .on_click(cx.listener(|d, _, window, cx| d.insert(window, cx)))
+                    .when(blocked.is_some() || self.busy, ui::disabled),
+            )
+            // While it is off, what is over it says why: on hover and on a click.
+            .when_some(blocked, |d, why| {
+                d.child(
+                    div()
+                        .id("snippet-insert-why")
+                        .absolute()
+                        .inset_0()
+                        .tooltip(ui::tooltip(why))
+                        .on_click(cx.listener(|d, _, window, cx| d.insert(window, cx))),
+                )
+            });
         let save_label = if self.busy { tr!("Saving…") } else { tr!("Save") };
         ui::sheet_frame(780.)
             .id("snippets-dialog")
@@ -561,27 +559,22 @@ impl Render for SnippetsDialog {
                     .when(!is_new, |d| {
                         d.child(
                             ui::btn("snippet-delete", tr!("Delete…"), ButtonKind::Danger)
-                                .when(self.busy, |b| b.opacity(0.55).cursor_default())
-                                .on_click(cx.listener(|d, _, window, cx| d.delete(window, cx))),
+                                .on_click(cx.listener(|d, _, window, cx| d.delete(window, cx)))
+                                .when(self.busy, ui::disabled),
                         )
                     })
                     .when_some(self.notice.clone(), |d, (_, n)| d.child(ui::notice_pill(n)))
                     .child(div().flex_1())
                     .child(
-                        ui::btn("snippet-cancel", tr!("Close"), ButtonKind::Ghost)
-                            .when(self.busy, |b| b.opacity(0.55).cursor_default())
-                            .on_click(cx.listener(|d, _, window, cx| d.request_close(window, cx))),
+                        ui::btn("snippet-cancel", tr!("Close"), ButtonKind::Secondary)
+                            .on_click(cx.listener(|d, _, window, cx| d.request_close(window, cx)))
+                            .when(self.busy, ui::disabled),
                     )
-                    .child(
-                        ui::btn("snippet-insert", tr!("Insert"), ButtonKind::Secondary)
-                            .when(blocked.is_some() || self.busy, |b| b.opacity(0.55).cursor_default())
-                            .when_some(blocked, |b, why| b.tooltip(ui::tooltip(why)))
-                            .on_click(cx.listener(|d, _, window, cx| d.insert(window, cx))),
-                    )
+                    .child(insert)
                     .child(
                         ui::btn("snippet-save", save_label, ButtonKind::Primary)
-                            .when(!dirty || self.busy, |b| b.opacity(0.55).cursor_default())
-                            .on_click(cx.listener(|d, _, window, cx| d.save(window, cx))),
+                            .on_click(cx.listener(|d, _, window, cx| d.save(window, cx)))
+                            .when(!dirty || self.busy, ui::disabled),
                     ),
             )
     }

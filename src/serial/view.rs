@@ -9,8 +9,8 @@ use gpui::prelude::FluentBuilder;
 use gpui::*;
 
 use super::modem::{LineState, Output, SerialLines};
-use crate::theme::{hairline, mono_font, theme, to_hsla};
-use crate::workspace::chrome_text;
+use crate::theme::{chrome_text, hairline, mono_font, theme, to_hsla};
+use crate::ui::OneLine;
 
 /// The status-bar segment of a serial pane, while its port is open.
 pub fn status_segment(lines: &Arc<SerialLines>) -> Option<AnyElement> {
@@ -19,6 +19,7 @@ pub fn status_segment(lines: &Arc<SerialLines>) -> Option<AnyElement> {
         return None;
     }
     let t = theme();
+    let lit = to_hsla(t.ansi[2]);
     let ok = chrome_text(t.ansi[2], t);
     let muted = to_hsla(t.muted);
     let Some(l) = st.lines else {
@@ -44,7 +45,7 @@ pub fn status_segment(lines: &Arc<SerialLines>) -> Option<AnyElement> {
             .gap(px(4.))
             .px(px(2.))
             .tooltip(crate::ui::tooltip(tip))
-            .child(crate::ui::status_dot(on.then_some(ok), 6.))
+            .child(crate::ui::status_dot(on.then_some(lit), 6.))
             .child(div().text_color(if on { ok } else { muted }).child(name))
     };
     let output = |id: &'static str, out: Output, on: bool, locked: bool| {
@@ -59,17 +60,18 @@ pub fn status_segment(lines: &Arc<SerialLines>) -> Option<AnyElement> {
             .flex_none()
             .h(px(20.))
             .px(px(6.))
-            .rounded(px(5.))
+            .rounded(px(6.))
             .border_1()
-            .border_color(if on { ok.opacity(0.55) } else { hairline(t) })
+            .border_color(if on { lit.opacity(0.55) } else { hairline(t) })
             .flex()
             .items_center()
             .gap(px(4.))
             .text_color(if on { ok } else { muted })
             .tooltip(crate::ui::tooltip(tip))
-            .child(crate::ui::status_dot(on.then_some(ok), 6.))
+            .child(crate::ui::status_dot(on.then_some(lit), 6.))
             .child(out.name())
-            .when(locked, |d| d.opacity(0.55))
+            // Not `ui::disabled`, which would hide the tooltip that says why.
+            .when(locked, |d| d.opacity(0.5))
             .when(!locked, |d| {
                 d.cursor_pointer()
                     .hover(|d| d.bg(to_hsla(t.surface_hover)))
@@ -82,10 +84,9 @@ pub fn status_segment(lines: &Arc<SerialLines>) -> Option<AnyElement> {
             .flex_shrink()
             .min_w_0()
             .max_w(px(220.))
-            .truncate()
+            .one_line(why.clone())
             .text_color(chrome_text(t.ansi[1], t))
             .tooltip(crate::ui::tooltip(why.clone()))
-            .child(why.clone())
     });
     Some(
         div()

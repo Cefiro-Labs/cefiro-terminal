@@ -127,7 +127,7 @@ impl Records {
             .collect::<Vec<_>>()
             .join(" · ");
         let mark = match (r.state, r.progress) {
-            (State::Working, Some(n)) => format!("{n}%"),
+            (State::Working, Some(n)) => crate::units::percent(n),
             _ => mark.to_owned(),
         };
         Some(Badge {

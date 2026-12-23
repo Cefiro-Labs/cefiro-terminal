@@ -13,11 +13,11 @@ use gpui::*;
 use crate::ssh::{HandleSlot, SshTarget, runtime};
 use crate::ssh_keys::{CancelInstall, Installed, PublicKeyInfo};
 use crate::text_input::{InputEvent, TextInput};
-use crate::theme::{accent_text, hairline, mono_font, surface_input, theme, to_hsla};
-use crate::ui::ButtonKind;
+use crate::theme::{chrome_text, hairline, mono_font, surface_elevated_hover, surface_input, theme, to_hsla};
+use crate::ui::{self, ButtonKind, OneLine};
 use crate::workspace::Workspace;
 
-/// How long a confirmation ("Copied!") stays on its button.
+/// How long a confirmation ("Copied") stays on its button.
 const NOTICE_TIME: Duration = Duration::from_millis(1800);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -37,8 +37,6 @@ enum Run {
 
 pub struct SshKeysDialog {
     target: SshTarget,
-    /// Gateways and jump hosts, as text; empty = straight from this Mac.
-    route: String,
     slot: HandleSlot,
     ssh_dir: PathBuf,
     keys: Vec<PublicKeyInfo>,
@@ -57,16 +55,16 @@ pub struct SshKeysDialog {
 }
 
 /// Open the sheet for the SSH pane connected through `slot`.
-pub fn open(target: SshTarget, route: String, slot: HandleSlot, window: &mut Window, cx: &mut App) {
+pub fn open(target: SshTarget, slot: HandleSlot, window: &mut Window, cx: &mut App) {
     let Some(Some(ws)) = window.root::<Workspace>() else {
         return;
     };
-    let dialog = cx.new(|cx| SshKeysDialog::new(target, route, slot, window, cx));
+    let dialog = cx.new(|cx| SshKeysDialog::new(target, slot, window, cx));
     ws.update(cx, |ws, cx| ws.open_modal(dialog.into(), cx));
 }
 
 impl SshKeysDialog {
-    fn new(target: SshTarget, route: String, slot: HandleSlot, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(target: SshTarget, slot: HandleSlot, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let ssh_dir = dirs::home_dir().unwrap_or_default().join(".ssh");
         let keys = crate::ssh_keys::public_keys_in(&ssh_dir);
         let path = cx.new(|cx| {
@@ -115,7 +113,6 @@ impl SshKeysDialog {
         }
         Self {
             target,
-            route,
             slot,
             ssh_dir,
             keys,
@@ -143,7 +140,7 @@ impl SshKeysDialog {
         if let Run::Installing(c) = &self.run {
             c.cancel();
         }
-        crate::ui::close_active_modal(window, cx);
+        ui::close_active_modal(window, cx);
     }
 
     fn selected(&self) -> Option<&PublicKeyInfo> {
@@ -379,52 +376,39 @@ fn tilde(path: &std::path::Path) -> String {
     }
 }
 
-fn field(label: impl Into<SharedString>, child: impl IntoElement) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(6.))
-        .child(
-            div()
-                .text_size(px(12.))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(to_hsla(theme().muted))
-                .child(label.into()),
-        )
-        .child(child)
-}
-
-fn note(text: impl Into<SharedString>) -> Div {
-    div()
-        .text_size(px(11.5))
-        .text_color(to_hsla(theme().muted))
-        .child(text.into())
-}
-
 /// A titled card, like those of the settings sheet.
 fn section(title: &'static str, body: impl IntoElement) -> Div {
     div()
-        .flex()
-        .flex_col()
-        .gap(px(2.))
-        .child(crate::ui::section_heading(title))
-        .child(crate::ui::card().p(px(14.)).flex().flex_col().gap(px(12.)).child(body))
+        .child(ui::section_heading(title))
+        .child(ui::card().p(px(16.)).child(body))
 }
 
-/// Name and value on one row of the server card.
-fn fact(name: impl Into<SharedString>, value: impl Into<SharedString>) -> Div {
+/// Name and value on one row of the server card, their first lines level.
+fn fact(name: &'static str, value: impl IntoElement) -> Div {
     div()
         .flex()
-        .gap(px(10.))
-        .text_size(px(12.5))
-        .child(
-            div()
-                .flex_none()
-                .w(px(76.))
-                .text_color(to_hsla(theme().muted))
-                .child(name.into()),
-        )
-        .child(div().flex_1().min_w_0().font_family(mono_font()).child(value.into()))
+        .items_start()
+        .gap(px(12.))
+        .line_height(px(20.))
+        .child(ui::note(name).flex_none().w(px(76.)))
+        .child(div().flex_1().min_w_0().text_size(px(13.)).child(value))
+}
+
+/// The way the key takes: the gateways and jump hosts of `target`, then it.
+fn route_stops(target: &SshTarget) -> Vec<ui::Stop> {
+    let stop = |icon: &'static str, name: String| ui::Stop {
+        icon,
+        name: name.into(),
+        tone: None,
+    };
+    let gateways = target.gateway.iter().flat_map(|g| g.hops()).map(|g| {
+        let name = if g.name.trim().is_empty() { &g.id } else { &g.name };
+        stop(g.kind.icon(), name.clone())
+    });
+    gateways
+        .chain(target.own_hops().into_iter().map(|hop| stop("gateway", hop)))
+        .chain([stop(crate::profiles::KindTag::Ssh.icon(), target.label())])
+        .collect()
 }
 
 impl Focusable for SshKeysDialog {
@@ -440,34 +424,40 @@ impl Render for SshKeysDialog {
         let busy = self.busy();
         let installing = matches!(self.run, Run::Installing(_));
         let account = format!("{}@{}:{}", self.target.user, self.target.host, self.target.port);
-        let route = if self.route.is_empty() {
-            tr!("Straight from this Mac").to_string()
+        let stops = route_stops(&self.target);
+        // Only the server itself.
+        let route = if stops.len() == 1 {
+            div().child(tr!("Direct from this Mac"))
         } else {
-            self.route.clone()
+            ui::route(t, stops)
         };
+        let mono = |text: String| div().font_family(mono_font()).child(text);
         let server = div()
             .flex()
             .flex_col()
-            .gap(px(6.))
-            .child(fact(tr!("Account"), self.target.user.clone()))
+            .gap(px(4.))
+            .child(fact(tr!("Account"), mono(self.target.user.clone())))
             .child(fact(
                 tr!("Server"),
-                format!("{}:{}", self.target.host, self.target.port),
+                mono(format!("{}:{}", self.target.host, self.target.port)),
             ))
             .child(fact(tr!("Route"), route))
-            .child(note(tr!(
-                "The public key is added to ~/.ssh/authorized_keys of this account. Keys already there are kept."
-            )));
+            .child(
+                ui::note(tr!(
+                    "The public key is added to ~/.ssh/authorized_keys of this account. Keys already there are kept."
+                ))
+                .pt(px(4.)),
+            );
 
         let modes = div()
             .flex()
-            .gap(px(4.))
+            .gap(px(6.))
             .child(
-                crate::ui::chip("keys-existing", tr!("Existing key"), self.mode == Mode::Existing)
+                ui::chip("keys-existing", tr!("Existing key"), self.mode == Mode::Existing)
                     .on_click(cx.listener(|d, _, w, cx| d.set_mode(Mode::Existing, w, cx))),
             )
             .child(
-                crate::ui::chip("keys-generate", tr!("New key"), self.mode == Mode::Generate)
+                ui::chip("keys-generate", tr!("New key"), self.mode == Mode::Generate)
                     .on_click(cx.listener(|d, _, w, cx| d.set_mode(Mode::Generate, w, cx))),
             );
 
@@ -477,11 +467,11 @@ impl Render for SshKeysDialog {
                     .id("keys-list")
                     .flex()
                     .flex_col()
-                    .gap(px(2.))
-                    .max_h(px(170.))
+                    .gap(px(4.))
+                    .max_h(px(172.))
                     .overflow_y_scroll();
                 if self.keys.is_empty() {
-                    list = list.child(note(tr!("No public keys in ~/.ssh. Make a new one, or choose a file.")));
+                    list = list.child(ui::note(tr!("No public keys in ~/.ssh. Make a new one, or choose a file.")));
                 }
                 for (i, k) in self.keys.iter().enumerate() {
                     let on = self.chosen.as_ref() == Some(&k.path);
@@ -499,13 +489,13 @@ impl Render for SshKeysDialog {
                             .items_center()
                             .gap(px(8.))
                             .px(px(8.))
-                            .py(px(5.))
+                            .py(px(4.))
                             .rounded(px(6.))
                             .cursor_pointer()
                             .when(on, |d| d.bg(to_hsla(t.accent).opacity(0.14)))
-                            .when(!on, |d| d.hover(|d| d.bg(to_hsla(t.surface_hover))))
-                            .tooltip(crate::ui::tooltip(tilde(&k.path)))
-                            .child(crate::ui::icon("key", 13., if on { accent_text(t) } else { muted }))
+                            .when(!on, |d| d.hover(|d| d.bg(surface_elevated_hover(t))))
+                            .tooltip(ui::tooltip(tilde(&k.path)))
+                            .child(ui::icon("key", 14., if on { to_hsla(t.foreground) } else { muted }))
                             .child(
                                 div()
                                     .flex_1()
@@ -514,22 +504,16 @@ impl Render for SshKeysDialog {
                                     .flex_col()
                                     .child(
                                         div()
-                                            .truncate()
-                                            .text_size(px(12.5))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .when(on, |d| d.text_color(accent_text(t)))
-                                            .child(name),
+                                            .one_line(name)
+                                            .text_size(px(13.))
+                                            .font_weight(FontWeight::MEDIUM),
                                     )
                                     .child(
-                                        div()
-                                            .truncate()
-                                            .text_size(px(11.))
-                                            .text_color(muted)
-                                            .child(if k.comment.is_empty() {
-                                                k.kind.clone()
-                                            } else {
-                                                format!("{} · {}", k.kind, k.comment)
-                                            }),
+                                        ui::note_line(if k.comment.is_empty() {
+                                            k.kind.clone()
+                                        } else {
+                                            format!("{} · {}", k.kind, k.comment)
+                                        }),
                                     ),
                             )
                             .on_click(cx.listener(move |d, _, _, cx| {
@@ -544,9 +528,9 @@ impl Render for SshKeysDialog {
                 }
                 div().flex().flex_col().gap(px(8.)).child(list).child(
                     div().child(
-                        crate::ui::btn("keys-file", tr!("Choose another file…"), ButtonKind::Ghost)
-                            .when(busy, |b| b.opacity(0.5).cursor_default())
-                            .when(!busy, |b| b.on_click(cx.listener(|d, _, w, cx| d.pick_file(w, cx)))),
+                        ui::btn("keys-file", tr!("Choose another file…"), ButtonKind::Secondary)
+                            .when(!busy, |b| b.on_click(cx.listener(|d, _, w, cx| d.pick_file(w, cx))))
+                            .when(busy, ui::disabled),
                     ),
                 )
             }
@@ -554,32 +538,35 @@ impl Render for SshKeysDialog {
                 .flex()
                 .flex_col()
                 .gap(px(12.))
-                .child(field(
+                .child(ui::field_hint(
                     tr!("Save to"),
                     div()
                         .flex()
-                        .gap(px(6.))
+                        .gap(px(8.))
                         .child(div().flex_1().min_w_0().child(self.path.clone()))
                         .child(
-                            crate::ui::btn("keys-dest", tr!("Choose…"), ButtonKind::Secondary)
-                                .when(busy, |b| b.opacity(0.5).cursor_default())
-                                .when(!busy, |b| {
-                                    b.on_click(cx.listener(|d, _, w, cx| d.pick_destination(w, cx)))
-                                }),
+                            ui::field_btn("keys-dest", tr!("Choose…"), ButtonKind::Secondary)
+                                .on_click(cx.listener(|d, _, w, cx| d.pick_destination(w, cx)))
+                                .when(busy, ui::disabled),
                         ),
+                    tr!(
+                        "Ed25519. The private key stays on this Mac (readable only by you); the .pub next to it is what servers get."
+                    ),
                 ))
-                .child(note(tr!(
-                    "Ed25519. The private key stays on this Mac (readable only by you); the .pub next to it is what servers get."
-                )))
-                .child(field(tr!("Comment"), self.comment.clone()))
-                .child(field(tr!("Passphrase"), self.pass.clone()))
-                .child(self.confirm.clone())
-                .child(note(tr!(
-                    "Without a passphrase, anyone who gets a copy of the file can use it."
-                )))
+                .child(ui::field(tr!("Comment"), self.comment.clone()))
+                .child(ui::field_hint(
+                    tr!("Passphrase"),
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .child(self.pass.clone())
+                        .child(self.confirm.clone()),
+                    tr!("Without a passphrase, anyone who gets a copy of the file can use it."),
+                ))
                 .child(
                     div().child(
-                        crate::ui::btn(
+                        ui::btn(
                             "keys-make",
                             if self.generating {
                                 tr!("Making the key…")
@@ -588,8 +575,8 @@ impl Render for SshKeysDialog {
                             },
                             ButtonKind::Secondary,
                         )
-                        .when(busy, |b| b.opacity(0.5).cursor_default())
-                        .when(!busy, |b| b.on_click(cx.listener(|d, _, w, cx| d.generate(w, cx)))),
+                        .when(!busy, |b| b.on_click(cx.listener(|d, _, w, cx| d.generate(w, cx))))
+                        .when(busy, ui::disabled),
                     ),
                 ),
         };
@@ -619,23 +606,21 @@ impl Render for SshKeysDialog {
                         .child(
                             div()
                                 .flex_1()
-                                .min_w_0()
-                                .truncate()
+                                .one_line(k.fingerprint.clone())
                                 .font_family(mono_font())
                                 .text_size(px(11.))
-                                .text_color(muted)
-                                .child(k.fingerprint.clone()),
+                                .text_color(muted),
                         )
                         .child(
-                            crate::ui::btn_icon(
+                            ui::btn_icon(
                                 "keys-copy",
                                 if self.copied.is_some() { "check" } else { "clipboard" },
                                 if self.copied.is_some() {
-                                    tr!("Copied!")
+                                    tr!("Copied")
                                 } else {
                                     tr!("Copy")
                                 },
-                                ButtonKind::Ghost,
+                                ButtonKind::Secondary,
                             )
                             .on_click(cx.listener(|d, _, _, cx| d.copy_line(cx))),
                         ),
@@ -649,19 +634,19 @@ impl Render for SshKeysDialog {
                     path = path,
                     account = account
                 ),
-                t.ansi[2],
+                chrome_text(t.ansi[2], t),
             )),
             Run::Done(Installed::AlreadyThere, _) => Some((
                 tr!("This key was already authorized for {}. Nothing changed.", account),
-                t.ansi[2],
+                chrome_text(t.ansi[2], t),
             )),
-            Run::Installing(_) => Some((tr!("Installing on {}…", account), t.muted)),
+            Run::Installing(_) => Some((tr!("Installing on {}…", account), muted)),
             Run::Idle => None,
         };
 
         let can_install = !busy && self.mode == Mode::Existing && self.selected().is_some();
         let done = matches!(self.run, Run::Done(..));
-        crate::ui::sheet_frame(560.)
+        ui::sheet_frame(560.)
             .id("ssh-keys-dialog")
             .track_focus(&self.focus)
             .on_key_down(
@@ -671,10 +656,10 @@ impl Render for SshKeysDialog {
                     _ => {}
                 }),
             )
-            .child(crate::ui::sheet_title_bar(
+            .child(ui::sheet_title_bar(
                 "key",
                 tr!("Install public key · {}", self.target.label()),
-                crate::ui::sheet_close_btn("keys-x").on_click(cx.listener(|d, _, w, cx| d.close(w, cx))),
+                ui::sheet_close_btn("keys-x").on_click(cx.listener(|d, _, w, cx| d.close(w, cx))),
             ))
             .child(
                 div()
@@ -682,13 +667,13 @@ impl Render for SshKeysDialog {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .p(px(16.))
+                    .p(px(ui::SHEET_X))
                     .flex()
                     .flex_col()
-                    .gap(px(14.))
-                    .child(section(tr!("SERVER"), server))
+                    .gap(px(20.))
+                    .child(section(tr!("Server"), server))
                     .child(section(
-                        tr!("KEY"),
+                        tr!("Key"),
                         div()
                             .flex()
                             .flex_col()
@@ -700,19 +685,19 @@ impl Render for SshKeysDialog {
                     .when_some(outcome, |d, (text, color)| {
                         d.child(
                             div()
-                                .text_size(px(12.5))
+                                .text_size(px(13.))
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(to_hsla(color))
+                                .text_color(color)
                                 .child(text),
                         )
                     }),
             )
-            .when_some(self.error.clone(), |d, e| d.child(crate::ui::error_bar(e)))
+            .when_some(self.error.clone(), |d, e| d.child(ui::error_bar(e)))
             .child(
-                crate::ui::sheet_footer()
+                ui::sheet_footer()
                     .child(div().flex_1())
                     .child(
-                        crate::ui::btn(
+                        ui::btn(
                             "keys-cancel",
                             if done { tr!("Close") } else { tr!("Cancel") },
                             ButtonKind::Secondary,
@@ -720,7 +705,7 @@ impl Render for SshKeysDialog {
                         .on_click(cx.listener(|d, _, w, cx| d.close(w, cx))),
                     )
                     .child(
-                        crate::ui::btn(
+                        ui::btn(
                             "keys-install",
                             if installing {
                                 tr!("Installing…")
@@ -729,8 +714,8 @@ impl Render for SshKeysDialog {
                             },
                             ButtonKind::Primary,
                         )
-                        .when(!can_install, |b| b.opacity(0.5).cursor_default())
-                        .when(can_install, |b| b.on_click(cx.listener(|d, _, _, cx| d.install(cx)))),
+                        .when(can_install, |b| b.on_click(cx.listener(|d, _, _, cx| d.install(cx))))
+                        .when(!can_install, ui::disabled),
                     ),
             )
     }
