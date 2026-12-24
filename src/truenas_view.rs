@@ -7,7 +7,7 @@
 //! it); its ⋯ button and right click open a menu with the rest: the other
 //! console of a VM, splits, a shell in each container of an app, a SPICE
 //! display in the browser, start and connect, save as a linked profile, and
-//! restart / stop after a confirmation naming it.
+//! restart / shut down (stop, for an app) after a confirmation naming it.
 //!
 //! The list is live: one API connection per dashboard follows TrueNAS's
 //! events (`truenas::watch`) and reads again only what changed; it
@@ -157,12 +157,14 @@ fn machine_meta(res: &TrueNasResource) -> String {
     parts.join(" · ")
 }
 
-/// What a row shows while a power action runs on it.
-fn busy_label(action: PowerAction) -> &'static str {
+/// What a row shows while a power action runs on it. An app is stopped; a
+/// machine is shut down, as in Proxmox.
+fn busy_label(action: PowerAction, kind: ResourceKind) -> &'static str {
     match action {
         PowerAction::Start => tr!("Starting…"),
         PowerAction::Resume => tr!("Resuming…"),
-        PowerAction::Stop => tr!("Stopping…"),
+        PowerAction::Stop if kind == ResourceKind::App => tr!("Stopping…"),
+        PowerAction::Stop => tr!("Shutting down…"),
         PowerAction::Restart => tr!("Restarting…"),
     }
 }
@@ -811,7 +813,10 @@ impl TrueNasView {
                                     v.show_notice(tr!("Started “{}”", res.name), cx);
                                 }
                             }
-                            PowerAction::Stop => v.show_notice(tr!("Stopped “{}”", res.name), cx),
+                            PowerAction::Stop if res.kind == ResourceKind::App => {
+                                v.show_notice(tr!("Stopped “{}”", res.name), cx);
+                            }
+                            PowerAction::Stop => v.show_notice(tr!("Shut down “{}”", res.name), cx),
                             PowerAction::Restart => v.show_notice(tr!("Restarted “{}”", res.name), cx),
                         }
                         // Live, the change arrives by itself.
@@ -846,7 +851,7 @@ impl TrueNasView {
         .detach();
     }
 
-    /// Stop or restart `res` once the user confirms it in an alert that
+    /// Stop (or shut down) or restart `res` once the user confirms it in an alert that
     /// names it (other actions run directly).
     fn confirm_power(
         &mut self,
@@ -857,21 +862,22 @@ impl TrueNasView {
     ) {
         let kind = kind_name(res.kind);
         let (title, detail, confirm) = match action {
-            PowerAction::Stop => (
+            PowerAction::Stop if res.kind == ResourceKind::App => (
                 tr!("Stop “{}”?", res.name),
-                if res.kind == ResourceKind::App {
-                    tr!(
-                        "TrueNAS will stop the containers of app {name}. Open shells in them will be disconnected.",
-                        name = res.name
-                    )
-                } else {
-                    tr!(
-                        "TrueNAS will ask {kind} {name} to shut down. Open consoles to it will be disconnected.",
-                        kind = kind,
-                        name = res.name
-                    )
-                },
+                tr!(
+                    "TrueNAS will stop the containers of app {name}. Open shells in them will be disconnected.",
+                    name = res.name
+                ),
                 tr!("Stop"),
+            ),
+            PowerAction::Stop => (
+                tr!("Shut down “{}”?", res.name),
+                tr!(
+                    "TrueNAS will ask {kind} {name} to shut down. Open consoles to it will be disconnected.",
+                    kind = kind,
+                    name = res.name
+                ),
+                tr!("Shut down"),
             ),
             PowerAction::Restart => (
                 tr!("Restart “{}”?", res.name),
@@ -984,9 +990,9 @@ impl TrueNasView {
         let id = |what: &str| SharedString::from(format!("tn-{what}-{slug}"));
 
         let (dot, state): (Option<Hsla>, String) = match busy {
-            Some(action) => (Some(to_hsla(t.ansi[3])), busy_label(action).into()),
+            Some(action) => (Some(to_hsla(t.ansi[3])), busy_label(action, res.kind).into()),
             None if running => (Some(to_hsla(t.ansi[2])), tr!("Running").into()),
-            None if paused => (Some(to_hsla(t.ansi[3])), tr!("Suspended").into()),
+            None if paused => (Some(to_hsla(t.ansi[3])), tr!("Paused").into()),
             None if res.status == "crashed" || res.status == "error" => {
                 (Some(to_hsla(t.ansi[1])), tr!("Crashed").into())
             }
@@ -1270,7 +1276,11 @@ impl TrueNasView {
                 .icon("refresh")
                 .enabled(!busy),
                 Entry::item(
-                    tr!("Stop…"),
+                    if res.kind == ResourceKind::App {
+                        tr!("Stop…")
+                    } else {
+                        tr!("Shut down…")
+                    },
                     row_action(&view, res, |v, r, w, cx| v.confirm_power(r, PowerAction::Stop, w, cx)),
                 )
                 .icon("power")

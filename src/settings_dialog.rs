@@ -426,8 +426,9 @@ fn terminal_preview(th: &'static Theme, st: &Settings) -> Div {
 }
 
 /// A theme of the gallery: a picture of it, its name and, with a gradient,
-/// the name of its effect. The chosen one has a ring and a check.
-fn theme_card(
+/// the name of its effect. The chosen one has a ring and a check. The theme
+/// picker of the connection editor shows them too.
+pub(crate) fn theme_card(
     ix: usize,
     th: &'static Theme,
     gradient: Option<&'static crate::gradients::GradientPreset>,

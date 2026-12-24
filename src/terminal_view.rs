@@ -5502,10 +5502,16 @@ impl Render for TerminalView {
             crate::ui::floating_pill(th)
                 .id("scroll-bottom")
                 .cursor_pointer()
+                // No click on it is for the terminal below. (No `occlude`, as in
+                // the incident band: the wheel and a divider being dragged go on.)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
                 .hover(|d| d.bg(crate::theme::surface_elevated_hover(th)))
                 .child(crate::ui::icon("arrow-down", 12., to_hsla(th.muted)))
                 .child(div().one_line(tr!("Jump to bottom")))
-                .on_click(cx.listener(|v, _, _, cx| {
+                .on_click(cx.listener(|v, _, window, cx| {
+                    window.focus(&v.focus);
                     v.session
                         .term
                         .lock()

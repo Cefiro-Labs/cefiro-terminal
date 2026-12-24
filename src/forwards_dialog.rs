@@ -29,11 +29,12 @@ pub struct ForwardsDialog {
     _poll: Task<()>,
 }
 
-fn placeholder(k: ForwardKind) -> &'static str {
+/// What each part of a forward is, under the field that shows an example.
+fn format_of(k: ForwardKind) -> &'static str {
     match k {
-        ForwardKind::Local => tr!("local port:destination:port  (8080:localhost:80)"),
-        ForwardKind::Remote => tr!("remote port:local destination:port  (9000:localhost:3000)"),
-        ForwardKind::Dynamic => tr!("local SOCKS port  (1080)"),
+        ForwardKind::Local => tr!("Local port:destination:port"),
+        ForwardKind::Remote => tr!("Remote port:local destination:port"),
+        ForwardKind::Dynamic => tr!("Local SOCKS port"),
     }
 }
 
@@ -43,7 +44,7 @@ pub fn open(title: String, forwards: Arc<Forwards>, slot: HandleSlot, window: &m
         return;
     };
     let dialog = cx.new(|cx| {
-        let input = cx.new(|cx| TextInput::new(placeholder(ForwardKind::Local), cx));
+        let input = cx.new(|cx| TextInput::new(ForwardKind::Local.example(), cx));
         let sub = cx.subscribe_in(
             &input,
             window,
@@ -240,7 +241,7 @@ impl Render for ForwardsDialog {
                             d.kind = k;
                             d.error = None;
                             d.input.update(cx, |i, cx| {
-                                i.set_placeholder(placeholder(k));
+                                i.set_placeholder(k.example());
                                 cx.notify();
                             });
                             // Back to the field, so typing and Return keep working.
@@ -271,14 +272,21 @@ impl Render for ForwardsDialog {
                     .px(px(SHEET_X))
                     .pb(px(12.))
                     .flex()
-                    .items_center()
+                    .flex_col()
                     .gap(px(8.))
-                    .child(kinds)
-                    .child(div().flex_1().min_w_0().child(self.input.clone()))
                     .child(
-                        crate::ui::field_btn("fw-add", tr!("Add"), crate::ui::ButtonKind::Primary)
-                            .on_click(cx.listener(|d, _, _, cx| d.add(cx))),
-                    ),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(kinds)
+                            .child(div().flex_1().min_w_0().child(self.input.clone()))
+                            .child(
+                                crate::ui::field_btn("fw-add", tr!("Add"), crate::ui::ButtonKind::Primary)
+                                    .on_click(cx.listener(|d, _, _, cx| d.add(cx))),
+                            ),
+                    )
+                    .child(crate::ui::note_line(format_of(self.kind))),
             )
             .when_some(self.error.clone(), |d, e| d.child(crate::ui::error_bar(e)))
             .child(

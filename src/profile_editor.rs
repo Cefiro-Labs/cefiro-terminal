@@ -1,6 +1,7 @@
 //! Modal dialogs: the profile editor (a sheet with a title bar, a rail of the
-//! sections that apply to the protocol, an error bar pinned above the footer)
-//! and the folder dialog.
+//! sections that apply to the protocol, an error bar pinned above the footer),
+//! the pickers it opens on top (folder, theme, what a server runs) and the
+//! folder dialog.
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
@@ -17,17 +18,9 @@ use crate::profiles::{
 use crate::proxy::{Proxy, ProxyKind};
 use crate::script::Step;
 use crate::ssh::AuthMethod;
-use crate::ui::{OneLine, SHEET_X, Stop, check_hint, checkbox, field, field_btn, field_hint, note};
-
-fn fwd_placeholder(k: ForwardKind) -> &'static str {
-    match k {
-        ForwardKind::Local => "8080:localhost:80",
-        ForwardKind::Remote => "9000:localhost:3000",
-        ForwardKind::Dynamic => "1080",
-    }
-}
 use crate::text_input::{InputEvent, TextInput};
-use crate::theme::{color_by_name, theme, to_hsla};
+use crate::theme::{THEMES, Theme, color_by_name, is_light, theme, to_hsla};
+use crate::ui::{OneLine, SHEET_X, Stop, check_hint, checkbox, field, field_btn, field_hint, note};
 use crate::workspace::Workspace;
 
 const BAUDS: [u32; 8] = [9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600];
@@ -783,6 +776,101 @@ impl TrueNasPicker {
     }
 }
 
+/// The themes to choose from for the terminal of the connection.
+struct ThemePicker {
+    /// The name of a theme; empty is the app's.
+    selected: String,
+    filter: Entity<TextInput>,
+    scroll: ScrollHandle,
+    _sub: Subscription,
+}
+
+impl ThemePicker {
+    fn query(&self, cx: &App) -> String {
+        crate::palette::fold(self.filter.read(cx).text().trim())
+    }
+}
+
+/// Cards in a row of the theme picker.
+const THEME_COLS: usize = 3;
+
+/// A row of the theme picker.
+enum ThemeRow {
+    /// The app's theme, whichever it is.
+    App,
+    Heading(SharedString),
+    /// Up to [`THEME_COLS`] themes, with their place in [`THEMES`].
+    Cards(Vec<(usize, &'static Theme)>),
+}
+
+impl ThemeRow {
+    /// The names it offers; the app's is empty.
+    fn names(&self) -> Vec<&'static str> {
+        match self {
+            ThemeRow::App => vec![""],
+            ThemeRow::Heading(_) => Vec::new(),
+            ThemeRow::Cards(themes) => themes.iter().map(|(_, th)| th.name).collect(),
+        }
+    }
+}
+
+/// The app's theme, only without a `query`, and the themes that match it
+/// (folded), in the groups and the order of the gallery in Settings. The
+/// effect of a gradient counts too, as its card shows it.
+fn theme_rows(query: &str) -> Vec<ThemeRow> {
+    let (mut gradients, mut dark, mut light) = (Vec::new(), Vec::new(), Vec::new());
+    for (i, th) in THEMES.iter().enumerate() {
+        let gradient = th.gradient.and_then(crate::gradients::by_id);
+        let effect = gradient.map(|g| crate::palette::fold(crate::i18n::tr(g.effect_label)));
+        if !crate::palette::fold(th.name).contains(query) && !effect.is_some_and(|e| e.contains(query)) {
+            continue;
+        }
+        match gradient {
+            Some(_) => gradients.push((i, th)),
+            None if is_light(th) => light.push((i, th)),
+            None => dark.push((i, th)),
+        }
+    }
+    let mut rows = Vec::new();
+    if query.is_empty() {
+        rows.push(ThemeRow::App);
+    }
+    for (title, themes) in [
+        (tr!("Gradient themes · {}", gradients.len()).into(), gradients),
+        (tr!("Solid colors · dark").into(), dark),
+        (tr!("Solid colors · light").into(), light),
+    ] {
+        if !themes.is_empty() {
+            rows.push(ThemeRow::Heading(title));
+            rows.extend(themes.chunks(THEME_COLS).map(|c| ThemeRow::Cards(c.to_vec())));
+        }
+    }
+    rows
+}
+
+/// What Select takes in the theme picker: the `selected` theme while it is in
+/// one of its `rows`, otherwise the first one there; `None` if there is none.
+fn picked_theme(selected: &str, rows: &[ThemeRow]) -> Option<&'static str> {
+    let names: Vec<_> = rows.iter().flat_map(ThemeRow::names).collect();
+    names.iter().find(|n| **n == selected).or(names.first()).copied()
+}
+
+/// A theme in a line of text: its background with a dot of its accent.
+fn theme_swatch(th: &Theme) -> Div {
+    div()
+        .flex_none()
+        .w(px(24.))
+        .h(px(16.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(4.))
+        .border_1()
+        .border_color(crate::theme::hairline_strong(theme()))
+        .bg(to_hsla(th.background))
+        .child(div().size(px(6.)).rounded_full().bg(to_hsla(th.accent)))
+}
+
 /// The Proxmox or TrueNAS API an answer came from: a certificate, a test or
 /// the cluster's nodes only count for the same host, port and route.
 #[derive(Clone)]
@@ -941,6 +1029,7 @@ pub struct ProfileEditor {
     rdp_h: Entity<TextInput>,
     rdp_folder: Entity<TextInput>,
     vnc_ssh_user: Entity<TextInput>,
+    theme_picker: Option<ThemePicker>,
     folder_picker: Option<FolderPicker>,
     /// Where the protocol pop-up menu is open (window coordinates).
     kind_menu: Option<Point<Pixels>>,
@@ -1273,7 +1362,7 @@ impl ProfileEditor {
             truenas_req_seq: 0,
             forwards: fwds
                 .iter()
-                .map(|f| (f.kind, mk(fwd_placeholder(f.kind), f.spec.clone(), cx)))
+                .map(|f| (f.kind, mk(f.kind.example(), f.spec.clone(), cx)))
                 .collect(),
             agent_forward,
             x11,
@@ -1358,6 +1447,7 @@ impl ProfileEditor {
             original: profile,
             sftp_remote: mk(tr!("The terminal's (e.g. /var/www or ~/project)"), sftp_remote, cx),
             sftp_local: mk("~/Downloads", sftp_local, cx),
+            theme_picker: None,
             folder_picker: None,
             kind_menu: None,
             kind_anchor: Rc::default(),
@@ -1398,6 +1488,8 @@ impl ProfileEditor {
                     ed.confirm_proxmox_picker(cx);
                 } else if ed.truenas_picker.is_some() {
                     ed.confirm_truenas_picker(cx);
+                } else if ed.theme_picker.is_some() {
+                    ed.confirm_theme_picker(window, cx);
                 } else if let Some(p) = ed.folder_picker.take() {
                     ed.group = p.selected;
                     cx.notify();
@@ -1411,6 +1503,8 @@ impl ProfileEditor {
                     || ed.folder_picker.take().is_some()
                 {
                     cx.notify();
+                } else if ed.theme_picker.is_some() {
+                    ed.close_theme_picker(window, cx);
                 } else {
                     ed.request_close(window, cx);
                 }
@@ -1431,7 +1525,7 @@ impl ProfileEditor {
 
     fn add_forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let kind = ForwardKind::Local;
-        let input = cx.new(|cx| TextInput::new(fwd_placeholder(kind), cx));
+        let input = cx.new(|cx| TextInput::new(kind.example(), cx));
         self.watch(&input, window, cx);
         input.read(cx).focus(window);
         self.forwards.push((kind, input));
@@ -2737,7 +2831,7 @@ impl ProfileEditor {
                             if let Some((kk, input)) = ed.forwards.get_mut(i) {
                                 *kk = k;
                                 input.update(cx, |inp, cx| {
-                                    inp.set_placeholder(fwd_placeholder(k));
+                                    inp.set_placeholder(k.example());
                                     cx.notify();
                                 });
                             }
@@ -3911,17 +4005,6 @@ impl ProfileEditor {
                 cx.notify();
             }))
         }
-        let themes = crate::theme::THEMES.iter().enumerate().fold(
-            row().child(pick("term-theme-app", tr!("The app's"), o.theme.is_empty(), cx, |o| {
-                o.theme.clear()
-            })),
-            |d, (i, th)| {
-                let name = th.name;
-                d.child(pick(("term-theme", i), name, o.theme == name, cx, move |o| {
-                    o.theme = name.to_string()
-                }))
-            },
-        );
         let sizes = FONT_SIZES.iter().copied().enumerate().fold(row(), |d, (i, sz)| {
             let label = if sz == 0.0 {
                 tr!("Default size").to_string()
@@ -3947,7 +4030,7 @@ impl ProfileEditor {
         });
         col.child(field_hint(
             tr!("Theme"),
-            themes,
+            self.theme_selector(cx),
             tr!("A different theme helps tell production from testing at a glance."),
         ))
         .child(field(tr!("Font"), self.font.clone()))
@@ -6669,6 +6752,235 @@ impl ProfileEditor {
         })
     }
 
+    /// The theme of this connection's terminal, or the app's; opens the picker.
+    fn theme_selector(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let t = theme();
+        let name = self.term_opts.theme.as_str();
+        let own = !name.is_empty();
+        let missing = own && !THEMES.iter().any(|th| th.name == name);
+        let (label, ink): (SharedString, _) = if missing {
+            (
+                tr!("“{}” no longer exists: it uses the app's", name).into(),
+                crate::theme::tone_text(t.ansi[1], t),
+            )
+        } else if own {
+            (name.to_string().into(), to_hsla(t.foreground))
+        } else {
+            (tr!("The app's").into(), to_hsla(t.muted))
+        };
+        selector("term-theme", self.theme_picker.is_some())
+            .on_click(cx.listener(|ed, _, window, cx| ed.open_theme_picker(window, cx)))
+            .child(theme_swatch(self.term_opts.theme()))
+            .child(div().flex_1().one_line(label).text_size(px(13.)).text_color(ink))
+            .when(own, |d| {
+                d.child(
+                    crate::ui::icon_btn("term-theme-clear", "close", 20., false).on_click(cx.listener(
+                        |ed, _, _, cx| {
+                            cx.stop_propagation();
+                            ed.term_opts.theme.clear();
+                            cx.notify();
+                        },
+                    )),
+                )
+            })
+            .child(crate::ui::icon("chevron-down", 12., to_hsla(t.muted)))
+    }
+
+    fn open_theme_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let filter = cx.new(|cx| TextInput::new(tr!("Filter"), cx));
+        let sub = cx.subscribe_in(&filter, window, |ed, _, ev: &InputEvent, window, cx| match ev {
+            InputEvent::Submit => ed.confirm_theme_picker(window, cx),
+            InputEvent::Cancel => ed.close_theme_picker(window, cx),
+            InputEvent::Changed => {
+                if let Some(p) = &ed.theme_picker {
+                    p.scroll.set_offset(point(px(0.), px(0.)));
+                }
+                cx.notify();
+            }
+            _ => {}
+        });
+        filter.read(cx).focus(window);
+        let selected = self.term_opts.theme.clone();
+        let scroll = ScrollHandle::new();
+        if let Some(row) = theme_rows("")
+            .iter()
+            .position(|r| r.names().contains(&selected.as_str()))
+        {
+            // Once the list has been drawn: until then gpui knows no row.
+            let scroll = scroll.clone();
+            window.on_next_frame(move |window, _| {
+                window.on_next_frame(move |window, _| {
+                    scroll.scroll_to_item(row);
+                    window.refresh();
+                });
+            });
+        }
+        self.theme_picker = Some(ThemePicker {
+            selected,
+            filter,
+            scroll,
+            _sub: sub,
+        });
+        cx.notify();
+    }
+
+    /// Close the picker, whose filter had the keyboard.
+    fn close_theme_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.theme_picker = None;
+        window.focus(&self.focus);
+        cx.notify();
+    }
+
+    fn confirm_theme_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let picked = self
+            .theme_picker
+            .as_ref()
+            .and_then(|p| picked_theme(&p.selected, &theme_rows(&p.query(cx))));
+        if let Some(name) = picked {
+            self.term_opts.theme = name.to_string();
+            self.close_theme_picker(window, cx);
+        }
+    }
+
+    fn render_theme_picker(&self, picker: &ThemePicker, cx: &mut Context<Self>) -> Stateful<Div> {
+        let t = theme();
+        let rows = theme_rows(&picker.query(cx));
+        let picked = picked_theme(&picker.selected, &rows);
+        let choose = |name: &'static str| {
+            cx.listener(move |ed: &mut Self, ev: &ClickEvent, window, cx| {
+                if let Some(p) = &mut ed.theme_picker {
+                    p.selected = name.to_string();
+                }
+                if ev.click_count() >= 2 {
+                    ed.confirm_theme_picker(window, cx);
+                }
+                cx.notify();
+            })
+        };
+        let st = crate::settings::get();
+        // Its children are the rows, so that opening it can scroll to one.
+        let mut list = div()
+            .id("theme-picker-list")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&picker.scroll)
+            .px(px(SHEET_X))
+            .pb(px(4.))
+            .flex()
+            .flex_col();
+        if rows.is_empty() {
+            list = list.child(note(tr!("No matches")));
+        }
+        for row in rows {
+            list = list.child(match row {
+                ThemeRow::App => {
+                    let on = picked == Some("");
+                    div()
+                        .id("theme-app")
+                        .flex_none()
+                        .mb(px(12.))
+                        .px(px(8.))
+                        .h(px(32.))
+                        .rounded(px(6.))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .cursor_pointer()
+                        .when(on, |d| d.bg(to_hsla(t.accent).opacity(0.16)))
+                        .when(!on, |d| d.hover(|d| d.bg(to_hsla(t.surface_hover))))
+                        .on_click(choose(""))
+                        .child(theme_swatch(t))
+                        .child(
+                            div()
+                                .flex_1()
+                                .one_line(tr!("The app's"))
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(to_hsla(t.foreground)),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(px(11.))
+                                .text_color(to_hsla(t.muted))
+                                .child(t.name),
+                        )
+                        .when(on, |d| {
+                            d.child(crate::ui::icon("check", 14., crate::theme::accent_text(t)))
+                        })
+                        .into_any_element()
+                }
+                ThemeRow::Heading(title) => crate::ui::section_heading(title).flex_none().into_any_element(),
+                ThemeRow::Cards(themes) => {
+                    let cards = themes.into_iter().map(|(i, th)| {
+                        let gradient = th.gradient.and_then(crate::gradients::by_id);
+                        let on = picked == Some(th.name);
+                        crate::settings_dialog::theme_card(i, th, gradient, on, &st, choose(th.name))
+                    });
+                    div()
+                        .flex_none()
+                        .pb(px(12.))
+                        .grid()
+                        .grid_cols(THEME_COLS as u16)
+                        .gap(px(12.))
+                        .children(cards)
+                        .into_any_element()
+                }
+            });
+        }
+
+        let chosen = match picked.unwrap_or(&picker.selected) {
+            "" => format!("{} · {}", tr!("The app's"), t.name),
+            name => name.to_string(),
+        };
+        // As wide as three cards of the gallery in Settings, and as tall
+        // whatever the filter leaves.
+        let sheet = crate::ui::sheet_frame(544.)
+            .id("theme-picker-dialog")
+            .h(px(560.))
+            .child(picker_header(tr!("Theme of this connection"), div().one_line(chosen)))
+            .child(
+                div()
+                    .flex_none()
+                    .px(px(SHEET_X))
+                    .py(px(12.))
+                    .child(picker.filter.clone()),
+            )
+            .child(list)
+            .child(
+                crate::ui::sheet_footer()
+                    .child(div().flex_1())
+                    .child(
+                        crate::ui::btn("theme-pk-cancel", tr!("Cancel"), crate::ui::ButtonKind::Ghost)
+                            .on_click(cx.listener(|ed, _, window, cx| ed.close_theme_picker(window, cx))),
+                    )
+                    .child(
+                        crate::ui::btn("theme-pk-ok", tr!("Select"), crate::ui::ButtonKind::Primary)
+                            .when(picked.is_none(), crate::ui::disabled)
+                            .on_click(cx.listener(|ed, _, window, cx| ed.confirm_theme_picker(window, cx))),
+                    ),
+            );
+
+        div()
+            .id("theme-picker-backdrop")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(black().opacity(0.45))
+            .occlude()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|ed, _, window, cx| {
+                    cx.stop_propagation();
+                    ed.close_theme_picker(window, cx);
+                }),
+            )
+            .child(sheet)
+    }
+
     fn render_truenas_picker(&self, picker: &TrueNasPicker, cx: &mut Context<Self>) -> Stateful<Div> {
         let t = theme();
         let muted = to_hsla(t.muted);
@@ -7006,6 +7318,10 @@ impl Render for ProfileEditor {
             )
         });
 
+        let theme_overlay = self
+            .theme_picker
+            .as_ref()
+            .map(|picker| self.render_theme_picker(picker, cx));
         let proxmox_overlay = self
             .proxmox_picker
             .as_ref()
@@ -7041,6 +7357,16 @@ impl Render for ProfileEditor {
                         cx.notify();
                     } else if ev.keystroke.key == "enter" {
                         ed.confirm_truenas_picker(cx);
+                        cx.stop_propagation();
+                    }
+                    return;
+                }
+                if ed.theme_picker.is_some() {
+                    if ev.keystroke.key == "escape" {
+                        ed.close_theme_picker(window, cx);
+                        cx.stop_propagation();
+                    } else if ev.keystroke.key == "enter" {
+                        ed.confirm_theme_picker(window, cx);
                         cx.stop_propagation();
                     }
                     return;
@@ -7094,12 +7420,15 @@ impl Render for ProfileEditor {
                     || ed.folder_picker.take().is_some()
                 {
                     cx.notify();
+                } else if ed.theme_picker.is_some() {
+                    ed.close_theme_picker(window, cx);
                 } else {
                     ed.request_close(window, cx);
                 }
             }))
             .child(main_dialog)
             .children(picker_overlay)
+            .children(theme_overlay)
             .children(proxmox_overlay)
             .children(truenas_overlay)
             .children(kind_menu)
@@ -7586,8 +7915,8 @@ mod tests {
     use gpui::AssetSource;
 
     use super::{
-        ApiEndpoint, EditorTab, Opens, apply_proxy_change, check_host, check_jump, check_proxy_password, learned_nodes,
-        own_hops, parse_port, quote_word, split_words,
+        ApiEndpoint, EditorTab, Opens, THEMES, apply_proxy_change, check_host, check_jump, check_proxy_password,
+        learned_nodes, own_hops, parse_port, picked_theme, quote_word, split_words, theme_rows,
     };
     use crate::gateway::Gateway;
     use crate::profiles::{KindTag, Profile, ProfileKind, SecretChanges, Store};
@@ -7771,6 +8100,24 @@ mod tests {
         );
         // What another protocol left in the hidden SSH fields doesn't count.
         assert!(hops(KindTag::Telnet, Some("gate"), "bastion", ProxyKind::Socks5).is_empty());
+    }
+
+    #[test]
+    fn the_theme_picker_takes_what_it_shows() {
+        let picked = |selected: &str, query: &str| picked_theme(selected, &theme_rows(query));
+        let offered: usize = theme_rows("").iter().map(|r| r.names().len()).sum();
+        assert_eq!(offered, THEMES.len() + 1);
+        // Without a filter, the chosen one; a theme that is gone is the app's.
+        assert_eq!(picked("", ""), Some(""));
+        assert_eq!(picked("Nord", ""), Some("Nord"));
+        assert_eq!(picked("Gone", ""), Some(""));
+        // The filter hides the app's, and Select takes the first one left
+        // unless the chosen one is still there.
+        assert_eq!(picked("", "nord"), Some("Nord"));
+        assert_eq!(picked("Dracula", "nord"), Some("Nord"));
+        assert_eq!(picked("Solarized Light", "solarized"), Some("Solarized Light"));
+        assert_eq!(picked("", "solarized"), Some("Solarized Dark"));
+        assert_eq!(picked("Nord", "zzz"), None);
     }
 
     #[test]

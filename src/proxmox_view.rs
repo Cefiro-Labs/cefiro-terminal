@@ -8,7 +8,7 @@
 //! right click open a menu with the rest: other console modes, splits, start
 //! and connect, snapshots and CD/DVD media (in a sheet, [`guest_sheet`]),
 //! SPICE in Remote Viewer (through the gateway when there is one), save as a
-//! linked profile, and reboot / shut down after a confirmation naming the
+//! linked profile, and restart / shut down after a confirmation naming the
 //! machine, its ID and its node.
 //!
 //! A refresh shows the list as soon as the inventory is read and fills in
@@ -226,7 +226,7 @@ fn busy_label(action: PowerAction) -> &'static str {
         PowerAction::Start => tr!("Starting…"),
         PowerAction::Resume => tr!("Resuming…"),
         PowerAction::Shutdown => tr!("Shutting down…"),
-        PowerAction::Reboot => tr!("Rebooting…"),
+        PowerAction::Reboot => tr!("Restarting…"),
     }
 }
 
@@ -728,7 +728,7 @@ impl ProxmoxView {
                             v.refresh(cx);
                         }
                         PowerAction::Reboot => {
-                            v.show_notice(tr!("Rebooting “{}”…", res.name), cx);
+                            v.show_notice(tr!("Restarting “{}”…", res.name), cx);
                             v.refresh(cx);
                         }
                     },
@@ -812,7 +812,7 @@ impl ProxmoxView {
         cx.notify();
     }
 
-    /// Shut down or reboot `res` once the user confirms it in an alert that
+    /// Shut down or restart `res` once the user confirms it in an alert that
     /// names the machine, its ID and its node (other actions run directly).
     fn confirm_power(
         &mut self,
@@ -835,14 +835,14 @@ impl ProxmoxView {
                 tr!("Shut down"),
             ),
             PowerAction::Reboot => (
-                tr!("Reboot “{}”?", res.name),
+                tr!("Restart “{}”?", res.name),
                 tr!(
                     "Proxmox will restart {kind} {vmid} on node {node}. Open consoles to it will be disconnected.",
                     kind = kind,
                     vmid = vmid,
                     node = node
                 ),
-                tr!("Reboot"),
+                tr!("Restart"),
             ),
             PowerAction::Start | PowerAction::Resume => return self.trigger_power(res, action, false, cx),
         };
@@ -1300,7 +1300,7 @@ impl ProxmoxView {
             items.extend([
                 Entry::Separator,
                 Entry::item(
-                    tr!("Reboot…"),
+                    tr!("Restart…"),
                     vm_action(&view, res, |v, r, w, cx| v.confirm_power(r, PowerAction::Reboot, w, cx)),
                 )
                 .icon("refresh")

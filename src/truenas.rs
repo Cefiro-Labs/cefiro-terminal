@@ -454,7 +454,7 @@ impl TrueNasResource {
         self.status == "running"
     }
 
-    /// A suspended VM: resumed rather than started.
+    /// A VM TrueNAS calls suspended, shown as paused: resumed rather than started.
     pub fn paused(&self) -> bool {
         self.api == Api::Vm && self.status == "suspended"
     }
@@ -480,7 +480,8 @@ impl TrueNasResource {
         Some(match self.status.as_str() {
             "starting" => tr!("Starting…"),
             "deploying" => tr!("Deploying…"),
-            "stopping" | "aborting" => tr!("Stopping…"),
+            "stopping" | "aborting" if self.kind == ResourceKind::App => tr!("Stopping…"),
+            "stopping" | "aborting" => tr!("Shutting down…"),
             "freezing" => tr!("Pausing…"),
             _ => return None,
         })
@@ -2237,11 +2238,20 @@ async fn run_machine(
         if r.starting() {
             tty.info(&tr!("“{}” is starting; waiting for it…", r.name));
         } else {
+            let paused = r.paused();
             let should_start = if target.auto_start {
-                tty.info(&tr!("“{}” is stopped; starting it automatically…", r.name));
+                tty.info(&if paused {
+                    tr!("“{}” is paused; resuming it automatically…", r.name)
+                } else {
+                    tr!("“{}” is stopped; starting it automatically…", r.name)
+                });
                 true
             } else {
-                let prompt = tr!("“{}” is stopped. Start it now? (y/N) ", r.name);
+                let prompt = if paused {
+                    tr!("“{}” is paused. Resume it now? (y/N) ", r.name)
+                } else {
+                    tr!("“{}” is stopped. Start it now? (y/N) ", r.name)
+                };
                 let ans = tokio::select! {
                     a = ask(tty, &prompt, true) => a?,
                     _ = crate::remote::until_closed(input) => return Ok(()),
@@ -2252,9 +2262,14 @@ async fn run_machine(
                 )
             };
             if !should_start {
-                return Err(Refused(tr!("The machine is stopped.").into()).into());
+                let why = if paused {
+                    tr!("The machine is paused.")
+                } else {
+                    tr!("The machine is stopped.")
+                };
+                return Err(Refused(why.into()).into());
             }
-            let action = if r.paused() {
+            let action = if paused {
                 PowerAction::Resume
             } else {
                 PowerAction::Start

@@ -701,7 +701,8 @@ pages of each type, with what the official client allows:
 ### Terminal section (Local, SSH, Telnet and serial)
 
 - The profile's own **theme** (for example, a reddish one for production), **font** and
-  **font size**.
+  **font size**. The theme is chosen from the same pictures as in Settings, with a filter by name;
+  the × goes back to the app's.
 - **Highlighted words** across all output (`error, warning…`, case-insensitive).
 - **Bell**: nothing, sound or flash.
 - Its own **scrollback** (lines kept above the screen).
@@ -981,9 +982,9 @@ compatible with gateways (VPN, SSH jump host, proxy), in **two modes**:
     in a split pane) or **Start** / **Resume** if not. The **⋯** button or a right-click
     opens the rest: **Start and connect** (waits for the boot and opens the console
     by itself), **Open in a split**, the other console mode for hybrid VMs, **Save
-    as connection** (linked to the server) and **Reboot…** / **Shut down…**, which ask for confirmation
+    as connection** (linked to the server) and **Restart…** / **Shut down…**, which ask for confirmation
     showing the machine, its VMID and its node. While an action is in progress, the row shows it
-    (Starting…, Shutting down…, Rebooting…). If one fails, the error stays in sight while the
+    (Starting…, Shutting down…, Restarting…). If one fails, the error stays in sight while the
     list is read again.
   - The list shows as soon as the server answers; the consoles of a large inventory are
     detected afterwards, running machines first, and the header counts those left. The
@@ -1076,7 +1077,8 @@ server and gateway. Each connection still checks the TLS certificate.
     the **Logs** of each container of an app,
     **Open display in the browser** for VMs with SPICE (TrueNAS's web client),
     **Start and connect**, **Save as connection** (linked to the server) and
-    **Restart…** / **Stop…**, with confirmation. An app is "restarted" by redeploying it.
+    **Restart…** / **Shut down…**, with confirmation. An app has **Stop…** instead, and is
+    "restarted" by redeploying it.
   - The list is **live**: the header says **Live** while TrueNAS tells the dashboard what
     changes, and only that is read again. If the connection drops it says **Reconnecting…**,
     tries again with a growing wait (**Refresh** tries now) and then reads everything, so nothing that
@@ -1089,8 +1091,8 @@ server and gateway. Each connection still checks the TLS certificate.
 - **Machine mode**: connects directly to a **VM**, a **container**, an **app** or the
   **system shell**. It can inherit host, Keychain credentials and gateway from an already saved
   **Server** profile, or carry its own. **Choose from the server…** lists what the
-  server runs and fills in the type and name. If the machine is stopped, it asks whether to
-  start it (or starts it by itself with *"Start automatically if stopped when connecting"*).
+  server runs and fills in the type and name. If the machine is stopped or paused, it asks whether to
+  start or resume it (or does it by itself with *"Start automatically if stopped when connecting"*).
 - **Consoles**:
   - **VM**: in `Auto`, the **VNC** screen if the VM has one (TrueNAS 25.10 and later;
     before that there was only SPICE) and otherwise the **serial console** (`virsh console`, exit with `Ctrl+]`).
