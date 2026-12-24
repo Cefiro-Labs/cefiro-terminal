@@ -17,7 +17,10 @@ use crate::vmd::{StatsError, VmStats};
 
 /// Samples a chart holds: a minute, one per second.
 pub const SAMPLES: usize = 60;
-/// Low enough for the whole page to fit the sheet without scrolling.
+/// Low enough for the page to fit the sheet without scrolling while one
+/// gateway is connected: 80 of margins and gaps, 82 of headings, 172 of the
+/// VM's card, 107 of its resources and 91 of these charts are the 533 that
+/// the sheet (632) leaves between its title bar and its footer.
 const CHART_H: f32 = 40.;
 
 /// The VM's recent load.
@@ -100,8 +103,8 @@ pub fn section(m: &VmMonitor, running: bool) -> Option<Div> {
         return None;
     }
     let t = theme();
-    let cpu = m.cpu.back().map(|c| format!("{:.0}%", c * 100.));
-    let mem = (m.mem_kib.1 > 0).then(|| format!("{} / {} MiB", m.mem_kib.0 / 1024, m.mem_kib.1 / 1024));
+    let cpu = m.cpu.back().map(|c| crate::units::percent((c * 100.).round()));
+    let mem = (m.mem_kib.1 > 0).then(|| format!("{} / {} MB", m.mem_kib.0 / 1024, m.mem_kib.1 / 1024));
     let card = ui::card()
         .flex_row()
         .child(chart_block("vm-cpu-chart", tr!("CPU"), cpu, &m.cpu))
@@ -111,7 +114,7 @@ pub fn section(m: &VmMonitor, running: bool) -> Option<Div> {
         div()
             .w_full()
             .min_w_0()
-            .child(ui::section_heading(tr!("MONITORING")))
+            .child(ui::section_heading(tr!("Monitoring")))
             .child(card),
     )
 }
@@ -122,11 +125,11 @@ fn chart_block(id: &'static str, title: &'static str, value: Option<String>, val
     div()
         .flex_1()
         .min_w_0()
-        .px(px(14.))
-        .py(px(10.))
+        .px(px(16.))
+        .py(px(12.))
         .flex()
         .flex_col()
-        .gap(px(6.))
+        .gap(px(4.))
         .child(
             div()
                 .w_full()
@@ -164,6 +167,8 @@ fn chart(id: &'static str, values: Vec<f32>) -> Stateful<Div> {
         .id(id)
         .w_full()
         .h(px(CHART_H))
+        // The plot stays inside the rounded corners, which don't clip it.
+        .p(px(4.))
         .rounded(px(6.))
         .overflow_hidden()
         .bg(surface_input(t))

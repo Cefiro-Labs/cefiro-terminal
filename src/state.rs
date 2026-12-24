@@ -502,7 +502,7 @@ fn salvage_pane(value: &toml::Value) -> Option<SavedPane> {
 fn write(p: &Path, state: &SavedState) -> Result<(), String> {
     let mut clean = state.clone();
     scrub(&mut clean);
-    let text = codec::to_string(&clean).ok_or_else(|| tr!("Could not encode the session.").to_string())?;
+    let text = codec::to_string(&clean).ok_or_else(|| tr!("Couldn't encode the session.").to_string())?;
     crate::profiles::atomic_write_private(p, &text)
 }
 

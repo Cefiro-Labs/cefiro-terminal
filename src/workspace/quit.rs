@@ -1,6 +1,6 @@
 //! Quitting: the question when something would be interrupted, and the full
 //! save of the session, whichever way it is asked for. ⌘Q, the menu and the
-//! Software Update sheet call [`quit`]; the Dock, logging out, restarting and
+//! Software update sheet call [`quit`]; the Dock, logging out, restarting and
 //! shutting down go straight to macOS's `terminate:`, which gpui lets through
 //! without asking: [`hook_terminate`] adds the missing
 //! `applicationShouldTerminate:` to its delegate. macOS then waits for the
@@ -131,7 +131,7 @@ async fn ask(reasons: Vec<String>, cx: &mut AsyncApp) -> bool {
         return true;
     };
     eprintln!("Cefiro Terminal: {e}");
-    let title = tr!("Could not save the session: {}", e);
+    let title = tr!("Couldn't save the session: {}", e);
     match prompt(&title, None, &[tr!("Cancel"), tr!("Quit without saving")], cx) {
         Some(answer) => answer.await == Some(1),
         None => true,

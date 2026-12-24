@@ -477,7 +477,7 @@ impl Item<'_> {
     fn icon(&self) -> &'static str {
         match self {
             Item::Folder(_) => "folder",
-            Item::Gateway(_) => "gateway",
+            Item::Gateway(g) => g.kind.icon(),
             Item::Connection(p) => p.kind.tag().icon(),
         }
     }
@@ -2176,6 +2176,7 @@ mod tests {
             name: "Sneaky".into(),
             parent: None,
             gateway: None,
+            icon: None,
         });
         assert!(merge(&mut Store::default(), &b, Policy::Skip).is_err());
 
@@ -2377,6 +2378,7 @@ mod tests {
                 name: "Work".into(),
                 parent: Some("gw-px".into()),
                 gateway: None,
+                icon: None,
             }],
             ..Default::default()
         };
@@ -2960,6 +2962,7 @@ mod tests {
                     name: format!("Folder {i}"),
                     parent: (i > 0).then(|| format!("g-{}", i - 1)),
                     gateway: None,
+                    icon: None,
                 })
                 .collect()
         };
@@ -3001,6 +3004,7 @@ mod tests {
             name: "Other".into(),
             parent: None,
             gateway: None,
+            icon: None,
         }];
         assert!(preview(&bundle(other), &here, Policy::Skip).is_ok());
     }

@@ -49,13 +49,15 @@ If the user gave a sketch or a screenshot, compare yours with it and say what do
   `ui::sheet_footer` footer. Each section goes inside `section(...)`, with the same button styles for
   the same hierarchy. Scroll returns to the top when changing section (body key per section), and the
   header fits on one row.
+- **Scale**: the sizes, heights, corners, margins and use of color in the `//!` comment of `ui.rs`, through its
+  helpers. Text on one line ends in `ui::OneLine::one_line` (gpui's `truncate` never draws the «…»).
 - **Theme colors**: no hard-coded colors. Use the tokens of `theme.rs` (`chrome_bg`,
   `surface_elevated`, `surface_input`, `hairline`, `accent_text`, `on_accent`) and
   `t.ansi[2]`/`[3]`/`[1]` for ok/warning/error. Check it on a light theme, a gradient theme and with
   opacity < 1.
 - **Both languages**: Spanish texts are longer; nothing may be cut off or overlap.
 - **Confirmation**: actions with no visible effect (copy…) show a brief notice (`ui::notice_pill` or
-  the button label, e.g. «Copied!»).
+  the button label, e.g. «Copied»).
 
 Fix what you find and look again, two rounds at most. Then say what you looked at and what you
 couldn't.

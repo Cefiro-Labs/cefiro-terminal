@@ -694,7 +694,7 @@ impl Render for TextInput {
             .cursor(CursorStyle::IBeam)
             .overflow_hidden()
             .when_some(self.icon, |d, name| {
-                d.child(crate::ui::icon(name, 13., to_hsla(t.muted)).mr(px(2.)))
+                d.child(crate::ui::icon(name, 14., to_hsla(t.muted)).mr(px(4.)))
             })
             .child(
                 text_area.child(
@@ -813,7 +813,7 @@ impl Render for TextInput {
                             this.revealed = !this.revealed;
                             cx.notify();
                         }))
-                        .child(crate::ui::icon(eye_icon, 13.5, to_hsla(t.muted))),
+                        .child(crate::ui::icon(eye_icon, 14., to_hsla(t.muted))),
                 )
             })
     }

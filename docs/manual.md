@@ -8,7 +8,7 @@ VNC, Proxmox VE and TrueNAS profiles, folders, gateways and SFTP.
 [Tabs, panes and windows](#tabs-panes-and-windows) · [Settings](#settings-) ·
 [Profiles and folders](#profiles-and-folders) · [Gateways](#gateways) · [SSH](#ssh) ·
 [Remote desktop](#remote-desktop-rdp-and-vnc) · [Proxmox VE](#proxmox-ve-server--cluster-machine-novnc-and-termproxy) ·
-[TrueNAS](#truenas-server-machine-vnc-and-text-consoles) · [SFTP](#sftp) · [Tests](#tests) ·
+[TrueNAS](#truenas-server-machine-spice-vnc-and-text-consoles) · [SFTP](#sftp) · [Tests](#tests) ·
 [License](#license)
 
 ## Install
@@ -31,9 +31,9 @@ Cefiro Terminal updates itself from the [GitHub releases](https://github.com/Cef
 
 - **Checking**: it looks for a new version a few seconds after launch and every 6 hours (if
   that fails, you are offline or GitHub is rate-limiting, it retries after 30 minutes), or
-  when you ask with **Settings › Updates › Check Now**, which shows the result
+  when you ask with **Settings › Updates › Check now**, which shows the result
   on that same page, or with **Cefiro Terminal › Check for Updates…**, which opens that page and
-  presses **Check Now** (if an editor is open, such as a profile, folder or gateway, Settings
+  presses **Check now** (if an editor is open, such as a profile, folder or gateway, Settings
   opens when you close it). Only versions with an image for the
   Mac's architecture are offered (`Cefiro-Terminal-<version>-arm64.dmg` on Apple silicon); pre-releases (betas,
   RCs) only if enabled. If you turn them off while a pre-release is on offer, it is withdrawn (its
@@ -55,15 +55,15 @@ Cefiro Terminal updates itself from the [GitHub releases](https://github.com/Cef
   (both digests come from it). A version that needs a newer macOS than the one on this Mac is not
   installed: the sheet says which one it needs.
 - With a new version, the top bar shows the **Update** button (with the percentage
-  while downloading, **Verifying…** while it is checked, **Restart to Update**
+  while downloading, **Verifying…** while it is checked, **Restart to update**
   when it is ready and **Installing…** while installing; after a failure, an alert icon with the
   reason on hover). If it does not fit without narrowing the active tab, it shows only the
-  icon. It opens the **Software Update** sheet: new and current version, date, size,
+  icon. It opens the **Software update** sheet: new and current version, date, size,
   release notes, progress and the buttons **View on GitHub**, **Later**, **Download**,
-  **Cancel Download** or **Restart to Update**. Closing the sheet (Later, Esc or
+  **Cancel download** or **Restart to update**. Closing the sheet (Later, Esc or
   ×) stops nothing, neither the download nor the installation; buttons that start a task
   wait, disabled, for the one in progress to finish.
-- **Restart to Update** asks first, as when quitting, if there are programs or connections
+- **Restart to update** asks first, as when quitting, if there are programs or connections
   open or active VPN tunnels (unless **Confirm before closing** is off).
   It checks that the app to be replaced is still the running version and that the new one
   is newer, and verifies the copy next to the app again. Then it swaps `Cefiro Terminal.app` for
@@ -83,7 +83,7 @@ Cefiro Terminal updates itself from the [GitHub releases](https://github.com/Cef
   (`cargo run`). The sheet explains it and offers **Download from GitHub** to install by hand. If
   macOS prevents replacing the app, it says where to allow it (System Settings › Privacy &
   Security › App Management).
-- **Settings › Updates**: status and last check, **Check Now**, **View Update…**
+- **Settings › Updates**: status and last check, **Check now**, **View update…**
   and the switches **Check for updates automatically**, **Download updates automatically**
   (only with automatic checking on) and **Include pre-releases**
   (`check_updates`, `download_updates` and `update_prereleases` in
@@ -158,7 +158,7 @@ Cefiro Terminal updates itself from the [GitHub releases](https://github.com/Cef
 - **Top bar**: the traffic-light area is as wide as the sidebar and holds the
   button that shows or hides it (⌘B). On the right: **SFTP** (only on SSH tabs, ⇧⌘F), the
   **split** button (layout, broadcast, navigation and close pane) and **⋯** with the active pane's actions: **Session
-  Details…**, read-only mode (or **View only** / **Remote control** in a remote desktop),
+  details**, read-only mode (or **View only** / **Remote control** in a remote desktop),
   **Edit connection…** (if the pane's profile is still saved), **Port
   forwarding…** (SSH), **Safe paste…** and **Settings…**. The Settings gear only appears
   here when the sidebar is hidden.
@@ -192,7 +192,7 @@ Cefiro Terminal updates itself from the [GitHub releases](https://github.com/Cef
   and **×** to close it; the focused pane has a colored stripe. Clicking the row
   focuses the pane and double-clicking it maximizes it.
 - **Session details** (**⌘I** —except in a remote desktop with "⌘ as Ctrl", where it
-  reaches the remote as Ctrl+I—, View › Session Details…, **⋯** or a click on the status in the
+  reaches the remote as Ctrl+I—, View › Session Details, **⋯** or a click on the status in the
   status bar): name, type and address (with **Copy address**), the route "This
   Mac → gateways → destination", the connection state, the input (typing, read-only or
   view only), the directory and the profile, with buttons to edit the connection or the gateway.
@@ -302,7 +302,7 @@ Cefiro Terminal updates itself from the [GitHub releases](https://github.com/Cef
   an individual profile in its terminal settings. A restart for an update respects
   both history controls even though it always restores the window layout. A terminal whose
   history takes more than 16 MiB comes back without it.
-  **Clear saved history…** deletes the snapshots after confirmation. Open terminals,
+  **Clear saved history…** deletes what was saved after confirmation. Open terminals,
   named layouts and text logs remain. Turn saving off to prevent new snapshots at quit.
 - Windows come back where they were, on the same display; if that display is not
   connected, centered on the main one. Closing the last window keeps its session: with no
@@ -317,7 +317,7 @@ Cefiro Terminal updates itself from the [GitHub releases](https://github.com/Cef
   also work in read-only mode; with the keyboard, **R** or **Return** reconnects and **Esc**
   closes the pane (other keys are ignored). During automatic reconnection the band
   offers **Cancel**, and on a serial port waiting for the device to come back, **Stop
-  waiting**. While it is down nothing is pasted ("Disconnected: paste blocked") and the context
+  waiting**. While it is down nothing is pasted ("No connection: paste blocked") and the context
   menu offers **Reconnect**.
 - Before closing a pane, tab or window, or quitting, Cefiro Terminal asks if a program is
   running in a local shell or a connection is open. It can be turned off in Settings → Behavior.
@@ -421,6 +421,10 @@ The sidebar shows your profiles in folders (which can be nested) and, separately
 - A dot marks profiles with an open session in the window: green if connected,
   amber while connecting and red, with the word "down", if it dropped. A colored stripe
   marks the focused pane's one. Right-click › **Go to open session** shows it.
+- Icons are grey: their shape says the type of connection, and tells a VPN (a shield) from a proxy or
+  jump host (a globe). A connection or gateway takes a color only if you choose one in its editor,
+  and the tabs and panes of a connection use it too, as it is now, also when a session or a saved
+  layout comes back.
 - Rows are compact (one line; the address shows on hover). Turn it off in
   Settings › Appearance to see the address under the name.
 - Right-click a profile: connect, edit, duplicate, delete. On a folder:
@@ -430,9 +434,10 @@ The sidebar shows your profiles in folders (which can be nested) and, separately
 - A click selects, a double-click (or Return) opens a tab. ⌘P searches across all of them.
 - In the connection editor, the protocol is chosen next to the name, in **General**. On the
   left only the sections that protocol uses appear, each with a counter of the
-  settings that are not at their defaults. Under **Location** you see how the connection leaves:
-  directly from this Mac, through its own ProxyJump or proxy (SSH, in **Network**), or through the
-  gateway route it inherits from its folder (or from the linked Proxmox or TrueNAS server).
+  settings that are not at their defaults. Under **Location** you see how the connection leaves, drawn
+  step by step from this Mac to its destination: directly, through its own ProxyJump or proxy (SSH, in
+  **Network**), or through the gateways it inherits from its folder (or from the linked Proxmox or
+  TrueNAS server). A gateway that no longer exists is shown in red.
 - If something fails when saving, the editor jumps to its section and field. The port goes from 1 to
   65535, IPv6 addresses may be in brackets, and ProxyJump hops, proxy addresses, baud rates and
   environment variable names are checked too. **Save and connect** (**Save and open** in Local)
@@ -456,7 +461,7 @@ The sidebar shows your profiles in folders (which can be nested) and, separately
 | Serial | device (`/dev/cu.*`, detected automatically), baud rate; port and text in their sections |
 | VNC / RDP | host, port, user, domain (RDP), save password; display and control in their sections |
 | Proxmox VE | host, port (`8006`), API token or user+password (2FA), node, resource (QEMU/LXC/Node), VMID, console (`noVNC` or `Terminal`) and the **Detect compatible VMs…** button |
-| TrueNAS | mode (Server or Machine), linked server, host, port (`443`), API key or user+password (2FA), target (VM, container, app or system shell) with its name (and an app's container), VM console (`Auto`, `VNC` or `Serial`), auto-start and the **Choose from the server…** button |
+| TrueNAS | mode (Server or Machine), linked server, host, port (`443`), API key or user+password (2FA), target (VM, container, app or system shell) with its name (and an app's container), VM console (`Auto`, `SPICE`, `VNC` or `Serial`), auto-start and the **Choose from the server…** button |
 
 They are saved in `~/.config/cefiro-terminal/profiles.toml`; hosts from the old `config.toml` are
 imported the first time.
@@ -516,7 +521,8 @@ for SFTP), Telnet, VNC, RDP, Proxmox VE and TrueNAS.
   right-click › **New gateway…**. Like the profile editor, the editor has its pages on the
   left. In **General** you choose the type, **VPN** or **Jump** (proxy, command or SSH
   jump host), and its client. Its **Route** section shows where it hangs, the full chain it
-  goes out through (This Mac → outer gateways → this gateway), how many connections go out through it (with their
+  goes out through (This Mac → outer gateways → this gateway, with any that is missing or not finished
+  in red), how many connections go out through it (with their
   names) and, if it cannot hang there, why. If the place it was in no longer exists, its location
   shows as missing and it doesn't connect until you choose another.
 - **Nested gateways**: a gateway inside another goes out through it. For example, an SSH jump host
@@ -616,7 +622,7 @@ pages of each type, with what the official client allows:
   - Two VPNs can claim the same networks and domains: each connection uses its own gateway's.
 - **Logs** (on an already saved VPN): the tunnel state, with the reason if it dropped, and
   what its client logs in the VM, refreshed every two seconds, with **Copy** and
-  **All VM logs…** (available when there are no unsaved changes).
+  **All VM logs** (available when there are no unsaved changes).
 - **Electronic certificate**: in *Cisco · GlobalProtect · Ivanti…* (all its
   protocols), *FortiGate*, *IPsec* and *OpenVPN*, **Choose from Keychain…** lists the
   certificates with a private key installed on the Mac (FNMT, the company's…) and uses the
@@ -644,7 +650,7 @@ pages of each type, with what the official client allows:
   *connecting*, red *down*). If the tunnel drops, the status bar route turns red and
   the tab shows a **!**. Right-click in the sidebar, or click the route in the
   status bar: **Connect VPN** / **Reconnect VPN**, **Disconnect VPN** and
-  **Logs…**.
+  **Logs**.
 - The **Gateways** menu lists the VPNs with their state so you can connect them (in a tab that
   asks for the OTP if needed and closes by itself when connected) or disconnect them.
 - **Disconnect when idle**: on the gateway, the time (15 min, 1 h, 4 h, 8 h or never)
@@ -667,7 +673,7 @@ pages of each type, with what the official client allows:
   real-time charts (the last minute, one sample per second), CPU and
   memory use inside the VM. A specific VPN's logs can also be opened from its context
   menu or on the Logs page of its editor.
-  Current VM images include received and sent MiB in the tunnel log. These
+  Current VM images include received and sent MB in the tunnel log. These
   totals include tunnel overhead and reset when the gateway is recreated.
   WireGuard also shows the age of the oldest peer handshake once all peers
   have connected. Older images omit these readings.
@@ -695,7 +701,8 @@ pages of each type, with what the official client allows:
 ### Terminal section (Local, SSH, Telnet and serial)
 
 - The profile's own **theme** (for example, a reddish one for production), **font** and
-  **font size**.
+  **font size**. The theme is chosen from the same pictures as in Settings, with a filter by name;
+  the × goes back to the app's.
 - **Highlighted words** across all output (`error, warning…`, case-insensitive).
 - **Bell**: nothing, sound or flash.
 - Its own **scrollback** (lines kept above the screen).
@@ -752,7 +759,7 @@ host's other ports, but only to accept or revoke a key, never to say that it has
   `DynamicForward` from `~/.ssh/config` are also read. In the live dialog each forward shows whether it is
   **Saved** (it comes from the profile or `~/.ssh/config` and every one of its tabs starts it) or
   **This tab only** (added live; it disappears when the tab closes), its state (active,
-  starting, on connect) and, if it fails, the error right below.
+  starting, on connect or failed) and, if it fails, the error right below.
   A forwarded connection whose program stops reading waits by itself: the terminal, SFTP and the
   other forwards go on.
 - **Forward the agent** (`ForwardAgent`) and **X11** (`ForwardX11`; needs XQuartz).
@@ -783,7 +790,7 @@ terminal-server consoles) and reconnect by itself if it drops (see
 
 - **Device**: the ports present when the editor opens, named after the USB product
   (hover one for its path, vendor, `vendor:product` IDs, serial number and USB location);
-  **↻** looks again. Picking a port also remembers its adapter: its IDs plus its serial
+  the refresh button looks again. Picking a port also remembers its adapter: its IDs plus its serial
   number or, if it has none, the USB port it is plugged into.
 - **Baud rate**: any rate. Rates outside the classic termios list (such as 250000 or
   921600) are set with `IOSSIOSPEED`, or with the exact rate through termios when the
@@ -906,7 +913,7 @@ Tabs, splits and session restore work the same as with a terminal.
     to change resolution once the pane size settles. This can affect everyone
     sharing the desktop and is off by default. In view-only mode, on a server
     with several displays or if the request fails, Cefiro fits the image locally.
-    The same option applies to VNC consoles in Proxmox and TrueNAS profiles.
+    The same option applies to the desktops of Proxmox and TrueNAS profiles.
   - The clipboard carries any text with servers that have the extended clipboard (TigerVNC,
     UltraVNC, noVNC…). Classic VNC only has Latin-1: `año` and `café` arrive as they are, typographic quotes,
     dashes, `…`, `•`, `€` and `™` become `"`, `-`, `...`, `*`, `EUR` and `(TM)`, and anything else
@@ -973,11 +980,11 @@ compatible with gateways (VPN, SSH jump host, proxy), in **two modes**:
   - Each machine takes a row with name, type · VMID, CPU and memory use, node and state,
     and shows a single action: **Connect · noVNC/Terminal** if it is running (`⌥+click` opens it
     in a split pane) or **Start** / **Resume** if not. The **⋯** button or a right-click
-    opens the rest: **Start & connect** (waits for the boot and opens the console
+    opens the rest: **Start and connect** (waits for the boot and opens the console
     by itself), **Open in a split**, the other console mode for hybrid VMs, **Save
-    as profile** (linked profile) and **Reboot…** / **Shut down…**, which ask for confirmation
+    as connection** (linked to the server) and **Restart…** / **Shut down…**, which ask for confirmation
     showing the machine, its VMID and its node. While an action is in progress, the row shows it
-    (Starting…, Shutting down…, Rebooting…). If one fails, the error stays in sight while the
+    (Starting…, Shutting down…, Restarting…). If one fails, the error stays in sight while the
     list is read again.
   - The list shows as soon as the server answers; the consoles of a large inventory are
     detected afterwards, running machines first, and the header counts those left. The
@@ -988,7 +995,7 @@ compatible with gateways (VPN, SSH jump host, proxy), in **two modes**:
   - With a user and password, the dashboard signs in once and keeps its Proxmox ticket in
     memory, renewing it before it expires, for that account, server and route only (never on
     disk). With **2FA** it asks for the one-time code (or a recovery code) once; it asks again
-    when the ticket can no longer be renewed. The lock button in the header **signs
+    when the ticket can no longer be renewed. The door button in the header **signs
     out**: it forgets the ticket, and the next sign-in asks for the password again. If the session
     expires just before a power action, a snapshot or a media change, Cefiro Terminal says that
     nothing was done instead of sending it twice. If the connection is lost after sending it, it says
@@ -999,7 +1006,7 @@ compatible with gateways (VPN, SSH jump host, proxy), in **two modes**:
     ISO from the storages of its node. Only what the account may do is offered
     (`VM.Snapshot`, `VM.Snapshot.Rollback`, `VM.Config.CDROM`), each change asks for confirmation with the
     machine, its VMID, its node and what will change, and the sheet follows the Proxmox task until it ends
-    or fails. Closing the sheet doesn't stop the task: the dashboard says how it ended.
+    or fails. A container has no drives, so its sheet only has snapshots. Closing the sheet doesn't stop the task: the dashboard says how it ended.
   - **⋯ › Open in Remote Viewer (SPICE)** (running VMs with a `qxl` display) opens the SPICE console
     in the viewer installed on the Mac for `.vv` files, such as virt-viewer. It goes out through the
     profile's gateway: Cefiro Terminal opens a port on this Mac only (`127.0.0.1`) for
@@ -1041,7 +1048,7 @@ compatible with gateways (VPN, SSH jump host, proxy), in **two modes**:
     paste** (**⌘V** / **⇧⌘V**, which works in BIOS, GRUB, Linux TTYs and login
     screens with no agents installed, cancelable with **Esc**), RFB clipboard when there is an agent,
     and **text copy by native macOS Vision OCR** (**⌥ + drag** or **⇧⌘C**).
-- **Authentication and TLS (TOFU)**: **API Token** (`PVEAPIToken=user@realm!tokenid=secret`,
+- **Authentication and TLS (TOFU)**: **API token** (`PVEAPIToken=user@realm!tokenid=secret`,
   recommended) or **User and password** with interactive **2FA / TOTP**, storing secrets in
   the macOS Keychain and pinning self-signed certificates per gateway in
   `~/.config/cefiro-terminal/proxmox_known_hosts` before sending credentials. If the Dashboard asks for the
@@ -1049,7 +1056,7 @@ compatible with gateways (VPN, SSH jump host, proxy), in **two modes**:
   server profile (and linked machines) use it from then on. If Proxmox refuses a saved one when
   opening a console, it is asked for again there; the saved one is replaced only by one that works.
 
-### TrueNAS (`Server`, `Machine`, VNC and text consoles)
+### TrueNAS (`Server`, `Machine`, SPICE, VNC and text consoles)
 
 **TrueNAS** profiles that talk to the TrueNAS API over WebSocket on HTTPS
 (port `443`): JSON-RPC at `/api/current` (25.04 and later) or the older protocol at
@@ -1062,39 +1069,49 @@ server and gateway. Each connection still checks the TLS certificate.
   (`⌥+click` opens it in a split pane). Above the list the filters stay fixed: **All /
   Running / Stopped**, the type ones (**VMs**, **Containers**, **Apps**, if there is more than
   one) and search by name, type or image.
-  - Each VM, container or app takes a row with name, detected console (`VNC · Serial`,
-    `Serial`, `Shell`…), vCPU, memory and state, and a single action: **Connect ·
-    VNC/Serial/Shell** if it is running (`⌥+click` in a split pane) or **Start** /
+  - Each VM, container or app takes a row with name, detected consoles (`SPICE · Serial`,
+    `VNC · Serial`, `Shell`…), vCPU, memory and state, and a single action: **Connect ·
+    SPICE/VNC/Serial/Shell** if it is running (`⌥+click` in a split pane) or **Start** /
     **Resume** if not. **⋯** or a right-click opens the rest: **Open in a split**, the
-    other console of a VM with VNC, a **Shell in** each container of an app with several,
-    the **Logs** of each container of an app,
-    **Open display in the browser** for VMs with SPICE (TrueNAS's web client),
-    **Start & connect**, **Save as profile** (linked to the server) and
-    **Restart…** / **Stop…**, with confirmation. An app is "restarted" by redeploying it.
+    other consoles of a VM (**Open with Serial**, and **SPICE** if it also has VNC), a **Shell in** each
+    container of an app with several, the **Logs** of each container of an app, **Start and connect**,
+    **Save as connection** (linked to the server) and **Restart…** / **Shut down…**, with
+    confirmation. An app has **Stop…** instead, and is "restarted" by redeploying it.
   - The list is **live**: the header says **Live** while TrueNAS tells the dashboard what
     changes, and only that is read again. If the connection drops it says **Reconnecting…**,
     tries again with a growing wait (**Refresh** tries now) and then reads everything, so nothing that
     changed meanwhile is missed. On servers without events, or with an account that may not receive
     them, it says **Not live** and why, and **Refresh** reads the list as before.
-  - With a gateway, **Open display in the browser** goes through it: the browser opens a port
-    on this Mac only (`127.0.0.1`), which closes with the dashboard or after ten minutes
-    without use. The certificate is the server's, so the browser warns that it doesn't match
-    that address.
 - **Machine mode**: connects directly to a **VM**, a **container**, an **app** or the
   **system shell**. It can inherit host, Keychain credentials and gateway from an already saved
   **Server** profile, or carry its own. **Choose from the server…** lists what the
-  server runs and fills in the type and name. If the machine is stopped, it asks whether to
-  start it (or starts it by itself with *"Start automatically if stopped when connecting"*).
+  server runs and fills in the type and name. If the machine is stopped or paused, it asks whether to
+  start or resume it (or does it by itself with *"Start automatically if stopped when connecting"*).
 - **Consoles**:
-  - **VM**: in `Auto`, the **VNC** screen if the VM has one (TrueNAS 25.10 and later;
-    before that there was only SPICE) and otherwise the **serial console** (`virsh console`, exit with `Ctrl+]`).
-    VNC opens in Cefiro Terminal's viewer (clipboard, view only, OCR, typed paste)
-    directly on the port TrueNAS provides, at the address the display listens on if it is a
-    single one, or else the server's. If the display listens only on `127.0.0.1` (what
-    TrueNAS sets by default), it goes through TrueNAS's own **web display** when the VM has it on,
-    at the API's address and through the profile's gateway. When the display can't be reached,
-    Cefiro Terminal explains it and in `Auto` opens the serial console. If the
-    user cannot see the VNC password, Cefiro Terminal asks for it.
+  - **VM**: in `Auto`, its **VNC** display if it has one (TrueNAS 25.10 and later), else its **SPICE**
+    display (what TrueNAS gives a VM by default), and otherwise the **serial console** (`virsh console`, exit with
+    `Ctrl+]`). A display that can't be reached is explained, and in `Auto` the next console opens
+    instead.
+  - Both displays open in a pane, with view only, text recognition (**⇧⌘C**, or **⌥** and drag) and
+    **⌘V**, which types the Mac's text key by key: it works at a boot menu or a sign-in screen too. TrueNAS's
+    password for the display is used by itself; Cefiro Terminal asks for it only if the user may not see it, or if
+    a SPICE display refuses it. A password changed in TrueNAS while the VM runs applies when the VM starts again.
+  - **SPICE** goes through TrueNAS's **web display** when the VM has it on (it is by default): encrypted, at the API's
+    address and through the profile's gateway. With the web display off it goes straight to the display's port, unencrypted.
+    With the SPICE agent in the VM (`spice-vdagent` on Linux, the SPICE guest tools on Windows) the
+    clipboard goes both ways and **Resize desktop** changes its resolution, as far as its desktop
+    environment follows. Sound, USB devices and shared folders aren't supported.
+  - A SPICE display shows to **one viewer at a time**: opening it takes it from whoever had it. When that happens to
+    a pane, or the VM stops, the pane says so and waits for you instead of reconnecting by itself.
+  - Through an SSH jump host, the API and the display share one connection to it: one sign-in, also with a code.
+  - SPICE sends which key is pressed, not what it writes. **Control › Keyboard of the VM** says the layout the VM
+    uses, so that typed and pasted text comes out right; by default, the one closest to the Mac's, or the US one if
+    none is close. What that keyboard can't write is left out. Windows types a few characters differently from Linux
+    (`~` on a Spanish keyboard, for one): Cefiro Terminal knows it is Windows by the SPICE guest tools. Keys
+    pressed while pasted text is still being typed wait for it to end; **Esc** stops it.
+  - **VNC** goes to the port TrueNAS provides, at the address the display listens on if it is a
+    single one, or else the server's. If it only listens on `127.0.0.1`, it can't be reached: change that address in
+    TrueNAS, or give the VM a SPICE display.
   - **Containers** (Incus in 25.04/25.10, LXC from 27), **apps** (Docker; a specific
     container with *Container (service)*, or the first one running) and the **system shell**:
     a native terminal over TrueNAS's web shell (`/websocket/shell`), with a single-use
@@ -1156,14 +1173,14 @@ as `%E9`.
 - **Edit locally** opens a private copy and uploads saves in sequence. Unconfirmed edits
   survive closing a tab under `~/Library/Application Support/Cefiro Terminal/edits/`.
   Reopen SFTP on the same connection and route to find them. Recovered edits are paused.
-  **Reveal** shows the local copy, **Save a copy…** saves it as a file wherever you choose,
+  **Show in Finder** shows the local copy, **Save a copy…** saves it as a file wherever you choose,
   **Retry** checks the server file and sends it, and **Discard** asks before deleting the
   local copy. Before replacing the server file, Cefiro compares its size, modification time and
   content with what you started from, so it also notices a change of the same size within the same
   second. If it changed, the edit is marked **Changed on the server** and nothing is
-  replaced until you choose **Overwrite remote** and confirm it, which replaces the changes made
-  on the server. **Cancel** leaves the edit paused, so you can **Reveal** the local copy and compare
-  it with the server file before deciding. The content is read again for
+  replaced until you choose **Overwrite remote…** and confirm it, which replaces the changes made
+  on the server. **Cancel** leaves the edit paused, so you can compare the local copy (**Show in
+  Finder**) with the server file before deciding. The content is read again for
   files of up to 16 MiB; larger ones are compared by size and time only.
 - Saving again while a version is being sent doesn't stop it: the latest one is sent next. A symbolic
   link to a file can be edited too: the file it points to is replaced and the link stays.
@@ -1176,7 +1193,8 @@ as `%E9`.
   path) and are never sent by themselves: **Save a copy…** recovers the file, **Use here** takes it
   into the current connection (still paused; Retry makes the same checks) and **Discard**
   deletes it.
-- Up to four transfers run at once and the rest wait as **Queued**. If the connection drops, those
+- Up to four transfers run at once and the rest wait as **Queued**. A row has a bar while it runs or
+  can be resumed, and a green check once it is done. If the connection drops, those
   that had not started wait for it to come back, as long as the host key, account and route are the
   same; one cut off before copying anything offers **Retry**. If a file transfer is
   cut off, its row says how far it got and offers **Resume** and **Discard**. Resuming (after

@@ -11,7 +11,7 @@ use std::time::Duration;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 
-use crate::theme::{Theme, accent_text, theme, to_hsla};
+use crate::theme::{Theme, theme, to_hsla};
 use crate::ui::ButtonKind;
 use crate::vmd::TunnelState;
 use crate::workspace::Workspace;
@@ -54,7 +54,7 @@ impl Source {
     fn empty(&self) -> &'static str {
         match self {
             Source::Tunnel(..) => tr!("This VPN isn't running in the VM, so it has no log now."),
-            _ => tr!("Nothing logged yet."),
+            _ => tr!("Nothing logged yet"),
         }
     }
 }
@@ -279,9 +279,8 @@ impl Render for LogsDialog {
             .count();
         let mut chips = div()
             .flex_none()
-            .px(px(16.))
-            .pt(px(12.))
-            .pb(px(10.))
+            .px(px(crate::ui::SHEET_X))
+            .py(px(12.))
             .flex()
             .flex_wrap()
             .items_center()
@@ -295,7 +294,7 @@ impl Render for LogsDialog {
                 let (dot, tip) = tunnel_dot(&crate::vmd::state(id), t);
                 chip = chip
                     .gap(px(6.))
-                    .child(crate::ui::status_dot(dot, 7.))
+                    .child(crate::ui::status_dot(dot, 8.))
                     .tooltip(crate::ui::tooltip(tip));
             }
             chips = chips.child(chip.on_click(cx.listener(move |d, _, _, cx| d.select(i, cx))));
@@ -307,7 +306,7 @@ impl Render for LogsDialog {
                 .text_color(to_hsla(t.muted))
                 .child(self.sources[self.current].empty()),
             Some(Some(lines)) if lines.is_empty() => {
-                div().text_color(to_hsla(t.muted)).child(tr!("Nothing logged yet."))
+                div().text_color(to_hsla(t.muted)).child(tr!("Nothing logged yet"))
             }
             Some(Some(lines)) => lines.iter().fold(div().flex().flex_col(), |d, l| {
                 d.child(div().whitespace_nowrap().child(SharedString::from(l.clone())))
@@ -329,7 +328,7 @@ impl Render for LogsDialog {
                 }
             })
             .child(crate::ui::sheet_title_bar(
-                "gateway",
+                "shield",
                 match &self.gateway {
                     Some(name) => SharedString::from(tr!("Logs · {}", name)),
                     None => tr!("Logs").into(),
@@ -342,49 +341,33 @@ impl Render for LogsDialog {
                     .id("log-lines")
                     .track_scroll(&self.scroll)
                     .overflow_scroll()
-                    .mx(px(16.))
+                    .mx(px(crate::ui::SHEET_X))
                     .mb(px(12.))
                     // Shrinks in a small window, so the buttons below stay in view.
                     .h(px(420.))
                     .min_h(px(120.))
-                    .p(px(10.))
-                    .rounded(px(6.))
+                    .p(px(12.))
+                    .rounded(px(8.))
                     .border_1()
                     .border_color(crate::theme::hairline(t))
                     .bg(to_hsla(t.background))
                     .font_family(crate::theme::mono_font())
-                    .text_size(px(11.5))
+                    .text_size(px(12.))
                     .line_height(px(17.))
                     .child(body),
             )
             .child(
                 crate::ui::sheet_footer()
                     .when_some(text, |d, text| {
-                        let button = if copied {
-                            // Built by hand so the check takes the accent too, and
-                            // no hover recolour hides it under the pointer.
-                            div()
-                                .id("log-copy")
-                                .flex_none()
-                                .px(px(12.))
-                                .h(px(29.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .gap(px(6.))
-                                .whitespace_nowrap()
-                                .rounded(px(6.))
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .cursor_pointer()
-                                .text_color(accent_text(t))
-                                .hover(|d| d.bg(to_hsla(t.surface_hover)))
-                                .child(crate::ui::icon("check", 14., accent_text(t)))
-                                .child(tr!("Copied!"))
+                        let (icon, label) = if copied {
+                            ("check", tr!("Copied"))
                         } else {
-                            crate::ui::btn_icon("log-copy", "clipboard", tr!("Copy"), ButtonKind::Ghost)
+                            ("clipboard", tr!("Copy"))
                         };
-                        d.child(button.on_click(cx.listener(move |d, _, _, cx| d.copy(text.clone(), cx))))
+                        d.child(
+                            crate::ui::btn_icon("log-copy", icon, label, ButtonKind::Ghost)
+                                .on_click(cx.listener(move |d, _, _, cx| d.copy(text.clone(), cx))),
+                        )
                     })
                     .child(div().flex_1())
                     .child(

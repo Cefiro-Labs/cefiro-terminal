@@ -2,13 +2,29 @@
 //! the Proxmox and TrueNAS dashboards. Network requests and views stay separate.
 //! An account that asks for a one-time code (2FA) keeps its secret while the
 //! code is asked for; a refused code asks again, never replaying anything.
-//! Also the rows of their lists ([`Rows`]), of which only those in sight are built.
+//! Also the rows of their lists ([`Rows`]), of which only those in sight are built,
+//! and the parts both draw alike: header, filters, columns of a machine, questions
+//! and the state without a list. Text and buttons start and end at [`PAGE_X`].
 use gpui::prelude::*;
-use gpui::{Div, FontWeight, ListAlignment, ListState, div, px};
+use gpui::{
+    App, ClickEvent, Div, ElementId, FontWeight, Hsla, ListAlignment, ListState, SharedString, Stateful, Window, div,
+    px,
+};
 
 use crate::profiles::{Profile, Store};
 use crate::session::{LINK_CONNECTING, LINK_DOWN, LINK_UP, Link, set_link};
+use crate::theme::{hairline, hairline_strong, mono_font, surface_elevated, theme, to_hsla, tone_text};
+use crate::ui::{self, ButtonKind, OneLine};
 use crate::web::{AccessError, ListError};
+
+/// Side margin of a dashboard: header, filters, list and error.
+pub const PAGE_X: f32 = 24.;
+/// How far the background of a machine's row goes past its text.
+const ROW_X: f32 = 8.;
+/// Widths of the fixed columns of a machine, so rows line up.
+const STATE_COL_W: f32 = 124.;
+const ACTION_COL_W: f32 = 160.;
+pub const MORE_BTN: f32 = 28.;
 
 pub struct UntrustedPrompt {
     pub host: String,
@@ -27,31 +43,285 @@ pub fn save_machine_profile(mut profile: Profile, server: Option<&str>) -> Resul
     })
 }
 
-/// What holds a row of the list, at its margins.
-pub fn list_row() -> Div {
-    div().w_full().px(px(22.))
+/// Top of a dashboard: the mark and the name of its server, with `live` after
+/// them, its [`facts`] and, at the end, its buttons.
+pub fn header(mark: &'static str, name: String, live: Option<Stateful<Div>>, facts: Div, buttons: Div) -> Div {
+    let t = theme();
+    div()
+        .flex_none()
+        .px(px(PAGE_X))
+        .py(px(16.))
+        .border_b_1()
+        .border_color(hairline(t))
+        .bg(to_hsla(t.surface).opacity(0.65))
+        .flex()
+        .items_center()
+        .gap(px(12.))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(ui::icon(mark, 16., to_hsla(t.muted)))
+                        .child(
+                            div()
+                                .one_line(name)
+                                .text_size(px(15.))
+                                .font_weight(FontWeight::SEMIBOLD),
+                        )
+                        .children(live),
+                )
+                .child(facts),
+        )
+        .child(buttons.flex_none().flex().items_center().gap(px(8.)))
+}
+
+/// The line under the name in a [`header`]: a state dot under the mark and,
+/// under the name, what is known of the server.
+pub fn facts(dot: Option<Hsla>, facts: Vec<Div>) -> Div {
+    let last = facts.len().saturating_sub(1);
+    div()
+        .flex()
+        .gap(px(8.))
+        .text_size(px(12.))
+        .line_height(px(20.))
+        .text_color(to_hsla(theme().muted))
+        .child(
+            div()
+                .flex_none()
+                .w(px(16.))
+                .h(px(20.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(ui::status_dot(dot, 7.)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_wrap()
+                .gap_x(px(6.))
+                .children(facts.into_iter().enumerate().map(|(i, fact)| {
+                    div()
+                        .max_w_full()
+                        .min_w_0()
+                        .flex()
+                        .gap(px(6.))
+                        .child(fact)
+                        .when(i < last, |d| d.child(div().flex_none().child("·")))
+                })),
+        )
+}
+
+/// A fact in the monospace font: an address or a user.
+pub fn mono_fact(text: impl Into<SharedString>) -> Div {
+    div().font_family(mono_font()).text_size(px(11.)).one_line(text)
+}
+
+/// The filters, pinned above the list while it scrolls.
+pub fn toolbar() -> Div {
+    div()
+        .flex_none()
+        .px(px(PAGE_X))
+        .py(px(12.))
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .border_b_1()
+        .border_color(hairline(theme()))
+}
+
+/// A row of filter chips in a [`toolbar`].
+pub fn chips() -> Div {
+    div().flex().flex_wrap().items_center().gap(px(8.))
+}
+
+/// What holds a [`machine`] in the list: its text starts at [`PAGE_X`] and its
+/// background goes a little past it.
+pub fn machine_row() -> Div {
+    div().w_full().px(px(PAGE_X - ROW_X))
+}
+
+/// The row of a machine, for its columns: [`machine_name`], [`machine_state`],
+/// [`machine_action`] and its ⋯ button.
+pub fn machine(id: impl Into<ElementId>, menu_open: bool) -> Stateful<Div> {
+    let t = theme();
+    let lit = to_hsla(t.surface_hover).opacity(0.6);
+    div()
+        .id(id)
+        .flex_none()
+        .min_h(px(56.))
+        .px(px(ROW_X))
+        .flex()
+        .items_center()
+        .gap(px(12.))
+        .border_b_1()
+        .border_color(hairline(t))
+        .when(menu_open, |d| d.bg(lit))
+        .hover(|d| d.bg(lit))
+}
+
+/// Name of a machine with its console `badge` and, under them, what it is.
+/// Muted if it can't be connected to.
+pub fn machine_name(name: String, badge: Div, meta: String, connectable: bool) -> Div {
+    let t = theme();
+    div()
+        .flex_grow()
+        .flex_basis(px(160.))
+        .min_w(px(64.))
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .one_line(name)
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(to_hsla(if connectable { t.foreground } else { t.muted })),
+                )
+                .child(badge),
+        )
+        .child(div().one_line(meta).text_size(px(12.)).text_color(to_hsla(t.muted)))
+}
+
+pub fn machine_state(id: impl Into<ElementId>, dot: Option<Hsla>, state: impl Into<SharedString>) -> Stateful<Div> {
+    div()
+        .id(id)
+        .w(px(STATE_COL_W))
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .text_size(px(12.))
+        .child(ui::status_dot(dot, 7.))
+        .child(div().one_line(state.into()))
+}
+
+pub fn machine_action(action: impl IntoElement) -> Div {
+    div().flex_none().w(px(ACTION_COL_W)).flex().justify_end().child(action)
 }
 
 /// A row that is not a machine.
 pub fn plain_row(row: &Row) -> Div {
-    let muted = crate::theme::to_hsla(crate::theme::theme().muted);
+    let margins = || div().w_full().px(px(PAGE_X));
     match row {
-        Row::Heading(title) => list_row()
-            .pt(px(14.))
-            .pb(px(6.))
-            .text_size(px(11.))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(muted)
-            .child(title.clone()),
-        Row::Empty(why) => list_row()
+        Row::Heading(title) => margins().pt(px(16.)).pb(px(8.)).child(ui::heading_text(title.clone())),
+        Row::Empty(why) => margins()
             .py(px(36.))
             .flex()
             .justify_center()
-            .text_size(px(12.5))
-            .text_color(muted)
+            .text_size(px(13.))
+            .text_color(to_hsla(theme().muted))
             .child(*why),
-        Row::Machine(_) => list_row(),
+        Row::Machine(_) => machine_row(),
     }
+}
+
+/// What takes the place of the list, in its middle: a question, or why there
+/// is no list.
+pub fn centered() -> Div {
+    div()
+        .flex_1()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(px(12.))
+        .p(px(PAGE_X))
+        .text_size(px(13.))
+}
+
+/// The card of a question in the pane: its [`prompt_title`], what it needs and
+/// its buttons ([`prompt_buttons`]).
+pub fn prompt_card(width: f32) -> Div {
+    let t = theme();
+    div()
+        .w(px(width))
+        .max_w_full()
+        .p(px(20.))
+        .rounded(px(12.))
+        .bg(surface_elevated(t))
+        .border_1()
+        .border_color(hairline_strong(t))
+        .flex()
+        .flex_col()
+        .gap(px(12.))
+}
+
+pub fn prompt_title(title: &'static str) -> Div {
+    div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child(title)
+}
+
+pub fn prompt_buttons() -> Div {
+    div().flex().justify_end().gap(px(8.))
+}
+
+/// Ask whether to trust the certificate of `u`: a new one, or one that changed.
+pub fn certificate_prompt(
+    u: &UntrustedPrompt,
+    title: &'static str,
+    button_id: &'static str,
+    on_trust: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Div {
+    let t = theme();
+    let (tone, kind, text) = if u.changed {
+        (
+            t.ansi[1],
+            ButtonKind::Danger,
+            tr!(
+                "Server {id} presented a different TLS certificate. Only trust it if you regenerated it.",
+                id = u.key_id
+            ),
+        )
+    } else {
+        (
+            t.ansi[3],
+            ButtonKind::Primary,
+            tr!(
+                "Server {id} uses a self-signed certificate. Verify its SHA-256 fingerprint before trusting it.",
+                id = u.key_id
+            ),
+        )
+    };
+    centered().child(
+        prompt_card(500.)
+            .child(prompt_title(title).text_color(tone_text(tone, t)))
+            .child(div().text_color(to_hsla(t.muted)).child(text))
+            .child(
+                div()
+                    .p(px(12.))
+                    .rounded(px(8.))
+                    .bg(to_hsla(t.background))
+                    .border_1()
+                    .border_color(hairline(t))
+                    .font_family(mono_font())
+                    .text_size(px(11.))
+                    .child(u.fingerprint.clone()),
+            )
+            .child(prompt_buttons().child(ui::btn(button_id, tr!("Trust certificate"), kind).on_click(on_trust))),
+    )
+}
+
+/// The server didn't answer and there is no list to show: `why`, and the two
+/// ways out.
+pub fn no_answer(why: &'static str, sign_in_again: Stateful<Div>, retry: Stateful<Div>) -> Div {
+    centered()
+        .child(div().text_color(to_hsla(theme().muted)).child(why))
+        .child(div().flex().gap(px(8.)).child(sign_in_again).child(retry))
 }
 
 #[derive(Default)]

@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use crate::theme::Rgb;
+use crate::ui::OneLine;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 
@@ -29,8 +30,8 @@ use crate::sftp_panel::SftpPanel;
 use crate::state::{SavedPane, SavedState, SavedTab, SavedWindow};
 use crate::terminal_view::{PaneLink, TerminalEvent, TerminalView};
 use crate::theme::{
-    Theme, accent_text, chrome_bg, color_by_name, ensure_min_contrast, hairline, hairline_strong, kind_color,
-    mono_font, on_accent, theme, to_hsla,
+    Theme, accent_text, chrome_bg, chrome_text, color_by_name, hairline, hairline_strong, mono_font, on_accent, theme,
+    to_hsla,
 };
 
 mod quit;
@@ -174,10 +175,14 @@ fn pane_origin(term: &Entity<TerminalView>, cx: &App) -> Option<SessionOrigin> {
 
 // ---- pane state as the chrome shows it ---------------------------------------------
 
-/// `c` as small text on the chrome: lifted to WCAG AA against it when the
-/// theme's color is too dim or too pale.
-pub(crate) fn chrome_text(c: Rgb, t: &Theme) -> Hsla {
-    to_hsla(ensure_min_contrast(c, t.surface, 4.5))
+/// Tint of a tab's or pane's icon: the color the user gave it, softer while it
+/// isn't the active one; without one it is neutral, like its name.
+fn icon_tint(color: Option<Rgb>, active: bool, t: &Theme) -> Hsla {
+    match color {
+        Some(c) if active => to_hsla(c),
+        Some(c) => to_hsla(c).opacity(0.75),
+        None => to_hsla(if active { t.foreground } else { t.muted }),
+    }
 }
 
 /// Dot color (`None`: a hollow ring) and label of a pane's link state.
@@ -218,7 +223,7 @@ pub(crate) struct GatewayBadge {
     pub alert: bool,
     pub connecting: bool,
     /// Red when something is wrong, amber while a VPN comes up, else the
-    /// gateway's own color.
+    /// color the user gave the gateway (muted without one).
     pub color: Rgb,
 }
 
@@ -236,10 +241,10 @@ pub(crate) fn gateway_badge(g: &Gateway, t: &Theme) -> GatewayBadge {
                 problem.get_or_insert_with(|| tr!("The gateway “{}” no longer exists", h.id));
             }
             if let Some(crate::vmd::TunnelState::Down(reason)) = &state {
-                problem.get_or_insert_with(|| tr!("Gateway “{}” — VPN down ({reason})", h.name, reason = reason));
+                problem.get_or_insert_with(|| tr!("Gateway “{}” · VPN down ({reason})", h.name, reason = reason));
             }
             if connecting {
-                waiting.get_or_insert_with(|| tr!("Gateway “{}” — connecting VPN…", h.name));
+                waiting.get_or_insert_with(|| tr!("Gateway “{}” · connecting VPN…", h.name));
             }
             RouteHop {
                 id: h.id.clone(),
@@ -262,7 +267,7 @@ pub(crate) fn gateway_badge(g: &Gateway, t: &Theme) -> GatewayBadge {
     } else if connecting {
         t.ansi[3]
     } else {
-        g.color.as_deref().map(color_by_name).unwrap_or(t.accent)
+        g.color.as_deref().map(color_by_name).unwrap_or(t.muted)
     };
     let tooltip = problem.or(waiting).unwrap_or_else(|| {
         if hops.len() > 1 {
@@ -635,7 +640,7 @@ fn forget_window(id: EntityId, window: &mut Window, cx: &mut App) -> bool {
     if last && let Err(e) = save_session_inner(cx, true) {
         let answer = window.prompt(
             PromptLevel::Warning,
-            &tr!("Could not save the session: {}", e),
+            &tr!("Couldn't save the session: {}", e),
             None,
             &[tr!("Cancel"), tr!("Close without saving")],
             cx,
@@ -684,8 +689,8 @@ fn busy_everywhere(cx: &App) -> Vec<String> {
 }
 
 /// A restart to update is under way (asking first, or installing): the
-/// Software Update sheet keeps its Restart button off meanwhile, and
-/// Settings its Check Now.
+/// Software update sheet keeps its Restart button off meanwhile, and
+/// Settings its Check now.
 static RESTARTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub fn restart_pending() -> bool {
@@ -701,7 +706,7 @@ impl Drop for RestartPending {
     }
 }
 
-/// Restart to install the update that is ready (Software Update sheet).
+/// Restart to install the update that is ready (Software update sheet).
 /// Like [`quit`], it asks first when connections or programs are
 /// running, or VPN tunnels of the gateway VM are up (installing stops the
 /// VM), unless confirmation is off in Settings. Then the update is installed
@@ -826,7 +831,7 @@ pub fn save_session(cx: &mut App) {
 
 pub fn save_session_with_snapshots(cx: &mut App) -> bool {
     if let Err(e) = save_session_inner(cx, true) {
-        let msg = tr!("Could not save the session: {}", e);
+        let msg = tr!("Couldn't save the session: {}", e);
         eprintln!("{msg}");
         if let Some(w) = cx.active_window() {
             cx.defer(move |cx| {
@@ -904,7 +909,7 @@ fn save_session_inner(cx: &mut App, include_snapshots: bool) -> Result<(), Strin
     let staged = written.values().cloned().collect();
     if failed {
         crate::state::discard_staged(&staged);
-        return Err(tr!("A terminal snapshot could not be saved. The previous session was kept.").into());
+        return Err(tr!("Couldn't save the terminal history. The previous session was kept.").into());
     }
     crate::state::save_generation(&state, &staged)?;
     cx.set_global(Snapshots(written));
@@ -1151,7 +1156,7 @@ struct PaneCtx<'a> {
     /// The pane maximized with ⇧⌘↵.
     zoomed: Option<EntityId>,
     bounds: &'a SplitBounds,
-    /// Profile color per pane.
+    /// The color of each pane's profile, if the user chose one.
     colors: &'a HashMap<EntityId, Rgb>,
 }
 
@@ -1208,14 +1213,6 @@ fn pane_title_row(
     let t = theme();
     let st = term.read(cx).status();
     let id = term.entity_id();
-    let tint = if !focused {
-        to_hsla(t.muted)
-    } else {
-        color
-            .filter(|_| st.kind != KindTag::Local)
-            .map(to_hsla)
-            .unwrap_or_else(|| accent_text(t))
-    };
     // Where it is: the directory of a local shell, the address of the rest.
     let place = match (&st.cwd, st.kind) {
         (Some(cwd), KindTag::Local) => cwd.clone(),
@@ -1230,17 +1227,17 @@ fn pane_title_row(
         .relative()
         .flex_none()
         .h(px(PANE_TITLE_H))
-        .pl(px(10.))
+        .pl(px(12.))
         .pr(px(4.))
         .flex()
         .items_center()
-        .gap(px(7.))
+        .gap(px(8.))
         .bg(chrome_bg(t))
         .border_b_1()
         .border_color(hairline(t))
         .text_size(px(12.))
         .whitespace_nowrap()
-        .text_color(if focused { accent_text(t) } else { to_hsla(t.muted) })
+        .text_color(to_hsla(if focused { t.foreground } else { t.muted }))
         .when(focused, |d| {
             d.font_weight(FontWeight::MEDIUM).child(
                 div()
@@ -1248,29 +1245,27 @@ fn pane_title_row(
                     .left_0()
                     .top_0()
                     .bottom_0()
-                    .w(px(3.))
+                    .w(px(2.))
                     .bg(to_hsla(t.accent)),
             )
         })
-        .child(crate::ui::icon(st.kind.icon(), 12.5, tint))
-        .child(div().flex_shrink().min_w_0().truncate().child(st.title.clone()))
+        .child(crate::ui::icon(st.kind.icon(), 14., icon_tint(color, focused, t)))
+        .child(div().flex_shrink().one_line(st.title.clone()))
         .when(!place.is_empty(), |d| {
             d.child(
                 div()
                     .flex_shrink()
-                    .min_w_0()
-                    .truncate()
+                    .one_line(place)
                     .font_family(mono_font())
                     .font_weight(FontWeight::NORMAL)
                     .text_size(px(11.))
-                    .text_color(to_hsla(t.muted))
-                    .child(place),
+                    .text_color(to_hsla(t.muted)),
             )
         })
         .when_some(link_dot, |d, c| d.child(crate::ui::status_dot(Some(to_hsla(c)), 6.)))
         // Read-only panes stay recognizable without the focus.
         .when(locked, |d| {
-            d.child(crate::ui::icon("lock", 11., chrome_text(t.ansi[3], t)))
+            d.child(crate::ui::icon("lock", 12., chrome_text(t.ansi[3], t)))
         })
         .child(div().flex_1())
         .when(zoomed, |d| {
@@ -1287,9 +1282,9 @@ fn pane_title_row(
                     .cursor_pointer()
                     .bg(to_hsla(t.accent).opacity(0.14))
                     .text_size(px(11.))
-                    .text_color(accent_text(t))
+                    .text_color(to_hsla(t.foreground))
                     .tooltip(crate::ui::tooltip(tr!("Zoomed pane (⇧⌘↵ to restore)")))
-                    .child(crate::ui::icon("maximize", 10., accent_text(t)))
+                    .child(crate::ui::icon("maximize", 12., accent_text(t)))
                     .child(tr!("Zoomed"))
                     .on_click(cx.listener(|ws, _, window, cx| {
                         cx.stop_propagation();
@@ -1510,7 +1505,7 @@ fn on_ws(
 /// A sheet that waits for an open editor to close ([`Workspace::close_modal`]).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PendingSheet {
-    /// The Software Update sheet ([`Workspace::open_update_sheet`]).
+    /// The Software update sheet ([`Workspace::open_update_sheet`]).
     Update,
     /// Settings › Updates ([`Workspace::open_updates_page`]).
     UpdatesPage,
@@ -1524,7 +1519,8 @@ pub struct Workspace {
     pub show_sidebar: bool,
     /// SFTP panel visible; one panel per SSH terminal, following focus.
     sftp_open: bool,
-    /// Dot color per terminal (from its profile).
+    /// The color of each terminal's profile or gateway: only those the user
+    /// gave one.
     colors: HashMap<EntityId, Rgb>,
     /// Per terminal: its events, and the focus coming into it.
     subs: HashMap<EntityId, [Subscription; 2]>,
@@ -1738,7 +1734,9 @@ impl Workspace {
         match p {
             SavedPane::Leaf {
                 title,
-                color: [r, g, b],
+                // Older sessions saved a color for every pane, chosen or not:
+                // the profile knows which.
+                color: _,
                 mut launch,
                 script,
                 terminal,
@@ -1751,14 +1749,16 @@ impl Workspace {
                 if !from_layout {
                     refresh_gateway(&mut launch);
                 }
+                let saved_profile = profile
+                    .as_ref()
+                    .and_then(|id| Store::load().ok()?.profiles.into_iter().find(|p| &p.id == id));
+                let color = saved_profile
+                    .as_ref()
+                    .and_then(|p| p.color.as_deref())
+                    .map(color_by_name);
                 let excluded = crate::settings::get().disable_history
                     || terminal.exclude_history
-                    || profile.as_ref().is_some_and(|id| {
-                        Store::load()
-                            .ok()
-                            .and_then(|s| s.profiles.into_iter().find(|p| &p.id == id))
-                            .is_some_and(|p| p.terminal.exclude_history)
-                    });
+                    || saved_profile.is_some_and(|p| p.terminal.exclude_history);
                 let snap_bytes = snapshot
                     .as_deref()
                     .filter(|_| !excluded)
@@ -1778,7 +1778,7 @@ impl Workspace {
                 let term = self.make_terminal_with_snapshot(
                     launch,
                     title,
-                    Some(Rgb { r, g, b }),
+                    color,
                     crate::session::TabSetup {
                         script,
                         terminal,
@@ -1837,7 +1837,7 @@ impl Workspace {
                                     ..
                                 })
                                 | Launch::TrueNas(crate::truenas::TrueNasTarget {
-                                    console: crate::truenas::ConsoleKind::Vnc,
+                                    console: crate::truenas::ConsoleKind::Vnc | crate::truenas::ConsoleKind::Spice,
                                     ..
                                 })
                         );
@@ -1845,6 +1845,7 @@ impl Workspace {
                     let snapshot = keep_history
                         .then(|| history.snapshot(term.entity_id(), || v.session().encode_snapshot()))
                         .flatten();
+                    // Not read back (see `restore_pane`), but the file format has it.
                     let c = colors.get(&term.entity_id()).copied().unwrap_or(theme().muted);
                     Some(SavedPane::Leaf {
                         title: v.title.to_string(),
@@ -1928,7 +1929,6 @@ impl Workspace {
     ) -> Entity<TerminalView> {
         let size = GridSize { cols: 80, rows: 24 };
         let title = title.unwrap_or_else(|| launch.default_title());
-        let color = color.unwrap_or_else(|| kind_color(launch.tag()));
         let session = match &launch {
             Launch::Local(opts) => Session::local_shell_with_snapshot(size, opts, snapshot).unwrap_or_else(|e| {
                 // Bad shell path etc.: fall back to the login shell, telling why.
@@ -1982,7 +1982,7 @@ impl Workspace {
         &mut self,
         mut session: Session,
         title: String,
-        color: Rgb,
+        color: Option<Rgb>,
         setup: crate::session::TabSetup,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1992,7 +1992,9 @@ impl Workspace {
         session.set_terminal(setup.terminal, &title);
         session.set_login_script(setup.script);
         let term = cx.new(|cx| TerminalView::new(session, title, window, cx));
-        self.colors.insert(term.entity_id(), color);
+        if let Some(color) = color {
+            self.colors.insert(term.entity_id(), color);
+        }
         self.watch_terminal(&term, window, cx);
         term
     }
@@ -2138,7 +2140,7 @@ impl Workspace {
             Err(e) => {
                 let _answer = window.prompt(
                     PromptLevel::Warning,
-                    tr!("Cannot open connection"),
+                    tr!("Can't open the connection"),
                     Some(&e),
                     &[tr!("OK")],
                     cx,
@@ -2189,7 +2191,7 @@ impl Workspace {
             Err(e) => {
                 let _answer = window.prompt(
                     PromptLevel::Warning,
-                    tr!("Cannot open connection"),
+                    tr!("Can't open the connection"),
                     Some(&e),
                     &[tr!("OK")],
                     cx,
@@ -2383,7 +2385,7 @@ impl Workspace {
         else {
             return;
         };
-        let color = gw.color.as_deref().map(color_by_name).unwrap_or(theme().muted);
+        let color = gw.color.as_deref().map(color_by_name);
         let title = format!("VPN {}", gw.name);
         let session = crate::vmd::console_session(gw);
         let term = self.add_terminal(session, title, color, Default::default(), window, cx);
@@ -2490,7 +2492,7 @@ impl Workspace {
     }
 
     /// No sheet is open, or the open one only shows things (Settings, the
-    /// VM's logs, session details, the Software Update sheet): another may
+    /// VM's logs, session details, the Software update sheet): another may
     /// take its place. Not an editor, with changes to lose.
     fn modal_replaceable(&self) -> bool {
         use std::any::TypeId;
@@ -2505,7 +2507,7 @@ impl Workspace {
         })
     }
 
-    /// The Software Update sheet. It takes the place of a sheet that only
+    /// The Software update sheet. It takes the place of a sheet that only
     /// shows things, never of an editor with changes to lose: then it opens
     /// as soon as that editor closes ([`Self::close_modal`]). Already open,
     /// it stays as it is.
@@ -2807,7 +2809,10 @@ impl Workspace {
             if let Some(fw) = &v.session().forwards {
                 let n = fw.active_count();
                 if n > 0 {
-                    reasons.push(tr!("{n} active port forward(s) on “{name}”", n = n, name = v.title));
+                    reasons.push(match n {
+                        1 => tr!("1 active port forward on “{}”", v.title),
+                        n => tr!("{n} active port forwards on “{name}”", n = n, name = v.title),
+                    });
                 }
             }
         }
@@ -3129,13 +3134,7 @@ impl Workspace {
         match crate::ssh::duplicate_session(v.session()) {
             Ok(session) => {
                 let (title, setup, profile_missing) = (v.title.to_string(), v.session().setup(), v.profile_missing());
-                let tag = v.session().launch.as_ref().map(Launch::tag);
-                let color = self
-                    .colors
-                    .get(&term.entity_id())
-                    .copied()
-                    .or_else(|| tag.map(kind_color))
-                    .unwrap_or_default();
+                let color = self.colors.get(&term.entity_id()).copied();
                 let new = self.add_terminal(session, title, color, setup, window, cx);
                 new.update(cx, |v, _| v.set_profile_missing(profile_missing));
                 self.push_tab(new, window, cx);
@@ -3537,7 +3536,7 @@ impl Workspace {
             };
             items.push(Item {
                 kind: Kind::Gateway,
-                icon: "gateway",
+                icon: g.kind.icon(),
                 title: tr!("Edit gateway “{}”…", name),
                 detail: g.kind.label().to_string(),
                 shortcut: None,
@@ -3713,7 +3712,7 @@ impl Workspace {
             Err(e) => {
                 let answer = window.prompt(
                     PromptLevel::Warning,
-                    tr!("Cannot open connection"),
+                    tr!("Can't open the connection"),
                     Some(&e),
                     &[tr!("OK")],
                     cx,
@@ -3975,7 +3974,7 @@ impl Workspace {
         let mut entries = vec![
             Entry::label(st.title.clone()),
             Entry::item(
-                tr!("Session details…"),
+                tr!("Session details"),
                 on_ws(weak.clone(), move |ws, w, cx| ws.open_session_details(id, w, cx)),
             )
             .icon("eye")
@@ -4030,19 +4029,10 @@ impl Workspace {
         }
         if let Some(Launch::Ssh(target)) = session.launch.as_ref() {
             let (target, slot) = (target.clone(), session.ssh_handle.clone());
-            let route: Vec<String> = target
-                .gateway
-                .iter()
-                .map(|g| g.route_label())
-                .chain(target.own_hops())
-                .collect();
-            let route = route.join(" → ");
             entries.push(
                 Entry::item(tr!("Install public key…"), move |w, cx| {
-                    let (target, route, slot) = (target.clone(), route.clone(), slot.clone());
-                    w.defer(cx, move |w, cx| {
-                        crate::ssh_keys_dialog::open(target, route, slot, w, cx)
-                    });
+                    let (target, slot) = (target.clone(), slot.clone());
+                    w.defer(cx, move |w, cx| crate::ssh_keys_dialog::open(target, slot, w, cx));
                 })
                 .icon("key"),
             );
@@ -4201,7 +4191,7 @@ impl Workspace {
                         }
                     }),
                 )
-                .icon("gateway"),
+                .icon(if hop.vpn { "shield" } else { "gateway" }),
             );
         }
         if let Some(vpn) = badge.hops.iter().find(|h| h.vpn && !h.missing) {
@@ -4229,7 +4219,7 @@ impl Workspace {
             }
             let log_of = Some((vpn.id.clone(), vpn.name.clone()));
             entries.push(
-                Entry::item(tr!("Logs…"), move |w, cx| {
+                Entry::item(tr!("Logs"), move |w, cx| {
                     let log_of = log_of.clone();
                     w.defer(cx, move |w, cx| crate::logs_dialog::open(log_of, w, cx));
                 })
@@ -4284,15 +4274,9 @@ impl Workspace {
                 None => (v.pane_link() == PaneLink::Down).then(|| tr!("Connection lost").to_string()),
             }
         });
-        let icon_tint = tab
+        let color = tab
             .color
-            .or_else(|| {
-                (kind != KindTag::Local)
-                    .then(|| shown.as_ref().and_then(|tv| self.colors.get(&tv.entity_id()).copied()))
-                    .flatten()
-            })
-            .map(to_hsla)
-            .unwrap_or_else(|| if active { accent_text(t) } else { to_hsla(t.muted) });
+            .or_else(|| shown.as_ref().and_then(|tv| self.colors.get(&tv.entity_id()).copied()));
         let mut tip = vec![title.to_string()];
         if !address.is_empty() {
             tip.push(format!("{} {address}", kind.label()));
@@ -4323,8 +4307,8 @@ impl Workspace {
             .items_center()
             .gap(px(6.))
             .h(px(26.))
-            .pl(px(9.))
-            .pr(px(5.))
+            .pl(px(8.))
+            .pr(px(4.))
             // Every tab is 88-200 pt. When they don't fit, the others shrink
             // down to 88 and then the strip scrolls: the active one keeps its
             // whole title, up to the room the strip has (so in a very narrow
@@ -4374,11 +4358,7 @@ impl Workspace {
                 div()
                     .relative()
                     .flex_none()
-                    .child(crate::ui::icon(
-                        kind.icon(),
-                        13.,
-                        if active { icon_tint } else { icon_tint.opacity(0.75) },
-                    ))
+                    .child(crate::ui::icon(kind.icon(), 14., icon_tint(color, active, t)))
                     // Amber while the shown pane connects.
                     .when(connecting, |d| {
                         d.child(
@@ -4386,7 +4366,7 @@ impl Workspace {
                                 .absolute()
                                 .right(px(-3.))
                                 .bottom(px(-2.))
-                                .size(px(7.))
+                                .size(px(8.))
                                 .rounded_full()
                                 .border_1()
                                 .border_color(to_hsla(if active { t.surface_hover } else { t.surface }))
@@ -4404,7 +4384,7 @@ impl Workspace {
                         .child(b.mark),
                 )
             })
-            .child(div().flex_1().min_w_0().truncate().child(title))
+            .child(div().flex_1().one_line(title))
             .when_some(alert, |d, why| {
                 d.child(
                     div()
@@ -4414,7 +4394,7 @@ impl Workspace {
                         .min_w_0()
                         .overflow_hidden()
                         .px(px(2.))
-                        .text_size(px(12.5))
+                        .text_size(px(13.))
                         .font_weight(FontWeight::BOLD)
                         .text_color(chrome_text(t.ansi[1], t))
                         .tooltip(crate::ui::tooltip(why))
@@ -4435,7 +4415,7 @@ impl Workspace {
                         .rounded(px(4.))
                         .hover(|d| d.bg(hairline_strong(t)))
                         .tooltip(crate::ui::tooltip(tr!("Zoomed pane (⇧⌘↵ to restore)")))
-                        .child(crate::ui::icon("maximize", 10., accent_text(t)))
+                        .child(crate::ui::icon("maximize", 12., accent_text(t)))
                         .on_click(cx.listener(move |ws, ev: &ClickEvent, window, cx| {
                             cx.stop_propagation();
                             if ev.click_count() >= 2 && ws.second_tab_click(window, cx) {
@@ -4498,7 +4478,7 @@ impl Workspace {
                     .group_hover("tab", |s| s.visible())
                     .when(active, |d| d.visible())
                     .hover(|d| d.bg(hairline_strong(t)))
-                    .child(crate::ui::icon("close", 10.5, to_hsla(t.muted)))
+                    .child(crate::ui::icon("close", 12., to_hsla(t.muted)))
                     .on_click(cx.listener(move |ws, ev: &ClickEvent, window, cx| {
                         cx.stop_propagation();
                         // A double-click on the tab whose second click landed
@@ -4611,7 +4591,6 @@ impl Workspace {
             );
 
         let focused = self.focused_terminal(window, cx).map(|t| t.entity_id());
-        let multi = self.tabs.get(self.active).is_some_and(|t| t.leaves().len() > 1);
         let split_open = matches!(self.popup, Some((PopupMenu::Split, _)));
         let session_open = matches!(self.popup, Some((PopupMenu::Session(_), _)));
         let sftp_btn = self.active_is_ssh(window, cx).then(|| {
@@ -4630,7 +4609,7 @@ impl Workspace {
         });
         // Menus open on press. A press on the button of the open menu only
         // closes it (the menu closes itself on any press outside it).
-        let split_btn = crate::ui::toggle_btn("split-menu", "split", None, multi || split_open)
+        let split_btn = crate::ui::toggle_btn("split-menu", "split", None, split_open)
             .relative()
             .tooltip(crate::ui::tooltip(tr!("Split pane · ⌘D right, ⇧⌘D down")))
             .child(anchor_probe(&self.anchors, "split-menu"))
@@ -4740,9 +4719,9 @@ impl Workspace {
 
     /// The header's button for an update on offer: "Update" (the percentage
     /// while it downloads, "Verifying…" while the download is checked),
-    /// "Restart to Update" in the accent once it is ready ("Installing…"
+    /// "Restart to update" in the accent once it is ready ("Installing…"
     /// meanwhile), and after a failure the alert icon, with the reason as
-    /// its tooltip. It opens the Software Update sheet. Only its icon when
+    /// its tooltip. It opens the Software update sheet. Only its icon when
     /// its label doesn't fit ([`Self::update_label_fits`]).
     fn update_button(&self, window: &Window, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         use crate::update_dialog::OfferKind;
@@ -4775,7 +4754,7 @@ impl Workspace {
             ),
             OfferKind::Restart => (
                 "refresh",
-                tr!("Restart to Update").into(),
+                tr!("Restart to update").into(),
                 tr!("Cefiro Terminal {} is ready to install", v),
             ),
             OfferKind::Installing => (
@@ -4786,17 +4765,20 @@ impl Workspace {
         };
         let wide = self.update_label_fits(&label, window);
         let accent = to_hsla(t.accent);
-        // Ready: the call to action, in solid accent; before, a tint of it.
+        // Ready: the call to action, in solid accent; before, a tint of it
+        // behind the neutral label.
         let solid = matches!(offer.kind, OfferKind::Restart | OfferKind::Installing);
         let (bg, hover, fg) = if solid {
             (accent, accent.opacity(0.88), on_accent(t))
         } else {
-            (accent.opacity(0.14), accent.opacity(0.24), accent_text(t))
+            (accent.opacity(0.14), accent.opacity(0.24), to_hsla(t.foreground))
         };
         let icon_color = if offer.kind == OfferKind::Failed {
             to_hsla(t.ansi[1])
-        } else {
+        } else if solid {
             fg
+        } else {
+            accent_text(t)
         };
         let probe = self.tab_probe.clone();
         Some(
@@ -4804,21 +4786,21 @@ impl Workspace {
                 .id("update-btn")
                 .relative()
                 .flex_none()
-                .h(px(22.))
-                .when(wide, |d| d.px(px(9.)))
+                .h(px(26.))
+                .when(wide, |d| d.px(px(8.)))
                 .when(!wide, |d| d.w(px(UPDATE_ICON_W)).justify_center())
                 .flex()
                 .items_center()
-                .gap(px(5.))
-                .rounded_full()
+                .gap(px(6.))
+                .rounded(px(6.))
                 .bg(bg)
                 .hover(move |d| d.bg(hover))
                 .text_color(fg)
                 .text_size(px(12.))
-                .font_weight(FontWeight::SEMIBOLD)
+                .font_weight(FontWeight::MEDIUM)
                 .whitespace_nowrap()
                 .cursor_pointer()
-                .child(crate::ui::icon(icon, 13., icon_color))
+                .child(crate::ui::icon(icon, 14., icon_color))
                 .when(wide, |d| d.child(label))
                 .child(
                     canvas(
@@ -4850,7 +4832,7 @@ impl Workspace {
         let run = TextRun {
             len: label.len(),
             font: Font {
-                weight: FontWeight::SEMIBOLD,
+                weight: FontWeight::MEDIUM,
                 ..font(".SystemUIFont")
             },
             color: to_hsla(theme().foreground),
@@ -4862,7 +4844,7 @@ impl Workspace {
             .text_system()
             .shape_line(SharedString::from(label.to_string()), px(12.), &[run], None);
         // Padding, icon and gap, then the text.
-        let wide = px(9. + 13. + 5. + 9.) + text.width + px(UPDATE_BTN_GAP);
+        let wide = px(8. + 14. + 6. + 8.) + text.width + px(UPDATE_BTN_GAP);
         // The strip has 2 pt of padding on each side.
         room + self.tab_probe.update_w.get() - wide >= px(TAB_MAX_W + 4.)
     }
@@ -4922,18 +4904,11 @@ impl Workspace {
                 .flex()
                 .items_center()
                 .gap(px(6.))
-                .rounded(px(5.))
+                .rounded(px(6.))
                 .cursor_pointer()
                 .hover(|d| d.bg(to_hsla(t.surface_hover)))
         };
-        let mono = |text: String| {
-            div()
-                .min_w_0()
-                .truncate()
-                .font_family(mono_font())
-                .text_size(px(11.5))
-                .child(text)
-        };
+        let mono = |text: String| div().one_line(text).font_family(mono_font()).text_size(px(12.));
 
         let route = badge.map(|b| {
             let text = if b.alert {
@@ -4958,7 +4933,7 @@ impl Workspace {
                 .when(route_open, |d| d.bg(to_hsla(t.surface_hover)))
                 .tooltip(crate::ui::tooltip(b.tooltip))
                 .child(crate::ui::icon(icon, 12., to_hsla(b.color)))
-                .child(div().min_w_0().truncate().child(b.label))
+                .child(div().one_line(b.label))
                 .child(anchor_probe(&self.anchors, "sb-route"))
                 .on_mouse_down(
                     MouseButton::Left,
@@ -4978,7 +4953,7 @@ impl Workspace {
             .flex()
             .items_center()
             .gap(px(6.))
-            .px(px(7.))
+            .px(px(6.))
             .bg(chrome_bg(t))
             .border_t_1()
             .border_color(hairline(t))
@@ -4989,7 +4964,7 @@ impl Workspace {
             .child(
                 control("sb-state")
                     .tooltip(crate::ui::tooltip(tr!("Session details")))
-                    .child(crate::ui::status_dot(dot.map(to_hsla), 7.))
+                    .child(crate::ui::status_dot(dot.map(to_hsla), 6.))
                     .child(
                         div()
                             .font_weight(FontWeight::MEDIUM)
@@ -5011,7 +4986,7 @@ impl Workspace {
                     .id("sb-endpoint")
                     .flex_shrink()
                     .min_w_0()
-                    .px(px(2.))
+                    .px(px(6.))
                     .tooltip(crate::ui::tooltip(endpoint.clone()))
                     .child(mono(endpoint)),
             )
@@ -5022,10 +4997,10 @@ impl Workspace {
                         .id("sb-cwd")
                         .flex_shrink()
                         .min_w_0()
-                        .px(px(2.))
+                        .px(px(6.))
                         .flex()
                         .items_center()
-                        .gap(px(5.))
+                        .gap(px(6.))
                         .tooltip(crate::ui::tooltip(cwd.clone()))
                         .child(crate::ui::icon("folder", 12., to_hsla(t.muted)))
                         .child(mono(cwd)),
@@ -5060,34 +5035,35 @@ impl Workspace {
     /// the rest of what used to be here (saved connections, local terminals,
     /// a new folder, the theme).
     fn render_welcome(&self, cx: &mut Context<Self>) -> AnyElement {
-        /// Small outlined button for a shell on the welcome screen.
-        fn shell_chip(id: impl Into<ElementId>, label: impl Into<SharedString>, profile: bool) -> Stateful<Div> {
+        /// Small outlined button for a shell on the welcome screen, its icon
+        /// in the `color` the user gave the profile.
+        fn shell_chip(id: impl Into<ElementId>, label: impl Into<SharedString>, color: Option<&str>) -> Stateful<Div> {
             let t = theme();
             div()
                 .id(id)
-                .h(px(24.))
-                .px(px(8.))
-                .rounded(px(5.))
+                .max_w_full()
+                .h(px(28.))
+                .px(px(10.))
+                .rounded(px(6.))
                 .border_1()
                 .border_color(hairline(t))
                 .hover(|d| {
                     d.bg(to_hsla(t.surface_hover))
-                        .border_color(to_hsla(t.accent).opacity(0.55))
+                        .border_color(hairline_strong(t))
                         .text_color(to_hsla(t.foreground))
                 })
                 .cursor_pointer()
                 .flex()
                 .items_center()
                 .gap(px(6.))
-                .font_family(mono_font())
-                .text_size(px(11.))
+                .text_size(px(12.))
                 .text_color(to_hsla(t.muted))
                 .child(crate::ui::icon(
                     "terminal",
-                    11.5,
-                    if profile { accent_text(t) } else { to_hsla(t.muted) },
+                    14.,
+                    to_hsla(color.map(color_by_name).unwrap_or(t.muted)),
                 ))
-                .child(label.into())
+                .child(div().one_line(label.into()))
         }
 
         let t = theme();
@@ -5111,7 +5087,7 @@ impl Workspace {
             div()
                 .id(id)
                 .w_full()
-                .h(px(38.))
+                .h(px(36.))
                 .px(px(10.))
                 .rounded(px(6.))
                 .cursor_pointer()
@@ -5119,16 +5095,14 @@ impl Workspace {
                 .items_center()
                 .gap(px(10.))
                 .hover(|d| d.bg(to_hsla(t.surface_hover).opacity(0.75)))
-                .child(crate::ui::icon(icon_name, 15., to_hsla(t.muted)))
+                .child(crate::ui::icon(icon_name, 14., to_hsla(t.muted)))
                 .child(
                     div()
                         .flex_1()
-                        .min_w_0()
-                        .truncate()
+                        .one_line(label)
                         .text_size(px(13.))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(to_hsla(t.foreground))
-                        .child(label),
+                        .text_color(to_hsla(t.foreground)),
                 )
                 .when_some(key, |d, k| d.child(crate::ui::kbd(k)))
         };
@@ -5139,40 +5113,26 @@ impl Workspace {
                 .h(px(28.))
                 .px(px(8.))
                 .min_w_0()
-                .rounded(px(5.))
+                .rounded(px(6.))
                 .cursor_pointer()
                 .flex()
                 .items_center()
-                .gap(px(8.))
+                .gap(px(10.))
                 .text_size(px(12.))
                 .text_color(to_hsla(t.muted))
                 .hover(|d| {
                     d.bg(to_hsla(t.surface_hover).opacity(0.65))
                         .text_color(to_hsla(t.foreground))
                 })
-                .child(crate::ui::icon(icon_name, 13., tint))
-                .child(div().min_w_0().truncate().child(label))
+                .child(crate::ui::icon(icon_name, 14., tint))
+                .child(div().one_line(label))
         };
-        let caption = |text: &'static str| {
-            div()
-                .px(px(8.))
-                .pt(px(6.))
-                .pb(px(2.))
-                .font_family(mono_font())
-                .text_size(px(10.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(to_hsla(t.muted))
-                .child(text)
-        };
+        let caption = |text: &'static str| crate::ui::heading_text(text).px(px(8.)).pt(px(16.)).pb(px(4.));
 
         let mut connections = div().flex().flex_col();
         let has_remotes = !remotes.is_empty();
         for (i, p) in remotes.into_iter().take(4).enumerate() {
-            let tint = p
-                .color
-                .as_deref()
-                .map(color_by_name)
-                .unwrap_or_else(|| kind_color(p.kind.tag()));
+            let tint = p.color.as_deref().map(color_by_name).unwrap_or(t.muted);
             let sub = p.subtitle();
             connections = connections.child(
                 quiet(
@@ -5184,29 +5144,26 @@ impl Workspace {
                 .child(
                     div()
                         .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .justify_end()
-                        .truncate()
+                        .one_line(sub)
+                        .text_right()
                         .font_family(mono_font())
-                        .text_size(px(11.))
-                        .child(sub),
+                        .text_size(px(11.)),
                 )
                 .on_click(cx.listener(move |ws, _, window, cx| ws.open_profile(&p, window, cx))),
             );
         }
 
         let local_caption = if locals.is_empty() {
-            tr!("SHELLS")
+            tr!("Shells")
         } else {
-            tr!("LOCAL TERMINALS")
+            tr!("Local terminals")
         };
-        let mut shells = div().px(px(8.)).py(px(4.)).flex().flex_wrap().gap(px(6.));
+        let mut shells = div().px(px(8.)).py(px(4.)).flex().flex_wrap().gap(px(8.));
         if !locals.is_empty() {
             for (i, p) in locals.into_iter().take(6).enumerate() {
                 let label = p.name.clone();
                 shells = shells.child(
-                    shell_chip(("welcome-loc", i), label, true)
+                    shell_chip(("welcome-loc", i), label, p.color.as_deref())
                         .on_click(cx.listener(move |ws, _, window, cx| ws.open_profile(&p, window, cx))),
                 );
             }
@@ -5214,18 +5171,20 @@ impl Workspace {
             for (i, path) in self.shells.iter().take(5).enumerate() {
                 let label = crate::profiles::shell_chip_label(path, &self.shells);
                 let shell = path.clone();
-                shells = shells.child(shell_chip(("welcome-sh", i), label, false).on_click(cx.listener(
-                    move |ws, _, window, cx| {
-                        ws.open_tab(
-                            Launch::Local(LocalOpts {
-                                shell: Some(shell.clone()),
-                                ..Default::default()
-                            }),
-                            window,
-                            cx,
-                        );
-                    },
-                )));
+                shells = shells.child(
+                    shell_chip(("welcome-sh", i), label, None)
+                        .font_family(mono_font())
+                        .on_click(cx.listener(move |ws, _, window, cx| {
+                            ws.open_tab(
+                                Launch::Local(LocalOpts {
+                                    shell: Some(shell.clone()),
+                                    ..Default::default()
+                                }),
+                                window,
+                                cx,
+                            );
+                        })),
+                );
             }
         }
         div()
@@ -5254,7 +5213,7 @@ impl Workspace {
                     })
                     .child(
                         div()
-                            .mb(px(14.))
+                            .mb(px(16.))
                             .flex()
                             .items_center()
                             .gap(px(10.))
@@ -5293,18 +5252,18 @@ impl Workspace {
                                     .on_click(cx.listener(|ws, _, window, cx| ws.open_settings(window, cx))),
                             ),
                     )
-                    .child(div().mt(px(16.)).mb(px(6.)).h(px(1.)).bg(hairline(t)))
+                    .child(crate::ui::divider().mt(px(16.)))
                     .child(
                         div()
                             .mx(px(-8.))
                             .flex()
                             .flex_col()
-                            .when(has_remotes, |d| d.child(caption(tr!("CONNECTIONS"))).child(connections))
+                            .when(has_remotes, |d| d.child(caption(tr!("Connections"))).child(connections))
                             .child(caption(local_caption))
                             .child(shells)
                             .child(
                                 div()
-                                    .mt(px(4.))
+                                    .mt(px(12.))
                                     .flex()
                                     .items_center()
                                     .gap(px(4.))
@@ -5315,6 +5274,7 @@ impl Workspace {
                                             to_hsla(t.muted),
                                             tr!("New folder…").into(),
                                         )
+                                        .flex_none()
                                         .on_click(cx.listener(
                                             |ws, _, window, cx| {
                                                 ws.group_dialog(None, None, window, cx);
@@ -5326,7 +5286,7 @@ impl Workspace {
                                         quiet(
                                             "welcome-theme".into(),
                                             if active_grad.is_some() { "layers" } else { "palette" },
-                                            accent_text(t),
+                                            to_hsla(t.muted),
                                             theme_meta.into(),
                                         )
                                         .tooltip(crate::ui::tooltip(tr!("Settings and themes…")))
@@ -5591,7 +5551,7 @@ impl Render for Workspace {
                     ws.open_settings_tab(crate::settings_dialog::Tab::Gateways, window, cx);
                 }
             }))
-            // Settings › Updates with its Check Now pressed (see main.rs for
+            // Settings › Updates with its Check now pressed (see main.rs for
             // when no window is open).
             .on_action(cx.listener(|ws, _: &CheckForUpdates, window, cx| {
                 crate::settings_dialog::check_now();
@@ -5788,6 +5748,7 @@ mod tests {
                 name: "Lab".into(),
                 parent: Some("gwouter".into()),
                 gateway: None,
+                icon: None,
             }],
             profiles: Vec::new(),
             gateways: vec![gw("gwouter", None), gw("gwinner", Some("f1"))],
@@ -5829,7 +5790,7 @@ mod tests {
         let names: Vec<&str> = badge.hops.iter().map(|h| h.name.as_str()).collect();
         assert_eq!(names, ["Proxy", "Bastion"]);
         assert!(!badge.alert && !badge.connecting);
-        assert_eq!(badge.color, t.accent);
+        assert_eq!(badge.color, t.muted);
 
         let broken = Gateway {
             via: Some(Box::new(Gateway::missing("gwgone"))),

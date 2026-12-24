@@ -4,16 +4,16 @@
 //! directory, grid, resize acknowledgements and a redacted report. It follows the
 //! pane live and closes itself when the pane goes away.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 
 use crate::profiles::{KindTag, Store};
 use crate::terminal_view::{PaneStatus, TerminalView};
-use crate::theme::{mono_font, theme, to_hsla};
-use crate::ui::{self, ButtonKind};
-use crate::workspace::{GatewayBadge, Workspace, chrome_text, gateway_badge, link_look};
+use crate::theme::{mono_font, theme, to_hsla, tone_text};
+use crate::ui::{self, ButtonKind, OneLine};
+use crate::workspace::{GatewayBadge, Workspace, gateway_badge, link_look};
 
 /// How long "Copied" stays on the copy button.
 const COPIED_FOR: Duration = Duration::from_millis(1500);
@@ -80,6 +80,12 @@ impl SessionDetails {
     }
 }
 
+/// "2 min 15 s ago": to the second, as how long a link lasted and how far apart
+/// its retries were is what these times are read for.
+fn exact_ago(at: Instant) -> String {
+    tr!("{time} ago", time = crate::units::duration(at.elapsed().as_secs()))
+}
+
 /// Open the editor of gateway `id` over this window's workspace.
 fn edit_gateway(id: &str, window: &mut Window, cx: &mut App) {
     let Some(g) = Store::load()
@@ -93,92 +99,90 @@ fn edit_gateway(id: &str, window: &mut Window, cx: &mut App) {
     }
 }
 
-/// One step of the route: an icon and a name, red when it is the problem.
-fn route_step(icon: &'static str, name: String, color: Hsla) -> Div {
-    div()
-        .flex_none()
-        .max_w_full()
-        .flex()
-        .items_center()
-        .gap(px(5.))
-        .text_color(color)
-        .child(ui::icon(icon, 13., color))
-        .child(div().min_w_0().truncate().child(name))
-}
-
-/// "This Mac → hop → … → target", then what the gateways say (or that it
-/// goes out directly).
+/// The route from this Mac to the target, then what the gateways say (or that
+/// it goes out directly).
 fn route_card(st: &PaneStatus, badge: Option<&GatewayBadge>) -> Div {
     let t = theme();
-    let fg = to_hsla(t.foreground);
-    let arrow = || div().flex_none().text_color(to_hsla(t.muted)).child("→");
-    let mut steps = div()
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .gap(px(6.))
-        .text_size(px(12.5))
-        .child(route_step("home", tr!("This Mac").to_string(), fg));
-    for hop in badge.map(|b| b.hops.as_slice()).unwrap_or_default() {
-        let color = if hop.alert {
-            chrome_text(t.ansi[1], t)
-        } else if hop.connecting {
-            chrome_text(t.ansi[3], t)
-        } else {
-            fg
-        };
-        let icon = if hop.vpn { "shield" } else { "gateway" };
-        steps = steps.child(arrow()).child(route_step(icon, hop.name.clone(), color));
-    }
-    for hop in &st.own_hops {
-        steps = steps.child(arrow()).child(route_step("gateway", hop.clone(), fg));
-    }
-    steps = steps
-        .child(arrow())
-        .child(route_step(st.kind.icon(), st.title.to_string(), fg));
-    let note = match badge {
+    let tone = |alert: bool, connecting: bool| match (alert, connecting) {
+        (true, _) => Some(t.ansi[1]),
+        (_, true) => Some(t.ansi[3]),
+        _ => None,
+    };
+    let gateways = badge.map(|b| b.hops.as_slice()).unwrap_or_default();
+    let stops = (gateways.iter())
+        .map(|hop| ui::Stop {
+            icon: if hop.vpn { "shield" } else { "gateway" },
+            name: hop.name.clone().into(),
+            tone: tone(hop.alert, hop.connecting),
+        })
+        .chain(st.own_hops.iter().map(|hop| ui::Stop {
+            icon: "gateway",
+            name: hop.clone().into(),
+            tone: None,
+        }))
+        .chain([ui::Stop {
+            icon: st.kind.icon(),
+            name: st.title.clone(),
+            tone: None,
+        }]);
+    let text = match badge {
         Some(b) => b.tooltip.clone(),
         None if !st.own_hops.is_empty() => tr!("Through the connection's own jump host or proxy").to_string(),
         None => tr!("Direct connection").to_string(),
     };
-    let note_color = match badge {
-        Some(b) if b.alert => chrome_text(t.ansi[1], t),
-        Some(b) if b.connecting => chrome_text(t.ansi[3], t),
-        _ => to_hsla(t.muted),
-    };
-    ui::card()
-        .p(px(12.))
-        .gap(px(8.))
-        .child(steps)
-        .child(div().text_size(px(12.)).text_color(note_color).child(note))
+    let problem = badge.and_then(|b| tone(b.alert, b.connecting));
+    ui::card().child(
+        ui::card_row()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(ui::route(t, stops))
+            .child(ui::note(text).when_some(problem, |d, c| d.text_color(tone_text(c, t)))),
+    )
 }
 
-/// A row of the facts card: a muted label and its value.
+/// A row of the facts card: a muted label and its value, on the same first
+/// line when the value has several.
 fn fact(label: &'static str, value: impl IntoElement) -> Div {
     let t = theme();
     div()
-        .min_h(px(34.))
-        .px(px(12.))
-        .py(px(6.))
+        .min_h(px(36.))
+        .px(px(16.))
+        .py(px(8.))
         .flex()
-        .items_center()
+        .items_start()
         .gap(px(12.))
-        .child(
-            div()
-                .flex_none()
-                .w(px(96.))
-                .text_size(px(12.))
-                .text_color(to_hsla(t.muted))
-                .child(label),
-        )
+        .line_height(px(20.))
+        .child(ui::note(label).flex_none().w(px(120.)))
         .child(
             div()
                 .flex_1()
                 .min_w_0()
-                .text_size(px(12.5))
+                .text_size(px(13.))
                 .text_color(to_hsla(t.foreground))
                 .child(value),
         )
+}
+
+/// A button that copies something. Always as wide as `label` ("Copied" is
+/// drawn over it), so what is beside it doesn't move on a copy. The click is
+/// the wrapper's, so "Copied" copies again too.
+fn copy_btn(id: &'static str, label: &'static str, kind: ButtonKind, copied: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .relative()
+        .child(
+            ui::btn_icon(SharedString::from(format!("{id}-copy")), "clipboard", label, kind)
+                .when(copied, |b| b.invisible()),
+        )
+        .when(copied, |d| {
+            d.child(
+                ui::btn_icon(SharedString::from(format!("{id}-copied")), "check", tr!("Copied"), kind)
+                    .absolute()
+                    .inset_0(),
+            )
+        })
 }
 
 impl Render for SessionDetails {
@@ -223,8 +227,8 @@ impl Render for SessionDetails {
             div()
                 .flex()
                 .items_center()
-                .gap(px(7.))
-                .child(ui::status_dot(dot.map(to_hsla), 7.))
+                .gap(px(8.))
+                .child(ui::status_dot(dot.map(to_hsla), 8.))
                 .child(link)
                 .into_any_element(),
         )];
@@ -236,11 +240,11 @@ impl Render for SessionDetails {
             rows.push((tr!("Encryption"), div().child(how).into_any_element()));
         }
         if let Some(cwd) = st.cwd.clone() {
-            let cwd = div().truncate().font_family(mono_font()).text_size(px(12.)).child(cwd);
+            let cwd = div().one_line(cwd).font_family(mono_font()).text_size(px(12.));
             rows.push((tr!("Directory"), cwd.into_any_element()));
         }
         if let Some(name) = self.profile.clone() {
-            rows.push((tr!("Profile"), div().truncate().child(name).into_any_element()));
+            rows.push((tr!("Profile"), div().one_line(name).into_any_element()));
         }
         // The report is built from an allow-list. Keep names, paths, output,
         // addresses, errors and commands out of it, including gateway labels.
@@ -279,7 +283,7 @@ impl Render for SessionDetails {
             }
         }
         if let Some(ts) = *session.link.refreshed.lock().unwrap_or_else(|e| e.into_inner()) {
-            fact_line(tr!("Last inventory"), tr!("{} s ago", ts.elapsed().as_secs()));
+            fact_line(tr!("Last inventory"), exact_ago(ts));
         }
         let mut route = vec![];
         if let Some(b) = &badge {
@@ -311,7 +315,7 @@ impl Render for SessionDetails {
                     crate::session::LINK_DOWN => tr!("No connection"),
                     _ => tr!("Connecting…"),
                 };
-                format!("{} · {label}", tr!("{} s ago", ts.elapsed().as_secs()))
+                format!("{label} · {}", exact_ago(*ts))
             })
             .collect::<Vec<_>>();
         if !history.is_empty() {
@@ -332,16 +336,6 @@ impl Render for SessionDetails {
                 div().child(tr!("Check the guest with stty size.")).into_any_element(),
             ));
         }
-        let cmd_label = if self.copied.is_some() && self.copied_kind == "guest" {
-            tr!("Copied")
-        } else {
-            tr!("Copy guest resize command")
-        };
-        let report_label = if self.copied.is_some() && self.copied_kind == "report" {
-            tr!("Copied")
-        } else {
-            tr!("Copy redacted diagnostics")
-        };
         let facts = rows
             .into_iter()
             .enumerate()
@@ -349,28 +343,11 @@ impl Render for SessionDetails {
                 card.when(i > 0, |c| c.child(ui::divider())).child(fact(label, value))
             });
 
-        // Always as wide as "Copy address" ("Copied" is drawn over it), so
-        // the wrapped name and address beside it don't reflow on a copy.
+        let copied = |kind: &str| self.copied.is_some() && self.copied_kind == kind;
         let copy = can_copy.then(|| {
             let address = st.address.clone();
-            let copied = self.copied.is_some() && self.copied_kind == "address";
-            // The click is the wrapper's, so "Copied" copies again too.
-            div()
-                .id("sd-copy-wrap")
-                .flex_none()
-                .relative()
+            copy_btn("sd-address", tr!("Copy address"), ButtonKind::Ghost, copied("address"))
                 .on_click(cx.listener(move |d, _, _, cx| d.copy("address", address.clone(), cx)))
-                .child(
-                    ui::btn_icon("sd-copy", "clipboard", tr!("Copy address"), ButtonKind::Ghost)
-                        .when(copied, |b| b.invisible()),
-                )
-                .when(copied, |d| {
-                    d.child(
-                        ui::btn_icon("sd-copied", "check", tr!("Copied"), ButtonKind::Ghost)
-                            .absolute()
-                            .inset_0(),
-                    )
-                })
         });
 
         ui::sheet_frame(490.)
@@ -393,7 +370,7 @@ impl Render for SessionDetails {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .p(px(16.))
+                    .p(px(ui::SHEET_X))
                     .flex()
                     .flex_col()
                     .gap(px(12.))
@@ -401,7 +378,7 @@ impl Render for SessionDetails {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(10.))
+                            .gap(px(12.))
                             // The whole name and address, wrapped if long:
                             // showing them is what this sheet is for.
                             .child(
@@ -441,17 +418,21 @@ impl Render for SessionDetails {
                                 .gap(px(8.))
                                 .items_center()
                                 .child(
-                                    ui::btn("guest-size", cmd_label, ButtonKind::Secondary).on_click(cx.listener(
-                                        |d, _, _, cx| {
-                                            // The pane can resize between the last refresh and this click.
-                                            if let Some(term) = d.term.upgrade() {
-                                                let cmd = term.read(cx).session().size().guest_resize_command();
-                                                d.copy("guest", cmd, cx);
-                                            }
-                                        },
-                                    )),
+                                    copy_btn(
+                                        "sd-guest",
+                                        tr!("Copy guest resize command"),
+                                        ButtonKind::Secondary,
+                                        copied("guest"),
+                                    )
+                                    .on_click(cx.listener(|d, _, _, cx| {
+                                        // The pane can resize between the last refresh and this click.
+                                        if let Some(term) = d.term.upgrade() {
+                                            let cmd = term.read(cx).session().size().guest_resize_command();
+                                            d.copy("guest", cmd, cx);
+                                        }
+                                    })),
                                 )
-                                .child(div().font_family(mono_font()).child(size.guest_resize_command())),
+                                .child(ui::note(size.guest_resize_command()).font_family(mono_font())),
                         )
                     })
                     .child(
@@ -459,17 +440,18 @@ impl Render for SessionDetails {
                             .flex_none()
                             .flex()
                             .flex_col()
-                            .gap(px(6.))
+                            .gap(px(8.))
                             .items_start()
                             .child(
-                                ui::btn("copy-diagnostic", report_label, ButtonKind::Secondary)
-                                    .on_click(cx.listener(move |d, _, _, cx| d.copy("report", report.clone(), cx))),
+                                copy_btn(
+                                    "sd-report",
+                                    tr!("Copy redacted diagnostics"),
+                                    ButtonKind::Secondary,
+                                    copied("report"),
+                                )
+                                .on_click(cx.listener(move |d, _, _, cx| d.copy("report", report.clone(), cx))),
                             )
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .child(tr!("Only copied to the clipboard. Nothing is sent.")),
-                            ),
+                            .child(ui::note(tr!("Only copied to the clipboard. Nothing is sent."))),
                     ),
             )
             .child(
@@ -488,7 +470,7 @@ impl Render for SessionDetails {
                     })
                     .child(div().flex_1())
                     .child(
-                        ui::btn("sd-done", tr!("Done"), ButtonKind::Primary)
+                        ui::btn("sd-done", tr!("Done"), ButtonKind::Secondary)
                             .on_click(|_, window, cx| ui::close_active_modal(window, cx)),
                     ),
             )

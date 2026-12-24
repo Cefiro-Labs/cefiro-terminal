@@ -882,6 +882,103 @@ pub(crate) fn live_handle(s: &Session) -> crate::ssh::SshHandle {
     }
 }
 
+/// Several connections through the same SSH gateway, as a display's: one
+/// sign-in, also behind another gateway; and once it is gone, a new one.
+#[test]
+fn connections_share_the_sign_in_of_their_gateway() {
+    use std::sync::atomic::Ordering::SeqCst;
+    if !isolated_home("tunnels") {
+        return;
+    }
+    let srv = Srv::default();
+    let logins = srv.logins.clone();
+    let mut rng = russh::keys::key::safe_rng();
+    let key = russh::keys::PrivateKey::random(&mut rng, russh::keys::Algorithm::Ed25519).unwrap();
+    let port = serve(srv, key);
+    let echo = echo_server();
+    runtime().block_on(async {
+        // The way to the gateway, to cut it.
+        let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_port = relay.local_addr().unwrap().port();
+        let open = Arc::new(std::sync::Mutex::new(tokio::task::JoinSet::new()));
+        let relayed = open.clone();
+        tokio::spawn(async move {
+            while let Ok((c, _)) = relay.accept().await {
+                let s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+                relayed.lock().unwrap().spawn(crate::forward::pipe(c, s));
+            }
+        });
+        let gateway = |port: u16, via: Option<crate::gateway::Gateway>| crate::gateway::Gateway {
+            id: format!("gw{port}"),
+            kind: crate::gateway::GatewayKind::Ssh {
+                jump: format!("mfa@127.0.0.1:{port}"),
+            },
+            via: via.map(Box::new),
+            ..crate::gateway::testing::socks5_gateway(0)
+        };
+        let (screen, seen) = flume::unbounded();
+        let (type_, keys) = flume::unbounded();
+        let tty = crate::ssh::Tty::new(screen, keys).sharing_tunnels();
+        let to_echo = |gw: crate::gateway::Gateway| {
+            let tty = tty.clone();
+            async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let policy = crate::ssh::HostKeyPolicy::AcceptNew;
+                let r = crate::gateway::connect_with_policy(&gw, "127.0.0.1", echo, "", policy, &tty);
+                let mut s = tokio::time::timeout(Duration::from_secs(10), r)
+                    .await
+                    .expect("stuck")
+                    .unwrap();
+                s.write_all(b"ping").await.unwrap();
+                let mut b = [0; 4];
+                s.read_exact(&mut b).await.unwrap();
+                assert_eq!(&b, b"ping");
+                s
+            }
+        };
+        let code = || type_.send(b"123456\r".to_vec()).unwrap();
+        let one = gateway(relay_port, None);
+        code();
+        let (mut a, _b, _c) = tokio::join!(to_echo(one.clone()), to_echo(one.clone()), to_echo(one.clone()));
+        assert_eq!(logins.load(SeqCst), 1);
+        assert!(!tty.lost_a_tunnel().await);
+
+        // Behind the other, that has its own connection for it.
+        let two = gateway(port, Some(one.clone()));
+        code();
+        code();
+        let _d = to_echo(two.clone()).await;
+        let _e = to_echo(two).await;
+        assert_eq!(logins.load(SeqCst), 3);
+
+        // To what goes through it, one that is gone looks like an end.
+        open.lock().unwrap().abort_all();
+        use tokio::io::AsyncReadExt;
+        assert_eq!(a.read(&mut [0; 4]).await.unwrap(), 0);
+        assert!(tty.lost_a_tunnel().await);
+        code();
+        let _f = to_echo(one.clone()).await;
+        assert_eq!(logins.load(SeqCst), 4);
+        assert!(!tty.lost_a_tunnel().await);
+
+        // A sign-in the user leaves isn't asked for again by the next.
+        open.lock().unwrap().abort_all();
+        assert!(tty.lost_a_tunnel().await);
+        type_.send(b"\x03".to_vec()).unwrap();
+        for _ in 0..2 {
+            let policy = crate::ssh::HostKeyPolicy::AcceptNew;
+            let r = crate::gateway::connect_with_policy(&one, "127.0.0.1", echo, "", policy, &tty);
+            let e = tokio::time::timeout(Duration::from_secs(10), r)
+                .await
+                .expect("asked again");
+            assert!(e.err().unwrap().contains("Cancelled"));
+        }
+        let text: Vec<u8> = seen.drain().flatten().collect();
+        let asked = String::from_utf8_lossy(&text).matches("Verification code").count();
+        assert_eq!(asked, 5);
+    });
+}
+
 /// "Duplicate over this connection": one sign-in with a second factor, a PTY
 /// of its own per tab, and either tab can close while the other keeps its
 /// shell, SFTP and the forwards. Once the connection is gone, a new one (with

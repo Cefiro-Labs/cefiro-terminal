@@ -8,7 +8,7 @@
 //! right click open a menu with the rest: other console modes, splits, start
 //! and connect, snapshots and CD/DVD media (in a sheet, [`guest_sheet`]),
 //! SPICE in Remote Viewer (through the gateway when there is one), save as a
-//! linked profile, and reboot / shut down after a confirmation naming the
+//! linked profile, and restart / shut down after a confirmation naming the
 //! machine, its ID and its node.
 //!
 //! A refresh shows the list as soon as the inventory is read and fills in
@@ -25,7 +25,7 @@ use std::time::Duration;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 
-use crate::dashboard::{Outcome, Refresh, Row, Rows, UntrustedPrompt};
+use crate::dashboard::{self, MORE_BTN, Outcome, Refresh, Row, Rows, UntrustedPrompt};
 use crate::menu::{Entry, context_menu_at};
 use crate::profiles::{Profile, ProfileKind, Store, new_id};
 use crate::proxmox::{
@@ -35,10 +35,9 @@ use crate::proxmox::{
 };
 use crate::session::Link;
 use crate::text_input::{InputEvent, TextInput};
-use crate::theme::{
-    Rgb, accent_text, ensure_min_contrast, hairline, hairline_strong, mono_font, surface_elevated, theme, to_hsla,
-};
+use crate::theme::{mono_font, theme, to_hsla, tone_text};
 use crate::ui::ButtonKind;
+use crate::ui::OneLine;
 
 pub enum ProxmoxViewEvent {
     OpenMachine { target: Box<ProxmoxTarget>, in_split: bool },
@@ -154,11 +153,8 @@ fn section_of(r: &ProxmoxResource) -> StatusFilter {
     }
 }
 
-/// Widths of the fixed columns of a machine row, so rows line up.
+/// Width of the node's column in a cluster; the dashboards share the others.
 const NODE_COL_W: f32 = 110.;
-const STATE_COL_W: f32 = 124.;
-const ACTION_COL_W: f32 = 160.;
-const MORE_BTN: f32 = 28.;
 
 pub struct ProxmoxView {
     /// The window it is in, only to give the focus to its fields.
@@ -196,28 +192,10 @@ pub struct ProxmoxView {
 
 fn fmt_mem(used: Option<u64>, max: Option<u64>) -> Option<String> {
     let max = max.filter(|&m| m > 0)?;
-    let gib = |b: u64| b as f64 / (1024.0 * 1024.0 * 1024.0);
-    let mib = |b: u64| b as f64 / (1024.0 * 1024.0);
-    let fmt = |b: u64| {
-        if b >= 1024 * 1024 * 1024 {
-            format!("{:.1} GB", gib(b))
-        } else {
-            format!("{:.0} MB", mib(b))
-        }
-    };
+    use crate::units::size;
     match used {
-        Some(u) if u > 0 => Some(format!("{} / {}", fmt(u), fmt(max))),
-        _ => Some(fmt(max)),
-    }
-}
-
-fn video_badge_color(tag: VideoTag, t: &crate::theme::Theme) -> Rgb {
-    match tag {
-        VideoTag::Serial | VideoTag::SerialHeadless | VideoTag::LxcTerminal | VideoTag::NodeShell => t.accent,
-        VideoTag::NovncAndSerial => t.ansi[2],
-        VideoTag::NovncQxl => t.ansi[3],
-        VideoTag::NoConsole | VideoTag::Template => t.ansi[1],
-        VideoTag::Novnc | VideoTag::AutoUnknown => t.foreground,
+        Some(u) if u > 0 => Some(format!("{} / {}", size(u), size(max))),
+        _ => Some(size(max)),
     }
 }
 
@@ -230,7 +208,7 @@ fn machine_meta(res: &ProxmoxResource) -> String {
     }
     if res.state() == GuestState::Running {
         if let Some(cpu) = res.cpu {
-            parts.push(format!("CPU {:.0}%", cpu * 100.0));
+            parts.push(format!("CPU {}", crate::units::percent((cpu * 100.0).round())));
         }
         if let Some(mem) = fmt_mem(res.mem, res.maxmem) {
             parts.push(format!("RAM {mem}"));
@@ -248,7 +226,7 @@ fn busy_label(action: PowerAction) -> &'static str {
         PowerAction::Start => tr!("Starting…"),
         PowerAction::Resume => tr!("Resuming…"),
         PowerAction::Shutdown => tr!("Shutting down…"),
-        PowerAction::Reboot => tr!("Rebooting…"),
+        PowerAction::Reboot => tr!("Restarting…"),
     }
 }
 
@@ -334,7 +312,7 @@ impl ProxmoxView {
     }
 
     pub fn new(target: ProxmoxTarget, link: Link, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let search = cx.new(|cx| TextInput::new(tr!("Filter by name, VMID, node or video…"), cx));
+        let search = cx.new(|cx| TextInput::new(tr!("Filter"), cx));
         let secret_ph = match target.auth {
             ProxmoxAuth::ApiToken => tr!("API token secret"),
             ProxmoxAuth::Password => tr!("Password"),
@@ -742,15 +720,15 @@ impl ProxmoxView {
                             if auto_connect {
                                 v.open_console(&res, ConsoleKind::Auto, false, cx);
                             } else {
-                                v.show_notice(tr!("Started “{}”.", res.name), cx);
+                                v.show_notice(tr!("Started “{}”", res.name), cx);
                             }
                         }
                         PowerAction::Shutdown => {
-                            v.show_notice(tr!("Sent shutdown signal to “{}”.", res.name), cx);
+                            v.show_notice(tr!("Sent shutdown signal to “{}”", res.name), cx);
                             v.refresh(cx);
                         }
                         PowerAction::Reboot => {
-                            v.show_notice(tr!("Rebooting “{}”…", res.name), cx);
+                            v.show_notice(tr!("Restarting “{}”…", res.name), cx);
                             v.refresh(cx);
                         }
                     },
@@ -834,7 +812,7 @@ impl ProxmoxView {
         cx.notify();
     }
 
-    /// Shut down or reboot `res` once the user confirms it in an alert that
+    /// Shut down or restart `res` once the user confirms it in an alert that
     /// names the machine, its ID and its node (other actions run directly).
     fn confirm_power(
         &mut self,
@@ -857,14 +835,14 @@ impl ProxmoxView {
                 tr!("Shut down"),
             ),
             PowerAction::Reboot => (
-                tr!("Reboot “{}”?", res.name),
+                tr!("Restart “{}”?", res.name),
                 tr!(
                     "Proxmox will restart {kind} {vmid} on node {node}. Open consoles to it will be disconnected.",
                     kind = kind,
                     vmid = vmid,
                     node = node
                 ),
-                tr!("Reboot"),
+                tr!("Restart"),
             ),
             PowerAction::Start | PowerAction::Resume => return self.trigger_power(res, action, false, cx),
         };
@@ -1024,7 +1002,7 @@ impl ProxmoxView {
                     Ok(()) => {
                         v.saved_vmids.insert(key);
                         cx.emit(ProxmoxViewEvent::ProfilesChanged);
-                        v.show_notice(tr!("Saved profile “{}”.", name), cx);
+                        v.show_notice(tr!("Saved as connection “{}”", name), cx);
                     }
                     Err(e) => v.dashboard.error = Some(tr!("Couldn't save: {e}", e = e)),
                 }
@@ -1056,13 +1034,14 @@ impl ProxmoxView {
             None if unknown => (Some(to_hsla(t.ansi[3])), tr!("Unknown")),
             None => (None, tr!("Stopped")),
         };
-        let badge_col = to_hsla(video_badge_color(res.probe.tag, t));
+        // What it opens is a fact; only that it opens nothing is a warning.
+        let tone = (res.probe.tag == VideoTag::NoConsole).then_some(t.ansi[3]);
 
         // The one visible action; inert while a power action runs.
         let action: AnyElement = if !compat {
             div()
                 .id(id("na"))
-                .text_size(px(11.5))
+                .text_size(px(12.))
                 .text_color(muted)
                 .child(tr!("Not connectable"))
                 .when(!res.probe.detail.is_empty(), |d| {
@@ -1073,7 +1052,7 @@ impl ProxmoxView {
             let mode = res.probe.primary.map(ResolvedConsole::label).unwrap_or("Auto");
             let b = crate::ui::btn(id("con"), tr!("Connect · {mode}", mode = mode), ButtonKind::Secondary);
             if busy.is_some() {
-                b.opacity(0.55).cursor_default().into_any_element()
+                crate::ui::disabled(b).into_any_element()
             } else {
                 let r = res.clone();
                 b.tooltip(crate::ui::tooltip(tr!("⌥-click opens it in a split")))
@@ -1097,7 +1076,7 @@ impl ProxmoxView {
                 ButtonKind::Secondary,
             );
             if busy.is_some() {
-                b.opacity(0.55).cursor_default().into_any_element()
+                crate::ui::disabled(b).into_any_element()
             } else {
                 let r = res.clone();
                 b.on_click(cx.listener(move |v, _, _, cx| {
@@ -1125,19 +1104,7 @@ impl ProxmoxView {
             div().flex_none().w(px(MORE_BTN)).into_any_element()
         };
 
-        div()
-            .id(id("vm"))
-            .flex_none()
-            .min_h(px(56.))
-            .px(px(8.))
-            .flex()
-            .items_center()
-            .gap(px(12.))
-            .border_b_1()
-            .border_color(hairline(t))
-            .when(menu_here, |d| d.bg(to_hsla(t.surface_hover).opacity(0.6)))
-            .hover(|d| d.bg(to_hsla(t.surface_hover).opacity(0.6)))
-            .when(!compat, |d| d.opacity(0.65))
+        dashboard::machine(id("vm"), menu_here)
             .when(compat, |d| {
                 d.on_mouse_down(
                     MouseButton::Right,
@@ -1152,74 +1119,24 @@ impl ProxmoxView {
                     }),
                 )
             })
-            .child(
-                div()
-                    .flex_grow()
-                    .flex_basis(px(160.))
-                    .min_w(px(64.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(13.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(to_hsla(t.foreground))
-                                    .child(res.name.clone()),
-                            )
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .px(px(6.))
-                                    .py(px(1.))
-                                    .rounded(px(5.))
-                                    .bg(to_hsla(t.background))
-                                    .border_1()
-                                    .border_color(badge_col.opacity(0.35))
-                                    .font_family(mono_font())
-                                    .text_size(px(10.5))
-                                    .text_color(badge_col)
-                                    .child(res.probe.tag.badge()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .truncate()
-                            .text_size(px(11.5))
-                            .text_color(muted)
-                            .child(machine_meta(res)),
-                    ),
-            )
+            .child(dashboard::machine_name(
+                res.name.clone(),
+                crate::ui::badge(t, res.probe.tag.badge(), tone),
+                machine_meta(res),
+                compat,
+            ))
             .when(show_node, |d| {
                 d.child(
                     div()
                         .w(px(NODE_COL_W))
-                        .min_w_0()
-                        .truncate()
+                        .one_line(res.node.clone())
                         .font_family(mono_font())
-                        .text_size(px(12.))
-                        .text_color(muted)
-                        .child(res.node.clone()),
+                        .text_size(px(11.))
+                        .text_color(muted),
                 )
             })
             .child(
-                div()
-                    .id(id("state"))
-                    .w(px(STATE_COL_W))
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .gap(px(7.))
-                    .text_size(px(12.))
-                    .child(crate::ui::status_dot(dot, 8.))
-                    .child(div().min_w_0().truncate().child(state))
+                dashboard::machine_state(id("state"), dot, state)
                     .when(busy == Some(PowerAction::Start), |d| {
                         d.tooltip(crate::ui::tooltip(tr!("Starting… waiting for VM to boot")))
                     })
@@ -1229,7 +1146,7 @@ impl ProxmoxView {
                         )))
                     }),
             )
-            .child(div().flex_none().w(px(ACTION_COL_W)).flex().justify_end().child(action))
+            .child(dashboard::machine_action(action))
             .child(more)
             .into_any_element()
     }
@@ -1321,9 +1238,9 @@ impl ProxmoxView {
             items.push(
                 Entry::item(
                     if paused {
-                        tr!("Resume & connect")
+                        tr!("Resume and connect")
                     } else {
-                        tr!("Start & connect")
+                        tr!("Start and connect")
                     },
                     vm_action(&view, res, move |v, r, _, cx| v.trigger_power(r, act, true, cx)),
                 )
@@ -1362,13 +1279,13 @@ impl ProxmoxView {
                         v.open_guest_sheet(r, guest_sheet::Page::Media, w, cx)
                     }),
                 )
-                .icon("folder")
+                .icon("disc")
                 .enabled(!busy),
             );
         }
         items.push(Entry::Separator);
         let save = Entry::item(
-            tr!("Save as profile"),
+            tr!("Save as connection"),
             vm_action(&view, res, |v, r, _, cx| v.save_as_machine_profile(&r, cx)),
         )
         .icon("plus");
@@ -1383,7 +1300,7 @@ impl ProxmoxView {
             items.extend([
                 Entry::Separator,
                 Entry::item(
-                    tr!("Reboot…"),
+                    tr!("Restart…"),
                     vm_action(&view, res, |v, r, w, cx| v.confirm_power(r, PowerAction::Reboot, w, cx)),
                 )
                 .icon("refresh")
@@ -1406,8 +1323,6 @@ impl ProxmoxView {
 impl Render for ProxmoxView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme();
-        let accent = to_hsla(t.accent);
-        let muted = to_hsla(t.muted);
 
         // Header data from the live snapshot (or the target before it loads):
         // topology text and dot, quorum, nodes and the node for "Node shell".
@@ -1443,12 +1358,14 @@ impl Render for ProxmoxView {
                     };
                     let ok = quorate.unwrap_or(true) && online_n > 0;
                     let quorum = quorate.map(|q| {
-                        let (text, color) = if q {
-                            (tr!("Quorum OK"), t.ansi[2])
+                        if q {
+                            div().child(tr!("Quorum OK"))
                         } else {
-                            (tr!("No quorum"), t.ansi[3])
-                        };
-                        (text, to_hsla(ensure_min_contrast(color, t.surface, 4.5)))
+                            div()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(tone_text(t.ansi[3], t))
+                                .child(tr!("No quorum"))
+                        }
                     });
                     let shell_node = self
                         .node_filter
@@ -1481,12 +1398,7 @@ impl Render for ProxmoxView {
             .as_ref()
             .map(|s| s.active_host.as_str())
             .unwrap_or(self.target.host.as_str());
-        let subtitle = format!(
-            "https://{}:{active_port} · {}",
-            active_host,
-            self.target.user,
-            active_port = self.target.port
-        );
+        let address = format!("https://{active_host}:{}", self.target.port);
 
         let pending_probes = self
             .snapshot
@@ -1509,119 +1421,73 @@ impl Render for ProxmoxView {
             && self.snapshot.is_some()
             && !self.dashboard.needs_secret
             && !self.dashboard.needs_code;
-        let header = div()
-            .flex_none()
-            .px(px(22.))
-            .pt(px(16.))
-            .pb(px(14.))
-            .border_b_1()
-            .border_color(hairline(t))
-            .bg(to_hsla(t.surface).opacity(0.65))
-            .flex()
-            .items_center()
-            .gap(px(12.))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(5.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(10.))
-                            .child(crate::ui::icon("proxmox", 16., accent_text(t)))
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(15.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(to_hsla(t.foreground))
-                                    .child(self.target.label()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_x(px(6.))
-                            .gap_y(px(2.))
-                            .text_size(px(12.))
-                            .text_color(muted)
-                            .child(crate::ui::status_dot(topo_dot, 7.))
-                            .child(topology)
-                            .when_some(quorum, |d, (text, color)| {
-                                d.child("·")
-                                    .child(div().font_weight(FontWeight::MEDIUM).text_color(color).child(text))
-                            })
-                            .child("·")
-                            .child(div().font_family(mono_font()).text_size(px(11.5)).child(subtitle))
-                            .when(pending_probes > 0, |d| {
-                                d.child("·").child(tr!("detecting consoles ({n} left)…", n = pending_probes))
-                            }),
-                    ),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(
-                        crate::ui::btn_icon(
-                            "pve-refresh",
-                            "refresh",
-                            if self.dashboard.loading {
-                                tr!("Loading…")
-                            } else {
-                                tr!("Refresh")
-                            },
-                            ButtonKind::Ghost,
-                        )
-                        .when(self.dashboard.loading, |d| d.opacity(0.55).cursor_default())
-                        .tooltip(crate::ui::tooltip(match refresh_tip {
-                            Some(tip) => tr!("{} · ⌥-click also reads every console again", tip),
-                            None => tr!("⌥-click also reads every console again").to_string(),
-                        }))
-                        .on_click(cx.listener(|v, ev: &ClickEvent, _, cx| {
-                            if v.dashboard.loading {
-                                return;
-                            }
-                            // Console detections are kept a few minutes; ⌥ drops them.
-                            if ev.modifiers().alt
-                                && let Some(snap) = &mut v.snapshot
-                            {
-                                snap.probes = Default::default();
-                            }
-                            v.refresh(cx);
+        // Every fact apart, so the space around each "·" is the same.
+        let mut facts: Vec<Div> = topology.split(" · ").map(|f| div().one_line(f.to_string())).collect();
+        facts.extend(quorum);
+        facts.push(dashboard::mono_fact(address));
+        let user = self.target.user.trim();
+        if !user.is_empty() {
+            facts.push(dashboard::mono_fact(user.to_string()));
+        }
+        if pending_probes > 0 {
+            facts.push(div().one_line(tr!("detecting consoles ({n} left)…", n = pending_probes)));
+        }
+        let loading = self.dashboard.loading;
+        let refresh = crate::ui::btn_icon(
+            "pve-refresh",
+            "refresh",
+            if loading { tr!("Loading…") } else { tr!("Refresh") },
+            ButtonKind::Ghost,
+        )
+        .on_click(cx.listener(|v, ev: &ClickEvent, _, cx| {
+            if v.dashboard.loading {
+                return;
+            }
+            // Console detections are kept a few minutes; ⌥ drops them.
+            if ev.modifiers().alt
+                && let Some(snap) = &mut v.snapshot
+            {
+                snap.probes = Default::default();
+            }
+            v.refresh(cx);
+        }));
+        let buttons = div()
+            .child(crate::ui::with_tip(
+                refresh,
+                loading,
+                match refresh_tip {
+                    Some(tip) => tr!("{} · ⌥-click also reads every console again", tip),
+                    None => tr!("⌥-click also reads every console again").to_string(),
+                },
+            ))
+            .when(signed_in, |d| {
+                d.child(
+                    crate::ui::icon_btn("pve-sign-out", "log-out", 28., false)
+                        .tooltip(crate::ui::tooltip(tr!(
+                            "Sign out: forget this sign-in (the next one asks for the password, and the code with 2FA)"
+                        )))
+                        .on_click(cx.listener(|v, _, _, cx| v.sign_out(cx))),
+                )
+            })
+            .when_some(default_shell_node, |d, n| {
+                d.child(
+                    crate::ui::btn_icon("pve-node-shell", "terminal", tr!("Node shell"), ButtonKind::Secondary)
+                        .tooltip(crate::ui::tooltip(tr!(
+                            "Shell on {node} · ⌥-click opens it in a split",
+                            node = n
+                        )))
+                        .on_click(cx.listener(move |v, ev: &ClickEvent, _, cx| {
+                            v.open_node_shell(n.clone(), ev.modifiers().alt, cx);
                         })),
-                    )
-                    .when(signed_in, |d| {
-                        d.child(
-                            crate::ui::icon_btn("pve-sign-out", "lock", 28., false)
-                                .tooltip(crate::ui::tooltip(tr!(
-                                    "Sign out: forget this sign-in (the next one asks for the password, and the code with 2FA)"
-                                )))
-                                .on_click(cx.listener(|v, _, _, cx| v.sign_out(cx))),
-                        )
-                    })
-                    .when_some(default_shell_node, |d, n| {
-                        d.child(
-                            crate::ui::btn_icon("pve-node-shell", "terminal", tr!("Node shell"), ButtonKind::Secondary)
-                                .tooltip(crate::ui::tooltip(tr!(
-                                    "Shell on {node} · ⌥-click opens it in a split",
-                                    node = n
-                                )))
-                                .on_click(cx.listener(move |v, ev: &ClickEvent, _, cx| {
-                                    v.open_node_shell(n.clone(), ev.modifiers().alt, cx);
-                                })),
-                        )
-                    }),
-            );
+                )
+            });
+        let header = dashboard::header(
+            "proxmox",
+            self.target.label(),
+            None,
+            dashboard::facts(topo_dot, facts),
+            buttons,
+        );
 
         // The menu of a machine that is still listed (it closes otherwise).
         let list_shown =
@@ -1648,74 +1514,17 @@ impl Render for ProxmoxView {
 
         // Body: Untrusted cert prompt, secret prompt, loading spinner, or live machine list.
         let body: AnyElement = if let Some(u) = &self.dashboard.untrusted {
-            let warn_col = to_hsla(if u.changed { t.ansi[1] } else { t.ansi[3] });
-            div()
-                .flex_1()
-                .flex()
-                .items_center()
-                .justify_center()
-                .p(px(24.))
-                .child(
-                    div()
-                        .w(px(500.))
-                        .max_w(relative(0.95))
-                        .p(px(20.))
-                        .rounded(px(12.))
-                        .bg(surface_elevated(t))
-                        .border_1()
-                        .border_color(hairline_strong(t))
-                        .flex()
-                        .flex_col()
-                        .gap(px(12.))
-                        .child(
-                            div()
-                                .text_size(px(14.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(warn_col)
-                                .child(if u.changed {
-                                    tr!("The Proxmox server certificate has changed!")
-                                } else {
-                                    tr!("Untrusted Proxmox certificate")
-                                }),
-                        )
-                        .child(div().text_size(px(12.5)).text_color(muted).child(if u.changed {
-                            tr!(
-                                "Server {id} presented a different TLS certificate. Only trust it if you regenerated it.",
-                                id = u.key_id
-                            )
-                        } else {
-                            tr!(
-                                "Server {id} uses a self-signed certificate. Verify its SHA-256 fingerprint before trusting it.",
-                                id = u.key_id
-                            )
-                        }))
-                        .child(
-                            div()
-                                .p(px(10.))
-                                .rounded(px(7.))
-                                .bg(to_hsla(t.background))
-                                .border_1()
-                                .border_color(hairline(t))
-                                .font_family(mono_font())
-                                .text_size(px(11.5))
-                                .child(u.fingerprint.clone()),
-                        )
-                        .child(
-                            div().flex().justify_end().gap(px(8.)).child(
-                                crate::ui::btn(
-                                    "pve-dash-trust",
-                                    tr!("Trust certificate"),
-                                    if u.changed {
-                                        ButtonKind::Danger
-                                    } else {
-                                        ButtonKind::Primary
-                                    },
-                                )
-                                .on_click(cx.listener(|v, _, _, cx| v.trust_cert_and_retry(cx))),
-                            ),
-                        ),
-                )
-                .into_any_element()
+            dashboard::certificate_prompt(
+                u,
+                if u.changed {
+                    tr!("The Proxmox server certificate has changed")
+                } else {
+                    tr!("Untrusted Proxmox certificate")
+                },
+                "pve-dash-trust",
+                cx.listener(|v, _, _, cx| v.trust_cert_and_retry(cx)),
+            )
+            .into_any_element()
         } else if self.dashboard.needs_secret {
             let label = match self.target.auth {
                 ProxmoxAuth::ApiToken => tr!("API token secret"),
@@ -1723,64 +1532,26 @@ impl Render for ProxmoxView {
             };
             // Saving is offered where there is a profile to keep it for.
             let can_save = self.keychain_target().is_some();
-            div()
-                .flex_1()
-                .flex()
-                .items_center()
-                .justify_center()
-                .p(px(24.))
+            dashboard::centered()
                 .child(
-                    div()
-                        .w(px(440.))
-                        .max_w(relative(0.95))
-                        .p(px(20.))
-                        .rounded(px(12.))
-                        .bg(surface_elevated(t))
-                        .border_1()
-                        .border_color(hairline_strong(t))
-                        .flex()
-                        .flex_col()
-                        .gap(px(12.))
-                        .child(
-                            div()
-                                .text_size(px(14.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(tr!("Sign in to Proxmox")),
-                        )
-                        .child(div().text_size(px(12.)).text_color(muted).child(label))
-                        .child(self.secret_input.clone())
+                    dashboard::prompt_card(440.)
+                        .child(dashboard::prompt_title(tr!("Sign in to Proxmox")))
+                        .child(crate::ui::field(label, self.secret_input.clone()))
                         .when(can_save, |d| {
                             d.child(
-                                div()
-                                    .id("pve-dash-save-sec")
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.))
-                                    .cursor_pointer()
-                                    .text_size(px(12.))
-                                    .on_click(cx.listener(|v, _, _, cx| {
-                                        v.save_secret = !v.save_secret;
-                                        cx.notify();
-                                    }))
-                                    .child(
-                                        div()
-                                            .size(px(16.))
-                                            .rounded(px(4.))
-                                            .border_1()
-                                            .border_color(if self.save_secret { accent } else { hairline_strong(t) })
-                                            .when(self.save_secret, |d| {
-                                                d.bg(accent)
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .child(crate::ui::icon("check", 10., crate::theme::on_accent(t)))
-                                            }),
-                                    )
-                                    .child(tr!("Save in the macOS Keychain")),
+                                crate::ui::checkbox(
+                                    "pve-dash-save-sec",
+                                    self.save_secret,
+                                    tr!("Save in the macOS Keychain"),
+                                )
+                                .on_click(cx.listener(|v, _, _, cx| {
+                                    v.save_secret = !v.save_secret;
+                                    cx.notify();
+                                })),
                             )
                         })
                         .child(
-                            div().flex().justify_end().child(
+                            dashboard::prompt_buttons().child(
                                 crate::ui::btn("pve-dash-login", tr!("Connect"), ButtonKind::Primary)
                                     .on_click(cx.listener(|v, _, _, cx| v.submit_secret(cx))),
                             ),
@@ -1788,71 +1559,36 @@ impl Render for ProxmoxView {
                 )
                 .into_any_element()
         } else if self.dashboard.needs_code {
-            div()
-                .flex_1()
-                .flex()
-                .items_center()
-                .justify_center()
-                .p(px(24.))
+            dashboard::centered()
                 .child(
-                    div()
-                        .w(px(440.))
-                        .max_w(relative(0.95))
-                        .p(px(20.))
-                        .rounded(px(12.))
-                        .bg(surface_elevated(t))
-                        .border_1()
-                        .border_color(hairline_strong(t))
-                        .flex()
-                        .flex_col()
-                        .gap(px(12.))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(8.))
-                                .child(crate::ui::icon("shield", 15., accent_text(t)))
-                                .child(
-                                    div()
-                                        .text_size(px(14.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child(tr!("Two-factor authentication")),
-                                ),
-                        )
-                        .child(div().text_size(px(12.)).text_color(muted).child(tr!(
+                    dashboard::prompt_card(440.)
+                        .child(dashboard::prompt_title(tr!("Two-factor authentication")))
+                        .child(div().text_color(to_hsla(t.muted)).child(tr!(
                             "{user} has two-factor authentication. Enter the code from the authenticator app, or a recovery code.",
                             user = self.target.user
                         )))
                         .child(self.code_input.clone())
                         .child(
-                            div()
-                                .flex()
-                                .justify_end()
-                                .gap(px(8.))
+                            dashboard::prompt_buttons()
                                 .child(
                                     crate::ui::btn("pve-code-cancel", tr!("Sign in again"), ButtonKind::Secondary)
                                         .on_click(cx.listener(|v, _, _, cx| v.sign_out(cx))),
                                 )
                                 .child(
                                     crate::ui::btn("pve-code-ok", tr!("Verify"), ButtonKind::Primary)
-                                        .when(self.dashboard.loading, |b| b.opacity(0.55).cursor_default())
                                         .on_click(cx.listener(|v, _, _, cx| {
                                             if !v.dashboard.loading {
                                                 v.submit_code(cx);
                                             }
-                                        })),
+                                        }))
+                                        .when(loading, crate::ui::disabled),
                                 ),
                         ),
                 )
                 .into_any_element()
-        } else if self.snapshot.is_none() && self.dashboard.loading {
-            div()
-                .flex_1()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(13.))
-                .text_color(muted)
+        } else if self.snapshot.is_none() && loading {
+            dashboard::centered()
+                .text_color(to_hsla(t.muted))
                 .child(tr!("Loading VMs and containers from Proxmox…"))
                 .into_any_element()
         } else if let Some(snap) = &self.snapshot {
@@ -1916,11 +1652,11 @@ impl Render for ProxmoxView {
             }
             let mut rows = Vec::new();
             for (title, machines) in [
-                (tr!("READY TO CONNECT ({n})", n = running_rows.len()), running_rows),
-                (tr!("STOPPED ({n})", n = stopped_rows.len()), stopped_rows),
-                (tr!("UNKNOWN STATE ({n})", n = unknown_rows.len()), unknown_rows),
+                (tr!("Running ({n})", n = running_rows.len()), running_rows),
+                (tr!("Stopped ({n})", n = stopped_rows.len()), stopped_rows),
+                (tr!("Unknown ({n})", n = unknown_rows.len()), unknown_rows),
                 (
-                    tr!("INCOMPATIBLE / TEMPLATES ({n})", n = incompat_rows.len()),
+                    tr!("Incompatible / templates ({n})", n = incompat_rows.len()),
                     incompat_rows,
                 ),
             ] {
@@ -1931,16 +1667,16 @@ impl Render for ProxmoxView {
             }
             if rows.is_empty() {
                 rows.push(Row::Empty(if no_guests {
-                    tr!("No VMs or containers on this server.")
+                    tr!("No VMs or containers on this server")
                 } else {
-                    tr!("No matching machines.")
+                    tr!("No matching machines")
                 }));
             }
             self.rows.show(&rows);
 
             // Cluster node chips (only shown in cluster mode).
             let node_bar = is_cluster.then(|| {
-                let mut bar = div().flex().flex_wrap().items_center().gap(px(6.)).child(
+                let mut bar = dashboard::chips().child(
                     crate::ui::chip(
                         "pve-node-all",
                         tr!("All nodes ({n})", n = cluster_nodes.len()),
@@ -1957,7 +1693,7 @@ impl Render for ProxmoxView {
                     let label = if !n.online {
                         format!("{} ({})", n.name, tr!("offline"))
                     } else if let Some(cpu) = n.cpu {
-                        format!("{} · {:.0}%", n.name, cpu * 100.0)
+                        format!("{} · {}", n.name, crate::units::percent((cpu * 100.0).round()))
                     } else {
                         n.name.clone()
                     };
@@ -1971,23 +1707,9 @@ impl Render for ProxmoxView {
                 bar
             });
 
-            // Filters stay put above the list while it scrolls.
-            let toolbar = div()
-                .flex_none()
-                .px(px(22.))
-                .pt(px(12.))
-                .pb(px(10.))
-                .flex()
-                .flex_col()
-                .gap(px(8.))
-                .border_b_1()
-                .border_color(hairline(t))
+            let toolbar = dashboard::toolbar()
                 .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(6.))
+                    dashboard::chips()
                         .child(
                             crate::ui::chip(
                                 "pve-st-all",
@@ -2058,16 +1780,16 @@ impl Render for ProxmoxView {
                     Some(Row::Machine(at)) => {
                         let machine = v.snapshot.as_ref().and_then(|s| s.resources.get(*at));
                         let row = machine.map(|r| v.render_machine_row(r, is_cluster, cx));
-                        crate::dashboard::list_row().children(row)
+                        dashboard::machine_row().children(row)
                     }
-                    Some(row) => crate::dashboard::plain_row(row),
+                    Some(row) => dashboard::plain_row(row),
                     None => div(),
                 })
                 .into_any_element()
             })
             .flex_1()
             .min_h_0()
-            .pb(px(14.));
+            .pb(px(16.));
             div()
                 .flex_1()
                 .min_h_0()
@@ -2077,29 +1799,14 @@ impl Render for ProxmoxView {
                 .child(list)
                 .into_any_element()
         } else {
-            div()
-                .flex_1()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap(px(10.))
-                .p(px(24.))
-                .child(
-                    div()
-                        .text_size(px(13.))
-                        .text_color(muted)
-                        .child(tr!("Couldn't connect to Proxmox.")),
-                )
-                .child(
-                    crate::ui::btn("pve-retry-empty", tr!("Retry"), ButtonKind::Primary)
-                        .on_click(cx.listener(|v, _, _, cx| v.refresh(cx))),
-                )
-                .child(
-                    crate::ui::btn("pve-sign-in", tr!("Sign in again"), ButtonKind::Secondary)
-                        .on_click(cx.listener(|v, _, _, cx| v.sign_out(cx))),
-                )
-                .into_any_element()
+            dashboard::no_answer(
+                tr!("Couldn't connect to Proxmox."),
+                crate::ui::btn("pve-sign-in", tr!("Sign in again"), ButtonKind::Secondary)
+                    .on_click(cx.listener(|v, _, _, cx| v.sign_out(cx))),
+                crate::ui::btn("pve-retry-empty", tr!("Retry"), ButtonKind::Primary)
+                    .on_click(cx.listener(|v, _, _, cx| v.refresh(cx))),
+            )
+            .into_any_element()
         };
 
         let notice_pill = self
@@ -2119,7 +1826,9 @@ impl Render for ProxmoxView {
             .text_color(to_hsla(t.foreground))
             .child(header)
             .child(body)
-            .when_some(self.dashboard.error.clone(), |d, e| d.child(crate::ui::error_bar(e)))
+            .when_some(self.dashboard.error.clone(), |d, e| {
+                d.child(crate::ui::error_bar(e).px(px(dashboard::PAGE_X)))
+            })
             .children(notice_pill)
             .children(menu)
     }
@@ -2189,9 +1898,9 @@ mod tests {
     fn memory_is_used_over_total() {
         assert_eq!(
             fmt_mem(Some(512 * 1024 * 1024), Some(1 << 31)).unwrap(),
-            "512 MB / 2.0 GB"
+            "512 MB / 2 GB"
         );
-        assert_eq!(fmt_mem(None, Some(1 << 30)).unwrap(), "1.0 GB");
+        assert_eq!(fmt_mem(None, Some(1 << 30)).unwrap(), "1 GB");
         assert_eq!(fmt_mem(Some(1), Some(0)), None);
     }
 
@@ -2199,7 +1908,7 @@ mod tests {
     fn meta_line_shows_usage_only_while_running() {
         assert_eq!(
             machine_meta(&vm("running")),
-            "VM · 101 · CPU 3% · RAM 512 MB / 2.0 GB · vga: std"
+            "VM · 101 · CPU 3% · RAM 512 MB / 2 GB · vga: std"
         );
         assert_eq!(machine_meta(&vm("stopped")), "VM · 101 · vga: std");
     }

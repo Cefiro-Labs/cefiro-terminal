@@ -748,7 +748,7 @@ pub fn run(cfg: DaemonConfig) -> Result<(), String> {
         return Ok(());
     };
     log(&msg!(
-        "starting the gateway VM ({} CPU, {} MiB)",
+        "starting the gateway VM ({} CPU, {} MB)",
         cfg.cpus,
         cfg.memory_mib
     ));

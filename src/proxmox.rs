@@ -339,7 +339,7 @@ impl ProxmoxAuth {
 
     pub fn label(self) -> &'static str {
         match self {
-            ProxmoxAuth::ApiToken => tr!("API Token"),
+            ProxmoxAuth::ApiToken => tr!("API token"),
             ProxmoxAuth::Password => tr!("Password"),
         }
     }
@@ -989,7 +989,7 @@ pub fn probe_for_node() -> ConsoleProbe {
         primary: Some(ResolvedConsole::Terminal),
         secondary: Some(ResolvedConsole::Novnc),
         tag: VideoTag::NodeShell,
-        detail: tr!("Proxmox host shell").into(),
+        detail: tr!("Node shell").into(),
         serial_device: None,
     }
 }

@@ -1,6 +1,7 @@
 //! Modal dialogs: the profile editor (a sheet with a title bar, a rail of the
-//! sections that apply to the protocol, an error bar pinned above the footer)
-//! and the folder dialog.
+//! sections that apply to the protocol, an error bar pinned above the footer),
+//! the pickers it opens on top (folder, theme, what a server runs) and the
+//! folder dialog.
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
@@ -17,16 +18,9 @@ use crate::profiles::{
 use crate::proxy::{Proxy, ProxyKind};
 use crate::script::Step;
 use crate::ssh::AuthMethod;
-
-fn fwd_placeholder(k: ForwardKind) -> &'static str {
-    match k {
-        ForwardKind::Local => "8080:localhost:80",
-        ForwardKind::Remote => "9000:localhost:3000",
-        ForwardKind::Dynamic => "1080",
-    }
-}
 use crate::text_input::{InputEvent, TextInput};
-use crate::theme::{color_by_name, theme, to_hsla};
+use crate::theme::{THEMES, Theme, color_by_name, is_light, theme, to_hsla};
+use crate::ui::{OneLine, SHEET_X, Stop, check_hint, checkbox, field, field_btn, field_hint, note};
 use crate::workspace::Workspace;
 
 const BAUDS: [u32; 8] = [9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600];
@@ -69,7 +63,7 @@ enum EditorTab {
 impl EditorTab {
     fn label(self) -> &'static str {
         match self {
-            EditorTab::General => "General",
+            EditorTab::General => tr!("General"),
             EditorTab::Network => tr!("Network"),
             EditorTab::Forwards => tr!("Forwarding"),
             EditorTab::Security => tr!("Security"),
@@ -178,19 +172,124 @@ impl Invalid {
     }
 }
 
-fn field(label: &'static str, child: impl IntoElement) -> Div {
+/// Between one field and the next.
+const FIELD_GAP: Pixels = px(16.);
+
+/// Check boxes that go together.
+fn checks() -> Div {
+    div().flex().flex_col().gap(px(8.))
+}
+
+/// Fields that share one explanation, under the last of them.
+fn noted(fields: impl IntoElement, text: impl Into<SharedString>) -> Div {
+    div().flex().flex_col().gap(px(6.)).child(fields).child(note(text))
+}
+
+/// A text field with its usual values as chips under it, which fill it in.
+fn preset_field(label: &'static str, input: &Entity<TextInput>, chips: impl IntoElement) -> Div {
+    field(
+        label,
+        div().flex().flex_col().gap(px(8.)).child(input.clone()).child(chips),
+    )
+}
+
+/// A text field with a [`field_btn`] on its right.
+fn with_button(input: &Entity<TextInput>, button: impl IntoElement) -> Div {
     div()
         .flex()
+        .items_center()
+        .gap(px(8.))
+        .child(div().flex_1().min_w_0().child(input.clone()))
+        .child(button)
+}
+
+/// What a server answered to a connection test that went well.
+fn test_answer(summary: &str, detail: Option<String>) -> Div {
+    let t = theme();
+    let green = to_hsla(t.ansi[2]);
+    div()
+        .p(px(12.))
+        .rounded(px(8.))
+        .bg(green.opacity(0.1))
+        .border_1()
+        .border_color(green.opacity(0.4))
+        .flex()
         .flex_col()
-        .gap(px(6.))
+        .gap(px(4.))
         .child(
             div()
-                .text_size(px(12.))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(to_hsla(theme().muted))
-                .child(label),
+                .text_size(px(13.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(crate::theme::tone_text(t.ansi[2], t))
+                .child(summary.to_string()),
         )
-        .child(child)
+        .children(detail.map(note))
+}
+
+/// The server a machine takes its host, credentials and gateway from.
+fn linked_server_note(srv: &Profile) -> Div {
+    let t = theme();
+    div()
+        .px(px(12.))
+        .py(px(8.))
+        .rounded(px(8.))
+        .bg(to_hsla(t.background))
+        .border_1()
+        .border_color(crate::theme::hairline(t))
+        .child(note(tr!(
+            "Inherits host, credentials and gateway from “{}” ({}).",
+            srv.name,
+            srv.subtitle()
+        )))
+}
+
+/// The frame of a field that opens a list to choose from, as tall as a text
+/// field; it takes the accent while the list is `open`.
+fn selector(id: &'static str, open: bool) -> Stateful<Div> {
+    let t = theme();
+    div()
+        .id(id)
+        .w_full()
+        .h(px(32.))
+        .px(px(10.))
+        .rounded(px(8.))
+        .bg(crate::theme::surface_input(t))
+        .border_1()
+        .border_color(if open {
+            to_hsla(t.accent)
+        } else {
+            crate::theme::hairline_strong(t)
+        })
+        .when(!open, |d| d.hover(|d| d.border_color(to_hsla(t.muted).opacity(0.6))))
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .cursor_pointer()
+}
+
+/// Title of a picker opened over the editor, and a line about what it lists.
+fn picker_header(title: &'static str, detail: Div) -> Div {
+    let t = theme();
+    div()
+        .flex_none()
+        .px(px(SHEET_X))
+        .pt(px(16.))
+        .pb(px(12.))
+        .border_b_1()
+        .border_color(crate::theme::hairline(t))
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .text_size(px(12.))
+        .text_color(to_hsla(t.muted))
+        .child(
+            div()
+                .text_size(px(15.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(to_hsla(t.foreground))
+                .child(title),
+        )
+        .child(detail)
 }
 
 fn close_modal(ws: &WeakEntity<Workspace>, window: &mut Window, cx: &mut App) {
@@ -220,7 +319,7 @@ fn missing_location() -> &'static str {
     tr!("Missing: choose another location")
 }
 
-/// Compact selector field showing the chosen folder path (or Root) and opening the tree picker.
+/// Selector field showing the chosen folder path (or Root) and opening the tree picker.
 /// A location that is gone shows as missing: it isn't the root.
 pub(crate) fn folder_selector_control<V: 'static>(
     id: &'static str,
@@ -242,84 +341,43 @@ pub(crate) fn folder_selector_control<V: 'static>(
     let path_label = path_label.or_else(|| missing.then(|| missing_location().into()));
     let has_folder = path_label.is_some();
 
-    div()
-        .id(id)
-        .w_full()
-        .h(px(34.))
-        .px(px(10.))
-        .rounded(px(8.))
-        .bg(crate::theme::surface_input(t))
-        .border_1()
-        .border_color(crate::theme::hairline_strong(t))
-        .hover(|d| d.border_color(to_hsla(t.accent).opacity(0.55)))
-        .flex()
-        .items_center()
-        .gap(px(8.))
-        .cursor_pointer()
+    let red = crate::theme::tone_text(t.ansi[1], t);
+
+    selector(id, false)
         .on_click(cx.listener(move |v, _, window, cx| on_open(v, window, cx)))
         .child(crate::ui::icon(
-            if selected.is_some_and(crate::profiles::is_gateway_id) && has_folder {
-                "gateway"
-            } else {
-                "folder"
-            },
+            groups
+                .iter()
+                .find(|g| Some(g.id.as_str()) == selected)
+                .and_then(|g| g.icon)
+                .unwrap_or("folder"),
             14.,
-            if missing {
-                to_hsla(t.ansi[1])
-            } else if has_folder {
-                to_hsla(t.accent)
-            } else {
-                to_hsla(t.muted)
-            },
+            if missing { red } else { to_hsla(t.muted) },
         ))
         .child(
             div()
                 .flex_1()
-                .min_w_0()
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_ellipsis()
+                .one_line(path_label.unwrap_or_else(|| tr!("Root (no folder)").into()))
                 .text_size(px(13.))
                 .text_color(if missing {
-                    to_hsla(t.ansi[1])
+                    red
                 } else if has_folder {
                     to_hsla(t.foreground)
                 } else {
                     to_hsla(t.muted)
-                })
-                .child(path_label.unwrap_or_else(|| tr!("Root (no folder)").into())),
+                }),
         )
         .when(has_folder && !missing, |d| {
             d.child(
-                div()
-                    .id(SharedString::from(format!("{id}-clear")))
-                    .flex_none()
-                    .size(px(20.))
-                    .rounded(px(5.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .hover(|d| d.bg(to_hsla(t.surface_hover)))
-                    .child(crate::ui::icon("close", 11., to_hsla(t.muted)))
-                    .on_click(cx.listener(move |v, _, _, cx| {
+                crate::ui::icon_btn(SharedString::from(format!("{id}-clear")), "close", 20., false).on_click(
+                    cx.listener(move |v, _, _, cx| {
                         cx.stop_propagation();
                         on_clear(v, cx);
-                    })),
+                    }),
+                ),
             )
         })
-        .child(
-            div()
-                .flex_none()
-                .px(px(7.))
-                .py(px(2.))
-                .rounded(px(5.))
-                .bg(to_hsla(t.surface_hover))
-                .text_size(px(11.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(to_hsla(t.foreground))
-                .child(tr!("Choose…")),
-        )
+        .child(crate::ui::icon("chevron-down", 12., to_hsla(t.muted)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -352,15 +410,17 @@ fn render_picker_branch<V: 'static>(
         let has_children = allowed.iter().any(|c| c.parent.as_deref() == Some(g.id.as_str()));
         let collapsed = picker.collapsed.contains(&g.id);
         let selected = picker.selected.as_deref() == Some(g.id.as_str());
-        let indent = (depth as f32) * 18.0;
+        let indent = (depth as f32) * 16.0;
         let id_toggle = g.id.clone();
         let id_pick = g.id.clone();
 
+        // A 12 px column, though the area to click is wider.
         let chevron: AnyElement = if has_children {
             div()
                 .id(SharedString::from(format!("fp-chev-{}", g.id)))
                 .flex_none()
-                .size(px(18.))
+                .size(px(20.))
+                .mx(px(-4.))
                 .rounded(px(4.))
                 .flex()
                 .items_center()
@@ -382,7 +442,7 @@ fn render_picker_branch<V: 'static>(
                 }))
                 .into_any_element()
         } else {
-            div().flex_none().size(px(18.)).into_any_element()
+            div().flex_none().size(px(12.)).into_any_element()
         };
 
         let row = div()
@@ -390,12 +450,12 @@ fn render_picker_branch<V: 'static>(
             .flex_none()
             .mx(px(8.))
             .pl(px(8. + indent))
-            .pr(px(10.))
+            .pr(px(8.))
             .h(px(32.))
-            .rounded(px(7.))
+            .rounded(px(6.))
             .flex()
             .items_center()
-            .gap(px(6.))
+            .gap(px(8.))
             .cursor_pointer()
             .when(selected, |d| d.bg(to_hsla(t.accent).opacity(0.16)))
             .when(!selected, |d| d.hover(|d| d.bg(to_hsla(t.surface_hover))))
@@ -411,14 +471,10 @@ fn render_picker_branch<V: 'static>(
             }))
             .child(chevron)
             .child(crate::ui::icon(
-                if crate::profiles::is_gateway_id(&g.id) {
-                    "gateway"
-                } else {
-                    "folder"
-                },
+                g.icon.unwrap_or("folder"),
                 14.,
-                if selected || !collapsed {
-                    to_hsla(t.accent)
+                if selected {
+                    crate::theme::accent_text(t)
                 } else {
                     to_hsla(t.muted)
                 },
@@ -426,20 +482,14 @@ fn render_picker_branch<V: 'static>(
             .child(
                 div()
                     .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
+                    .one_line(g.name.clone())
                     .text_size(px(13.))
-                    .font_weight(if selected {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::MEDIUM
-                    })
-                    .text_color(to_hsla(t.foreground))
-                    .child(g.name.clone()),
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(to_hsla(t.foreground)),
             )
-            .when(selected, |d| d.child(crate::ui::icon("check", 13., to_hsla(t.accent))));
+            .when(selected, |d| {
+                d.child(crate::ui::icon("check", 14., crate::theme::accent_text(t)))
+            });
 
         *tree = std::mem::replace(tree, div().id("tmp")).child(row);
 
@@ -506,9 +556,9 @@ pub(crate) fn render_folder_picker<V: 'static>(
                 .id("fp-root")
                 .flex_none()
                 .mx(px(8.))
-                .px(px(10.))
+                .px(px(8.))
                 .h(px(32.))
-                .rounded(px(7.))
+                .rounded(px(6.))
                 .flex()
                 .items_center()
                 .gap(px(8.))
@@ -529,7 +579,7 @@ pub(crate) fn render_folder_picker<V: 'static>(
                     "sidebar",
                     14.,
                     if root_selected {
-                        to_hsla(t.accent)
+                        crate::theme::accent_text(t)
                     } else {
                         to_hsla(t.muted)
                     },
@@ -538,11 +588,7 @@ pub(crate) fn render_folder_picker<V: 'static>(
                     div()
                         .flex_1()
                         .text_size(px(13.))
-                        .font_weight(if root_selected {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::MEDIUM
-                        })
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(to_hsla(t.foreground))
                         .child(tr!("Root")),
                 )
@@ -555,7 +601,7 @@ pub(crate) fn render_folder_picker<V: 'static>(
                     )
                 })
                 .when(root_selected, |d| {
-                    d.child(crate::ui::icon("check", 13., to_hsla(t.accent)))
+                    d.child(crate::ui::icon("check", 14., crate::theme::accent_text(t)))
                 }),
         );
 
@@ -576,8 +622,8 @@ pub(crate) fn render_folder_picker<V: 'static>(
     if allowed.is_empty() {
         tree = tree.child(
             div()
-                .px(px(18.))
-                .py(px(14.))
+                .px(px(SHEET_X))
+                .py(px(12.))
                 .text_size(px(12.))
                 .text_color(to_hsla(t.muted))
                 .child(tr!(
@@ -588,27 +634,10 @@ pub(crate) fn render_folder_picker<V: 'static>(
 
     let sheet = crate::ui::sheet_frame(420.)
         .id("folder-picker-dialog")
-        .child(
-            div()
-                .px(px(18.))
-                .pt(px(15.))
-                .pb(px(11.))
-                .border_b_1()
-                .border_color(crate::theme::hairline(t))
-                .flex()
-                .flex_col()
-                .gap(px(2.))
-                .child(div().text_size(px(14.5)).font_weight(FontWeight::SEMIBOLD).child(title))
-                .child(
-                    div()
-                        .text_size(px(11.5))
-                        .text_color(to_hsla(t.muted))
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .child(tr!("Destination: {dest_label}", dest_label = dest_label)),
-                ),
-        )
+        .child(picker_header(
+            title,
+            div().one_line(tr!("Destination: {dest_label}", dest_label = dest_label)),
+        ))
         .child(tree)
         .child(
             crate::ui::sheet_footer()
@@ -745,6 +774,101 @@ impl TrueNasPicker {
             .copied()
             .find(|&i| self.resources.get(i).is_some_and(|r| r.probe().compatible))
     }
+}
+
+/// The themes to choose from for the terminal of the connection.
+struct ThemePicker {
+    /// The name of a theme; empty is the app's.
+    selected: String,
+    filter: Entity<TextInput>,
+    scroll: ScrollHandle,
+    _sub: Subscription,
+}
+
+impl ThemePicker {
+    fn query(&self, cx: &App) -> String {
+        crate::palette::fold(self.filter.read(cx).text().trim())
+    }
+}
+
+/// Cards in a row of the theme picker.
+const THEME_COLS: usize = 3;
+
+/// A row of the theme picker.
+enum ThemeRow {
+    /// The app's theme, whichever it is.
+    App,
+    Heading(SharedString),
+    /// Up to [`THEME_COLS`] themes, with their place in [`THEMES`].
+    Cards(Vec<(usize, &'static Theme)>),
+}
+
+impl ThemeRow {
+    /// The names it offers; the app's is empty.
+    fn names(&self) -> Vec<&'static str> {
+        match self {
+            ThemeRow::App => vec![""],
+            ThemeRow::Heading(_) => Vec::new(),
+            ThemeRow::Cards(themes) => themes.iter().map(|(_, th)| th.name).collect(),
+        }
+    }
+}
+
+/// The app's theme, only without a `query`, and the themes that match it
+/// (folded), in the groups and the order of the gallery in Settings. The
+/// effect of a gradient counts too, as its card shows it.
+fn theme_rows(query: &str) -> Vec<ThemeRow> {
+    let (mut gradients, mut dark, mut light) = (Vec::new(), Vec::new(), Vec::new());
+    for (i, th) in THEMES.iter().enumerate() {
+        let gradient = th.gradient.and_then(crate::gradients::by_id);
+        let effect = gradient.map(|g| crate::palette::fold(crate::i18n::tr(g.effect_label)));
+        if !crate::palette::fold(th.name).contains(query) && !effect.is_some_and(|e| e.contains(query)) {
+            continue;
+        }
+        match gradient {
+            Some(_) => gradients.push((i, th)),
+            None if is_light(th) => light.push((i, th)),
+            None => dark.push((i, th)),
+        }
+    }
+    let mut rows = Vec::new();
+    if query.is_empty() {
+        rows.push(ThemeRow::App);
+    }
+    for (title, themes) in [
+        (tr!("Gradient themes · {}", gradients.len()).into(), gradients),
+        (tr!("Solid colors · dark").into(), dark),
+        (tr!("Solid colors · light").into(), light),
+    ] {
+        if !themes.is_empty() {
+            rows.push(ThemeRow::Heading(title));
+            rows.extend(themes.chunks(THEME_COLS).map(|c| ThemeRow::Cards(c.to_vec())));
+        }
+    }
+    rows
+}
+
+/// What Select takes in the theme picker: the `selected` theme while it is in
+/// one of its `rows`, otherwise the first one there; `None` if there is none.
+fn picked_theme(selected: &str, rows: &[ThemeRow]) -> Option<&'static str> {
+    let names: Vec<_> = rows.iter().flat_map(ThemeRow::names).collect();
+    names.iter().find(|n| **n == selected).or(names.first()).copied()
+}
+
+/// A theme in a line of text: its background with a dot of its accent.
+fn theme_swatch(th: &Theme) -> Div {
+    div()
+        .flex_none()
+        .w(px(24.))
+        .h(px(16.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(4.))
+        .border_1()
+        .border_color(crate::theme::hairline_strong(theme()))
+        .bg(to_hsla(th.background))
+        .child(div().size(px(6.)).rounded_full().bg(to_hsla(th.accent)))
 }
 
 /// The Proxmox or TrueNAS API an answer came from: a certificate, a test or
@@ -905,6 +1029,7 @@ pub struct ProfileEditor {
     rdp_h: Entity<TextInput>,
     rdp_folder: Entity<TextInput>,
     vnc_ssh_user: Entity<TextInput>,
+    theme_picker: Option<ThemePicker>,
     folder_picker: Option<FolderPicker>,
     /// Where the protocol pop-up menu is open (window coordinates).
     kind_menu: Option<Point<Pixels>>,
@@ -915,39 +1040,8 @@ pub struct ProfileEditor {
     _subs: Vec<Subscription>,
 }
 
-fn checkbox(id: &'static str, on: bool, label: &'static str) -> Stateful<Div> {
-    let t = theme();
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .gap(px(9.))
-        .cursor_pointer()
-        .text_size(px(12.5))
-        .child(
-            div()
-                .flex_none()
-                .size(px(17.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(5.))
-                .border_1()
-                .border_color(if on {
-                    to_hsla(t.accent)
-                } else {
-                    crate::theme::hairline_strong(t)
-                })
-                .when(on, |d| {
-                    d.bg(to_hsla(t.accent))
-                        .child(crate::ui::icon("check", 11., crate::theme::on_accent(t)))
-                }),
-        )
-        .child(label)
-}
-
-fn small_x(id: impl Into<ElementId>) -> Stateful<Div> {
-    crate::ui::icon_btn(id, "trash", 26., false)
+fn remove_btn(id: impl Into<ElementId>) -> Stateful<Div> {
+    crate::ui::icon_btn(id, "trash", 28., false)
 }
 
 fn proxy_placeholder(k: ProxyKind) -> &'static str {
@@ -1229,7 +1323,7 @@ impl ProfileEditor {
             jump: mk(tr!("bastion or user@bastion:22"), jump, cx),
             device: mk("/dev/cu.usbserial-…", device, cx),
             baud: mk("115200", baud, cx),
-            domain: mk(tr!("(optional) COMPANY"), domain, cx),
+            domain: mk(tr!("COMPANY (optional)"), domain, cx),
             proxmox_mode: pve_mode,
             proxmox_servers,
             proxmox_server_id: pve_server_id,
@@ -1268,7 +1362,7 @@ impl ProfileEditor {
             truenas_req_seq: 0,
             forwards: fwds
                 .iter()
-                .map(|f| (f.kind, mk(fwd_placeholder(f.kind), f.spec.clone(), cx)))
+                .map(|f| (f.kind, mk(f.kind.example(), f.spec.clone(), cx)))
                 .collect(),
             agent_forward,
             x11,
@@ -1329,7 +1423,7 @@ impl ProfileEditor {
             vnc,
             term: mk("xterm-256color", term, cx),
             startup: mk(
-                tr!("(optional) e.g. htop, tmux attach, cd ~/project && git status"),
+                tr!("htop, tmux attach, cd ~/project && git status"),
                 local.startup_command.clone(),
                 cx,
             ),
@@ -1353,6 +1447,7 @@ impl ProfileEditor {
             original: profile,
             sftp_remote: mk(tr!("The terminal's (e.g. /var/www or ~/project)"), sftp_remote, cx),
             sftp_local: mk("~/Downloads", sftp_local, cx),
+            theme_picker: None,
             folder_picker: None,
             kind_menu: None,
             kind_anchor: Rc::default(),
@@ -1393,6 +1488,8 @@ impl ProfileEditor {
                     ed.confirm_proxmox_picker(cx);
                 } else if ed.truenas_picker.is_some() {
                     ed.confirm_truenas_picker(cx);
+                } else if ed.theme_picker.is_some() {
+                    ed.confirm_theme_picker(window, cx);
                 } else if let Some(p) = ed.folder_picker.take() {
                     ed.group = p.selected;
                     cx.notify();
@@ -1406,6 +1503,8 @@ impl ProfileEditor {
                     || ed.folder_picker.take().is_some()
                 {
                     cx.notify();
+                } else if ed.theme_picker.is_some() {
+                    ed.close_theme_picker(window, cx);
                 } else {
                     ed.request_close(window, cx);
                 }
@@ -1426,7 +1525,7 @@ impl ProfileEditor {
 
     fn add_forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let kind = ForwardKind::Local;
-        let input = cx.new(|cx| TextInput::new(fwd_placeholder(kind), cx));
+        let input = cx.new(|cx| TextInput::new(kind.example(), cx));
         self.watch(&input, window, cx);
         input.read(cx).focus(window);
         self.forwards.push((kind, input));
@@ -2230,7 +2329,7 @@ impl ProfileEditor {
                 match (self.truenas_mode, self.truenas_resource, self.truenas_console) {
                     (TrueNasMode::Server, _, _) => Opens::Dashboard,
                     (_, ResourceKind::Vm, ConsoleKind::Auto) => Opens::Either,
-                    (_, ResourceKind::Vm, ConsoleKind::Vnc) => Opens::Desktop,
+                    (_, ResourceKind::Vm, ConsoleKind::Vnc | ConsoleKind::Spice) => Opens::Desktop,
                     _ => Opens::Text,
                 }
             }
@@ -2403,42 +2502,51 @@ impl ProfileEditor {
     fn render_test(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         let run = self.conn_test.as_ref()?;
         let t = theme();
-        let (ok, warn, bad) = (to_hsla(t.ansi[2]), to_hsla(t.ansi[3]), to_hsla(t.ansi[1]));
-        let muted = to_hsla(t.muted);
-        let line = |mark: &'static str, color: Hsla, text: String, detail: Option<String>| {
+        let (ok, warn, bad) = (t.ansi[2], t.ansi[3], t.ansi[1]);
+        let line = |mark: &'static str, color: crate::theme::Rgb, text: String, detail: Option<String>| {
             div()
                 .flex()
-                .gap(px(6.))
-                .text_size(px(12.))
-                .child(div().flex_none().w(px(12.)).text_color(color).child(mark))
+                .items_start()
+                .gap(px(8.))
+                // As far down as the middle of the first line of text.
+                .child(
+                    div()
+                        .flex_none()
+                        .pt(px(4.))
+                        .child(crate::ui::icon(mark, 12., to_hsla(color))),
+                )
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
+                        .text_size(px(12.))
                         .text_color(to_hsla(t.foreground))
                         .child(text)
-                        .when_some(detail, |d, x| d.child(div().text_color(muted).child(x))),
+                        .children(detail.map(note)),
                 )
         };
+        // On the line of the button beside it.
+        let headline = || div().min_h(px(28.)).flex().items_center();
         let close = crate::ui::btn(
             "test-close",
             if run.running() { tr!("Cancel") } else { tr!("Close") },
             crate::ui::ButtonKind::Ghost,
         )
         .on_click(cx.listener(|ed, _, _, cx| ed.cancel_test_and_notify(cx)));
-        let mut body = div().flex_1().min_w_0().flex().flex_col().gap(px(3.));
-        let accent = match &run.report {
+        let mut body = div().flex_1().min_w_0().flex().flex_col().gap(px(4.));
+        let tone = match &run.report {
             None => {
-                body = body.child(line("…", muted, tr!("Testing the connection…").into(), None));
-                muted
+                body = body.child(headline().child(note(tr!("Testing the connection…"))));
+                t.muted
             }
             Some(r) => {
                 let passed = r.passed();
+                let tone = if passed { ok } else { bad };
                 body = body.child(
-                    div()
-                        .text_size(px(12.5))
+                    headline()
+                        .text_size(px(13.))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(if passed { ok } else { bad })
+                        .text_color(crate::theme::tone_text(tone, t))
                         .child(if passed {
                             tr!("Connection test passed")
                         } else {
@@ -2446,17 +2554,13 @@ impl ProfileEditor {
                         }),
                 );
                 for c in &r.checks {
-                    body = body.child(line(
-                        if c.ok { "✓" } else { "✕" },
-                        if c.ok { ok } else { bad },
-                        c.what.clone(),
-                        c.detail.clone(),
-                    ));
+                    let (mark, color) = if c.ok { ("check", ok) } else { ("close", bad) };
+                    body = body.child(line(mark, color, c.what.clone(), c.detail.clone()));
                 }
                 for u in &r.untested {
-                    body = body.child(line("–", warn, u.clone(), None));
+                    body = body.child(line("minus", warn, u.clone(), None));
                 }
-                if passed { ok } else { bad }
+                tone
             }
         };
         Some(
@@ -2467,12 +2571,12 @@ impl ProfileEditor {
                 .overflow_y_scroll()
                 .flex()
                 .items_start()
-                .gap(px(10.))
-                .px(px(18.))
+                .gap(px(12.))
+                .px(px(SHEET_X))
                 .py(px(8.))
                 .border_t_1()
-                .border_color(accent.opacity(0.3))
-                .bg(accent.opacity(0.06))
+                .border_color(to_hsla(tone).opacity(0.3))
+                .bg(to_hsla(tone).opacity(0.06))
                 .child(body)
                 .child(close),
         )
@@ -2712,8 +2816,7 @@ impl ProfileEditor {
     }
 
     fn render_forwards(&self, cx: &mut Context<Self>) -> Div {
-        let t = theme();
-        let mut col = div().flex().flex_col().gap(px(6.));
+        let mut col = div().flex().flex_col().gap(px(8.));
         for (i, (kind, input)) in self.forwards.iter().enumerate() {
             let kinds = [ForwardKind::Local, ForwardKind::Remote, ForwardKind::Dynamic]
                 .into_iter()
@@ -2728,7 +2831,7 @@ impl ProfileEditor {
                             if let Some((kk, input)) = ed.forwards.get_mut(i) {
                                 *kk = k;
                                 input.update(cx, |inp, cx| {
-                                    inp.set_placeholder(fwd_placeholder(k));
+                                    inp.set_placeholder(k.example());
                                     cx.notify();
                                 });
                             }
@@ -2740,10 +2843,10 @@ impl ProfileEditor {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(6.))
+                    .gap(px(8.))
                     .child(kinds)
                     .child(div().flex_1().min_w_0().child(input.clone()))
-                    .child(small_x(("fwd-del", i)).on_click(cx.listener(move |ed, _, _, cx| {
+                    .child(remove_btn(("fwd-del", i)).on_click(cx.listener(move |ed, _, _, cx| {
                         if i < ed.forwards.len() {
                             ed.forwards.remove(i);
                         }
@@ -2755,16 +2858,15 @@ impl ProfileEditor {
             div()
                 .flex()
                 .items_center()
-                .gap(px(10.))
+                .gap(px(12.))
                 .child(
-                    crate::ui::btn("fwd-add", tr!("+ Add"), crate::ui::ButtonKind::Secondary)
+                    crate::ui::btn_icon("fwd-add", "plus", tr!("Add"), crate::ui::ButtonKind::Secondary)
                         .on_click(cx.listener(|ed, _, w, cx| ed.add_forward(w, cx))),
                 )
                 .child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(to_hsla(t.muted))
-                        .child(tr!("Local 8080:db:5432 · Remote 9000:localhost:3000 · SOCKS 1080")),
+                    note(tr!("Local 8080:db:5432 · Remote 9000:localhost:3000 · SOCKS 1080"))
+                        .flex_1()
+                        .min_w_0(),
                 ),
         )
     }
@@ -2807,91 +2909,62 @@ impl ProfileEditor {
                 tr!("Password (optional)")
             });
         });
-        let password = div()
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .child(div().flex_1().min_w_0().child(self.proxy_password.clone()))
-            .when(saved, |d| {
-                d.child(
-                    crate::ui::btn("proxy-pw-clear", tr!("Clear"), crate::ui::ButtonKind::Secondary)
-                        .tooltip(crate::ui::tooltip(tr!("Delete the password saved in the Keychain")))
-                        .on_click(cx.listener(|ed, _, _, cx| {
-                            ed.proxy_clear = true;
-                            ed.proxy_password.update(cx, |i, cx| {
-                                i.set_text("");
-                                i.set_placeholder(tr!("Password (optional)"));
-                                cx.notify();
-                            });
-                            cx.notify();
-                        })),
-                )
-            })
-            .when(!saved && has_saved, |d| {
-                d.child(
-                    crate::ui::btn("proxy-pw-keep", tr!("Keep saved"), crate::ui::ButtonKind::Ghost)
-                        .tooltip(crate::ui::tooltip(tr!("Keep the password saved in the Keychain")))
-                        .on_click(cx.listener(|ed, _, _, cx| {
-                            ed.proxy_clear = false;
-                            ed.proxy_password.update(cx, |i, cx| {
-                                i.set_text("");
-                                i.set_placeholder(tr!("•••••• (saved)"));
-                                cx.notify();
-                            });
-                            cx.notify();
-                        })),
-                )
-            });
+        let clear = saved.then(|| {
+            field_btn("proxy-pw-clear", tr!("Clear"), crate::ui::ButtonKind::Secondary)
+                .tooltip(crate::ui::tooltip(tr!("Delete the password saved in the Keychain")))
+                .on_click(cx.listener(|ed, _, _, cx| {
+                    ed.proxy_clear = true;
+                    ed.proxy_password.update(cx, |i, cx| {
+                        i.set_text("");
+                        i.set_placeholder(tr!("Password (optional)"));
+                        cx.notify();
+                    });
+                    cx.notify();
+                }))
+        });
+        let keep = (!saved && has_saved).then(|| {
+            field_btn("proxy-pw-keep", tr!("Keep saved"), crate::ui::ButtonKind::Ghost)
+                .tooltip(crate::ui::tooltip(tr!("Keep the password saved in the Keychain")))
+                .on_click(cx.listener(|ed, _, _, cx| {
+                    ed.proxy_clear = false;
+                    ed.proxy_password.update(cx, |i, cx| {
+                        i.set_text("");
+                        i.set_placeholder(tr!("•••••• (saved)"));
+                        cx.notify();
+                    });
+                    cx.notify();
+                }))
+        });
+        let password = match clear.or(keep) {
+            Some(b) => with_button(&self.proxy_password, b),
+            None => div().child(self.proxy_password.clone()),
+        };
         div()
             .flex()
             .flex_col()
-            .gap(px(6.))
+            .gap(px(8.))
             .child(chips)
             .when(self.proxy_kind != ProxyKind::None, |d| d.child(self.proxy.clone()))
             .when(self.proxy_kind.has_address(), |d| {
-                d.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.))
-                        .child(
-                            div()
-                                .text_size(px(11.5))
-                                .text_color(to_hsla(theme().muted))
-                                .child(tr!("Proxy password (kept in the macOS Keychain)")),
-                        )
-                        .child(password),
-                )
+                // It starts another field: further from the address than the chips are.
+                d.child(field(tr!("Proxy password (kept in the macOS Keychain)"), password).pt(px(4.)))
             })
     }
 
     fn render_script(&self, cx: &mut Context<Self>) -> Div {
-        let t = theme();
-        let mut col = div().flex().flex_col().gap(px(6.));
+        let mut col = div().flex().flex_col().gap(px(8.));
+        let word = |text: &'static str| note(text).flex_none().whitespace_nowrap();
         for (i, (e, s)) in self.script.iter().enumerate() {
             col = col.child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(6.))
-                    .child(
-                        div()
-                            .flex_none()
-                            .w(px(46.))
-                            .text_size(px(11.5))
-                            .text_color(to_hsla(t.muted))
-                            .child(tr!("Wait for")),
-                    )
+                    .gap(px(8.))
+                    .child(word(tr!("Wait for")))
                     .child(div().flex_1().min_w_0().child(e.clone()))
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_size(px(11.5))
-                            .text_color(to_hsla(t.muted))
-                            .child(tr!("type")),
-                    )
+                    .child(word(tr!("type")))
                     .child(div().flex_1().min_w_0().child(s.clone()))
-                    .child(small_x(("step-del", i)).on_click(cx.listener(move |ed, _, _, cx| {
+                    .child(remove_btn(("step-del", i)).on_click(cx.listener(move |ed, _, _, cx| {
                         if i < ed.script.len() {
                             ed.script.remove(i);
                         }
@@ -2903,20 +2976,17 @@ impl ProfileEditor {
             div()
                 .flex()
                 .items_center()
-                .gap(px(10.))
+                .gap(px(12.))
                 .child(
-                    crate::ui::btn("step-add", tr!("+ Step"), crate::ui::ButtonKind::Secondary)
+                    crate::ui::btn_icon("step-add", "plus", tr!("Add step"), crate::ui::ButtonKind::Secondary)
                         .on_click(cx.listener(|ed, _, w, cx| ed.add_step(w, cx))),
                 )
                 .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_size(px(11.))
-                        .text_color(to_hsla(t.muted))
-                        .child(tr!(
-                            "Presses Return automatically after each step (saved as plain text)."
-                        )),
+                    note(tr!(
+                        "Presses Return automatically after each step (saved as plain text)."
+                    ))
+                    .flex_1()
+                    .min_w_0(),
                 ),
         )
     }
@@ -2925,10 +2995,8 @@ impl ProfileEditor {
     /// sound, experience, keyboard and mouse, session.
     fn render_rdp_page(&self, tab: EditorTab, col: Div, cx: &mut Context<Self>) -> Div {
         use crate::rdp_client::{COLOR_DEPTHS, ClipboardMode, KEYBOARD_LAYOUTS, LinkSpeed, RESOLUTIONS, SCALES};
-        let t = theme();
         let o = &self.rdp;
         let row = || div().flex().flex_wrap().gap(px(6.));
-        let hint = |text: &'static str| div().text_size(px(11.5)).text_color(to_hsla(t.muted)).child(text);
         // A chip that edits the options when clicked.
         fn pick(
             id: impl Into<ElementId>,
@@ -2978,17 +3046,17 @@ impl ProfileEditor {
                 .flex()
                 .items_center()
                 .gap(px(8.))
-                .child(div().w(px(90.)).child(self.rdp_w.clone()))
-                .child("×")
-                .child(div().w(px(90.)).child(self.rdp_h.clone()))
-                .child(hint(tr!("pixels")))
+                .child(div().w(px(96.)).child(self.rdp_w.clone()))
+                .child(note("×"))
+                .child(div().w(px(96.)).child(self.rdp_h.clone()))
+                .child(note(tr!("pixels")))
         });
         let mut scales = row();
         for (i, sc) in SCALES.iter().copied().enumerate() {
             let label = if sc == 0 {
                 tr!("Automatic").to_string()
             } else {
-                format!("{sc} %")
+                crate::units::percent(sc)
             };
             scales = scales.child(pick(("rdp-scale", i), label, o.scale == sc, cx, move |ed| {
                 ed.rdp.scale = sc
@@ -3027,10 +3095,7 @@ impl ProfileEditor {
                 ed.rdp.apply_speed(sp)
             }));
         }
-        let experience = div()
-            .flex()
-            .flex_col()
-            .gap(px(8.))
+        let experience = checks()
             .child(check("rdp-wall", o.wallpaper, tr!("Desktop background"), cx, |o| {
                 o.wallpaper = !o.wallpaper
             }))
@@ -3096,47 +3161,59 @@ impl ProfileEditor {
 
         let page = match tab {
             EditorTab::Display => col
-                .child(field(tr!("Resolution"), div().flex().flex_col().gap(px(8.)).child(res).children(custom)))
-                .when(fit, |d| {
-                    d.child(check(
-                        "rdp-follow",
-                        o.follow_resize,
-                        tr!("Update the resolution when the window is resized"),
-                        cx,
-                        |o| o.follow_resize = !o.follow_resize,
-                    ))
-                })
-                .child(check("rdp-retina", o.retina, tr!("Optimize for Retina displays"), cx, |o| {
-                    o.retina = !o.retina
-                }))
-                .child(hint(
-                    tr!("With Retina, real pixels are requested (sharper); without it, the desktop is smaller and scaled up."),
+                .child(field(
+                    tr!("Resolution"),
+                    div().flex().flex_col().gap(px(8.)).child(res).children(custom),
                 ))
+                .child(
+                    checks()
+                        .when(fit, |d| {
+                            d.child(check(
+                                "rdp-follow",
+                                o.follow_resize,
+                                tr!("Update the resolution when the window is resized"),
+                                cx,
+                                |o| o.follow_resize = !o.follow_resize,
+                            ))
+                        })
+                        .child(check_hint(
+                            check("rdp-retina", o.retina, tr!("Optimize for Retina displays"), cx, |o| {
+                                o.retina = !o.retina
+                            }),
+                            tr!(
+                                "With Retina, real pixels are requested (sharper); without it, the desktop is smaller and scaled up."
+                            ),
+                        )),
+                )
                 .child(field(tr!("Windows scaling"), scales))
                 .child(field(tr!("Color quality"), colors)),
             EditorTab::Devices => col
-                .child(field(tr!("Clipboard"), clip))
-                .child(hint(tr!("Text. To paste on the remote, ⌘V or Ctrl+V inside the desktop.")))
-                .child(field(tr!("Sound"), sound))
-                .child(check("rdp-mic", o.microphone, tr!("Use this Mac's microphone"), cx, |o| {
-                    o.microphone = !o.microphone
-                }))
-                .child(field(
-                    tr!("Shared folder"),
-                    div()
-                        .flex()
-                        .gap(px(8.))
-                        .child(div().flex_1().child(self.rdp_folder.clone()))
-                        .child(
-                            crate::ui::btn("rdp-folder-pick", tr!("Choose…"), crate::ui::ButtonKind::Secondary).on_click(
-                                cx.listener(|ed, _, _, cx| {
-                                    let input = ed.rdp_folder.clone();
-                                    ed.pick_folder_into(input, tr!("Folder the remote computer will see"), cx);
-                                }),
-                            ),
-                        ),
+                .child(field_hint(
+                    tr!("Clipboard"),
+                    clip,
+                    tr!("Text. To paste on the remote, ⌘V or Ctrl+V inside the desktop."),
                 ))
-                .child(hint(tr!("Shows up in Windows Explorer as another drive.")))
+                .child(field(tr!("Sound"), sound))
+                .child(check(
+                    "rdp-mic",
+                    o.microphone,
+                    tr!("Use this Mac's microphone"),
+                    cx,
+                    |o| o.microphone = !o.microphone,
+                ))
+                .child(field_hint(
+                    tr!("Shared folder"),
+                    with_button(
+                        &self.rdp_folder,
+                        field_btn("rdp-folder-pick", tr!("Choose…"), crate::ui::ButtonKind::Secondary).on_click(
+                            cx.listener(|ed, _, _, cx| {
+                                let input = ed.rdp_folder.clone();
+                                ed.pick_folder_into(input, tr!("Folder the remote computer will see"), cx);
+                            }),
+                        ),
+                    ),
+                    tr!("Shows up in Windows Explorer as another drive."),
+                ))
                 .child(check(
                     "rdp-printer",
                     o.printer,
@@ -3145,11 +3222,13 @@ impl ProfileEditor {
                     |o| o.printer = !o.printer,
                 )),
             EditorTab::Experience => col
-                .child(field(tr!("Connection speed"), speeds))
-                .child(hint(tr!("Choosing a speed sets the boxes below; you can change them afterwards.")))
+                .child(field_hint(
+                    tr!("Connection speed"),
+                    speeds,
+                    tr!("Choosing a speed sets the boxes below; you can change them afterwards."),
+                ))
                 .child(experience),
             EditorTab::Input => col
-                .child(crate::ui::section_heading(tr!("KEYBOARD AND MOUSE")))
                 .child(field(tr!("Keyboard layout"), layouts))
                 .child(check(
                     "rdp-swap",
@@ -3159,22 +3238,30 @@ impl ProfileEditor {
                     |o| o.swap_mouse_buttons = !o.swap_mouse_buttons,
                 ))
                 .child(crate::ui::divider())
-                .child(crate::ui::section_heading(tr!("SESSION")))
-                .child(check(
-                    "rdp-reconnect",
-                    o.auto_reconnect,
-                    tr!("Reconnect only if the connection drops"),
-                    cx,
-                    |o| o.auto_reconnect = !o.auto_reconnect,
-                ))
-                .child(check(
-                    "rdp-require-nla",
-                    o.require_nla,
-                    tr!("Require NLA"),
-                    cx,
-                    |o| o.require_nla = !o.require_nla,
-                ))
-                .child(hint(tr!("If off, servers without NLA (like xrdp) are tried over TLS only, after checking their key."))),
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .child(crate::ui::section_heading(tr!("Session")))
+                        .child(
+                            checks()
+                                .child(check(
+                                    "rdp-reconnect",
+                                    o.auto_reconnect,
+                                    tr!("Reconnect only if the connection drops"),
+                                    cx,
+                                    |o| o.auto_reconnect = !o.auto_reconnect,
+                                ))
+                                .child(check_hint(
+                                    check("rdp-require-nla", o.require_nla, tr!("Require NLA"), cx, |o| {
+                                        o.require_nla = !o.require_nla
+                                    }),
+                                    tr!(
+                                        "If off, servers without NLA (like xrdp) are tried over TLS only, after checking their key."
+                                    ),
+                                )),
+                        ),
+                ),
             _ => return col,
         };
         page.child(crate::ui::divider()).child(div().flex().child(reset))
@@ -3227,10 +3314,8 @@ impl ProfileEditor {
 
     fn render_serial_page(&self, tab: EditorTab, col: Div, cx: &mut Context<Self>) -> Div {
         use crate::serial::{DATA_BITS, FlowControl, NewLine, Parity, SerialOptions};
-        let t = theme();
         let o = &self.serial;
         let row = || div().flex().flex_wrap().gap(px(6.));
-        let hint = |text: &'static str| div().text_size(px(11.5)).text_color(to_hsla(t.muted)).child(text);
         fn pick(
             id: impl Into<ElementId>,
             label: impl Into<SharedString>,
@@ -3283,41 +3368,51 @@ impl ProfileEditor {
                 let flow = FlowControl::ALL.iter().copied().enumerate().fold(row(), |d, (i, f)| {
                     d.child(pick(("ser-flow", i), f.label(), o.flow == f, cx, move |o| o.flow = f))
                 });
-                col.child(
+                col.child(noted(
                     div()
                         .flex()
-                        .gap(px(18.))
-                        .child(field(tr!("Data bits"), bits))
-                        .child(field(tr!("Stop bits"), stop)),
-                )
-                .child(field(tr!("Parity"), parity))
-                .child(hint(tr!("The most common is 8 bits, no parity and 1 stop bit (8N1).")))
+                        .flex_col()
+                        .gap(px(12.))
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(20.))
+                                .child(field(tr!("Data bits"), bits))
+                                .child(field(tr!("Stop bits"), stop)),
+                        )
+                        .child(field(tr!("Parity"), parity)),
+                    tr!("The most common is 8 bits, no parity and 1 stop bit (8N1)."),
+                ))
                 .child(field(tr!("Flow control"), flow))
                 .child(crate::ui::divider())
-                .child(check(
-                    "ser-dtr",
-                    o.dtr,
-                    tr!("Raise DTR when opening the port"),
-                    cx,
-                    |o| o.dtr = !o.dtr,
-                ))
-                .child(check(
-                    "ser-rts",
-                    o.rts,
-                    tr!("Raise RTS when opening the port"),
-                    cx,
-                    |o| o.rts = !o.rts,
-                ))
-                .child(hint(tr!(
-                    "Turn them off if the board (Arduino, ESP32…) resets on connect."
-                )))
-                .child(check(
-                    "ser-reopen",
-                    o.auto_reopen,
-                    tr!("Reopen the port when the USB is plugged back in"),
-                    cx,
-                    |o| o.auto_reopen = !o.auto_reopen,
-                ))
+                .child(
+                    checks()
+                        .child(check_hint(
+                            checks()
+                                .child(check(
+                                    "ser-dtr",
+                                    o.dtr,
+                                    tr!("Raise DTR when opening the port"),
+                                    cx,
+                                    |o| o.dtr = !o.dtr,
+                                ))
+                                .child(check(
+                                    "ser-rts",
+                                    o.rts,
+                                    tr!("Raise RTS when opening the port"),
+                                    cx,
+                                    |o| o.rts = !o.rts,
+                                )),
+                            tr!("Turn them off if the board (Arduino, ESP32…) resets on connect."),
+                        ))
+                        .child(check(
+                            "ser-reopen",
+                            o.auto_reopen,
+                            tr!("Reopen the port when the USB is plugged back in"),
+                            cx,
+                            |o| o.auto_reopen = !o.auto_reopen,
+                        )),
+                )
             }
             EditorTab::Text => {
                 let nl = NewLine::ALL.iter().copied().enumerate().fold(row(), |d, (i, n)| {
@@ -3354,43 +3449,51 @@ impl ProfileEditor {
                     cx,
                 );
                 col.child(field(tr!("Return sends"), nl))
-                    .child(check(
-                        "ser-lf",
-                        o.lf_is_newline,
-                        tr!("Start a new line on LF"),
-                        cx,
-                        |o| o.lf_is_newline = !o.lf_is_newline,
-                    ))
-                    .child(hint(tr!(
-                        "Turn it on if the output staircases (the device only sends LF)."
-                    )))
-                    .child(check(
-                        "ser-echo",
-                        o.local_echo,
-                        tr!("Local echo (show what you type)"),
-                        cx,
-                        |o| o.local_echo = !o.local_echo,
+                    .child(
+                        checks()
+                            .child(check_hint(
+                                check("ser-lf", o.lf_is_newline, tr!("Start a new line on LF"), cx, |o| {
+                                    o.lf_is_newline = !o.lf_is_newline
+                                }),
+                                tr!("Turn it on if the output staircases (the device only sends LF)."),
+                            ))
+                            .child(check(
+                                "ser-echo",
+                                o.local_echo,
+                                tr!("Local echo (show what you type)"),
+                                cx,
+                                |o| o.local_echo = !o.local_echo,
+                            )),
+                    )
+                    .child(crate::ui::divider())
+                    .child(noted(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(12.))
+                            .child(field(tr!("Delay between characters"), char_delay))
+                            .child(field(tr!("Delay between lines"), line_delay)),
+                        tr!("For slow devices that drop characters when pasting."),
                     ))
                     .child(crate::ui::divider())
-                    .child(field(tr!("Delay between characters"), char_delay))
-                    .child(field(tr!("Delay between lines"), line_delay))
-                    .child(hint(tr!("For slow devices that drop characters when pasting.")))
-                    .child(crate::ui::divider())
-                    .child(check(
-                        "ser-hex",
-                        o.hex_view,
-                        tr!("Show received data in hex"),
-                        cx,
-                        |o| o.hex_view = !o.hex_view,
-                    ))
-                    .child(check(
-                        "ser-time",
-                        o.timestamps,
-                        tr!("Put the time at the start of each received line"),
-                        cx,
-                        |o| o.timestamps = !o.timestamps,
-                    ))
-                    .child(hint(tr!("BREAK: Edit menu › Send BREAK (⇧⌘B) with the tab open.")))
+                    .child(
+                        checks()
+                            .child(check(
+                                "ser-hex",
+                                o.hex_view,
+                                tr!("Show received data in hex"),
+                                cx,
+                                |o| o.hex_view = !o.hex_view,
+                            ))
+                            .child(check(
+                                "ser-time",
+                                o.timestamps,
+                                tr!("Put the time at the start of each received line"),
+                                cx,
+                                |o| o.timestamps = !o.timestamps,
+                            )),
+                    )
+                    .child(note(tr!("BREAK: Edit menu › Send BREAK (⇧⌘B) with the tab open.")))
             }
             _ => col,
         }
@@ -3419,10 +3522,8 @@ impl ProfileEditor {
 
     fn render_ssh_page(&self, tab: EditorTab, col: Div, cx: &mut Context<Self>) -> Div {
         use crate::ssh::{CONNECT_TIMEOUTS, HostKeyPolicy, KEEPALIVES, SshOptions};
-        let t = theme();
         let o = &self.ssh;
         let row = || div().flex().flex_wrap().gap(px(6.));
-        let hint = |text: &'static str| div().text_size(px(11.5)).text_color(to_hsla(t.muted)).child(text);
         fn pick(
             id: impl Into<ElementId>,
             label: impl Into<SharedString>,
@@ -3472,18 +3573,19 @@ impl ProfileEditor {
                         move |o| o.connect_timeout_secs = s,
                     ))
                 });
-                col.child(field(tr!("Keep the connection alive every"), keep))
-                    .child(hint(tr!(
-                        "Stops a router or firewall from dropping a session that has been idle."
-                    )))
-                    .child(field(tr!("Connection timeout"), timeout))
-                    .child(check(
-                        "ssh-compress",
-                        o.compression,
-                        tr!("Compress (for slow connections)"),
-                        cx,
-                        |o| o.compression = !o.compression,
-                    ))
+                col.child(field_hint(
+                    tr!("Keep the connection alive every"),
+                    keep,
+                    tr!("Stops a router or firewall from dropping a session that has been idle."),
+                ))
+                .child(field(tr!("Connection timeout"), timeout))
+                .child(check(
+                    "ssh-compress",
+                    o.compression,
+                    tr!("Compress (for slow connections)"),
+                    cx,
+                    |o| o.compression = !o.compression,
+                ))
             }
             EditorTab::Security => {
                 let policy = HostKeyPolicy::ALL.iter().copied().enumerate().fold(row(), |d, (i, p)| {
@@ -3491,25 +3593,31 @@ impl ProfileEditor {
                         o.host_key = p
                     }))
                 });
-                col.child(field(tr!("New host keys"), policy))
-                    .child(hint(tr!("A key that has changed is always rejected, as in OpenSSH.")))
-                    .child(check(
-                        "ssh-idonly",
-                        o.identities_only,
-                        tr!("Only try the chosen private key (not every key in the agent)"),
-                        cx,
-                        |o| o.identities_only = !o.identities_only,
-                    ))
-                    .child(check(
-                        "ssh-legacy",
-                        o.legacy_algorithms,
-                        tr!("Allow legacy algorithms (SHA-1, CBC)"),
-                        cx,
-                        |o| o.legacy_algorithms = !o.legacy_algorithms,
-                    ))
-                    .child(hint(tr!(
-                        "Only for old servers that can't connect otherwise: they are less secure."
-                    )))
+                col.child(field_hint(
+                    tr!("New host keys"),
+                    policy,
+                    tr!("A key that has changed is always rejected, as in OpenSSH."),
+                ))
+                .child(
+                    checks()
+                        .child(check(
+                            "ssh-idonly",
+                            o.identities_only,
+                            tr!("Only try the chosen private key (not every key in the agent)"),
+                            cx,
+                            |o| o.identities_only = !o.identities_only,
+                        ))
+                        .child(check_hint(
+                            check(
+                                "ssh-legacy",
+                                o.legacy_algorithms,
+                                tr!("Allow legacy algorithms (SHA-1, CBC)"),
+                                cx,
+                                |o| o.legacy_algorithms = !o.legacy_algorithms,
+                            ),
+                            tr!("Only for old servers that can't connect otherwise: they are less secure."),
+                        )),
+                )
             }
             EditorTab::Session => col
                 .child(check(
@@ -3519,20 +3627,17 @@ impl ProfileEditor {
                     cx,
                     |o| o.auto_reconnect = !o.auto_reconnect,
                 ))
-                .child(field(
+                .child(preset_field(
                     tr!("Terminal type (TERM)"),
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.))
-                        .child(self.term_chips(cx))
-                        .child(self.term.clone()),
+                    &self.term,
+                    self.term_chips(cx),
                 ))
-                .child(field(tr!("Remote environment variables"), self.env.clone()))
-                .child(hint(tr!(
-                    "The server only accepts them if its AcceptEnv allows it (LANG and LC_* almost always)."
-                )))
-                .child(hint(tr!(
+                .child(field_hint(
+                    tr!("Remote environment variables"),
+                    self.env.clone(),
+                    tr!("The server only accepts them if its AcceptEnv allows it (LANG and LC_* almost always)."),
+                ))
+                .child(note(tr!(
                     "To open a program instead of the shell (htop, tmux attach…), type it in “Shell” under General."
                 ))),
             EditorTab::Files => {
@@ -3555,26 +3660,25 @@ impl ProfileEditor {
                 col.child(field(tr!("Remote folder on open"), self.sftp_remote.clone()))
                     .child(field(
                         tr!("Downloads folder"),
-                        div()
-                            .flex()
-                            .gap(px(8.))
-                            .child(div().flex_1().child(self.sftp_local.clone()))
-                            .child(
-                                crate::ui::btn("sftp-local-pick", tr!("Choose…"), crate::ui::ButtonKind::Secondary)
-                                    .on_click(cx.listener(|ed, _, _, cx| {
-                                        let input = ed.sftp_local.clone();
-                                        ed.pick_folder_into(input, tr!("Downloads folder"), cx);
-                                    })),
+                        with_button(
+                            &self.sftp_local,
+                            field_btn("sftp-local-pick", tr!("Choose…"), crate::ui::ButtonKind::Secondary).on_click(
+                                cx.listener(|ed, _, _, cx| {
+                                    let input = ed.sftp_local.clone();
+                                    ed.pick_folder_into(input, tr!("Downloads folder"), cx);
+                                }),
                             ),
+                        ),
                     ))
                     .child(check("sftp-hidden", s.show_hidden, tr!("Show hidden files"), cx, |o| {
                         o.sftp.show_hidden = !o.sftp.show_hidden
                     }))
                     .child(crate::ui::divider())
-                    .child(field(tr!("If the file already exists"), exists))
-                    .child(hint(tr!(
-                        "“Ask” warns on upload and, on download, saves a copy with another name."
-                    )))
+                    .child(field_hint(
+                        tr!("If the file already exists"),
+                        exists,
+                        tr!("“Ask” warns on upload and, on download, saves a copy with another name."),
+                    ))
                     .child(check(
                         "sftp-preserve",
                         s.preserve,
@@ -3589,12 +3693,18 @@ impl ProfileEditor {
     }
 
     fn render_vnc_page(&self, tab: EditorTab, col: Div, cx: &mut Context<Self>) -> Div {
-        use crate::rdp_client::ClipboardMode;
+        use crate::rdp_client::{ClipboardMode, KEYBOARD_LAYOUTS};
+        use crate::truenas::{ConsoleKind, TrueNasMode};
         use crate::vnc_client::{VncEncryption, VncOptions, VncQuality};
-        let t = theme();
         let o = &self.vnc;
+        // What a TrueNAS connection may open says which options mean something.
+        let (spice, vnc) = match (self.kind, self.truenas_mode, self.truenas_console) {
+            (KindTag::TrueNas, TrueNasMode::Machine, ConsoleKind::Spice) => (true, false),
+            (KindTag::TrueNas, TrueNasMode::Machine, ConsoleKind::Vnc) => (false, true),
+            (KindTag::TrueNas, ..) => (true, true),
+            _ => (false, true),
+        };
         let row = || div().flex().flex_wrap().gap(px(6.));
-        let hint = |text: &'static str| div().text_size(px(11.5)).text_color(to_hsla(t.muted)).child(text);
         fn pick(
             id: impl Into<ElementId>,
             label: impl Into<SharedString>,
@@ -3626,22 +3736,27 @@ impl ProfileEditor {
                 }))
             });
             return col
-                .child(field(tr!("Encryption (TLS)"), tls))
-                .child(hint(tr!(
-                    "VeNCrypt with the server's certificate, remembered the first time and refused if it changes. TLS without a certificate (TigerVNC's default) can't prove who the server is and isn't used."
-                )))
-                .child(check(
-                    "vnc-ssh",
-                    o.ssh_tunnel,
-                    tr!("SSH tunnel to the server's host"),
-                    cx,
-                    |o| o.ssh_tunnel = !o.ssh_tunnel,
+                .child(field_hint(
+                    tr!("Encryption (TLS)"),
+                    tls,
+                    tr!(
+                        "VeNCrypt with the server's certificate, remembered the first time and refused if it changes. TLS without a certificate (TigerVNC's default) can't prove who the server is and isn't used."
+                    ),
                 ))
-                .child(hint(tr!(
-                    "Signs in with SSH to the same host and goes on to its VNC port on localhost: encrypted all the way, also with servers that only listen there."
-                )))
+                .child(check_hint(
+                    check(
+                        "vnc-ssh",
+                        o.ssh_tunnel,
+                        tr!("SSH tunnel to the server's host"),
+                        cx,
+                        |o| o.ssh_tunnel = !o.ssh_tunnel,
+                    ),
+                    tr!(
+                        "Signs in with SSH to the same host and goes on to its VNC port on localhost: encrypted all the way, also with servers that only listen there."
+                    ),
+                ))
                 .when(o.ssh_tunnel, |d| {
-                    d.child(field(tr!("SSH user"), div().child(self.vnc_ssh_user.clone())))
+                    d.child(field(tr!("SSH user"), self.vnc_ssh_user.clone()))
                 });
         }
         if tab == EditorTab::Display {
@@ -3676,32 +3791,54 @@ impl ProfileEditor {
                 }))
             });
             return col
-                .child(field(tr!("Scale"), scale))
-                .child(hint(tr!(
-                    "At actual size, the image scrolls when the pointer nears an edge."
-                )))
-                .when(o.follow_resize, |d| {
-                    d.child(hint(tr!(
-                        "Resizing affects other viewers. If unsupported or view only, the image fits the pane."
-                    )))
-                })
-                .child(field(tr!("Quality"), quality))
-                .child(check(
-                    "vnc-cursor",
-                    o.local_cursor,
-                    tr!("Draw the pointer here (no lag)"),
-                    cx,
-                    |o| o.local_cursor = !o.local_cursor,
-                ))
-                .child(hint(tr!(
-                    "Only with millions of colors and if the server can send the pointer shape."
-                )));
+                .child(
+                    field_hint(
+                        tr!("Scale"),
+                        scale,
+                        tr!("At actual size, the image scrolls when the pointer nears an edge."),
+                    )
+                    .when(o.follow_resize, |d| {
+                        d.child(note(tr!(
+                            "Resizing affects other viewers. If unsupported or view only, the image fits the pane."
+                        )))
+                    }),
+                )
+                .when(vnc, |d| {
+                    d.child(field(tr!("Quality"), quality)).child(check_hint(
+                        check(
+                            "vnc-cursor",
+                            o.local_cursor,
+                            tr!("Draw the pointer here (no lag)"),
+                            cx,
+                            |o| o.local_cursor = !o.local_cursor,
+                        ),
+                        tr!("Only with millions of colors and if the server can send the pointer shape."),
+                    ))
+                });
         }
         let clip = ClipboardMode::ALL.iter().copied().enumerate().fold(row(), |d, (i, m)| {
             d.child(pick(("vnc-clip", i), m.label(), o.clipboard == m, cx, move |o| {
                 o.clipboard = m
             }))
         });
+        let layouts = KEYBOARD_LAYOUTS.iter().enumerate().fold(row(), |d, (i, (id, label))| {
+            let label = if *id == 0 {
+                tr!("Like this Mac's")
+            } else {
+                crate::i18n::tr(label)
+            };
+            let id = *id;
+            d.child(pick(("vnc-kbd", i), label, o.keyboard_layout == id, cx, move |o| {
+                o.keyboard_layout = id
+            }))
+        });
+        let layouts = field_hint(
+            tr!("Keyboard of the VM"),
+            layouts,
+            tr!(
+                "SPICE sends which key is pressed, not what it writes: with another layout than the VM's, other characters come out."
+            ),
+        );
         col.child(check(
             "vnc-view",
             o.view_only,
@@ -3709,42 +3846,55 @@ impl ProfileEditor {
             cx,
             |o| o.view_only = !o.view_only,
         ))
-        .child(field(tr!("Clipboard"), clip))
-        .child(hint(tr!(
-            "Any text with servers that have the extended clipboard; with the others, Latin-1, as classic VNC allows. What you copy on the Mac is sent when you click the desktop."
-        )))
-        .child(check(
-            "vnc-cmd",
-            o.cmd_as_ctrl,
-            tr!("Send ⌘ as Ctrl (for a PC or Linux)"),
-            cx,
-            |o| o.cmd_as_ctrl = !o.cmd_as_ctrl,
-        ))
-        .child(check(
-            "vnc-shared",
-            o.shared,
-            tr!("Share the session with other viewers"),
-            cx,
-            |o| o.shared = !o.shared,
-        ))
-        .child(hint(tr!(
-            "If you turn it off, the server disconnects the other viewers."
-        )))
-        .child(check(
-            "vnc-reconnect",
-            o.auto_reconnect,
-            tr!("Reconnect only if the connection drops"),
-            cx,
-            |o| o.auto_reconnect = !o.auto_reconnect,
-        ))
+        .child(
+            field(tr!("Clipboard"), clip)
+                .when(vnc, |d| {
+                    d.child(note(tr!(
+                        "Any text with servers that have the extended clipboard; with the others, Latin-1, as classic VNC allows. What you copy on the Mac is sent when you click the desktop."
+                    )))
+                })
+                .when(spice, |d| {
+                    d.child(note(tr!(
+                        "SPICE needs its agent in the VM: spice-vdagent on Linux, the SPICE guest tools on Windows."
+                    )))
+                }),
+        )
+        .when(spice, |d| d.child(layouts))
+        .child(
+            checks()
+                .child(check(
+                    "vnc-cmd",
+                    o.cmd_as_ctrl,
+                    tr!("Send ⌘ as Ctrl (for a PC or Linux)"),
+                    cx,
+                    |o| o.cmd_as_ctrl = !o.cmd_as_ctrl,
+                ))
+                .when(vnc, |d| {
+                    d.child(check_hint(
+                        check(
+                            "vnc-shared",
+                            o.shared,
+                            tr!("Share the session with other viewers"),
+                            cx,
+                            |o| o.shared = !o.shared,
+                        ),
+                        tr!("If you turn it off, the server disconnects the other viewers."),
+                    ))
+                })
+                .child(check(
+                    "vnc-reconnect",
+                    o.auto_reconnect,
+                    tr!("Reconnect only if the connection drops"),
+                    cx,
+                    |o| o.auto_reconnect = !o.auto_reconnect,
+                )),
+        )
     }
 
     fn render_telnet_page(&self, col: Div, cx: &mut Context<Self>) -> Div {
         use crate::telnet::{Enter, LocalEcho, TelnetOptions};
-        let t = theme();
         let o = &self.telnet;
         let row = || div().flex().flex_wrap().gap(px(6.));
-        let hint = |text: &'static str| div().text_size(px(11.5)).text_color(to_hsla(t.muted)).child(text);
         fn pick(
             id: impl Into<ElementId>,
             label: impl Into<SharedString>,
@@ -3767,50 +3917,42 @@ impl ProfileEditor {
                 o.local_echo = e
             }))
         });
-        col.child(field(tr!("Return sends"), enter))
-            .child(hint(tr!(
-                "Switch to CR+LF or LF if the device ignores Return or doubles lines."
-            )))
-            .child(field(tr!("Local echo"), echo))
-            .child(field(
-                tr!("Terminal type"),
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .child(self.term_chips(cx))
-                    .child(self.term.clone()),
-            ))
-            .child(crate::ui::divider())
-            .child(
-                checkbox("tel-raw", o.raw, tr!("Raw mode (TCP without Telnet negotiation)")).on_click(cx.listener(
-                    |ed, _, _, cx| {
-                        ed.telnet.raw = !ed.telnet.raw;
+        col.child(field_hint(
+            tr!("Return sends"),
+            enter,
+            tr!("Switch to CR+LF or LF if the device ignores Return or doubles lines."),
+        ))
+        .child(field(tr!("Local echo"), echo))
+        .child(preset_field(tr!("Terminal type"), &self.term, self.term_chips(cx)))
+        .child(crate::ui::divider())
+        .child(
+            checks()
+                .child(check_hint(
+                    checkbox("tel-raw", o.raw, tr!("Raw mode (TCP without Telnet negotiation)")).on_click(cx.listener(
+                        |ed, _, _, cx| {
+                            ed.telnet.raw = !ed.telnet.raw;
+                            cx.notify();
+                        },
+                    )),
+                    tr!("For ports that aren't Telnet, like a terminal server's console."),
+                ))
+                .child(
+                    checkbox(
+                        "tel-reconnect",
+                        o.auto_reconnect,
+                        tr!("Reconnect only if the connection drops"),
+                    )
+                    .on_click(cx.listener(|ed, _, _, cx| {
+                        ed.telnet.auto_reconnect = !ed.telnet.auto_reconnect;
                         cx.notify();
-                    },
-                )),
-            )
-            .child(hint(tr!(
-                "For ports that aren't Telnet, like a terminal server's console."
-            )))
-            .child(
-                checkbox(
-                    "tel-reconnect",
-                    o.auto_reconnect,
-                    tr!("Reconnect only if the connection drops"),
-                )
-                .on_click(cx.listener(|ed, _, _, cx| {
-                    ed.telnet.auto_reconnect = !ed.telnet.auto_reconnect;
-                    cx.notify();
-                })),
-            )
+                    })),
+                ),
+        )
     }
 
     fn render_startup_page(&self, col: Div, cx: &mut Context<Self>) -> Div {
         use crate::profiles::{LocalOptions, OnExit};
-        let t = theme();
         let o = &self.local;
-        let hint = |text: &'static str| div().text_size(px(11.5)).text_color(to_hsla(t.muted)).child(text);
         fn check(
             id: &'static str,
             on: bool,
@@ -3838,40 +3980,43 @@ impl ProfileEditor {
                         )),
                     )
                 });
-        col.child(field(tr!("Command on open"), self.startup.clone()))
-            .child(hint(tr!(
-                "Typed into the shell as soon as it starts, as if you typed it."
-            )))
-            .child(check(
-                "local-login",
-                !o.no_login,
-                tr!("Login shell (reads .zprofile, .bash_profile…)"),
-                cx,
-                |o| o.no_login = !o.no_login,
-            ))
-            .child(hint(tr!(
-                "Only when there are no arguments: arguments are used as they are."
-            )))
-            .child(check(
-                "local-inherit",
-                o.inherit_cwd,
-                tr!("Open in the current tab's folder"),
-                cx,
-                |o| o.inherit_cwd = !o.inherit_cwd,
-            ))
-            .child(crate::ui::divider())
-            .child(field(tr!("When the shell exits"), on_exit))
-            .child(hint(tr!(
-                "Keeping it open lets you read the last message; Return or Esc closes it."
-            )))
+        col.child(field_hint(
+            tr!("Command on open"),
+            self.startup.clone(),
+            tr!("Typed into the shell as soon as it starts, as if you typed it."),
+        ))
+        .child(
+            checks()
+                .child(check_hint(
+                    check(
+                        "local-login",
+                        !o.no_login,
+                        tr!("Login shell (reads .zprofile, .bash_profile…)"),
+                        cx,
+                        |o| o.no_login = !o.no_login,
+                    ),
+                    tr!("Only when there are no arguments: arguments are used as they are."),
+                ))
+                .child(check(
+                    "local-inherit",
+                    o.inherit_cwd,
+                    tr!("Open in the current tab's folder"),
+                    cx,
+                    |o| o.inherit_cwd = !o.inherit_cwd,
+                )),
+        )
+        .child(crate::ui::divider())
+        .child(field_hint(
+            tr!("When the shell exits"),
+            on_exit,
+            tr!("Keeping it open lets you read the last message; Return or Esc closes it."),
+        ))
     }
 
     fn render_terminal_page(&self, col: Div, cx: &mut Context<Self>) -> Div {
         use crate::term_options::{Bell, FONT_SIZES, SCROLLBACKS, TermOptions};
-        let t = theme();
         let o = &self.term_opts;
         let row = || div().flex().flex_wrap().gap(px(6.));
-        let hint = |text: &'static str| div().text_size(px(11.5)).text_color(to_hsla(t.muted)).child(text);
         fn pick(
             id: impl Into<ElementId>,
             label: impl Into<SharedString>,
@@ -3896,17 +4041,6 @@ impl ProfileEditor {
                 cx.notify();
             }))
         }
-        let themes = crate::theme::THEMES.iter().enumerate().fold(
-            row().child(pick("term-theme-app", tr!("The app's"), o.theme.is_empty(), cx, |o| {
-                o.theme.clear()
-            })),
-            |d, (i, th)| {
-                let name = th.name;
-                d.child(pick(("term-theme", i), name, o.theme == name, cx, move |o| {
-                    o.theme = name.to_string()
-                }))
-            },
-        );
         let sizes = FONT_SIZES.iter().copied().enumerate().fold(row(), |d, (i, sz)| {
             let label = if sz == 0.0 {
                 tr!("Default size").to_string()
@@ -3930,64 +4064,66 @@ impl ProfileEditor {
         let bell = Bell::ALL.iter().copied().enumerate().fold(row(), |d, (i, b)| {
             d.child(pick(("term-bell", i), b.label(), o.bell == b, cx, move |o| o.bell = b))
         });
-        col.child(field(tr!("Theme"), themes))
-            .child(hint(tr!(
-                "A different theme helps tell production from testing at a glance."
-            )))
-            .child(field(tr!("Font"), self.font.clone()))
-            .child(field(tr!("Font size"), sizes))
-            .child(crate::ui::divider())
-            .child(field(tr!("Highlighted words"), self.words.clone()))
-            .child(hint(tr!("Comma-separated; case doesn't matter.")))
-            .child(field(tr!("Bell"), bell))
-            .child(field(tr!("Scrollback"), scroll))
-            .child(check(
-                "term-no-history",
-                o.exclude_history,
-                tr!("Exclude this profile from saved terminal history"),
-                cx,
-                |o| o.exclude_history = !o.exclude_history,
-            ))
-            .child(check(
-                "term-bs",
-                o.backspace_ctrl_h,
-                tr!("Backspace sends ^H (for old systems)"),
-                cx,
-                |o| o.backspace_ctrl_h = !o.backspace_ctrl_h,
-            ))
-            .child(crate::ui::divider())
-            .child(check(
-                "term-log",
-                o.log,
-                tr!("Save the session to a text file"),
-                cx,
-                |o| o.log = !o.log,
-            ))
-            .when(o.log, |d| {
-                d.child(field(
-                    tr!("Log folder"),
-                    div()
-                        .flex()
-                        .gap(px(8.))
-                        .child(div().flex_1().child(self.log_dir.clone()))
-                        .child(
-                            crate::ui::btn("term-log-pick", tr!("Choose…"), crate::ui::ButtonKind::Secondary).on_click(
-                                cx.listener(|ed, _, _, cx| {
-                                    let input = ed.log_dir.clone();
-                                    ed.pick_folder_into(input, tr!("Log folder"), cx);
-                                }),
-                            ),
-                        ),
+        col.child(field_hint(
+            tr!("Theme"),
+            self.theme_selector(cx),
+            tr!("A different theme helps tell production from testing at a glance."),
+        ))
+        .child(field(tr!("Font"), self.font.clone()))
+        .child(field(tr!("Font size"), sizes))
+        .child(crate::ui::divider())
+        .child(field_hint(
+            tr!("Highlighted words"),
+            self.words.clone(),
+            tr!("Comma-separated; case doesn't matter."),
+        ))
+        .child(field(tr!("Bell"), bell))
+        .child(field(tr!("Scrollback"), scroll))
+        .child(
+            checks()
+                .child(check(
+                    "term-no-history",
+                    o.exclude_history,
+                    tr!("Exclude this connection from saved terminal history"),
+                    cx,
+                    |o| o.exclude_history = !o.exclude_history,
                 ))
-                .child(hint(tr!(
-                    "One file per tab, with the name and time, without colors or codes."
-                )))
-            })
+                .child(check(
+                    "term-bs",
+                    o.backspace_ctrl_h,
+                    tr!("Backspace sends ^H (for old systems)"),
+                    cx,
+                    |o| o.backspace_ctrl_h = !o.backspace_ctrl_h,
+                )),
+        )
+        .child(crate::ui::divider())
+        .child(check(
+            "term-log",
+            o.log,
+            tr!("Save the session to a text file"),
+            cx,
+            |o| o.log = !o.log,
+        ))
+        .when(o.log, |d| {
+            d.child(field_hint(
+                tr!("Log folder"),
+                with_button(
+                    &self.log_dir,
+                    field_btn("term-log-pick", tr!("Choose…"), crate::ui::ButtonKind::Secondary).on_click(cx.listener(
+                        |ed, _, _, cx| {
+                            let input = ed.log_dir.clone();
+                            ed.pick_folder_into(input, tr!("Log folder"), cx);
+                        },
+                    )),
+                ),
+                tr!("One file per tab, with the name and time, without colors or codes."),
+            ))
+        })
     }
 
     /// The contents of a section.
     fn render_tab_page(&self, tab: EditorTab, cx: &mut Context<Self>) -> Div {
-        let col = div().flex().flex_col().gap(px(12.));
+        let col = div().flex().flex_col().gap(FIELD_GAP);
         match tab {
             EditorTab::General => self.render_general_page(cx),
             EditorTab::Network => self.render_ssh_page(
@@ -4005,7 +4141,9 @@ impl ProfileEditor {
                 .child(
                     div()
                         .flex()
-                        .gap(px(18.))
+                        .flex_wrap()
+                        .gap_x(px(20.))
+                        .gap_y(px(8.))
                         .child(
                             checkbox("agent", self.agent_forward, tr!("Forward the SSH agent")).on_click(cx.listener(
                                 |ed, _, _, cx| {
@@ -4068,6 +4206,7 @@ impl ProfileEditor {
                 } else {
                     n(o.view_only != d.view_only)
                         + n(o.clipboard != d.clipboard)
+                        + n(o.keyboard_layout != d.keyboard_layout)
                         + n(o.cmd_as_ctrl != d.cmd_as_ctrl)
                         + n(o.shared != d.shared)
                         + n(o.auto_reconnect != d.auto_reconnect)
@@ -4225,7 +4364,7 @@ impl ProfileEditor {
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(crate::ui::icon("close", 11., to_hsla(t.muted)))
+                .child(crate::ui::icon("close", 12., to_hsla(t.muted)))
                 .on_click(cx.listener(|ed, _, _, cx| {
                     ed.color = None;
                     cx.notify();
@@ -4246,7 +4385,7 @@ impl ProfileEditor {
                     .when(on, |d| {
                         d.border_2().border_color(to_hsla(t.foreground)).child(crate::ui::icon(
                             "check",
-                            11.,
+                            12.,
                             to_hsla(t.background),
                         ))
                     })
@@ -4260,13 +4399,14 @@ impl ProfileEditor {
         div()
             .flex()
             .flex_col()
-            .gap(px(14.))
+            .gap(FIELD_GAP)
             .child(
                 // In a narrow sheet Protocol goes under Name instead of squeezing it.
                 div()
                     .flex()
                     .flex_wrap()
-                    .gap(px(10.))
+                    .gap_x(px(12.))
+                    .gap_y(FIELD_GAP)
                     .child(
                         div()
                             .flex_1()
@@ -4282,56 +4422,42 @@ impl ProfileEditor {
             )
             .child(self.render_kind_fields(cx))
             .child(crate::ui::divider())
-            .child(field(tr!("Location"), folder_field))
-            .children(self.route_hint(cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(field(tr!("Location"), folder_field))
+                    .children(self.route_hint(cx)),
+            )
             .child(field(tr!("Color"), colors))
     }
 
     /// Pop-up button showing the protocol; its menu offers the others.
     fn protocol_selector(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let t = theme();
-        let open = self.kind_menu.is_some();
         let anchor = self.kind_anchor.clone();
-        div()
-            .id("prof-kind")
+        selector("prof-kind", self.kind_menu.is_some())
             .relative()
-            .w_full()
-            .h(px(32.))
-            .px(px(10.))
-            .rounded(px(8.))
-            .bg(crate::theme::surface_input(t))
-            .border_1()
-            .border_color(if open {
-                to_hsla(t.accent)
-            } else {
-                crate::theme::hairline_strong(t)
-            })
-            .when(!open, |d| d.hover(|d| d.border_color(to_hsla(t.accent).opacity(0.55))))
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .cursor_pointer()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|ed, _: &MouseDownEvent, _, cx| {
-                    ed.kind_menu = Some(ed.kind_anchor.get().bottom_left() + point(px(0.), px(4.)));
+                    ed.kind_menu = Some(ed.kind_anchor.get().bottom_right() + point(px(0.), px(4.)));
                     cx.notify();
                 }),
             )
             .child(
                 canvas(move |bounds, _, _| anchor.set(bounds), |_, _, _, _| {})
                     .absolute()
-                    .size_full(),
+                    .inset_0(),
             )
-            .child(crate::ui::icon(self.kind.icon(), 14., crate::theme::accent_text(t)))
+            .child(crate::ui::icon(self.kind.icon(), 14., to_hsla(t.muted)))
             .child(
                 div()
                     .flex_1()
-                    .min_w_0()
-                    .truncate()
+                    .one_line(self.kind.label())
                     .text_size(px(13.))
-                    .text_color(to_hsla(t.foreground))
-                    .child(self.kind.label()),
+                    .text_color(to_hsla(t.foreground)),
             )
             .child(crate::ui::icon("chevron-down", 12., to_hsla(t.muted)))
     }
@@ -4360,21 +4486,28 @@ impl ProfileEditor {
                 .checked(k == self.kind)
             })
             .collect();
-        crate::menu::context_menu_at(window, position, Corner::TopLeft, entries, on_close).into_any_element()
+        crate::menu::context_menu_at(window, position, Corner::TopRight, entries, on_close).into_any_element()
     }
 
-    /// Under Location: where its traffic goes out, which it inherits from
+    /// The stops an SSH connection adds of its own after its gateway `gw`.
+    fn own_hops(&self, gw: Option<&crate::gateway::Gateway>, cx: &App) -> Vec<String> {
+        let host = self.text(&self.host, cx);
+        let mut config = if host.is_empty() {
+            crate::ssh::SshTarget::default()
+        } else {
+            crate::ssh::SshTarget::resolve(&host, &self.ssh_config)
+        };
+        config.gateway = gw.cloned();
+        let proxy = Proxy {
+            kind: self.proxy_kind,
+            value: self.text(&self.proxy, cx),
+            ..Default::default()
+        };
+        own_hops(self.kind, config, self.jump.read(cx).text(), proxy)
+    }
+
+    /// Under Location: the way its traffic takes, which it inherits from
     /// where it hangs (or, for a linked Proxmox machine, from its server).
-    /// Whether `~/.ssh/config` gives this host a ProxyJump or ProxyCommand.
-    fn config_route(&self, host: &str) -> bool {
-        let host = host.trim();
-        if host.is_empty() {
-            return false;
-        }
-        let t = crate::ssh::SshTarget::resolve(host, &self.ssh_config);
-        t.proxy_jump.is_some() || t.proxy.kind != ProxyKind::None
-    }
-
     fn route_hint(&self, cx: &App) -> Option<Div> {
         let t = theme();
         if let Some(e) = self.gateway_conflict() {
@@ -4383,46 +4516,148 @@ impl ProfileEditor {
         if !self.kind.uses_gateway() {
             return None;
         }
-        let (gw, detail) = match self.gateway_for(self.group.as_deref()) {
-            Some(gw) => (gw, tr!("Inherited from its location. Choose another one to change it.")),
-            None => match self.exit_gateway() {
-                Some(gw) if self.kind == KindTag::TrueNas => (gw, tr!("Inherited from the linked TrueNAS server.")),
-                Some(gw) => (gw, tr!("Inherited from the linked Proxmox server.")),
-                None if own_route(
-                    self.kind,
-                    self.jump.read(cx).text(),
-                    self.proxy_kind,
-                    self.config_route(self.host.read(cx).text()),
-                ) =>
-                {
-                    return Some(crate::ui::info_box(
-                        "gateway",
-                        to_hsla(t.muted),
-                        tr!("No gateway"),
-                        tr!("Goes through its own jump host or proxy (see Network)."),
-                    ));
-                }
-                None => {
-                    return Some(crate::ui::info_box(
-                        "gateway",
-                        to_hsla(t.muted),
-                        tr!("Direct connection"),
-                        tr!("Traffic leaves from this Mac."),
-                    ));
-                }
-            },
+        let gw = self.exit_gateway();
+        let own = self.own_hops(gw.as_ref(), cx);
+        let detail = if self.gateway_for(self.group.as_deref()).is_some() {
+            tr!("Inherited from its location. Choose another one to change it.")
+        } else if gw.is_some() {
+            if self.kind == KindTag::TrueNas {
+                tr!("Inherited from the linked TrueNAS server.")
+            } else {
+                tr!("Inherited from the linked Proxmox server.")
+            }
+        } else if !own.is_empty() {
+            tr!("Goes through its own jump host or proxy (see Network).")
+        } else {
+            tr!("Direct connection")
         };
-        let title = tr!("Goes out through {route}", route = gw.route_label());
+        let hops = gw.as_ref().map(crate::gateway::Gateway::hops).unwrap_or_default();
         // A deleted or unfinished hop: connecting fails instead of going direct.
-        Some(match gw.hops().into_iter().find_map(|h| h.problem()) {
-            Some(problem) => crate::ui::info_box("alert", to_hsla(t.ansi[1]), title, problem),
-            None => crate::ui::info_box("gateway", crate::theme::accent_text(t), title, detail),
-        })
+        let problem = hops.iter().find_map(|h| h.problem());
+        let gateways = hops.iter().map(|h| Stop {
+            icon: h.kind.icon(),
+            name: if h.name.trim().is_empty() { &h.id } else { &h.name }.clone().into(),
+            tone: h.problem().map(|_| t.ansi[1]),
+        });
+        let own = own.into_iter().map(|h| Stop {
+            icon: "gateway",
+            name: h.into(),
+            tone: None,
+        });
+        let target = Stop {
+            icon: self.kind.icon(),
+            name: self.shown_name(cx).into(),
+            tone: None,
+        };
+        Some(
+            crate::ui::card()
+                .p(px(12.))
+                .gap(px(8.))
+                .child(crate::ui::route(t, gateways.chain(own).chain([target])))
+                .child(match problem {
+                    Some(p) => note(p).text_color(crate::theme::tone_text(t.ansi[1], t)),
+                    None => note(detail),
+                }),
+        )
+    }
+
+    /// What to call the connection while it is being edited: its name or,
+    /// until it has one, its host or its protocol.
+    fn shown_name(&self, cx: &App) -> String {
+        // The host of a linked machine is its server's, whatever the hidden field says.
+        let linked = self.linked_proxmox_server().is_some() || self.linked_truenas_server().is_some();
+        let host = (!linked).then_some(&self.host);
+        [Some(&self.name), host]
+            .into_iter()
+            .flatten()
+            .map(|input| self.text(input, cx))
+            .find(|s| !s.is_empty())
+            .unwrap_or_else(|| self.kind.label().to_string())
+    }
+
+    /// Host, and the port that goes with it.
+    fn host_port_row(&self) -> Div {
+        div()
+            .flex()
+            .gap(px(12.))
+            .child(div().flex_1().min_w_0().child(field("Host", self.host.clone())))
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(96.))
+                    .child(field(tr!("Port"), self.port.clone())),
+            )
+    }
+
+    /// An untrusted certificate `(host, key id, fingerprint, changed)` of the
+    /// server's API, with the button to trust it.
+    fn cert_card(
+        &self,
+        id: &'static str,
+        (_, key_id, fp, changed): &(String, String, String, bool),
+        on_trust: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let t = theme();
+        let tone = if *changed { t.ansi[1] } else { t.ansi[3] };
+        let title = match (self.kind == KindTag::TrueNas, *changed) {
+            (true, true) => tr!("The TrueNAS server certificate has changed"),
+            (true, false) => tr!("Untrusted TrueNAS certificate"),
+            (false, true) => tr!("The Proxmox server certificate has changed"),
+            (false, false) => tr!("Untrusted Proxmox certificate"),
+        };
+        div()
+            .p(px(12.))
+            .rounded(px(8.))
+            .bg(to_hsla(t.background))
+            .border_1()
+            .border_color(to_hsla(tone).opacity(0.5))
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(crate::theme::tone_text(tone, t))
+                    .child(title),
+            )
+            .child(note(if *changed {
+                tr!(
+                    "Server {id} presented a different TLS certificate. Only trust it if you regenerated it.",
+                    id = key_id
+                )
+            } else {
+                tr!(
+                    "Server {id} uses a self-signed certificate. Verify its SHA-256 fingerprint before trusting it.",
+                    id = key_id
+                )
+            }))
+            .child(
+                div()
+                    .font_family(crate::theme::mono_font())
+                    .text_size(px(11.))
+                    .text_color(to_hsla(t.foreground))
+                    .child(fp.clone()),
+            )
+            .child(
+                div().flex().child(
+                    crate::ui::btn(
+                        id,
+                        tr!("Trust certificate"),
+                        if *changed {
+                            crate::ui::ButtonKind::Danger
+                        } else {
+                            crate::ui::ButtonKind::Primary
+                        },
+                    )
+                    .on_click(cx.listener(move |ed, _, window, cx| on_trust(ed, window, cx))),
+                ),
+            )
     }
 
     fn render_kind_fields(&self, cx: &mut Context<Self>) -> Div {
-        let t = theme();
-        let col = div().flex().flex_col().gap(px(12.));
+        let col = div().flex().flex_col().gap(FIELD_GAP);
         match self.kind {
             KindTag::Local => {
                 let cur_shell = self.shell.read(cx).text().trim().to_string();
@@ -4462,28 +4697,17 @@ impl ProfileEditor {
                             }),
                         ));
                 }
-                col.child(field(
-                    "Shell",
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(8.))
-                        .child(self.shell.clone())
-                        .child(shell_chips),
-                ))
-                .child(field(
-                    tr!("Starting folder"),
-                    div()
-                        .flex()
-                        .gap(px(6.))
-                        .child(div().flex_1().child(self.cwd.clone()))
-                        .child(
-                            crate::ui::btn("pick-cwd", tr!("Choose…"), crate::ui::ButtonKind::Secondary)
+                col.child(preset_field("Shell", &self.shell, shell_chips))
+                    .child(field(
+                        tr!("Starting folder"),
+                        with_button(
+                            &self.cwd,
+                            field_btn("pick-cwd", tr!("Choose…"), crate::ui::ButtonKind::Secondary)
                                 .on_click(cx.listener(|ed, _, _, cx| ed.pick_cwd(cx))),
                         ),
-                ))
-                .child(field(tr!("Arguments"), self.args.clone()))
-                .child(field(tr!("Environment variables"), self.env.clone()))
+                    ))
+                    .child(field(tr!("Arguments"), self.args.clone()))
+                    .child(field(tr!("Environment variables"), self.env.clone()))
             }
             KindTag::Ssh => {
                 let auth_row = AuthMethod::ALL
@@ -4528,35 +4752,18 @@ impl ProfileEditor {
                         ),
                     );
                 }
-                col.child(field("Host", self.host.clone()))
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(10.))
-                            .child(div().w(px(96.)).child(field(tr!("Port"), self.port.clone())))
-                            .child(div().flex_1().child(field(tr!("User"), self.user.clone()))),
-                    )
-                    .child(field(
-                        "Shell",
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.))
-                            .child(ssh_shell_chips)
-                            .child(self.ssh_shell.clone()),
-                    ))
+                col.child(self.host_port_row())
+                    .child(field(tr!("User"), self.user.clone()))
+                    .child(preset_field("Shell", &self.ssh_shell, ssh_shell_chips))
                     .child(field(tr!("Authentication"), auth_row))
                     .when(show_key, |d| {
                         d.child(field(
                             tr!("Private key"),
-                            div()
-                                .flex()
-                                .gap(px(6.))
-                                .child(div().flex_1().child(self.identity.clone()))
-                                .child(
-                                    crate::ui::btn("pick-key", tr!("Choose…"), crate::ui::ButtonKind::Secondary)
-                                        .on_click(cx.listener(|ed, _, _, cx| ed.pick_key(cx))),
-                                ),
+                            with_button(
+                                &self.identity,
+                                field_btn("pick-key", tr!("Choose…"), crate::ui::ButtonKind::Secondary)
+                                    .on_click(cx.listener(|ed, _, _, cx| ed.pick_key(cx))),
+                            ),
                         ))
                     })
                     .when(show_pw, |d| {
@@ -4580,14 +4787,8 @@ impl ProfileEditor {
                 } else {
                     tr!("macOS user (empty = VNC password)")
                 };
-                col.child(field("Host", self.host.clone()))
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(10.))
-                            .child(div().w(px(90.)).child(field(tr!("Port"), self.port.clone())))
-                            .child(div().flex_1().child(field(user_label, self.user.clone()))),
-                    )
+                col.child(self.host_port_row())
+                    .child(field(user_label, self.user.clone()))
                     .when(rdp, |d| d.child(field(tr!("Domain"), self.domain.clone())))
                     .child(
                         checkbox(
@@ -4600,15 +4801,13 @@ impl ProfileEditor {
                             cx.notify();
                         })),
                     )
-                    .child(div().text_size(px(11.5)).text_color(to_hsla(t.muted)).child(if rdp {
+                    .child(note(if rdp {
                         tr!("Resolution, clipboard, sound and more in the sections on the left.")
                     } else {
                         tr!("For another Mac: turn on “Screen Sharing” and enter your macOS user.")
                     }))
             }
-            KindTag::Telnet => col
-                .child(field("Host", self.host.clone()))
-                .child(div().w(px(120.)).child(field(tr!("Port"), self.port.clone()))),
+            KindTag::Telnet => col.child(self.host_port_row()),
             KindTag::Proxmox => {
                 use crate::proxmox::{ConsoleKind, ProxmoxAuth, ProxmoxMode, ResourceKind};
                 let mode_row = ProxmoxMode::ALL
@@ -4692,9 +4891,7 @@ impl ProfileEditor {
                     }
                 };
 
-                let mut c = col
-                    .child(field(tr!("Connection mode"), mode_row))
-                    .child(div().text_size(px(11.5)).text_color(to_hsla(t.muted)).child(mode_hint));
+                let mut c = col.child(field_hint(tr!("Connection mode"), mode_row, mode_hint));
 
                 if !is_server_mode && !self.proxmox_servers.is_empty() {
                     let mut srv_chips = div().flex().flex_wrap().gap(px(6.));
@@ -4729,37 +4926,13 @@ impl ProfileEditor {
                 }
 
                 if let Some(srv) = linked_server {
-                    let summary = srv.subtitle();
-                    c = c.child(
-                        div()
-                            .px(px(10.))
-                            .py(px(8.))
-                            .rounded(px(8.))
-                            .bg(to_hsla(t.background))
-                            .border_1()
-                            .border_color(crate::theme::hairline(t))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.))
-                            .child(div().text_size(px(12.)).text_color(to_hsla(t.muted)).child(tr!(
-                                "Inherits host, credentials and gateway from “{}” ({}).",
-                                srv.name,
-                                summary
-                            ))),
-                    );
+                    c = c.child(linked_server_note(srv));
                 } else {
                     c = c
-                        .child(
-                            div()
-                                .flex()
-                                .gap(px(10.))
-                                .child(div().flex_1().child(field("Host", self.host.clone())))
-                                .child(div().w(px(96.)).child(field(tr!("Port"), self.port.clone()))),
-                        )
+                        .child(self.host_port_row())
                         .children(self.render_proxmox_nodes(cx))
                         .child(field(tr!("Authentication"), auth_row))
-                        .child(field(user_label, self.user.clone()))
+                        .child(field_hint(user_label, self.user.clone(), auth_hint))
                         .child(field(secret_label, self.api_secret.clone()))
                         .child(
                             checkbox("save-pw-proxmox", self.save_password, tr!("Save in the macOS Keychain"))
@@ -4768,8 +4941,7 @@ impl ProfileEditor {
                                     ed.update_port_placeholder(cx);
                                     cx.notify();
                                 })),
-                        )
-                        .child(div().text_size(px(11.5)).text_color(to_hsla(t.muted)).child(auth_hint));
+                        );
                 }
 
                 if is_server_mode {
@@ -4779,13 +4951,11 @@ impl ProfileEditor {
                         div()
                             .flex()
                             .items_center()
-                            .justify_between()
-                            .gap(px(8.))
+                            .gap(px(12.))
                             .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(to_hsla(t.muted))
-                                    .child(tr!("Verify connection and detect cluster vs standalone topology.")),
+                                note(tr!("Verify connection and detect cluster vs standalone topology."))
+                                    .flex_1()
+                                    .min_w_0(),
                             )
                             .child(
                                 crate::ui::btn(
@@ -4793,11 +4963,11 @@ impl ProfileEditor {
                                     if testing {
                                         tr!("Testing…")
                                     } else {
-                                        tr!("Test & detect")
+                                        tr!("Test and detect")
                                     },
                                     crate::ui::ButtonKind::Secondary,
                                 )
-                                .when(testing, |d| d.opacity(0.55).cursor_default())
+                                .when(testing, crate::ui::disabled)
                                 .on_click(cx.listener(move |ed, _, window, cx| {
                                     if !testing {
                                         ed.test_proxmox_connection(window, cx);
@@ -4806,77 +4976,15 @@ impl ProfileEditor {
                             ),
                     );
                     if let Some(st) = test {
-                        if let Some((_host, key_id, fp, changed)) = &st.untrusted_cert {
-                            let warn_col = to_hsla(if *changed { t.ansi[1] } else { t.ansi[3] });
-                            c = c.child(
-                                div()
-                                    .p(px(12.))
-                                    .rounded(px(8.))
-                                    .bg(to_hsla(t.background))
-                                    .border_1()
-                                    .border_color(warn_col.opacity(0.5))
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(6.))
-                                    .child(
-                                        div()
-                                            .text_size(px(12.))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(warn_col)
-                                            .child(if *changed {
-                                                tr!("The Proxmox server certificate has changed!")
-                                            } else {
-                                                tr!("Untrusted Proxmox certificate")
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .font_family(crate::theme::mono_font())
-                                            .text_size(px(11.))
-                                            .text_color(to_hsla(t.muted))
-                                            .child(format!("{key_id} · {fp}")),
-                                    )
-                                    .child(
-                                        div().pt(px(2.)).child(
-                                            crate::ui::btn(
-                                                "pve-test-trust",
-                                                tr!("Trust certificate"),
-                                                if *changed {
-                                                    crate::ui::ButtonKind::Danger
-                                                } else {
-                                                    crate::ui::ButtonKind::Primary
-                                                },
-                                            )
-                                            .on_click(cx.listener(
-                                                |ed, _, window, cx| {
-                                                    ed.trust_proxmox_test_cert_and_retry(window, cx);
-                                                },
-                                            )),
-                                        ),
-                                    ),
-                            );
+                        if let Some(cert) = &st.untrusted_cert {
+                            c = c.child(self.cert_card(
+                                "pve-test-trust",
+                                cert,
+                                |ed, window, cx| ed.trust_proxmox_test_cert_and_retry(window, cx),
+                                cx,
+                            ));
                         } else if let Some(summary) = &st.summary {
-                            c = c.child(
-                                div()
-                                    .p(px(10.))
-                                    .rounded(px(8.))
-                                    .bg(to_hsla(t.ansi[2]).opacity(0.1))
-                                    .border_1()
-                                    .border_color(to_hsla(t.ansi[2]).opacity(0.4))
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(3.))
-                                    .child(
-                                        div()
-                                            .text_size(px(12.))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(to_hsla(t.ansi[2]))
-                                            .child(summary.clone()),
-                                    )
-                                    .when_some(st.detail.clone(), |d, det| {
-                                        d.child(div().text_size(px(11.5)).text_color(to_hsla(t.muted)).child(det))
-                                    }),
-                            );
+                            c = c.child(test_answer(summary, st.detail.clone()));
                         }
                     }
                     return c;
@@ -4927,7 +5035,7 @@ impl ProfileEditor {
                             .map(crate::proxmox::ResolvedConsole::label)
                             .unwrap_or("noVNC");
                         tr!(
-                            "Auto-detected: {} ({}) → will open {}. Adapts automatically if you change VM video settings later.",
+                            "Detected: {} ({}). Opens {}, and adapts if you change the VM's display later.",
                             probe.tag.badge(),
                             probe.detail,
                             primary
@@ -4951,6 +5059,7 @@ impl ProfileEditor {
                         tr!("Resource"),
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .justify_between()
                             .gap(px(8.))
@@ -4961,7 +5070,7 @@ impl ProfileEditor {
                                     tr!("Detect compatible VMs…"),
                                     crate::ui::ButtonKind::Secondary,
                                 )
-                                .when(loading_vms, |d| d.opacity(0.5).cursor_default())
+                                .when(loading_vms, crate::ui::disabled)
                                 .on_click(cx.listener(move |ed, _, window, cx| {
                                     if !loading_vms {
                                         ed.open_proxmox_picker(window, cx);
@@ -4972,19 +5081,23 @@ impl ProfileEditor {
                     .child(
                         div()
                             .flex()
-                            .gap(px(10.))
-                            .child(div().flex_1().child(field(tr!("Node"), self.proxmox_node.clone())))
+                            .gap(px(12.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(field(tr!("Node"), self.proxmox_node.clone())),
+                            )
                             .when(self.proxmox_resource != ResourceKind::Node, |d| {
-                                d.child(div().w(px(110.)).child(field("VMID", self.proxmox_vmid.clone())))
+                                d.child(
+                                    div()
+                                        .flex_none()
+                                        .w(px(96.))
+                                        .child(field("VMID", self.proxmox_vmid.clone())),
+                                )
                             }),
                     )
-                    .child(field(tr!("Console"), console_row))
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(to_hsla(t.muted))
-                            .child(console_hint),
-                    )
+                    .child(field_hint(tr!("Console"), console_row, console_hint))
                     .when(self.proxmox_resource != ResourceKind::Node, |d| {
                         d.child(
                             checkbox(
@@ -5024,7 +5137,7 @@ impl ProfileEditor {
                         )
                     })
                     .child(
-                        crate::ui::chip("dev-refresh", "↻", false)
+                        crate::ui::icon_btn("dev-refresh", "refresh", 28., false)
                             .tooltip(crate::ui::tooltip(tr!("Look for serial ports again")))
                             .on_click(cx.listener(|ed, _, _, cx| {
                                 ed.devices = crate::serial::devices();
@@ -5047,17 +5160,11 @@ impl ProfileEditor {
                     )
                 });
                 let none_found = self.devices.is_empty();
-                col.child(field(tr!("Device"), self.device.clone()))
-                    .child(devs.when(none_found, |d| {
-                        d.child(
-                            div()
-                                .text_size(px(11.5))
-                                .text_color(to_hsla(t.muted))
-                                .child(tr!("No serial port found.")),
-                        )
-                    }))
-                    .child(field(tr!("Baud rate"), self.baud.clone()))
-                    .child(bauds)
+                let devs = devs
+                    .items_center()
+                    .when(none_found, |d| d.child(note(tr!("No serial port found"))));
+                col.child(preset_field(tr!("Device"), &self.device, devs))
+                    .child(preset_field(tr!("Baud rate"), &self.baud, bauds))
             }
         }
     }
@@ -5161,18 +5268,18 @@ impl ProfileEditor {
                 let gone = node.clone();
                 d.child(
                     div()
-                        .h(px(26.))
+                        .h(px(28.))
                         .max_w_full()
                         .pl(px(10.))
-                        .pr(px(3.))
+                        .pr(px(4.))
                         .flex()
                         .items_center()
                         .gap(px(4.))
-                        .rounded(px(5.))
+                        .rounded(px(6.))
                         .border_1()
                         .border_color(crate::theme::hairline_strong(t))
                         .text_size(px(12.))
-                        .child(div().min_w_0().truncate().child(node))
+                        .child(div().one_line(node))
                         .child(
                             crate::ui::icon_btn(("pve-node-forget", i), "close", 20., false)
                                 .tooltip(crate::ui::tooltip(tr!("Forget this node")))
@@ -5183,11 +5290,11 @@ impl ProfileEditor {
                         ),
                 )
             });
-        Some(
-            field(tr!("Failover nodes"), chips).child(div().text_size(px(11.5)).text_color(to_hsla(t.muted)).child(
-                tr!("Learned from this cluster. If the host doesn't answer, they are tried with the same credentials."),
-            )),
-        )
+        Some(field_hint(
+            tr!("Failover nodes"),
+            chips,
+            tr!("Learned from this cluster. If the host doesn't answer, they are tried with the same credentials."),
+        ))
     }
 
     #[allow(clippy::type_complexity)]
@@ -5478,7 +5585,7 @@ impl ProfileEditor {
         self.error = None;
         self.proxmox_req_seq = self.proxmox_req_seq.wrapping_add(1);
         let req_id = self.proxmox_req_seq;
-        let filter = cx.new(|cx| TextInput::new(tr!("Filter by name, VMID, node or video…"), cx));
+        let filter = cx.new(|cx| TextInput::new(tr!("Filter"), cx));
         let sub = cx.subscribe_in(&filter, window, |ed, _, ev: &InputEvent, _, cx| match ev {
             InputEvent::Cancel => {
                 ed.proxmox_picker = None;
@@ -5755,77 +5862,21 @@ impl ProfileEditor {
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_size(px(12.5))
+                .text_size(px(13.))
                 .text_color(to_hsla(t.muted))
                 .child(tr!("Detecting topology and compatible machines…"))
                 .into_any_element()
-        } else if let Some((_h, key_id, fp, changed)) = &picker.untrusted_cert {
-            let warn_col = to_hsla(if *changed { t.ansi[1] } else { t.ansi[3] });
+        } else if let Some(cert) = &picker.untrusted_cert {
             div()
                 .flex_1()
                 .min_h(px(200.))
-                .p(px(18.))
-                .flex()
-                .flex_col()
-                .gap(px(10.))
-                .child(
-                    div()
-                        .text_size(px(13.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(warn_col)
-                        .child(if *changed {
-                            tr!("The Proxmox server certificate has changed!")
-                        } else {
-                            tr!("Untrusted Proxmox certificate")
-                        }),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(to_hsla(t.muted))
-                        .child(if *changed {
-                            tr!(
-                                "Server {id} presented a different TLS certificate. Only trust it if you regenerated it.",
-                                id = key_id
-                            )
-                        } else {
-                            tr!(
-                                "Server {id} uses a self-signed certificate. Verify its SHA-256 fingerprint before trusting it.",
-                                id = key_id
-                            )
-                        }),
-                )
-                .child(
-                    div()
-                        .p(px(10.))
-                        .rounded(px(7.))
-                        .bg(to_hsla(t.background))
-                        .border_1()
-                        .border_color(crate::theme::hairline(t))
-                        .font_family(crate::theme::mono_font())
-                        .text_size(px(11.))
-                        .text_color(to_hsla(t.foreground))
-                        .child(fp.clone()),
-                )
-                .child(
-                    div()
-                        .pt(px(4.))
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .child(
-                            crate::ui::btn(
-                                "pve-trust-cert",
-                                tr!("Trust certificate"),
-                                if *changed {
-                                    crate::ui::ButtonKind::Danger
-                                } else {
-                                    crate::ui::ButtonKind::Primary
-                                },
-                            )
-                            .on_click(cx.listener(|ed, _, window, cx| ed.trust_proxmox_cert_and_retry(window, cx))),
-                        ),
-                )
+                .p(px(SHEET_X))
+                .child(self.cert_card(
+                    "pve-trust-cert",
+                    cert,
+                    |ed, window, cx| ed.trust_proxmox_cert_and_retry(window, cx),
+                    cx,
+                ))
                 .into_any_element()
         } else {
             let mut list = div()
@@ -5834,21 +5885,22 @@ impl ProfileEditor {
                 .min_h(px(190.))
                 .max_h(px(310.))
                 .overflow_y_scroll()
-                .py(px(6.))
+                .pt(px(4.))
+                .pb(px(8.))
                 .flex()
                 .flex_col()
                 .gap(px(2.));
             if visible.is_empty() {
                 list = list.child(
                     div()
-                        .px(px(18.))
-                        .py(px(18.))
+                        .px(px(SHEET_X))
+                        .py(px(12.))
                         .text_size(px(12.))
                         .text_color(to_hsla(t.muted))
                         .child(if picker.resources.is_empty() {
-                            tr!("No VMs, containers or nodes were returned.")
+                            tr!("No VMs, containers or nodes were returned")
                         } else {
-                            tr!("No matching compatible resources.")
+                            tr!("No matching compatible resources")
                         }),
                 );
             } else {
@@ -5857,32 +5909,19 @@ impl ProfileEditor {
                     let compat = r.probe.compatible;
                     let is_sel = selected_idx == Some(idx);
                     let online = matches!(r.status.as_str(), "running" | "online");
-                    let dot_color = to_hsla(if online { t.ansi[2] } else { t.muted });
-                    let badge_bg = to_hsla(t.surface_hover);
-                    let video_col = to_hsla(match r.probe.tag {
-                        crate::proxmox::VideoTag::Serial
-                        | crate::proxmox::VideoTag::SerialHeadless
-                        | crate::proxmox::VideoTag::LxcTerminal
-                        | crate::proxmox::VideoTag::NodeShell => t.accent,
-                        crate::proxmox::VideoTag::NovncAndSerial => t.ansi[2],
-                        crate::proxmox::VideoTag::NovncQxl => t.ansi[3],
-                        crate::proxmox::VideoTag::NoConsole | crate::proxmox::VideoTag::Template => t.ansi[1],
-                        crate::proxmox::VideoTag::Novnc | crate::proxmox::VideoTag::AutoUnknown => t.muted,
-                    });
                     let r_click = r.clone();
                     list = list.child(
                         div()
                             .id(("pve-res-row", idx))
                             .flex_none()
                             .mx(px(8.))
-                            .px(px(10.))
+                            .px(px(8.))
                             .py(px(6.))
-                            .rounded(px(7.))
+                            .rounded(px(6.))
                             .flex()
                             .items_center()
                             .gap(px(8.))
                             .when(compat, |d| d.cursor_pointer())
-                            .when(!compat, |d| d.opacity(0.55))
                             .when(is_sel, |d| d.bg(to_hsla(t.accent).opacity(0.16)))
                             .when(!is_sel && compat, |d| d.hover(|d| d.bg(to_hsla(t.surface_hover))))
                             .on_click(cx.listener(move |ed, ev: &ClickEvent, _, cx| {
@@ -5897,32 +5936,23 @@ impl ProfileEditor {
                                     cx.notify();
                                 }
                             }))
-                            .child(div().flex_none().size(px(7.)).rounded_full().bg(dot_color))
+                            .child(crate::ui::status_dot(online.then_some(to_hsla(t.ansi[2])), 8.))
+                            // The same columns in every row: nodes have no VMID.
+                            .child(
+                                crate::ui::badge(t, r.resource.short(), None)
+                                    .w(px(44.))
+                                    .flex()
+                                    .justify_center(),
+                            )
                             .child(
                                 div()
                                     .flex_none()
-                                    .w(px(36.))
-                                    .py(px(1.))
-                                    .rounded(px(4.))
-                                    .bg(badge_bg)
-                                    .flex()
-                                    .justify_center()
-                                    .text_size(px(10.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .w(px(44.))
+                                    .font_family(crate::theme::mono_font())
+                                    .text_size(px(11.))
                                     .text_color(to_hsla(t.muted))
-                                    .child(r.resource.short()),
+                                    .children(r.vmid.map(|id| id.to_string())),
                             )
-                            .when_some(r.vmid, |d, id| {
-                                d.child(
-                                    div()
-                                        .flex_none()
-                                        .w(px(40.))
-                                        .font_family(crate::theme::mono_font())
-                                        .text_size(px(11.5))
-                                        .text_color(to_hsla(t.muted))
-                                        .child(id.to_string()),
-                                )
-                            })
                             .child(
                                 div()
                                     .flex_1()
@@ -5931,44 +5961,21 @@ impl ProfileEditor {
                                     .flex_col()
                                     .child(
                                         div()
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .text_ellipsis()
-                                            .text_size(px(12.5))
-                                            .font_weight(if is_sel {
-                                                FontWeight::SEMIBOLD
-                                            } else {
-                                                FontWeight::MEDIUM
-                                            })
-                                            .text_color(to_hsla(t.foreground))
-                                            .child(r.name.clone()),
+                                            .one_line(r.name.clone())
+                                            .text_size(px(13.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(to_hsla(t.foreground)),
                                     )
                                     .when(!compat && !r.probe.detail.is_empty(), |d| {
                                         d.child(
                                             div()
-                                                .text_size(px(10.5))
-                                                .text_color(to_hsla(t.ansi[1]))
-                                                .overflow_hidden()
-                                                .whitespace_nowrap()
-                                                .text_ellipsis()
-                                                .child(r.probe.detail.clone()),
+                                                .text_size(px(11.))
+                                                .text_color(crate::theme::tone_text(t.ansi[1], t))
+                                                .one_line(r.probe.detail.clone()),
                                         )
                                     }),
                             )
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .px(px(6.))
-                                    .py(px(1.))
-                                    .rounded(px(4.))
-                                    .bg(to_hsla(t.background))
-                                    .border_1()
-                                    .border_color(video_col.opacity(0.35))
-                                    .font_family(crate::theme::mono_font())
-                                    .text_size(px(10.5))
-                                    .text_color(video_col)
-                                    .child(r.probe.tag.badge()),
-                            )
+                            .child(crate::ui::badge(t, r.probe.tag.badge(), None))
                             .when(is_cluster, |d| {
                                 d.child(
                                     div()
@@ -5978,7 +5985,8 @@ impl ProfileEditor {
                                         .text_color(to_hsla(t.muted))
                                         .child(r.node.clone()),
                                 )
-                            }),
+                            })
+                            .when(!compat, crate::ui::disabled),
                     );
                 }
             }
@@ -5990,9 +5998,9 @@ impl ProfileEditor {
                 .child(
                     div()
                         .flex_none()
-                        .px(px(12.))
-                        .pt(px(10.))
-                        .pb(px(6.))
+                        .px(px(SHEET_X))
+                        .pt(px(12.))
+                        .pb(px(4.))
                         .flex()
                         .items_center()
                         .gap(px(8.))
@@ -6019,30 +6027,13 @@ impl ProfileEditor {
 
         let sheet = crate::ui::sheet_frame(540.)
             .id("proxmox-picker-dialog")
-            .child(
+            .child(picker_header(
+                tr!("Compatible Proxmox machines"),
                 div()
-                    .px(px(18.))
-                    .pt(px(15.))
-                    .pb(px(11.))
-                    .border_b_1()
-                    .border_color(crate::theme::hairline(t))
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .child(
-                        div()
-                            .text_size(px(14.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(tr!("Compatible Proxmox machines")),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .font_family(crate::theme::mono_font())
-                            .text_color(to_hsla(t.muted))
-                            .child(subtitle),
-                    ),
-            )
+                    .font_family(crate::theme::mono_font())
+                    .text_size(px(11.))
+                    .child(subtitle),
+            ))
             .child(body)
             .when_some(picker.error.clone(), |d, e| d.child(crate::ui::error_bar(e)))
             .child(
@@ -6058,7 +6049,7 @@ impl ProfileEditor {
                     )
                     .child(
                         crate::ui::btn("pve-pk-ok", tr!("Select"), crate::ui::ButtonKind::Primary)
-                            .when(!can_select, |d| d.opacity(0.45).cursor_default())
+                            .when(!can_select, crate::ui::disabled)
                             .on_click(cx.listener(move |ed, _, _, cx| {
                                 if can_select {
                                     ed.confirm_proxmox_picker(cx);
@@ -6316,7 +6307,7 @@ impl ProfileEditor {
         self.error = None;
         self.truenas_req_seq = self.truenas_req_seq.wrapping_add(1);
         let req_id = self.truenas_req_seq;
-        let filter = cx.new(|cx| TextInput::new(tr!("Filter by name, type or image…"), cx));
+        let filter = cx.new(|cx| TextInput::new(tr!("Filter"), cx));
         let sub = cx.subscribe_in(&filter, window, |ed, _, ev: &InputEvent, _, cx| match ev {
             InputEvent::Cancel => {
                 ed.truenas_picker = None;
@@ -6484,77 +6475,8 @@ impl ProfileEditor {
         }
     }
 
-    /// An untrusted-certificate notice with its Trust button.
-    fn truenas_cert_card(
-        &self,
-        id: &'static str,
-        key_id: &str,
-        fp: &str,
-        changed: bool,
-        on_trust: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let t = theme();
-        let warn_col = to_hsla(if changed { t.ansi[1] } else { t.ansi[3] });
-        div()
-            .p(px(12.))
-            .rounded(px(8.))
-            .bg(to_hsla(t.background))
-            .border_1()
-            .border_color(warn_col.opacity(0.5))
-            .flex()
-            .flex_col()
-            .gap(px(6.))
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(warn_col)
-                    .child(if changed {
-                        tr!("The TrueNAS server certificate has changed!")
-                    } else {
-                        tr!("Untrusted TrueNAS certificate")
-                    }),
-            )
-            .child(div().text_size(px(11.5)).text_color(to_hsla(t.muted)).child(if changed {
-                tr!(
-                    "Server {id} presented a different TLS certificate. Only trust it if you regenerated it.",
-                    id = key_id
-                )
-            } else {
-                tr!(
-                    "Server {id} uses a self-signed certificate. Verify its SHA-256 fingerprint before trusting it.",
-                    id = key_id
-                )
-            }))
-            .child(
-                div()
-                    .font_family(crate::theme::mono_font())
-                    .text_size(px(11.))
-                    .text_color(to_hsla(t.foreground))
-                    .child(fp.to_string()),
-            )
-            .child(
-                div().pt(px(2.)).child(
-                    crate::ui::btn(
-                        id,
-                        tr!("Trust certificate"),
-                        if changed {
-                            crate::ui::ButtonKind::Danger
-                        } else {
-                            crate::ui::ButtonKind::Primary
-                        },
-                    )
-                    .on_click(cx.listener(move |ed, _, window, cx| on_trust(ed, window, cx))),
-                ),
-            )
-    }
-
     fn render_truenas_fields(&self, col: Div, cx: &mut Context<Self>) -> Div {
         use crate::truenas::{ConsoleKind, ResourceKind, TrueNasAuth, TrueNasMode};
-        let t = theme();
-        let muted = to_hsla(t.muted);
-        let hint = |text: String| div().text_size(px(11.5)).text_color(muted).child(text);
         let mode_row = TrueNasMode::ALL
             .iter()
             .copied()
@@ -6586,15 +6508,13 @@ impl ProfileEditor {
                 "Opens a live dashboard with the server's VMs, containers and apps, to connect to them, start or stop them, and open its system shell."
             ),
             TrueNasMode::Machine => {
-                tr!("Connects directly to one VM (VNC display or serial console), container, app or the system shell.")
+                tr!("Connects directly to one VM (its display or serial console), container, app or the system shell.")
             }
         };
         let is_server = self.truenas_mode == TrueNasMode::Server;
         let linked = self.linked_truenas_server();
 
-        let mut c = col
-            .child(field(tr!("Connection mode"), mode_row))
-            .child(hint(mode_hint.into()));
+        let mut c = col.child(field_hint(tr!("Connection mode"), mode_row, mode_hint));
 
         if !is_server && !self.truenas_servers.is_empty() {
             let mut srv_chips = div().flex().flex_wrap().gap(px(6.));
@@ -6628,22 +6548,7 @@ impl ProfileEditor {
         }
 
         if let Some(srv) = linked {
-            c = c.child(
-                div()
-                    .px(px(10.))
-                    .py(px(8.))
-                    .rounded(px(8.))
-                    .bg(to_hsla(t.background))
-                    .border_1()
-                    .border_color(crate::theme::hairline(t))
-                    .text_size(px(12.))
-                    .text_color(muted)
-                    .child(tr!(
-                        "Inherits host, credentials and gateway from “{}” ({}).",
-                        srv.name,
-                        srv.subtitle()
-                    )),
-            );
+            c = c.child(linked_server_note(srv));
         } else {
             let auth_row = TrueNasAuth::ALL
                 .iter()
@@ -6681,16 +6586,10 @@ impl ProfileEditor {
                 ),
             };
             c = c
-                .child(
-                    div()
-                        .flex()
-                        .gap(px(10.))
-                        .child(div().flex_1().child(field("Host", self.host.clone())))
-                        .child(div().w(px(96.)).child(field(tr!("Port"), self.port.clone()))),
-                )
+                .child(self.host_port_row())
                 .child(field(tr!("Authentication"), auth_row))
                 .child(field(user_label, self.user.clone()))
-                .child(field(secret_label, self.api_secret.clone()))
+                .child(field_hint(secret_label, self.api_secret.clone(), auth_hint))
                 .child(
                     checkbox("save-pw-truenas", self.save_password, tr!("Save in the macOS Keychain")).on_click(
                         cx.listener(|ed, _, _, cx| {
@@ -6699,8 +6598,7 @@ impl ProfileEditor {
                             cx.notify();
                         }),
                     ),
-                )
-                .child(hint(auth_hint.into()));
+                );
         }
 
         if is_server {
@@ -6710,20 +6608,23 @@ impl ProfileEditor {
                 div()
                     .flex()
                     .items_center()
-                    .justify_between()
-                    .gap(px(8.))
-                    .child(hint(tr!("Check the connection and see what the server runs.").into()))
+                    .gap(px(12.))
+                    .child(
+                        note(tr!("Check the connection and see what the server runs."))
+                            .flex_1()
+                            .min_w_0(),
+                    )
                     .child(
                         crate::ui::btn(
                             "tn-test-conn",
                             if testing {
                                 tr!("Testing…")
                             } else {
-                                tr!("Test & detect")
+                                tr!("Test and detect")
                             },
                             crate::ui::ButtonKind::Secondary,
                         )
-                        .when(testing, |d| d.opacity(0.55).cursor_default())
+                        .when(testing, crate::ui::disabled)
                         .on_click(cx.listener(move |ed, _, window, cx| {
                             if !testing {
                                 ed.test_truenas_connection(window, cx);
@@ -6732,37 +6633,15 @@ impl ProfileEditor {
                     ),
             );
             if let Some(st) = test {
-                if let Some((_host, key_id, fp, changed)) = &st.untrusted_cert {
-                    c = c.child(self.truenas_cert_card(
+                if let Some(cert) = &st.untrusted_cert {
+                    c = c.child(self.cert_card(
                         "tn-test-trust",
-                        key_id,
-                        fp,
-                        *changed,
+                        cert,
                         |ed, window, cx| ed.trust_truenas_test_cert_and_retry(window, cx),
                         cx,
                     ));
                 } else if let Some(summary) = &st.summary {
-                    c = c.child(
-                        div()
-                            .p(px(10.))
-                            .rounded(px(8.))
-                            .bg(to_hsla(t.ansi[2]).opacity(0.1))
-                            .border_1()
-                            .border_color(to_hsla(t.ansi[2]).opacity(0.4))
-                            .flex()
-                            .flex_col()
-                            .gap(px(3.))
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(to_hsla(t.ansi[2]))
-                                    .child(summary.clone()),
-                            )
-                            .when_some(st.detail.clone(), |d, det| {
-                                d.child(div().text_size(px(11.5)).text_color(muted).child(det))
-                            }),
-                    );
+                    c = c.child(test_answer(summary, st.detail.clone()));
                 }
             }
             return c;
@@ -6789,10 +6668,11 @@ impl ProfileEditor {
             });
         let loading = self.truenas_picker.as_ref().is_some_and(|p| p.loading);
         let resource = self.truenas_resource;
-        c = c.child(crate::ui::divider()).child(field(
+        let mut connects = field(
             tr!("Connects to"),
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap(px(8.))
@@ -6803,42 +6683,48 @@ impl ProfileEditor {
                         tr!("Choose from the server…"),
                         crate::ui::ButtonKind::Secondary,
                     )
-                    .when(loading, |d| d.opacity(0.5).cursor_default())
+                    .when(loading, crate::ui::disabled)
                     .on_click(cx.listener(move |ed, _, window, cx| {
                         if !loading {
                             ed.open_truenas_picker(window, cx);
                         }
                     })),
                 ),
-        ));
+        );
+        if resource == ResourceKind::Host {
+            connects = connects.child(note(tr!("Opens the TrueNAS system shell, as the signed-in user.")));
+        }
+        c = c.child(crate::ui::divider()).child(connects);
         match resource {
-            ResourceKind::Host => {
-                c = c.child(hint(
-                    tr!("Opens the TrueNAS system shell, as the signed-in user.").into(),
+            ResourceKind::Host => {}
+            ResourceKind::App => {
+                c = c.child(noted(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_x(px(12.))
+                        .gap_y(FIELD_GAP)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(120.))
+                                .child(field(tr!("App"), self.truenas_machine.clone())),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .w(px(200.))
+                                .child(field(tr!("Container (service)"), self.truenas_service.clone())),
+                        ),
+                    tr!("Opens a shell in the app's container: sh (from TrueNAS 27, bash if the image has it)."),
                 ));
             }
-            ResourceKind::App => {
-                c = c
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(10.))
-                            .child(div().flex_1().child(field(tr!("App"), self.truenas_machine.clone())))
-                            .child(
-                                div()
-                                    .w(px(200.))
-                                    .child(field(tr!("Container (service)"), self.truenas_service.clone())),
-                            ),
-                    )
-                    .child(hint(
-                        tr!("Opens a shell in the app's container: sh (from TrueNAS 27, bash if the image has it).")
-                            .into(),
-                    ));
-            }
             ResourceKind::Container => {
-                c = c
-                    .child(field(tr!("Container"), self.truenas_machine.clone()))
-                    .child(hint(tr!("Opens a shell in the container.").into()));
+                c = c.child(field_hint(
+                    tr!("Container"),
+                    self.truenas_machine.clone(),
+                    tr!("Opens a shell in the container."),
+                ));
             }
             ResourceKind::Vm => {
                 let console_row =
@@ -6861,30 +6747,35 @@ impl ProfileEditor {
                         });
                 let console_hint: String = match (self.truenas_console, &self.truenas_detected_probe) {
                     (ConsoleKind::Auto, Some(probe)) if probe.compatible => tr!(
-                        "Detected: {} ({}) → opens {}. Adapts if you change the VM's display later.",
+                        "Detected: {} ({}). Opens {}, and adapts if you change the VM's display later.",
                         probe.badge,
                         probe.detail,
-                        match probe.primary {
-                            Some(crate::truenas::ResolvedConsole::Vnc) => "VNC",
+                        match probe.consoles.first() {
+                            Some(crate::truenas::ResolvedConsole::Display(kind)) => kind.label(),
                             _ => tr!("the serial console"),
                         }
                     ),
                     (ConsoleKind::Auto, _) => {
-                        tr!("Opens the VNC display when the VM has one (TrueNAS 25.10 and later), else its serial console.")
+                        tr!("Opens the VM's display (VNC or SPICE), or its serial console if it has none that can be reached.")
                             .into()
                     }
+                    (ConsoleKind::Spice, _) => tr!(
+                        "The VM's SPICE display, TrueNAS's usual one: through its web display, or directly on its port if that is off. The password comes from TrueNAS."
+                    )
+                    .into(),
                     (ConsoleKind::Vnc, _) => tr!(
-                        "Connects to the VM's VNC display. If it only listens on the server itself, it goes through TrueNAS's web display."
+                        "The VM's VNC display (TrueNAS 25.10 and later), on its port. The password comes from TrueNAS."
                     )
                     .into(),
                     (ConsoleKind::Serial | ConsoleKind::Logs, _) => {
                         tr!("Text console of the VM (needs a getty on its serial port, ttyS0).").into()
                     }
                 };
-                c = c
-                    .child(field("VM", self.truenas_machine.clone()))
-                    .child(field(tr!("Console"), console_row))
-                    .child(hint(console_hint));
+                c = c.child(field("VM", self.truenas_machine.clone())).child(field_hint(
+                    tr!("Console"),
+                    console_row,
+                    console_hint,
+                ));
             }
         }
         c.when(resource != ResourceKind::Host, |d| {
@@ -6900,6 +6791,235 @@ impl ProfileEditor {
                 })),
             )
         })
+    }
+
+    /// The theme of this connection's terminal, or the app's; opens the picker.
+    fn theme_selector(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let t = theme();
+        let name = self.term_opts.theme.as_str();
+        let own = !name.is_empty();
+        let missing = own && !THEMES.iter().any(|th| th.name == name);
+        let (label, ink): (SharedString, _) = if missing {
+            (
+                tr!("“{}” no longer exists: it uses the app's", name).into(),
+                crate::theme::tone_text(t.ansi[1], t),
+            )
+        } else if own {
+            (name.to_string().into(), to_hsla(t.foreground))
+        } else {
+            (tr!("The app's").into(), to_hsla(t.muted))
+        };
+        selector("term-theme", self.theme_picker.is_some())
+            .on_click(cx.listener(|ed, _, window, cx| ed.open_theme_picker(window, cx)))
+            .child(theme_swatch(self.term_opts.theme()))
+            .child(div().flex_1().one_line(label).text_size(px(13.)).text_color(ink))
+            .when(own, |d| {
+                d.child(
+                    crate::ui::icon_btn("term-theme-clear", "close", 20., false).on_click(cx.listener(
+                        |ed, _, _, cx| {
+                            cx.stop_propagation();
+                            ed.term_opts.theme.clear();
+                            cx.notify();
+                        },
+                    )),
+                )
+            })
+            .child(crate::ui::icon("chevron-down", 12., to_hsla(t.muted)))
+    }
+
+    fn open_theme_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let filter = cx.new(|cx| TextInput::new(tr!("Filter"), cx));
+        let sub = cx.subscribe_in(&filter, window, |ed, _, ev: &InputEvent, window, cx| match ev {
+            InputEvent::Submit => ed.confirm_theme_picker(window, cx),
+            InputEvent::Cancel => ed.close_theme_picker(window, cx),
+            InputEvent::Changed => {
+                if let Some(p) = &ed.theme_picker {
+                    p.scroll.set_offset(point(px(0.), px(0.)));
+                }
+                cx.notify();
+            }
+            _ => {}
+        });
+        filter.read(cx).focus(window);
+        let selected = self.term_opts.theme.clone();
+        let scroll = ScrollHandle::new();
+        if let Some(row) = theme_rows("")
+            .iter()
+            .position(|r| r.names().contains(&selected.as_str()))
+        {
+            // Once the list has been drawn: until then gpui knows no row.
+            let scroll = scroll.clone();
+            window.on_next_frame(move |window, _| {
+                window.on_next_frame(move |window, _| {
+                    scroll.scroll_to_item(row);
+                    window.refresh();
+                });
+            });
+        }
+        self.theme_picker = Some(ThemePicker {
+            selected,
+            filter,
+            scroll,
+            _sub: sub,
+        });
+        cx.notify();
+    }
+
+    /// Close the picker, whose filter had the keyboard.
+    fn close_theme_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.theme_picker = None;
+        window.focus(&self.focus);
+        cx.notify();
+    }
+
+    fn confirm_theme_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let picked = self
+            .theme_picker
+            .as_ref()
+            .and_then(|p| picked_theme(&p.selected, &theme_rows(&p.query(cx))));
+        if let Some(name) = picked {
+            self.term_opts.theme = name.to_string();
+            self.close_theme_picker(window, cx);
+        }
+    }
+
+    fn render_theme_picker(&self, picker: &ThemePicker, cx: &mut Context<Self>) -> Stateful<Div> {
+        let t = theme();
+        let rows = theme_rows(&picker.query(cx));
+        let picked = picked_theme(&picker.selected, &rows);
+        let choose = |name: &'static str| {
+            cx.listener(move |ed: &mut Self, ev: &ClickEvent, window, cx| {
+                if let Some(p) = &mut ed.theme_picker {
+                    p.selected = name.to_string();
+                }
+                if ev.click_count() >= 2 {
+                    ed.confirm_theme_picker(window, cx);
+                }
+                cx.notify();
+            })
+        };
+        let st = crate::settings::get();
+        // Its children are the rows, so that opening it can scroll to one.
+        let mut list = div()
+            .id("theme-picker-list")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&picker.scroll)
+            .px(px(SHEET_X))
+            .pb(px(4.))
+            .flex()
+            .flex_col();
+        if rows.is_empty() {
+            list = list.child(note(tr!("No matches")));
+        }
+        for row in rows {
+            list = list.child(match row {
+                ThemeRow::App => {
+                    let on = picked == Some("");
+                    div()
+                        .id("theme-app")
+                        .flex_none()
+                        .mb(px(12.))
+                        .px(px(8.))
+                        .h(px(32.))
+                        .rounded(px(6.))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .cursor_pointer()
+                        .when(on, |d| d.bg(to_hsla(t.accent).opacity(0.16)))
+                        .when(!on, |d| d.hover(|d| d.bg(to_hsla(t.surface_hover))))
+                        .on_click(choose(""))
+                        .child(theme_swatch(t))
+                        .child(
+                            div()
+                                .flex_1()
+                                .one_line(tr!("The app's"))
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(to_hsla(t.foreground)),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(px(11.))
+                                .text_color(to_hsla(t.muted))
+                                .child(t.name),
+                        )
+                        .when(on, |d| {
+                            d.child(crate::ui::icon("check", 14., crate::theme::accent_text(t)))
+                        })
+                        .into_any_element()
+                }
+                ThemeRow::Heading(title) => crate::ui::section_heading(title).flex_none().into_any_element(),
+                ThemeRow::Cards(themes) => {
+                    let cards = themes.into_iter().map(|(i, th)| {
+                        let gradient = th.gradient.and_then(crate::gradients::by_id);
+                        let on = picked == Some(th.name);
+                        crate::settings_dialog::theme_card(i, th, gradient, on, &st, choose(th.name))
+                    });
+                    div()
+                        .flex_none()
+                        .pb(px(12.))
+                        .grid()
+                        .grid_cols(THEME_COLS as u16)
+                        .gap(px(12.))
+                        .children(cards)
+                        .into_any_element()
+                }
+            });
+        }
+
+        let chosen = match picked.unwrap_or(&picker.selected) {
+            "" => format!("{} · {}", tr!("The app's"), t.name),
+            name => name.to_string(),
+        };
+        // As wide as three cards of the gallery in Settings, and as tall
+        // whatever the filter leaves.
+        let sheet = crate::ui::sheet_frame(544.)
+            .id("theme-picker-dialog")
+            .h(px(560.))
+            .child(picker_header(tr!("Theme of this connection"), div().one_line(chosen)))
+            .child(
+                div()
+                    .flex_none()
+                    .px(px(SHEET_X))
+                    .py(px(12.))
+                    .child(picker.filter.clone()),
+            )
+            .child(list)
+            .child(
+                crate::ui::sheet_footer()
+                    .child(div().flex_1())
+                    .child(
+                        crate::ui::btn("theme-pk-cancel", tr!("Cancel"), crate::ui::ButtonKind::Ghost)
+                            .on_click(cx.listener(|ed, _, window, cx| ed.close_theme_picker(window, cx))),
+                    )
+                    .child(
+                        crate::ui::btn("theme-pk-ok", tr!("Select"), crate::ui::ButtonKind::Primary)
+                            .when(picked.is_none(), crate::ui::disabled)
+                            .on_click(cx.listener(|ed, _, window, cx| ed.confirm_theme_picker(window, cx))),
+                    ),
+            );
+
+        div()
+            .id("theme-picker-backdrop")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(black().opacity(0.45))
+            .occlude()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|ed, _, window, cx| {
+                    cx.stop_propagation();
+                    ed.close_theme_picker(window, cx);
+                }),
+            )
+            .child(sheet)
     }
 
     fn render_truenas_picker(&self, picker: &TrueNasPicker, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -6926,20 +7046,18 @@ impl ProfileEditor {
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_size(px(12.5))
+                .text_size(px(13.))
                 .text_color(muted)
                 .child(tr!("Loading VMs, containers and apps from TrueNAS…"))
                 .into_any_element()
-        } else if let Some((_h, key_id, fp, changed)) = &picker.untrusted_cert {
+        } else if let Some(cert) = &picker.untrusted_cert {
             div()
                 .flex_1()
                 .min_h(px(200.))
-                .p(px(18.))
-                .child(self.truenas_cert_card(
+                .p(px(SHEET_X))
+                .child(self.cert_card(
                     "tn-trust-cert",
-                    key_id,
-                    fp,
-                    *changed,
+                    cert,
                     |ed, window, cx| ed.trust_truenas_cert_and_retry(window, cx),
                     cx,
                 ))
@@ -6951,21 +7069,22 @@ impl ProfileEditor {
                 .min_h(px(190.))
                 .max_h(px(310.))
                 .overflow_y_scroll()
-                .py(px(6.))
+                .pt(px(4.))
+                .pb(px(8.))
                 .flex()
                 .flex_col()
                 .gap(px(2.));
             if visible.is_empty() {
                 list = list.child(
                     div()
-                        .px(px(18.))
-                        .py(px(18.))
+                        .px(px(SHEET_X))
+                        .py(px(12.))
                         .text_size(px(12.))
                         .text_color(muted)
                         .child(if picker.resources.is_empty() {
-                            tr!("No VMs, containers or apps on this server.")
+                            tr!("No VMs, containers or apps on this server")
                         } else {
-                            tr!("No matching machines.")
+                            tr!("No matching machines")
                         }),
                 );
             }
@@ -6974,21 +7093,19 @@ impl ProfileEditor {
                 let probe = r.probe();
                 let compat = probe.compatible;
                 let is_sel = selected_idx == Some(idx);
-                let dot_color = to_hsla(if r.running() { t.ansi[2] } else { t.muted });
                 let r_click = r.clone();
                 list = list.child(
                     div()
                         .id(("tn-res-row", idx))
                         .flex_none()
                         .mx(px(8.))
-                        .px(px(10.))
+                        .px(px(8.))
                         .py(px(6.))
-                        .rounded(px(7.))
+                        .rounded(px(6.))
                         .flex()
                         .items_center()
                         .gap(px(8.))
                         .when(compat, |d| d.cursor_pointer())
-                        .when(!compat, |d| d.opacity(0.55))
                         .when(is_sel, |d| d.bg(to_hsla(t.accent).opacity(0.16)))
                         .when(!is_sel && compat, |d| d.hover(|d| d.bg(to_hsla(t.surface_hover))))
                         .on_click(cx.listener(move |ed, ev: &ClickEvent, _, cx| {
@@ -7003,20 +7120,12 @@ impl ProfileEditor {
                                 cx.notify();
                             }
                         }))
-                        .child(div().flex_none().size(px(7.)).rounded_full().bg(dot_color))
+                        .child(crate::ui::status_dot(r.running().then_some(to_hsla(t.ansi[2])), 8.))
                         .child(
-                            div()
-                                .flex_none()
-                                .w(px(76.))
-                                .py(px(1.))
-                                .rounded(px(4.))
-                                .bg(to_hsla(t.surface_hover))
+                            crate::ui::badge(t, r.kind.label(), None)
+                                .w(px(80.))
                                 .flex()
-                                .justify_center()
-                                .text_size(px(10.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(muted)
-                                .child(r.kind.label()),
+                                .justify_center(),
                         )
                         .child(
                             div()
@@ -7026,40 +7135,23 @@ impl ProfileEditor {
                                 .flex_col()
                                 .child(
                                     div()
-                                        .truncate()
-                                        .text_size(px(12.5))
-                                        .font_weight(if is_sel {
-                                            FontWeight::SEMIBOLD
-                                        } else {
-                                            FontWeight::MEDIUM
-                                        })
-                                        .text_color(to_hsla(t.foreground))
-                                        .child(r.name.clone()),
+                                        .one_line(r.name.clone())
+                                        .text_size(px(13.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(to_hsla(t.foreground)),
                                 )
                                 .when(!probe.detail.is_empty(), |d| {
-                                    d.child(
-                                        div()
-                                            .truncate()
-                                            .text_size(px(10.5))
-                                            .text_color(if compat { muted } else { to_hsla(t.ansi[1]) })
-                                            .child(probe.detail.clone()),
-                                    )
+                                    d.child(div().one_line(probe.detail.clone()).text_size(px(11.)).text_color(
+                                        if compat {
+                                            muted
+                                        } else {
+                                            crate::theme::tone_text(t.ansi[1], t)
+                                        },
+                                    ))
                                 }),
                         )
-                        .child(
-                            div()
-                                .flex_none()
-                                .px(px(6.))
-                                .py(px(1.))
-                                .rounded(px(4.))
-                                .bg(to_hsla(t.background))
-                                .border_1()
-                                .border_color(crate::theme::hairline(t))
-                                .font_family(crate::theme::mono_font())
-                                .text_size(px(10.5))
-                                .text_color(muted)
-                                .child(probe.badge),
-                        ),
+                        .child(crate::ui::badge(t, probe.badge, None))
+                        .when(!compat, crate::ui::disabled),
                 );
             }
             div()
@@ -7070,9 +7162,9 @@ impl ProfileEditor {
                 .child(
                     div()
                         .flex_none()
-                        .px(px(12.))
-                        .pt(px(10.))
-                        .pb(px(6.))
+                        .px(px(SHEET_X))
+                        .pt(px(12.))
+                        .pb(px(4.))
                         .child(picker.filter.clone()),
                 )
                 .child(list)
@@ -7081,30 +7173,13 @@ impl ProfileEditor {
 
         let sheet = crate::ui::sheet_frame(540.)
             .id("truenas-picker-dialog")
-            .child(
+            .child(picker_header(
+                tr!("What the TrueNAS server runs"),
                 div()
-                    .px(px(18.))
-                    .pt(px(15.))
-                    .pb(px(11.))
-                    .border_b_1()
-                    .border_color(crate::theme::hairline(t))
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .child(
-                        div()
-                            .text_size(px(14.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(tr!("What the TrueNAS server runs")),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .font_family(crate::theme::mono_font())
-                            .text_color(muted)
-                            .child(subtitle),
-                    ),
-            )
+                    .font_family(crate::theme::mono_font())
+                    .text_size(px(11.))
+                    .child(subtitle),
+            ))
             .child(body)
             .when_some(picker.error.clone(), |d, e| d.child(crate::ui::error_bar(e)))
             .child(
@@ -7120,7 +7195,7 @@ impl ProfileEditor {
                     )
                     .child(
                         crate::ui::btn("tn-pk-ok", tr!("Select"), crate::ui::ButtonKind::Primary)
-                            .when(!can_select, |d| d.opacity(0.45).cursor_default())
+                            .when(!can_select, crate::ui::disabled)
                             .on_click(cx.listener(move |ed, _, _, cx| {
                                 if can_select {
                                     ed.confirm_truenas_picker(cx);
@@ -7158,7 +7233,6 @@ impl Focusable for ProfileEditor {
 
 impl Render for ProfileEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = theme();
         // A report for a draft that has changed since (a chip, a checkbox…) is stale.
         if self.conn_test.as_ref().is_some_and(|r| !r.running()) {
             let current = self.fingerprint(cx);
@@ -7202,24 +7276,12 @@ impl Render for ProfileEditor {
             .min_w_0()
             .min_h_0()
             .overflow_y_scroll()
-            .p(px(20.))
-            .flex()
-            .flex_col()
-            .gap(px(14.))
-            .when(tab != EditorTab::General, |d| {
-                d.child(
-                    div()
-                        .text_size(px(15.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(to_hsla(t.foreground))
-                        .child(tab.label()),
-                )
-            })
+            .p(px(SHEET_X))
             .child(self.render_tab_page(tab, cx));
 
         let group = || div().flex_none().flex().items_center().gap(px(8.));
         let busy = self.saving;
-        let wait = |b: Stateful<Div>| b.when(busy, |b| b.opacity(0.5).cursor_default());
+        let wait = |b: Stateful<Div>| b.when(busy, crate::ui::disabled);
         let testing = self.conn_test.as_ref().is_some_and(|r| r.running());
         // In a narrow window Cancel / Save / Save and connect wrap to a row of
         // their own (on the right) instead of being cut off by the sheet.
@@ -7259,7 +7321,7 @@ impl Render for ProfileEditor {
                 group()
                     .child(wait(
                         crate::ui::btn("cancel", tr!("Cancel"), crate::ui::ButtonKind::Ghost)
-                            .min_w(px(78.))
+                            .min_w(px(80.))
                             .on_click(cx.listener(|ed, _, window, cx| ed.request_close(window, cx))),
                     ))
                     .child(wait(
@@ -7268,7 +7330,7 @@ impl Render for ProfileEditor {
                             if busy { tr!("Saving…") } else { tr!("Save") },
                             crate::ui::ButtonKind::Secondary,
                         )
-                        .min_w(px(78.))
+                        .min_w(px(80.))
                         .on_click(cx.listener(|ed, _, window, cx| ed.save(false, window, cx))),
                     ))
                     .child(wait(
@@ -7297,6 +7359,10 @@ impl Render for ProfileEditor {
             )
         });
 
+        let theme_overlay = self
+            .theme_picker
+            .as_ref()
+            .map(|picker| self.render_theme_picker(picker, cx));
         let proxmox_overlay = self
             .proxmox_picker
             .as_ref()
@@ -7332,6 +7398,16 @@ impl Render for ProfileEditor {
                         cx.notify();
                     } else if ev.keystroke.key == "enter" {
                         ed.confirm_truenas_picker(cx);
+                        cx.stop_propagation();
+                    }
+                    return;
+                }
+                if ed.theme_picker.is_some() {
+                    if ev.keystroke.key == "escape" {
+                        ed.close_theme_picker(window, cx);
+                        cx.stop_propagation();
+                    } else if ev.keystroke.key == "enter" {
+                        ed.confirm_theme_picker(window, cx);
                         cx.stop_propagation();
                     }
                     return;
@@ -7385,12 +7461,15 @@ impl Render for ProfileEditor {
                     || ed.folder_picker.take().is_some()
                 {
                     cx.notify();
+                } else if ed.theme_picker.is_some() {
+                    ed.close_theme_picker(window, cx);
                 } else {
                     ed.request_close(window, cx);
                 }
             }))
             .child(main_dialog)
             .children(picker_overlay)
+            .children(theme_overlay)
             .children(proxmox_overlay)
             .children(truenas_overlay)
             .children(kind_menu)
@@ -7606,10 +7685,10 @@ impl Render for GroupDialog {
                     .min_w_0()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .p(px(18.))
+                    .p(px(SHEET_X))
                     .flex()
                     .flex_col()
-                    .gap(px(14.))
+                    .gap(FIELD_GAP)
                     .child(field(tr!("Name"), self.name.clone()))
                     .child(field(tr!("Location"), location_field)),
             )
@@ -7638,11 +7717,21 @@ impl Render for GroupDialog {
     }
 }
 
-/// Whether a connection with no gateway still doesn't go straight from this
-/// Mac: an SSH one with its own ProxyJump or proxy (Network), or one whose
-/// host gets them from `~/.ssh/config` (`from_config`).
-fn own_route(kind: KindTag, jump: &str, proxy: ProxyKind, from_config: bool) -> bool {
-    kind == KindTag::Ssh && (!jump.trim().is_empty() || proxy != ProxyKind::None || from_config)
+/// The stops an SSH connection adds of its own before its target, after the
+/// gateways: the ProxyJump or the proxy of the form (Network) or, without
+/// them, those that `~/.ssh/config` gives its host (`config`, with its gateway).
+fn own_hops(kind: KindTag, mut config: crate::ssh::SshTarget, jump: &str, proxy: Proxy) -> Vec<String> {
+    if kind != KindTag::Ssh {
+        return Vec::new();
+    }
+    let jump = jump.trim();
+    if !jump.is_empty() {
+        config.proxy_jump = Some(jump.to_string());
+    }
+    if proxy.kind != ProxyKind::None {
+        config.proxy = proxy;
+    }
+    config.own_hops()
 }
 
 /// The port typed in the form (`default` when empty): 1 to 65535.
@@ -7867,8 +7956,8 @@ mod tests {
     use gpui::AssetSource;
 
     use super::{
-        ApiEndpoint, EditorTab, Opens, apply_proxy_change, check_host, check_jump, check_proxy_password, learned_nodes,
-        own_route, parse_port, quote_word, split_words,
+        ApiEndpoint, EditorTab, Opens, THEMES, apply_proxy_change, check_host, check_jump, check_proxy_password,
+        learned_nodes, own_hops, parse_port, picked_theme, quote_word, split_words, theme_rows,
     };
     use crate::gateway::Gateway;
     use crate::profiles::{KindTag, Profile, ProfileKind, SecretChanges, Store};
@@ -8024,15 +8113,52 @@ mod tests {
     }
 
     #[test]
-    fn only_ssh_with_a_jump_or_proxy_has_its_own_route() {
-        assert!(!own_route(KindTag::Ssh, "", ProxyKind::None, false));
-        assert!(!own_route(KindTag::Ssh, "  ", ProxyKind::None, false));
-        assert!(own_route(KindTag::Ssh, "bastion", ProxyKind::None, false));
-        assert!(own_route(KindTag::Ssh, "", ProxyKind::Socks5, false));
-        // A ProxyJump or ProxyCommand from ~/.ssh/config.
-        assert!(own_route(KindTag::Ssh, "", ProxyKind::None, true));
+    fn only_ssh_has_hops_of_its_own() {
+        let hops = |kind, config_jump: Option<&str>, jump, proxy| {
+            let config = crate::ssh::SshTarget {
+                proxy_jump: config_jump.map(str::to_string),
+                ..Default::default()
+            };
+            let proxy = Proxy {
+                kind: proxy,
+                value: "10.0.0.1:1080".into(),
+                ..Default::default()
+            };
+            own_hops(kind, config, jump, proxy)
+        };
+        assert!(hops(KindTag::Ssh, None, "", ProxyKind::None).is_empty());
+        assert!(hops(KindTag::Ssh, None, "  ", ProxyKind::None).is_empty());
+        assert_eq!(hops(KindTag::Ssh, None, "bastion", ProxyKind::None), ["bastion"]);
+        assert_eq!(
+            hops(KindTag::Ssh, None, "", ProxyKind::Socks5),
+            ["SOCKS5 10.0.0.1:1080"]
+        );
+        // A ProxyJump from ~/.ssh/config, until the form has its own.
+        assert_eq!(hops(KindTag::Ssh, Some("gate"), "", ProxyKind::None), ["gate"]);
+        assert_eq!(
+            hops(KindTag::Ssh, Some("gate"), "bastion", ProxyKind::None),
+            ["bastion"]
+        );
         // What another protocol left in the hidden SSH fields doesn't count.
-        assert!(!own_route(KindTag::Telnet, "bastion", ProxyKind::Socks5, true));
+        assert!(hops(KindTag::Telnet, Some("gate"), "bastion", ProxyKind::Socks5).is_empty());
+    }
+
+    #[test]
+    fn the_theme_picker_takes_what_it_shows() {
+        let picked = |selected: &str, query: &str| picked_theme(selected, &theme_rows(query));
+        let offered: usize = theme_rows("").iter().map(|r| r.names().len()).sum();
+        assert_eq!(offered, THEMES.len() + 1);
+        // Without a filter, the chosen one; a theme that is gone is the app's.
+        assert_eq!(picked("", ""), Some(""));
+        assert_eq!(picked("Nord", ""), Some("Nord"));
+        assert_eq!(picked("Gone", ""), Some(""));
+        // The filter hides the app's, and Select takes the first one left
+        // unless the chosen one is still there.
+        assert_eq!(picked("", "nord"), Some("Nord"));
+        assert_eq!(picked("Dracula", "nord"), Some("Nord"));
+        assert_eq!(picked("Solarized Light", "solarized"), Some("Solarized Light"));
+        assert_eq!(picked("", "solarized"), Some("Solarized Dark"));
+        assert_eq!(picked("Nord", "zzz"), None);
     }
 
     #[test]

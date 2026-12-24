@@ -989,7 +989,7 @@ fn gateway_up_leader(
             && let Some(next) = vpn::hotp_advanced(t, counter)
         {
             if let Err(e) = save_hotp_counter(&gw.id, t, counter) {
-                progress(&tr!("Could not save the counter of the VPN's OTP token: {}", e));
+                progress(&tr!("Couldn't save the counter of the VPN's OTP token: {}", e));
             }
             *token = Some(next);
         }
@@ -1101,7 +1101,7 @@ fn gateway_up_leader(
             if request_timeout(&policy, FAST_TIMEOUT).is_err()
                 && let Err(e) = request_timeout(&policy, FAST_TIMEOUT)
             {
-                progress(&tr!("Could not set VPN idle timeout: {}", e));
+                progress(&tr!("Couldn't set VPN idle timeout: {}", e));
             }
             return (Ok(id), false);
         }
@@ -1714,7 +1714,7 @@ pub fn tunnel_log(gw_id: &str) -> Option<Vec<String>> {
         .collect();
     if let (Some(rx), Some(tx)) = (gateway["rx_bytes"].as_u64(), gateway["tx_bytes"].as_u64()) {
         let mib = |n: u64| format!("{:.2}", n as f64 / 1048576.);
-        lines.push(tr!("Gateway traffic · received {} MiB · sent {} MiB", mib(rx), mib(tx)));
+        lines.push(tr!("Gateway traffic · received {} MB · sent {} MB", mib(rx), mib(tx)));
     }
     if let Some(age) = gateway["handshake_age_secs"].as_u64() {
         lines.push(tr!("WireGuard · oldest peer handshake {} s ago", age));

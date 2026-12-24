@@ -90,7 +90,7 @@ impl Library {
             return Err(Invalid::Text(tr!("Enter the text to insert.").into()));
         }
         if text.len() > MAX_TEXT {
-            return Err(Invalid::Text(tr!("Use a text of up to {} KiB.", MAX_TEXT / 1024)));
+            return Err(Invalid::Text(tr!("Use a text of up to {} KB.", MAX_TEXT / 1024)));
         }
         Ok(())
     }
@@ -149,9 +149,9 @@ pub fn path() -> PathBuf {
 /// that does not parse is an error, so it is never overwritten by mistake.
 pub fn load_from(path: &Path) -> Result<Library, String> {
     match std::fs::read_to_string(path) {
-        Ok(s) => toml::from_str(&s).map_err(|e| tr!("snippets.toml could not be read: {}", e)),
+        Ok(s) => toml::from_str(&s).map_err(|e| tr!("Couldn't read snippets.toml: {}", e)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Library::default()),
-        Err(e) => Err(tr!("snippets.toml could not be read: {}", e)),
+        Err(e) => Err(tr!("Couldn't read snippets.toml: {}", e)),
     }
 }
 

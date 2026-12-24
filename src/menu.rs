@@ -9,7 +9,8 @@ use gpui::*;
 
 use crate::profiles::COLORS;
 use crate::text_input::{InputEvent, TextInput};
-use crate::theme::{color_by_name, theme, to_hsla};
+use crate::theme::{color_by_name, on_color_rgb, theme, to_hsla, tone_text};
+use crate::ui::OneLine;
 use crate::workspace::Workspace;
 
 pub type Callback = Rc<dyn Fn(&mut Window, &mut App)>;
@@ -233,6 +234,11 @@ pub fn context_menu_at(
         );
     });
     let current = highlighted_entry(win_id);
+    // An item without an icon or a check mark leaves their columns empty when
+    // the others have them, so every label starts at the same point.
+    let has = |f: fn(&Entry) -> bool| entries.iter().any(f);
+    let icon_column = has(|e| matches!(e, Entry::Item { icon: Some(_), .. }));
+    let check_column = has(|e| matches!(e, Entry::Item { checked: Some(_), .. }));
     let mut menu = div()
         .id("context-menu")
         .min_w(px(200.))
@@ -265,10 +271,9 @@ pub fn context_menu_at(
                         .px(px(14.))
                         .py(px(4.))
                         .max_w(px(360.))
-                        .truncate()
-                        .text_size(px(11.5))
-                        .text_color(to_hsla(t.muted))
-                        .child(text),
+                        .one_line(text)
+                        .text_size(px(12.))
+                        .text_color(to_hsla(t.muted)),
                 )
             }
             Entry::Item {
@@ -283,7 +288,7 @@ pub fn context_menu_at(
                 let close = on_close.clone();
                 let group = SharedString::from(format!("menu-item-{i}"));
                 let hot_bg = if danger { to_hsla(t.ansi[1]) } else { to_hsla(t.accent) };
-                let hot_fg = if danger { white() } else { crate::theme::on_accent(t) };
+                let hot_fg = to_hsla(on_color_rgb(if danger { t.ansi[1] } else { t.accent }));
                 let lit = enabled && current == Some(i);
                 // Icons and check marks are drawn in their own color, so they
                 // follow the highlight like the text does.
@@ -291,18 +296,29 @@ pub fn context_menu_at(
                     crate::ui::icon(name, 14., if lit { hot_fg } else { color })
                         .when(enabled, |s| s.group_hover(group.clone(), move |s| s.text_color(hot_fg)))
                 };
-                let label: AnyElement = if icon.is_some() || checked.is_some() {
-                    let base = if danger { to_hsla(t.ansi[1]) } else { to_hsla(t.muted) };
+                let red = tone_text(t.ansi[1], t);
+                // `one_line`, and not plain text, takes the highlight's color
+                // under the pointer.
+                let label = div().one_line(label);
+                let label: AnyElement = if icon_column || check_column {
+                    let base = if danger && enabled { red } else { to_hsla(t.muted) };
                     div()
                         .flex()
                         .items_center()
                         .gap(px(8.))
-                        .when_some(checked, |d, on| {
-                            d.child(div().flex_none().size(px(14.)).when(on, |d| {
+                        .when(check_column, |d| {
+                            d.child(div().flex_none().size(px(14.)).when(checked == Some(true), |d| {
                                 d.child(glyph("check", if danger { base } else { to_hsla(t.foreground) }))
                             }))
                         })
-                        .when_some(icon, |d, name| d.child(glyph(name, base)))
+                        .when(icon_column, |d| {
+                            d.child(
+                                div()
+                                    .flex_none()
+                                    .size(px(14.))
+                                    .when_some(icon, |d, name| d.child(glyph(name, base))),
+                            )
+                        })
                         .child(label)
                         .into_any_element()
                 } else {
@@ -319,8 +335,8 @@ pub fn context_menu_at(
                         .items_center()
                         .justify_between()
                         .gap(px(20.))
-                        .rounded(px(5.))
-                        .when(danger, |d| d.text_color(to_hsla(t.ansi[1])))
+                        .rounded(px(6.))
+                        .when(danger, |d| d.text_color(red))
                         .when(!enabled, |d| d.text_color(to_hsla(t.muted)).opacity(0.6))
                         .when(lit, |d| d.bg(hot_bg).text_color(hot_fg))
                         .when(enabled, |d| d.hover(move |d| d.bg(hot_bg).text_color(hot_fg)))
@@ -328,11 +344,12 @@ pub fn context_menu_at(
                         .when_some(shortcut, |d, s| {
                             d.child(
                                 div()
+                                    .flex_none()
                                     .text_color(if lit { hot_fg.opacity(0.8) } else { to_hsla(t.muted) })
                                     .when(enabled, |d| {
                                         d.group_hover(group, move |d| d.text_color(hot_fg.opacity(0.8)))
                                     })
-                                    .child(s),
+                                    .one_line(s),
                             )
                         })
                         .when(enabled, |d| {
@@ -345,7 +362,7 @@ pub fn context_menu_at(
                 );
             }
             Entry::Colors(pick) => {
-                let mut row = div().flex().items_center().gap(px(7.)).px(px(14.)).py(px(6.));
+                let mut row = div().flex().items_center().gap(px(8.)).px(px(14.)).py(px(6.));
                 let none = {
                     let (pick, close) = (pick.clone(), on_close.clone());
                     div()
@@ -358,7 +375,7 @@ pub fn context_menu_at(
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(crate::ui::icon("close", 10., to_hsla(t.muted)))
+                        .child(crate::ui::icon("close", 12., to_hsla(t.muted)))
                         .on_click(move |_, window, cx| {
                             cx.stop_propagation();
                             close(window, cx);
@@ -472,16 +489,16 @@ impl Render for PromptDialog {
             .child(
                 div()
                     .px(px(16.))
-                    .pt(px(14.))
-                    .pb(px(10.))
-                    .text_size(px(14.))
+                    .pt(px(16.))
+                    .pb(px(12.))
+                    .text_size(px(15.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(self.title.clone()),
             )
             .child(
                 div()
                     .px(px(16.))
-                    .pb(px(14.))
+                    .pb(px(16.))
                     .flex()
                     .flex_col()
                     .gap(px(8.))

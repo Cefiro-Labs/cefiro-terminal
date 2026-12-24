@@ -153,6 +153,12 @@ pub enum GatewayKind {
 }
 
 impl GatewayKind {
+    /// Its icon wherever a gateway is drawn (the sidebar, the pickers, a
+    /// route): a shield for a VPN, a globe for a proxy or a jump server.
+    pub fn icon(&self) -> &'static str {
+        if self.in_vm() { "shield" } else { "gateway" }
+    }
+
     /// Whether it runs inside the gateway micro-VM.
     pub fn in_vm(&self) -> bool {
         matches!(

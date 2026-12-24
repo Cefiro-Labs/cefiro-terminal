@@ -1654,8 +1654,7 @@ fn run_zmodem(
                         status: &mut line,
                         cancelled: &cancelled,
                     };
-                    crate::zmodem::send(initial, &mut io, &files)
-                        .map(|rest| (tr!("{} file(s) sent", files.len()), rest))
+                    crate::zmodem::send(initial, &mut io, &files).map(|rest| (tr!("Files sent: {}", files.len()), rest))
                 }
                 _ => {
                     // Tell rz to stop.

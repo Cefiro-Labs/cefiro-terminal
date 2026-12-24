@@ -1,17 +1,20 @@
 //! TrueNAS integration: a live dashboard of a TrueNAS server and direct
-//! console sessions to what it runs — the serial console or VNC display of
-//! its VMs, a shell in its containers (Incus in 25.04/25.10, LXC from 27) and
+//! console sessions to what it runs — the serial console and the SPICE and
+//! VNC displays of its VMs, a shell in its containers (Incus in 25.04/25.10, LXC from 27) and
 //! app containers (Docker), and the system shell of the host itself.
 //!
 //! Talks to the TrueNAS middleware over a WebSocket: JSON-RPC 2.0 at
 //! `/api/current` (25.04 and later) or the older `/websocket` protocol
 //! (24.10 and CORE). Text consoles go through the web shell at
-//! `/websocket/shell` with a single-use token, resized through the API; VNC
-//! displays (25.10 and later) are reached directly on the address and port
-//! TrueNAS opens for them or, when they listen on the server's loopback only,
-//! through its web display (a WebSocket on the API's address, so it takes
-//! the gateway too), with the serial console as the fallback; and SPICE
-//! displays only through TrueNAS's web client, in the browser. The logs of an app's
+//! `/websocket/shell` with a single-use token, resized through the API.
+//!
+//! A display is reached on the address and port TrueNAS opens for it or
+//! through its web display, a WebSocket on the API's address that takes the
+//! gateway too ([`Display::web`]). SPICE goes through the web display when it
+//! is on, because it encrypts; VNC only when it listens on the server's
+//! loopback alone. The password comes with the display, and is asked for only
+//! if the account may not see it. With the console in `Auto`, one that can't
+//! be opened gives way to the next. The logs of an app's
 //! container follow `app.container_log_follow` (read-only, [`run_logs`]).
 //!
 //! The dashboard stays live on one connection ([`watch`]): it subscribes to
@@ -137,11 +140,13 @@ impl ResourceKind {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ConsoleKind {
-    /// VNC when the VM has a VNC display, else its serial console.
+    /// The VM's VNC or SPICE display, else its serial console.
     #[default]
     Auto,
     /// The VNC display.
     Vnc,
+    /// The SPICE display.
+    Spice,
     /// The serial console (text).
     Serial,
     /// The live log of an app container (`service`: its id), read-only.
@@ -150,12 +155,18 @@ pub enum ConsoleKind {
 }
 
 impl ConsoleKind {
-    pub const ALL: [ConsoleKind; 3] = [ConsoleKind::Auto, ConsoleKind::Vnc, ConsoleKind::Serial];
+    pub const ALL: [ConsoleKind; 4] = [
+        ConsoleKind::Auto,
+        ConsoleKind::Spice,
+        ConsoleKind::Vnc,
+        ConsoleKind::Serial,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             ConsoleKind::Auto => tr!("Auto (adaptive)"),
             ConsoleKind::Vnc => "VNC",
+            ConsoleKind::Spice => "SPICE",
             ConsoleKind::Serial => tr!("Serial console"),
             ConsoleKind::Logs => tr!("Container logs"),
         }
@@ -165,6 +176,7 @@ impl ConsoleKind {
         match self {
             ConsoleKind::Auto => "auto",
             ConsoleKind::Vnc => "vnc",
+            ConsoleKind::Spice => "spice",
             ConsoleKind::Serial => "serial",
             ConsoleKind::Logs => "logs",
         }
@@ -236,7 +248,7 @@ pub struct TrueNasTarget {
     pub keychain_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    /// Display & input options for VNC sessions.
+    /// Display & input options for VNC and SPICE sessions.
     pub vnc_options: crate::vnc_client::VncOptions,
     /// API family (`vm`, `virt`, `container`, `app`) disambiguating resources with the same name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -351,24 +363,62 @@ impl TrueNasTarget {
 
 // ---- What the server runs -------------------------------------------------------
 
-/// The screen of a VM.
+/// A display of a VM.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Display {
-    /// VNC on `port` of the server, or of `bind` when it listens on one address.
-    Vnc {
-        port: u16,
-        /// Address it listens on; `None` = all of them.
-        bind: Option<String>,
-        /// Known only to admins (others get it masked).
-        password: Option<String>,
-        /// It has a password (perhaps masked).
-        password_set: bool,
-        /// TrueNAS's web display is on (`web`): its WebSocket proxy on the
-        /// API's address reaches a display that only listens on loopback.
-        web: bool,
-    },
-    /// SPICE: only TrueNAS's web client (in a browser) shows it.
+pub struct Display {
+    pub kind: DisplayKind,
+    pub port: u16,
+    /// The one address it listens on; `None` = all of them.
+    pub bind: Option<String>,
+    /// Known only to admins (others get it masked).
+    pub password: Option<String>,
+    /// It has a password (perhaps masked).
+    pub password_set: bool,
+    /// TrueNAS's web display is on: its WebSocket proxy on the API's address
+    /// reaches a display that only listens on loopback.
+    pub web: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisplayKind {
+    Vnc,
     Spice,
+}
+
+impl DisplayKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            DisplayKind::Vnc => "VNC",
+            DisplayKind::Spice => "SPICE",
+        }
+    }
+}
+
+impl Display {
+    /// The address, if only the server itself reaches it.
+    fn loopback(&self) -> Option<&str> {
+        self.bind.as_deref().filter(|b| is_loopback(b))
+    }
+
+    /// Whether Cefiro Terminal can get to it.
+    fn reachable(&self) -> bool {
+        self.web || self.loopback().is_none()
+    }
+
+    /// It is opened through the web display before trying its own port.
+    fn web_first(&self) -> bool {
+        self.web && (self.kind == DisplayKind::Spice || self.loopback().is_some())
+    }
+
+    /// Where it is, in a few words.
+    fn place(&self) -> String {
+        let kind = self.kind.label();
+        match self.loopback() {
+            Some(b) if !self.web => tr!("{kind} only on {bind}", kind = kind, bind = b),
+            _ if self.web_first() => tr!("{kind} through the web display", kind = kind),
+            _ => format!("{kind} :{}", self.port),
+        }
+    }
 }
 
 /// One container of an app.
@@ -386,8 +436,8 @@ pub struct AppContainer {
 /// A console Cefiro Terminal opens itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResolvedConsole {
-    /// The VNC display.
-    Vnc,
+    /// A VM's display.
+    Display(DisplayKind),
     /// A text console: a VM's serial console, or a shell.
     Text,
 }
@@ -395,7 +445,8 @@ pub enum ResolvedConsole {
 impl ResolvedConsole {
     pub fn as_kind(self) -> ConsoleKind {
         match self {
-            ResolvedConsole::Vnc => ConsoleKind::Vnc,
+            ResolvedConsole::Display(DisplayKind::Vnc) => ConsoleKind::Vnc,
+            ResolvedConsole::Display(DisplayKind::Spice) => ConsoleKind::Spice,
             ResolvedConsole::Text => ConsoleKind::Serial,
         }
     }
@@ -405,10 +456,8 @@ impl ResolvedConsole {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConsoleProbe {
     pub compatible: bool,
-    pub primary: Option<ResolvedConsole>,
-    pub secondary: Option<ResolvedConsole>,
-    /// A SPICE display: TrueNAS's web client can show it in a browser.
-    pub browser_display: bool,
+    /// All of them, the one `Auto` opens first.
+    pub consoles: Vec<ResolvedConsole>,
     /// Short badge (`VNC · Serial`, `Shell`…).
     pub badge: &'static str,
     /// Why it can't be opened, or what was found.
@@ -443,7 +492,8 @@ pub struct TrueNasResource {
     pub memory: Option<u64>,
     /// OS image (containers), app version, VM description.
     pub detail: String,
-    pub display: Option<Display>,
+    /// VNC before SPICE.
+    pub displays: Vec<Display>,
     /// App containers (Compose services) while the app runs.
     pub containers: Vec<AppContainer>,
     pub api: Api,
@@ -454,7 +504,7 @@ impl TrueNasResource {
         self.status == "running"
     }
 
-    /// A suspended VM: resumed rather than started.
+    /// A VM TrueNAS calls suspended, shown as paused: resumed rather than started.
     pub fn paused(&self) -> bool {
         self.api == Api::Vm && self.status == "suspended"
     }
@@ -480,7 +530,8 @@ impl TrueNasResource {
         Some(match self.status.as_str() {
             "starting" => tr!("Starting…"),
             "deploying" => tr!("Deploying…"),
-            "stopping" | "aborting" => tr!("Stopping…"),
+            "stopping" | "aborting" if self.kind == ResourceKind::App => tr!("Stopping…"),
+            "stopping" | "aborting" => tr!("Shutting down…"),
             "freezing" => tr!("Pausing…"),
             _ => return None,
         })
@@ -504,75 +555,63 @@ impl TrueNasResource {
             .or_else(|| self.containers.first())
     }
 
+    pub fn display(&self, kind: DisplayKind) -> Option<&Display> {
+        self.displays.iter().find(|d| d.kind == kind)
+    }
+
     /// What Cefiro Terminal can open on it.
     pub fn probe(&self) -> ConsoleProbe {
-        let text = |badge: &'static str, detail: String| ConsoleProbe {
+        let shell = |detail: String| ConsoleProbe {
             compatible: true,
-            primary: Some(ResolvedConsole::Text),
-            secondary: None,
-            browser_display: false,
-            badge,
+            consoles: vec![ResolvedConsole::Text],
+            badge: "Shell",
             detail,
         };
         match self.kind {
-            ResourceKind::Host => text("Shell", tr!("TrueNAS system shell").into()),
-            ResourceKind::Container => text("Shell", self.detail.clone()),
+            ResourceKind::Host => shell(tr!("TrueNAS system shell").into()),
+            ResourceKind::Container => shell(self.detail.clone()),
             ResourceKind::App => {
                 if self.running() && self.containers.is_empty() {
                     ConsoleProbe {
                         compatible: false,
-                        primary: None,
-                        secondary: None,
-                        browser_display: false,
+                        consoles: Vec::new(),
                         badge: tr!("No containers"),
                         detail: tr!("The app has no running containers.").into(),
                     }
                 } else {
                     let n = self.containers.len();
-                    let detail = if n > 1 {
+                    shell(if n > 1 {
                         tr!("{n} containers", n = n)
                     } else {
                         self.detail.clone()
-                    };
-                    text("Shell", detail)
+                    })
                 }
             }
-            ResourceKind::Vm => match &self.display {
-                // TrueNAS's default: reachable only from the server itself,
-                // and through its web display when that is on.
-                Some(Display::Vnc {
-                    bind: Some(b),
-                    web: true,
-                    ..
-                }) if is_loopback(b) => ConsoleProbe {
+            ResourceKind::Vm => {
+                let shown = |kind| self.display(kind).is_some_and(Display::reachable);
+                let (vnc, spice) = (shown(DisplayKind::Vnc), shown(DisplayKind::Spice));
+                let consoles = [(vnc, DisplayKind::Vnc), (spice, DisplayKind::Spice)]
+                    .into_iter()
+                    .filter_map(|(shown, kind)| shown.then_some(ResolvedConsole::Display(kind)))
+                    .chain([ResolvedConsole::Text])
+                    .collect();
+                let places: Vec<String> = self.displays.iter().map(Display::place).collect();
+                ConsoleProbe {
                     compatible: true,
-                    primary: Some(ResolvedConsole::Vnc),
-                    secondary: Some(ResolvedConsole::Text),
-                    browser_display: false,
-                    badge: "VNC · Serial",
-                    detail: tr!("VNC through the web display ({bind})", bind = b),
-                },
-                Some(Display::Vnc { bind: Some(b), .. }) if is_loopback(b) => {
-                    text("Serial", tr!("VNC only on {bind}", bind = b))
+                    consoles,
+                    badge: match (vnc, spice) {
+                        (true, true) => "VNC · SPICE · Serial",
+                        (true, false) => "VNC · Serial",
+                        (false, true) => "SPICE · Serial",
+                        (false, false) => "Serial",
+                    },
+                    detail: if places.is_empty() {
+                        tr!("No display").into()
+                    } else {
+                        places.join(", ")
+                    },
                 }
-                Some(Display::Vnc { port, .. }) => ConsoleProbe {
-                    compatible: true,
-                    primary: Some(ResolvedConsole::Vnc),
-                    secondary: Some(ResolvedConsole::Text),
-                    browser_display: false,
-                    badge: "VNC · Serial",
-                    detail: format!("VNC :{port}"),
-                },
-                Some(Display::Spice) => ConsoleProbe {
-                    compatible: true,
-                    primary: Some(ResolvedConsole::Text),
-                    secondary: None,
-                    browser_display: true,
-                    badge: "Serial · SPICE",
-                    detail: tr!("SPICE display (in the browser)").into(),
-                },
-                None => text("Serial", tr!("No display").into()),
-            },
+            }
         }
     }
 }
@@ -621,7 +660,7 @@ impl Resizer for TermResizer {
 ///
 /// A machine session carries both a terminal resizer and an inactive
 /// `Remote`, so `ConsoleKind::Auto` can look at the VM after signing in and
-/// enter either its VNC display or a text console.
+/// enter either one of its displays or a text console.
 pub fn connect_session_with_snapshot(target: TrueNasTarget, snapshot: Option<&[u8]>) -> Session {
     if target.mode == TrueNasMode::Server {
         let (screen_tx, screen_rx) = flume::bounded::<Vec<u8>>(1);
@@ -652,9 +691,12 @@ pub fn connect_session_with_snapshot(target: TrueNasTarget, snapshot: Option<&[u
     let backlog = keys_tx.downgrade();
     let (resize_tx, resize_rx) = flume::unbounded::<GridSize>();
     // A display has no text to restore; logs are read again from their tail.
-    let snap = (!matches!(target.console, ConsoleKind::Vnc | ConsoleKind::Logs))
-        .then_some(snapshot)
-        .flatten();
+    let snap = (!matches!(
+        target.console,
+        ConsoleKind::Vnc | ConsoleKind::Spice | ConsoleKind::Logs
+    ))
+    .then_some(snapshot)
+    .flatten();
     let mut session = Session::from_streams_with_snapshot(
         GridSize { cols: 80, rows: 24 },
         Box::new(ChanReader {
@@ -736,7 +778,9 @@ pub fn connect_session_with_snapshot(target: TrueNasTarget, snapshot: Option<&[u
             let info = DownInfo::new(&why, up_for.is_some() || auto.is_retrying(), DownWait::Choice);
             tty.error(&format!("\n{why}"));
             // Trying again must not repeat a refusal, nor a question.
-            let may_retry = !e.is::<Refused>() && (up_for.is_some() || !tty.retries_held());
+            // Nor take a display back from whoever opened it.
+            let settled = e.is::<Refused>() || e.is::<crate::spice::Unfit>() || e.is::<crate::spice::Ended>();
+            let may_retry = !settled && (up_for.is_some() || !tty.retries_held());
             if let Some(wait) = auto.after(up_for, may_retry) {
                 set_down(&down, Some(info.retry_in(wait)));
                 tty.info(&crate::session::auto_reconnect_hint(wait));
@@ -1486,61 +1530,47 @@ fn clear_password(v: Option<&Value>) -> (Option<String>, bool) {
     }
 }
 
-/// The display of a VM, from its devices (`dtype` `DISPLAY` inside the
+/// The displays of a VM, from its devices (`dtype` `DISPLAY` inside the
 /// attributes from 25.04.2, beside them before; `VNC` in CORE).
-fn vm_display(devices: &[Value]) -> Option<Display> {
-    let mut spice = false;
-    for d in devices {
-        let a = d.get("attributes").cloned().unwrap_or(Value::Null);
-        let dtype = a
-            .get("dtype")
-            .or_else(|| d.get("dtype"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let kind = match dtype {
-            "DISPLAY" => str_of(&a, "type").to_ascii_uppercase(),
-            "VNC" => "VNC".into(),
-            _ => continue,
-        };
-        if kind == "SPICE" {
-            spice = true;
-            continue;
-        }
-        if kind != "VNC" {
-            continue;
-        }
-        let Some(port) = a
-            .get("port")
-            .or_else(|| a.get("vnc_port"))
-            .and_then(Value::as_u64)
-            .filter(|p| (1..=65535).contains(p))
-        else {
-            continue;
-        };
-        let bind = a
-            .get("bind")
-            .or_else(|| a.get("vnc_bind"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|b| !b.is_empty() && !matches!(*b, "0.0.0.0" | "::" | "[::]"))
-            .map(String::from);
-        let (password, mut password_set) = clear_password(a.get("password").or_else(|| a.get("vnc_password")));
-        if a.get("password_configured").and_then(Value::as_bool) == Some(true) {
-            password_set = true;
-        }
-        let web = a
+fn vm_displays(devices: &[Value]) -> Vec<Display> {
+    let mut displays: Vec<Display> = devices.iter().filter_map(vm_display).collect();
+    displays.sort_by_key(|d| d.kind != DisplayKind::Vnc);
+    displays
+}
+
+fn vm_display(d: &Value) -> Option<Display> {
+    let a = d.get("attributes").cloned().unwrap_or(Value::Null);
+    let dtype = a.get("dtype").or_else(|| d.get("dtype")).and_then(Value::as_str)?;
+    let kind = match (dtype, str_of(&a, "type").to_ascii_uppercase().as_str()) {
+        ("DISPLAY", "SPICE") => DisplayKind::Spice,
+        ("DISPLAY", "VNC") | ("VNC", _) => DisplayKind::Vnc,
+        _ => return None,
+    };
+    let port = a
+        .get("port")
+        .or_else(|| a.get("vnc_port"))
+        .and_then(Value::as_u64)
+        .and_then(|p| u16::try_from(p).ok())
+        .filter(|p| *p > 0)?;
+    let bind = a
+        .get("bind")
+        .or_else(|| a.get("vnc_bind"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|b| !b.is_empty() && !matches!(*b, "0.0.0.0" | "::" | "[::]"))
+        .map(String::from);
+    let (password, set) = clear_password(a.get("password").or_else(|| a.get("vnc_password")));
+    Some(Display {
+        kind,
+        port,
+        bind,
+        password,
+        password_set: set || a.get("password_configured").and_then(Value::as_bool) == Some(true),
+        web: a
             .get("web")
             .or_else(|| a.get("vnc_web"))
-            .is_some_and(|w| w.as_bool() == Some(true));
-        return Some(Display::Vnc {
-            port: port as u16,
-            bind,
-            password,
-            password_set,
-            web,
-        });
-    }
-    spice.then_some(Display::Spice)
+            .is_some_and(|w| w.as_bool() == Some(true)),
+    })
 }
 
 /// Host CPUs a set like `0-3,6` names (4 + 1 = 5), or a plain count.
@@ -1595,7 +1625,7 @@ fn parse_vm(v: &Value) -> Option<TrueNasResource> {
         // MiB.
         memory: v.get("memory").and_then(Value::as_u64).map(|mib| mib * 1024 * 1024),
         detail: str_of(v, "description").trim().to_string(),
-        display: vm_display(&devices),
+        displays: vm_displays(&devices),
         containers: Vec::new(),
         api: Api::Vm,
     })
@@ -1622,23 +1652,22 @@ fn parse_instance(v: &Value) -> Option<TrueNasResource> {
         .copied()
         .collect::<Vec<_>>()
         .join(" ");
-    let display = match v.get("vnc_port").and_then(Value::as_u64) {
-        Some(port)
-            if kind == ResourceKind::Vm
-                && v.get("vnc_enabled").and_then(Value::as_bool) == Some(true)
-                && (1..=65535).contains(&port) =>
-        {
+    let vnc = v
+        .get("vnc_port")
+        .and_then(Value::as_u64)
+        .and_then(|p| u16::try_from(p).ok())
+        .filter(|p| *p > 0 && kind == ResourceKind::Vm && v.get("vnc_enabled").and_then(Value::as_bool) == Some(true))
+        .map(|port| {
             let (password, password_set) = clear_password(v.get("vnc_password"));
-            Some(Display::Vnc {
-                port: port as u16,
+            Display {
+                kind: DisplayKind::Vnc,
+                port,
                 bind: None,
                 password,
                 password_set,
                 web: false,
-            })
-        }
-        _ => None,
-    };
+            }
+        });
     Some(TrueNasResource {
         kind,
         id,
@@ -1648,7 +1677,7 @@ fn parse_instance(v: &Value) -> Option<TrueNasResource> {
         // Bytes.
         memory: v.get("memory").and_then(Value::as_u64),
         detail,
-        display,
+        displays: vnc.into_iter().collect(),
         containers: Vec::new(),
         api: Api::Virt,
     })
@@ -1671,7 +1700,7 @@ fn parse_container(v: &Value) -> Option<TrueNasResource> {
         // MiB.
         memory: v.get("memory").and_then(Value::as_u64).map(|mib| mib * 1024 * 1024),
         detail: str_of(v, "description").trim().to_string(),
-        display: None,
+        displays: Vec::new(),
         containers: Vec::new(),
         api: Api::Container,
     })
@@ -1728,7 +1757,7 @@ fn parse_app(v: &Value) -> Option<TrueNasResource> {
         cpus: None,
         memory: None,
         detail,
-        display: None,
+        displays: Vec::new(),
         containers,
         api: Api::App,
     })
@@ -2028,21 +2057,22 @@ fn shell_options(res: Option<&TrueNasResource>, service: &str, major: Option<u32
     })
 }
 
-/// The console to open on `res` (`None` = host shell).
-fn resolve_console(target: &TrueNasTarget, res: Option<&TrueNasResource>) -> Result<ResolvedConsole> {
+/// The consoles to open on `res` (`None` = host shell): each one only if the
+/// one before can't be opened.
+fn resolve_consoles(target: &TrueNasTarget, res: Option<&TrueNasResource>) -> Result<Vec<ResolvedConsole>> {
     let Some(res) = res.filter(|r| r.kind == ResourceKind::Vm) else {
-        return Ok(ResolvedConsole::Text);
+        return Ok(vec![ResolvedConsole::Text]);
     };
-    Ok(match target.console {
-        ConsoleKind::Serial | ConsoleKind::Logs => ResolvedConsole::Text,
-        ConsoleKind::Vnc => {
-            if !matches!(res.display, Some(Display::Vnc { .. })) {
-                bail!("{}", tr!("“{}” has no VNC display.", res.name));
-            }
-            ResolvedConsole::Vnc
-        }
-        ConsoleKind::Auto => res.probe().primary.unwrap_or(ResolvedConsole::Text),
-    })
+    let kind = match target.console {
+        ConsoleKind::Auto => return Ok(res.probe().consoles),
+        ConsoleKind::Serial | ConsoleKind::Logs => return Ok(vec![ResolvedConsole::Text]),
+        ConsoleKind::Vnc => DisplayKind::Vnc,
+        ConsoleKind::Spice => DisplayKind::Spice,
+    };
+    if res.display(kind).is_none() {
+        bail!("{}", tr!("“{}” has no {kind} display.", res.name, kind = kind.label()));
+    }
+    Ok(vec![ResolvedConsole::Display(kind)])
 }
 
 /// A loopback address (TrueNAS's default for a display's `bind`).
@@ -2051,7 +2081,7 @@ fn is_loopback(addr: &str) -> bool {
     a.eq_ignore_ascii_case("localhost") || a.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
-/// Where to look for a VNC display: the IP address it listens on, when it is a
+/// Where to look for a display: the IP address it listens on, when it is a
 /// single one, and then the server's (the only one that works behind NAT).
 fn display_hosts(bind: Option<&str>, host: &str) -> Vec<String> {
     let host = host.trim();
@@ -2077,36 +2107,55 @@ fn list_err(e: ListError) -> anyhow::Error {
     }
 }
 
-/// Connect to the VNC display of `r` on `port`: on the address it listens
-/// on, then the server's (the one that works behind NAT), through the
-/// gateway when there is one.
-async fn open_vnc_direct(
+/// What to say of a display that only the server itself reaches.
+fn unreachable_display(res: &TrueNasResource, d: &Display) -> String {
+    let bind = d.bind.as_deref().unwrap_or_default();
+    match d.kind {
+        DisplayKind::Spice => tr!(
+            "The SPICE display of “{}” only listens on {bind}; in TrueNAS, turn on its web display, or set its bind address to one this Mac can reach (or 0.0.0.0).",
+            res.name,
+            bind = bind
+        ),
+        // TrueNAS has no web display for it.
+        DisplayKind::Vnc => tr!(
+            "The VNC display of “{}” only listens on {bind}; in TrueNAS, set its bind address to one this Mac can reach (or 0.0.0.0), or use a SPICE display.",
+            res.name,
+            bind = bind
+        ),
+    }
+}
+
+/// Connect to the port of display `d`: on the address it listens on, then the
+/// server's (the one that works behind NAT), through the gateway when there
+/// is one. Returns the address that worked too.
+async fn open_port(
     target: &TrueNasTarget,
-    r: &TrueNasResource,
-    bind: Option<&str>,
-    port: u16,
+    res: &TrueNasResource,
+    d: &Display,
     tty: &Tty,
-) -> Result<BoxStream> {
+) -> Result<(String, BoxStream)> {
     let gw = target.gateway.as_ref();
-    let mut hosts = display_hosts(bind, &target.host).into_iter();
+    let mut hosts = display_hosts(d.bind.as_deref(), &target.host).into_iter();
     let mut host = hosts.next().unwrap_or_default();
-    if gw.is_none()
-        && !matches!(
-            host.trim().to_ascii_lowercase().as_str(),
-            "localhost" | "127.0.0.1" | "::1"
-        )
-    {
-        tty.info(tr!(
-            "Warning: VNC doesn't encrypt screen or keyboard traffic. Use an SSH tunnel on untrusted networks."
+    if gw.is_none() && !is_loopback(&host) {
+        tty.info(&tr!(
+            "Warning: {kind} doesn't encrypt screen or keyboard traffic. Use an SSH tunnel on untrusted networks.",
+            kind = d.kind.label()
         ));
     }
     loop {
-        tty.info(&tr!("Opening the VNC display of “{}” ({}:{})…", r.name, host, port));
+        tty.info(&tr!(
+            "Opening the {kind} display of “{}” ({}:{})…",
+            res.name,
+            host,
+            d.port,
+            kind = d.kind.label()
+        ));
         match (
-            crate::web::connect_tcp(gw, &host, port, &target.user, Some(tty)).await,
+            crate::web::connect_tcp(gw, &host, d.port, &target.user, Some(tty)).await,
             hosts.next(),
         ) {
-            (Ok(s), _) => return Ok(Box::new(s)),
+            (Ok(s), _) => return Ok((host, Box::new(s))),
             (Err(e), None) => return Err(e),
             (Err(e), Some(next)) => {
                 tty.info(&tr!("Couldn't connect to {}: {}", host, format!("{e:#}")));
@@ -2116,7 +2165,7 @@ async fn open_vnc_direct(
     }
 }
 
-/// The WebSocket path of TrueNAS's web display page at `uri` (noVNC): its
+/// The WebSocket path of TrueNAS's web display page at `uri` (noVNC, spice): its
 /// `path` parameter, else `websockify` beside the page.
 fn display_ws_path(uri: &str) -> Option<String> {
     let rest = match uri.strip_prefix("https://") {
@@ -2149,37 +2198,145 @@ fn display_ws_path(uri: &str) -> Option<String> {
     (path.starts_with('/') && !path.starts_with("//") && !path.bytes().any(|b| b <= 0x20 || b == 0x7f)).then_some(path)
 }
 
-/// Open the VNC display of `res` through TrueNAS's web display: the
-/// WebSocket its page uses, on the API's address (through the gateway), so
-/// a display that only listens on the server's loopback is reached too.
-async fn display_ws(api: &mut ApiConn, target: &TrueNasTarget, res: &TrueNasResource, tty: &Tty) -> Result<BoxStream> {
-    let id: u64 = res.id.parse().map_err(|_| anyhow!("VM id {}", res.id))?;
-    let hh = host_header(&target.host, target.port);
-    let v = api
-        .call("vm.get_display_web_uri", json!([id, hh, {"protocol": "HTTPS"}]))
-        .await?;
-    let uri = web_uri_from(&v, &hh).map_err(list_err)?;
-    let display_port = display_uri_port(&uri, target.port);
-    let display_hh = host_header(&target.host, display_port);
-    let path =
-        display_ws_path(&uri).ok_or_else(|| anyhow!("{}", tr!("TrueNAS returned an untrusted display address.")))?;
-    let stream = open_checked(
-        &SERVICE,
-        target.gateway.as_ref(),
-        &target.host,
-        display_port,
-        &target.user,
-        Some(tty),
-    )
-    .await
-    .map_err(list_err)?;
-    let ws = WsConn::connect(stream, &path, &display_hh, &[], Some("binary")).await?;
-    Ok(Box::new(crate::web::ws_into_byte_stream(ws)))
+/// How a display is reached.
+enum Route {
+    /// TrueNAS's web display: the WebSocket its page uses, on the API's
+    /// address (through the gateway), so a display that only listens on the
+    /// server's loopback is reached too.
+    Web { path: String, port: u16 },
+    /// Its own port.
+    Port { host: String, port: u16 },
+}
+
+impl Route {
+    async fn web(api: &mut ApiConn, target: &TrueNasTarget, res: &TrueNasResource) -> Result<Route> {
+        let id: u64 = res.id.parse().map_err(|_| anyhow!("VM id {}", res.id))?;
+        let hh = host_header(&target.host, target.port);
+        let v = api
+            .call("vm.get_display_web_uri", json!([id, hh, {"protocol": "HTTPS"}]))
+            .await?;
+        let uri = web_uri_from(&v, &hh).map_err(list_err)?;
+        Ok(Route::Web {
+            path: display_ws_path(&uri)
+                .ok_or_else(|| anyhow!("{}", tr!("TrueNAS returned an untrusted display address.")))?,
+            port: display_uri_port(&uri, target.port),
+        })
+    }
+
+    /// Connect once more.
+    async fn open(&self, target: &TrueNasTarget, tty: &Tty) -> Result<BoxStream> {
+        let (gw, user) = (target.gateway.as_ref(), &target.user);
+        match self {
+            Route::Web { path, port } => {
+                let stream = open_checked(&SERVICE, gw, &target.host, *port, user, Some(tty))
+                    .await
+                    .map_err(list_err)?;
+                let hh = host_header(&target.host, *port);
+                let ws = WsConn::connect(stream, path, &hh, &[], Some("binary")).await?;
+                Ok(Box::new(crate::web::ws_into_byte_stream(ws)))
+            }
+            Route::Port { host, port } => {
+                let s = crate::web::connect_tcp(gw, host, *port, user, Some(tty)).await?;
+                Ok(Box::new(s))
+            }
+        }
+    }
+}
+
+/// Why a display that goes through `gw` ended: the gateway may be what did.
+async fn ended_through(gw: &crate::gateway::Gateway, tty: &Tty) -> anyhow::Error {
+    use crate::gateway::GatewayKind;
+    use crate::vmd::{TunnelState, state};
+    let hops = gw.hops();
+    let vpn_down = |g: &&crate::gateway::Gateway| g.kind.in_vm() && state(&g.id) != TunnelState::Up;
+    if tty.lost_a_tunnel().await || hops.iter().any(vpn_down) {
+        return anyhow!("{}", tr!("The connection to the gateway was lost."));
+    }
+    // An SSH one is still there; the others can't be told.
+    let gateway = hops.iter().any(|g| !matches!(g.kind, GatewayKind::Ssh { .. }));
+    crate::spice::Ended { gateway }.into()
+}
+
+/// A display ready to be shown.
+enum OpenDisplay {
+    Vnc(BoxStream, Option<String>),
+    Spice(Box<crate::spice::Opened>),
+}
+
+/// Times a refused password is asked for.
+const PASSWORD_TRIES: u32 = 3;
+
+/// Open display `d` of `res`, through the web display or on its port.
+async fn open_display(
+    api: &mut ApiConn,
+    target: &TrueNasTarget,
+    res: &TrueNasResource,
+    d: &Display,
+    tty: &Tty,
+) -> Result<OpenDisplay> {
+    if !d.reachable() {
+        bail!("{}", unreachable_display(res, d));
+    }
+    let kind = d.kind.label();
+    let ask_password = || async { ask(tty, &tr!("{kind} password of “{}”: ", res.name, kind = kind), false).await };
+    // Before opening it: nothing sits waiting for someone to type.
+    let mut password = match &d.password {
+        Some(p) => Some(p.clone()),
+        None if d.password_set => Some(ask_password().await?),
+        None => None,
+    };
+    let (route, stream) = if d.web_first() {
+        tty.info(&tr!(
+            "Opening the {kind} display of “{}” through TrueNAS's web display…",
+            res.name,
+            kind = kind
+        ));
+        let web = Route::web(api, target, res).await?;
+        let stream = web.open(target, tty).await?;
+        (web, stream)
+    } else {
+        let (host, stream) = open_port(target, res, d, tty).await?;
+        (Route::Port { host, port: d.port }, stream)
+    };
+    if d.kind == DisplayKind::Vnc {
+        return Ok(OpenDisplay::Vnc(stream, password));
+    }
+    // SPICE connects once per channel. Through a gateway, one at a time: each
+    // may ask something.
+    let first = std::sync::Mutex::new(Some(stream));
+    let turn = tokio::sync::Mutex::new(());
+    let open = || async {
+        if let Some(s) = first.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            return Ok(s);
+        }
+        let _turn = match &target.gateway {
+            Some(_) => Some(turn.lock().await),
+            None => None,
+        };
+        route.open(target, tty).await
+    };
+    let mut tries = 0;
+    loop {
+        match crate::spice::connect(open, password.as_deref().unwrap_or_default()).await {
+            Err(e) if e.is::<crate::spice::WrongPassword>() && tries < PASSWORD_TRIES => {
+                tty.info(if tries == 0 && d.password.is_some() {
+                    tr!(
+                        "The display refused the password that TrueNAS has for it: a new one only applies when the VM starts again."
+                    )
+                } else {
+                    tr!("Wrong password.")
+                });
+                tries += 1;
+                password = Some(ask_password().await?);
+            }
+            r => return Ok(OpenDisplay::Spice(Box::new(r?))),
+        }
+    }
 }
 
 /// One machine session: signs in, finds the machine, offers to start it,
-/// and opens its VNC display or a text console (or follows the log of an
-/// app container).
+/// and opens a display or a text console (or follows the log of an app
+/// container).
 #[allow(clippy::too_many_arguments)]
 async fn run_machine(
     target: &TrueNasTarget,
@@ -2191,6 +2348,8 @@ async fn run_machine(
     resize_rx: &flume::Receiver<GridSize>,
     last_size: &mut GridSize,
 ) -> Result<()> {
+    // The API, and a display's channels.
+    let tty = &tty.sharing_tunnels();
     tty.info(&tr!(
         "Connecting to {}:{} (TrueNAS — {})…",
         target.host,
@@ -2237,11 +2396,20 @@ async fn run_machine(
         if r.starting() {
             tty.info(&tr!("“{}” is starting; waiting for it…", r.name));
         } else {
+            let paused = r.paused();
             let should_start = if target.auto_start {
-                tty.info(&tr!("“{}” is stopped; starting it automatically…", r.name));
+                tty.info(&if paused {
+                    tr!("“{}” is paused; resuming it automatically…", r.name)
+                } else {
+                    tr!("“{}” is stopped; starting it automatically…", r.name)
+                });
                 true
             } else {
-                let prompt = tr!("“{}” is stopped. Start it now? (y/N) ", r.name);
+                let prompt = if paused {
+                    tr!("“{}” is paused. Resume it now? (y/N) ", r.name)
+                } else {
+                    tr!("“{}” is stopped. Start it now? (y/N) ", r.name)
+                };
                 let ans = tokio::select! {
                     a = ask(tty, &prompt, true) => a?,
                     _ = crate::remote::until_closed(input) => return Ok(()),
@@ -2252,9 +2420,14 @@ async fn run_machine(
                 )
             };
             if !should_start {
-                return Err(Refused(tr!("The machine is stopped.").into()).into());
+                let why = if paused {
+                    tr!("The machine is paused.")
+                } else {
+                    tr!("The machine is stopped.")
+                };
+                return Err(Refused(why.into()).into());
             }
-            let action = if r.paused() {
+            let action = if paused {
                 PowerAction::Resume
             } else {
                 PowerAction::Start
@@ -2272,79 +2445,58 @@ async fn run_machine(
         }
     }
 
-    // 2. Open the console: the VNC display (in Auto, the serial console
-    //    when the display can't be reached), or a text console.
-    if resolve_console(target, res.as_ref())? == ResolvedConsole::Vnc {
-        let Some(r) = res.clone() else {
-            bail!("{}", tr!("The machine has no VNC display."));
+    // 2. Open the first of its consoles that can be opened.
+    let consoles = resolve_consoles(target, res.as_ref())?;
+    if let ([ResolvedConsole::Text], ConsoleKind::Auto, Some(r)) = (&consoles[..], target.console, &res)
+        && let Some(d) = r.displays.first()
+    {
+        tty.info(&unreachable_display(r, d));
+    }
+    for (i, console) in consoles.iter().enumerate() {
+        let (ResolvedConsole::Display(kind), Some(r)) = (*console, &res) else {
+            break;
         };
-        let Some(Display::Vnc {
-            port,
-            bind,
-            password,
-            password_set,
-            web,
-        }) = r.display.clone()
-        else {
-            bail!("{}", tr!("“{}” has no VNC display.", r.name));
+        let Some(d) = r.display(kind) else { continue };
+        let opened = tokio::select! {
+            o = open_display(&mut api, target, r, d, tty) => o,
+            _ = crate::remote::until_closed(input) => return Ok(()),
         };
-        let loopback = bind.as_deref().filter(|b| is_loopback(b));
-        let opened = if let Some(b) = loopback.filter(|_| !web) {
-            Err(anyhow!(
-                "{}",
-                tr!(
-                    "The VNC display of “{}” only listens on {bind}; in TrueNAS, turn on its web display, or set its bind address to one this Mac can reach (or 0.0.0.0).",
-                    r.name,
-                    bind = b
-                )
-            ))
-        } else {
-            // Ask for the password before opening the stream so no TCP/WebSocket
-            // sits idle pre-handshake waiting for input.
-            let password = match password {
-                Some(p) => Some(p),
-                None if password_set => {
-                    let prompt = tr!("VNC password of “{}”: ", r.name);
-                    let p = tokio::select! {
-                        p = ask(tty, &prompt, false) => p?,
-                        _ = crate::remote::until_closed(input) => return Ok(()),
-                    };
-                    Some(p)
-                }
-                None => None,
-            };
-            let stream = match loopback {
-                Some(b) => {
-                    tty.info(&tr!(
-                        "The VNC display of “{}” only listens on {bind}: opening it through TrueNAS's web display…",
-                        r.name,
-                        bind = b
-                    ));
-                    tokio::select! {
-                        s = display_ws(&mut api, target, &r, tty) => s,
-                        _ = crate::remote::until_closed(input) => return Ok(()),
-                    }
-                }
-                None => tokio::select! {
-                    s = open_vnc_direct(target, &r, bind.as_deref(), port, tty) => s,
-                    _ = crate::remote::until_closed(input) => return Ok(()),
-                },
-            };
-            stream.map(|s| (s, password))
-        };
-        match opened {
-            Ok((stream, password)) => {
+        let e = match opened {
+            Ok(display) => {
                 // The API is not needed while the display is shown.
                 drop(api);
-                return crate::vnc_client::run_rfb_stream(stream, password, &target.vnc_options, tty, remote, input)
-                    .await;
+                let o = &target.vnc_options;
+                return match display {
+                    OpenDisplay::Vnc(stream, password) => {
+                        crate::vnc_client::run_rfb_stream(stream, password, o, tty, remote, input).await
+                    }
+                    OpenDisplay::Spice(opened) => match crate::spice::show(*opened, o, tty, remote, input).await {
+                        // On its own port, a gateway that goes looks the same.
+                        Err(e) if e.is::<crate::spice::Ended>() && !d.web_first() => match gw {
+                            Some(gw) => Err(ended_through(gw, tty).await),
+                            None => Err(e),
+                        },
+                        r => r,
+                    },
+                };
             }
-            Err(e) if target.console == ConsoleKind::Auto => tty.info(&tr!(
-                "Couldn't open the VNC display ({}); opening the serial console instead.",
-                format!("{e:#}")
-            )),
-            Err(e) => return Err(e),
+            Err(e) => e,
+        };
+        let next = match consoles.get(i + 1) {
+            Some(ResolvedConsole::Display(k)) => tr!("the {kind} display", kind = k.label()),
+            Some(ResolvedConsole::Text) => tr!("the serial console").to_string(),
+            None => return Err(e),
+        };
+        // The user turned down a question: that isn't for the next one.
+        if e.is::<Refused>() {
+            return Err(e);
         }
+        tty.info(&tr!(
+            "Couldn't open the {kind} display ({}); opening {} instead.",
+            format!("{e:#}"),
+            next,
+            kind = kind.label()
+        ));
     }
     let options = shell_options(res.as_ref(), &target.service, api.major)?;
     // Single-use, and only from this Mac's address, from 25.04.
@@ -3273,29 +3425,6 @@ pub async fn power_action(
     Ok(())
 }
 
-/// The address of TrueNAS's web client for the SPICE display of VM `res`,
-/// to open in a browser.
-pub async fn display_web_uri(
-    host: &str,
-    port: u16,
-    auth: TrueNasAuth,
-    user: &str,
-    secret: &str,
-    gateway: Option<&crate::gateway::Gateway>,
-    res: &TrueNasResource,
-) -> std::result::Result<String, ListError> {
-    let id: u64 = res
-        .id
-        .parse()
-        .map_err(|_| ListError::Other(format!("VM id {}", res.id)))?;
-    let mut api = open_quiet(host, port, auth, user, secret, gateway).await?;
-    let hh = host_header(host, port);
-    let v = api
-        .call("vm.get_display_web_uri", json!([id, hh, {"protocol": "HTTPS"}]))
-        .await?;
-    web_uri_from(&v, &hh)
-}
-
 /// Extract the host portion (with brackets preserved for IPv6) from an authority string.
 fn authority_host(authority: &str) -> Option<String> {
     if authority.is_empty() || authority.contains('@') {
@@ -3367,7 +3496,7 @@ fn web_uri_from(v: &Value, host_header: &str) -> std::result::Result<String, Lis
 /// The TCP port of a display URI: its explicit `:port`, `443` when an explicit
 /// `https://` URI omits `:port`, or `default_port` for a relative URI before
 /// normalization.
-pub(crate) fn display_uri_port(uri: &str, default_port: u16) -> u16 {
+fn display_uri_port(uri: &str, default_port: u16) -> u16 {
     let Some(rest) = uri.strip_prefix("https://") else {
         return default_port;
     };
@@ -3389,15 +3518,6 @@ pub(crate) fn display_uri_port(uri: &str, default_port: u16) -> u16 {
             None => 443,
         }
     }
-}
-
-/// `uri` (on the server) as the browser reaches it through a loopback
-/// tunnel on `port`: same path, on `https://127.0.0.1:{port}`.
-pub fn via_local_port(uri: &str, port: u16) -> Option<String> {
-    let rest = uri.strip_prefix("https://")?;
-    let path = &rest[rest.find('/').unwrap_or(rest.len())..];
-    let path = if path.is_empty() { "/" } else { path };
-    Some(format!("https://127.0.0.1:{port}{path}"))
 }
 
 /// Trust and save a TrueNAS server's SHA-256 certificate fingerprint (after
@@ -3477,18 +3597,20 @@ mod tests {
         assert_eq!(vnc.cpus, Some(4));
         assert_eq!(vnc.memory, Some(2048 * 1024 * 1024));
         assert_eq!(
-            vnc.display,
-            Some(Display::Vnc {
+            vnc.displays,
+            [Display {
+                kind: DisplayKind::Vnc,
                 port: 5901,
                 bind: None,
                 password: Some("pw".into()),
                 password_set: true,
                 web: false,
-            })
+            }]
         );
         let p = vnc.probe();
-        assert_eq!(p.primary, Some(ResolvedConsole::Vnc));
-        assert_eq!(p.secondary, Some(ResolvedConsole::Text));
+        const VNC: ResolvedConsole = ResolvedConsole::Display(DisplayKind::Vnc);
+        const SPICE: ResolvedConsole = ResolvedConsole::Display(DisplayKind::Spice);
+        assert_eq!(p.consoles, [VNC, ResolvedConsole::Text]);
         assert_eq!(shell_options(Some(&vnc), "", Some(25)).unwrap(), json!({"vm_id": 3}));
 
         // A masked password, a loopback bind (TrueNAS's default).
@@ -3497,17 +3619,9 @@ mod tests {
             "devices": [{"attributes": {"dtype": "DISPLAY", "type": "VNC", "port": 5900, "bind": "127.0.0.1", "password": "********"}}]
         }))
         .unwrap();
-        let Some(Display::Vnc {
-            bind,
-            password,
-            password_set,
-            ..
-        }) = local.display.clone()
-        else {
-            panic!("expected VNC");
-        };
+        let d = local.display(DisplayKind::Vnc).unwrap();
         assert_eq!(
-            (bind.as_deref(), password, password_set),
+            (d.bind.as_deref(), d.password.as_deref(), d.password_set),
             (Some("127.0.0.1"), None, true)
         );
         // Redacted password indicated via `password_configured: true`, and passwordless VM.
@@ -3517,14 +3631,15 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(
-            redacted.display,
-            Some(Display::Vnc {
+            redacted.displays,
+            [Display {
+                kind: DisplayKind::Vnc,
                 port: 5900,
                 bind: None,
                 password: None,
                 password_set: true,
                 web: false,
-            })
+            }]
         );
         let passwordless = parse_vm(&json!({
             "id": 9, "name": "open", "status": {"state": "RUNNING"},
@@ -3532,46 +3647,84 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(
-            passwordless.display,
-            Some(Display::Vnc {
+            passwordless.displays,
+            [Display {
+                kind: DisplayKind::Vnc,
                 port: 5900,
                 bind: None,
                 password: None,
                 password_set: false,
                 web: false,
-            })
+            }]
         );
         // Unreachable from the Mac: the serial console instead…
-        assert_eq!(local.probe().primary, Some(ResolvedConsole::Text));
+        assert_eq!(local.probe().consoles, [ResolvedConsole::Text]);
+        assert_eq!(local.probe().detail, "VNC only on 127.0.0.1");
         // …unless TrueNAS's web display reaches it.
         let web = parse_vm(&json!({
             "id": 7, "name": "lab", "status": {"state": "RUNNING"},
             "devices": [{"attributes": {"dtype": "DISPLAY", "type": "VNC", "port": 5900, "bind": "127.0.0.1", "web": true}}]
         }))
         .unwrap();
-        let p = web.probe();
-        assert_eq!(
-            (p.primary, p.secondary),
-            (Some(ResolvedConsole::Vnc), Some(ResolvedConsole::Text))
-        );
+        assert_eq!(web.probe().consoles, [VNC, ResolvedConsole::Text]);
         assert!(is_loopback("127.0.0.1") && is_loopback("[::1]") && !is_loopback("192.168.1.5"));
 
-        // 24.10: the device type beside the attributes; SPICE only.
-        let spice = parse_vm(&json!({
-            "id": 4, "name": "win", "status": {"state": "STOPPED"},
-            "devices": [{"dtype": "DISPLAY", "attributes": {"type": "SPICE", "port": 5900, "web_port": 5901}}]
+        // 24.10: the device type beside the attributes; SPICE as TrueNAS sets it up.
+        let spice = |web: bool, bind: &str| {
+            parse_vm(&json!({
+                "id": 4, "name": "win", "status": {"state": "STOPPED"},
+                "devices": [{"dtype": "DISPLAY", "attributes": {"type": "SPICE", "port": 5900, "web_port": 5901,
+                    "bind": bind, "password": "clave1", "web": web}}]
+            }))
+            .unwrap()
+        };
+        let usual = spice(true, "127.0.0.1");
+        assert!(!usual.running());
+        let p = usual.probe();
+        assert_eq!(
+            (&p.consoles[..], p.badge),
+            (&[SPICE, ResolvedConsole::Text][..], "SPICE · Serial")
+        );
+        assert_eq!(p.detail, "SPICE through the web display");
+        assert_eq!(usual.displays[0].password.as_deref(), Some("clave1"));
+        // The web display encrypts: it comes before the port, also when both reach it.
+        assert!(spice(true, "0.0.0.0").displays[0].web_first());
+        let direct = spice(false, "0.0.0.0");
+        assert!(!direct.displays[0].web_first());
+        assert_eq!(direct.probe().consoles, [SPICE, ResolvedConsole::Text]);
+        assert_eq!(spice(false, "127.0.0.1").probe().consoles, [ResolvedConsole::Text]);
+
+        // One of each (25.10): all are offered.
+        let both = parse_vm(&json!({
+            "id": 10, "name": "both", "status": {"state": "RUNNING"},
+            "devices": [
+                {"attributes": {"dtype": "DISPLAY", "type": "SPICE", "port": 5900, "bind": "127.0.0.1", "web": true}},
+                {"attributes": {"dtype": "DISPLAY", "type": "VNC", "port": 5902, "bind": "0.0.0.0"}}
+            ]
         }))
         .unwrap();
-        assert_eq!(spice.display, Some(Display::Spice));
-        let p = spice.probe();
-        assert_eq!(p.primary, Some(ResolvedConsole::Text));
-        assert!(p.browser_display);
-        assert!(!spice.running());
+        assert_eq!(both.probe().consoles, [VNC, SPICE, ResolvedConsole::Text]);
+        let on = |console| {
+            let target = TrueNasTarget {
+                console,
+                ..Default::default()
+            };
+            resolve_consoles(&target, Some(&both)).unwrap()
+        };
+        assert_eq!(on(ConsoleKind::Auto), both.probe().consoles);
+        assert_eq!(on(ConsoleKind::Spice), [SPICE]);
+        assert_eq!(on(ConsoleKind::Serial), [ResolvedConsole::Text]);
 
         let headless = parse_vm(&json!({"id": 5, "name": "", "status": {"state": "SUSPENDED"}})).unwrap();
         assert_eq!(headless.name, "VM 5");
         assert!(headless.paused());
-        assert_eq!(headless.probe().primary, Some(ResolvedConsole::Text));
+        assert_eq!(headless.probe().consoles, [ResolvedConsole::Text]);
+        let target = TrueNasTarget {
+            console: ConsoleKind::Spice,
+            ..Default::default()
+        };
+        let e = resolve_consoles(&target, Some(&headless)).unwrap_err();
+        assert_eq!(e.to_string(), "“VM 5” has no SPICE display.");
     }
 
     #[test]
@@ -3597,14 +3750,15 @@ mod tests {
         .unwrap();
         assert_eq!(vm.kind, ResourceKind::Vm);
         assert_eq!(
-            vm.display,
-            Some(Display::Vnc {
+            vm.displays,
+            [Display {
+                kind: DisplayKind::Vnc,
                 port: 5902,
                 bind: None,
                 password: None,
                 password_set: false,
                 web: false,
-            })
+            }]
         );
         assert_eq!(
             shell_options(Some(&vm), "", Some(25)).unwrap(),
@@ -4797,10 +4951,10 @@ mod tests {
         );
         assert_eq!(display_ws_path("/a/vnc.html?path=%2F%2Fevil"), None);
         assert_eq!(
-            via_local_port("https://nas.lan:443/vm/display/4/spice_auto.html?x=1", 50123).as_deref(),
-            Some("https://127.0.0.1:50123/vm/display/4/spice_auto.html?x=1")
+            display_ws_path("https://nas/vm/display/4/spice_auto.html?path=vm%2Fdisplay%2F4%2F&autoconnect=1")
+                .as_deref(),
+            Some("/vm/display/4/")
         );
-        assert_eq!(via_local_port("http://nas/x", 1), None);
 
         // Display URI port extraction: IPv4, IPv6, explicit port, omitted port (443), relative.
         assert_eq!(
@@ -4853,7 +5007,8 @@ mod tests {
             let (stx, _srx) = flume::unbounded();
             let (_ktx, krx) = flume::unbounded();
             let tty = Tty::new(stx, krx);
-            let mut stream = display_ws(&mut api, &target, &res, &tty).await.unwrap();
+            let route = Route::web(&mut api, &target, &res).await.unwrap();
+            let mut stream = route.open(&target, &tty).await.unwrap();
             let mut banner = [0u8; 12];
             stream.read_exact(&mut banner).await.unwrap();
             assert_eq!(&banner, b"RFB 003.008\n");
@@ -4958,6 +5113,91 @@ mod tests {
             r.unwrap();
             assert!(text.contains("opening the serial console instead"), "{text}");
             assert_eq!(nas.lock().unwrap().shells, [json!({"vm_id": 7})]);
+        });
+    }
+
+    /// The SPICE display as TrueNAS sets it up: each channel is a WebSocket of
+    /// its own on the web display, and TrueNAS's password goes by itself; one
+    /// the display refuses is asked for.
+    #[test]
+    fn spice_displays_open_through_the_web_display() {
+        let host = "nas-spice.test";
+        let (port, nas) = fake_nas(host, Nas::new(false));
+        let display = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        display.set_nonblocking(true).unwrap();
+        let display_port = display.local_addr().unwrap().port();
+        crate::web::fake::register(host, display_port);
+        {
+            let mut nas = nas.lock().unwrap();
+            nas.display_uri = format!(
+                "https://{host}:{display_port}/vm/display/3/spice_auto.html?path=vm%2Fdisplay%2F3%2F&autoconnect=1"
+            );
+            nas.vms = vec![
+                json!({"id": 7, "name": "lab", "status": {"state": "RUNNING"}, "devices": [{"attributes":
+                {"dtype": "DISPLAY", "type": "SPICE", "port": 5900, "bind": "127.0.0.1", "web": true, "password": "clave1"}}]}),
+            ];
+        }
+        // Channels that linked; the first password is refused.
+        let linked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = linked.clone();
+        runtime().spawn(async move {
+            let listener = tokio::net::TcpListener::from_std(display).unwrap();
+            let mut refuse = true;
+            while let Ok((sock, _)) = listener.accept().await {
+                let (_, _, ws) = crate::web::tests::accept_ws_at(sock, &["/vm/display/3/"])
+                    .await
+                    .unwrap();
+                let (bytes, seen) = (crate::web::tests::server_byte_stream(ws), seen.clone());
+                let refused = std::mem::take(&mut refuse);
+                tokio::spawn(crate::spice::testing::serve(bytes, refused, move |channel| {
+                    seen.lock().unwrap().push(channel)
+                }));
+            }
+        });
+        runtime().block_on(async {
+            let target = TrueNasTarget {
+                mode: TrueNasMode::Machine,
+                machine: "lab".into(),
+                ..nas_target(host, port)
+            };
+            let (screen_tx, screen_rx) = flume::unbounded();
+            let (keys_tx, keys_rx) = flume::unbounded();
+            let (_resize, resize_rx) = flume::unbounded();
+            let (wake, _woken) = flume::unbounded();
+            let (remote, input) = Remote::new(wake);
+            let shown = remote.clone();
+            keys_tx.send(b"1-key\r".to_vec()).unwrap();
+            let run = tokio::spawn(async move {
+                let tty = Tty::new(screen_tx.clone(), keys_rx.clone());
+                let mut size = GridSize { cols: 80, rows: 24 };
+                run_machine(
+                    &target, &tty, &shown, &input, &screen_tx, &keys_rx, &resize_rx, &mut size,
+                )
+                .await
+            });
+            let mut text = String::new();
+            while !text.contains("SPICE password of “lab”: ") {
+                let chunk = tokio::time::timeout(Duration::from_secs(10), screen_rx.recv_async()).await;
+                text.push_str(&String::from_utf8_lossy(&chunk.expect(&text).unwrap()));
+            }
+            assert!(text.contains("through TrueNAS's web display"), "{text}");
+            assert!(text.contains("refused the password that TrueNAS has for it"), "{text}");
+            keys_tx.send(b"clave2\r".to_vec()).unwrap();
+            let start = std::time::Instant::now();
+            while !remote.is_active() {
+                assert!(start.elapsed() < Duration::from_secs(10), "nothing was shown");
+                assert!(!run.is_finished());
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert_eq!(remote.screen.lock().unwrap().width, 4);
+            let mut channels = linked.lock().unwrap().clone();
+            assert_eq!(channels.remove(0), 1, "main goes first");
+            channels.sort();
+            assert_eq!(channels, [2, 3, 4], "display, inputs and cursor");
+            // The connection to the API isn't kept meanwhile.
+            assert_eq!(nas.lock().unwrap().closed, 1);
+            remote.input.send(Input::Close).unwrap();
+            run.await.unwrap().unwrap();
         });
     }
 

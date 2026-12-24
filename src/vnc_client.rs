@@ -68,7 +68,7 @@ impl VncEncryption {
     }
 }
 
-/// Settings of a VNC profile.
+/// Settings of a VNC profile, and of the displays of Proxmox and TrueNAS.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct VncOptions {
@@ -89,6 +89,10 @@ pub struct VncOptions {
     pub cmd_as_ctrl: bool,
     /// Draw the remote pointer here, so it follows the mouse without lag.
     pub local_cursor: bool,
+    /// The desktop's keyboard (a Windows layout), for SPICE, which sends keys
+    /// by their position; 0: like this Mac's.
+    #[serde(default, skip_serializing_if = "is_mac_layout")]
+    pub keyboard_layout: u32,
     /// TLS with the server (VeNCrypt), pinning its certificate on first use.
     #[serde(default, skip_serializing_if = "VncEncryption::is_default")]
     pub encryption: VncEncryption,
@@ -99,6 +103,10 @@ pub struct VncOptions {
     /// SSH user for the tunnel; empty = `~/.ssh/config` or the Mac's user.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub ssh_user: String,
+}
+
+fn is_mac_layout(layout: &u32) -> bool {
+    *layout == 0
 }
 
 impl Default for VncOptions {
@@ -113,6 +121,7 @@ impl Default for VncOptions {
             quality: VncQuality::Full,
             cmd_as_ctrl: false,
             local_cursor: false,
+            keyboard_layout: 0,
             encryption: VncEncryption::IfOffered,
             ssh_tunnel: false,
             ssh_user: String::new(),
@@ -709,7 +718,8 @@ fn char_to_keysym(c: char) -> u32 {
     }
 }
 
-fn resize_target(pane: (f32, f32, f32), view_only: bool) -> Option<(u16, u16)> {
+/// The size to ask for a desktop that follows a pane of this one.
+pub(crate) fn resize_target(pane: (f32, f32, f32), view_only: bool) -> Option<(u16, u16)> {
     let (w, h, _) = pane;
     if view_only || !w.is_finite() || !h.is_finite() || w < 320. || h < 200. {
         return None;

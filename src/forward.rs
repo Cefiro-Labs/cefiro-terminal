@@ -29,6 +29,15 @@ impl ForwardKind {
             ForwardKind::Dynamic => "SOCKS",
         }
     }
+
+    /// What an empty field shows: one forward of this kind.
+    pub fn example(self) -> &'static str {
+        match self {
+            ForwardKind::Local => "8080:localhost:80",
+            ForwardKind::Remote => "9000:localhost:3000",
+            ForwardKind::Dynamic => "1080",
+        }
+    }
 }
 
 /// A forward as the user writes it, OpenSSH style:

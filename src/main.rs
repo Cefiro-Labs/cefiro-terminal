@@ -52,6 +52,7 @@ mod shell_integration;
 mod sidebar;
 mod snippets;
 mod snippets_dialog;
+mod spice;
 mod ssh;
 mod ssh_config;
 mod ssh_keys;
@@ -70,6 +71,7 @@ mod transfer_dialog;
 mod truenas;
 mod truenas_view;
 mod ui;
+mod units;
 mod update_dialog;
 mod updater;
 mod vm_monitor;
@@ -175,7 +177,7 @@ pub(crate) fn app_menus(gateways: &[gateway::Gateway]) -> Vec<Menu> {
                 MenuItem::action(tr!("Sidebar"), ToggleSidebar),
                 MenuItem::action(tr!("Status Bar"), ToggleStatusBar),
                 MenuItem::action(tr!("Files (SFTP)"), ToggleSftp),
-                MenuItem::action(tr!("Session Details…"), ShowSessionDetails),
+                MenuItem::action(tr!("Session Details"), ShowSessionDetails),
                 MenuItem::separator(),
                 MenuItem::action(tr!("Zoom In"), ZoomIn),
                 MenuItem::action(tr!("Zoom Out"), ZoomOut),
@@ -399,6 +401,7 @@ fn main() {
         workspace::bind_keys(cx);
         program_status::install(cx);
         menu::install_keyboard(cx);
+        remote::keyboard::follow_mac_layout(cx);
         let initial_gws = load_vm_gateways();
         install_menus(&initial_gws, cx);
         watch_gateways_menu(cx);
@@ -414,7 +417,7 @@ fn main() {
                 ws.open_settings_tab(settings_dialog::Tab::Gateways, window, cx);
             });
         });
-        // Settings › Updates with its Check Now pressed: the page shows what
+        // Settings › Updates with its Check now pressed: the page shows what
         // the check finds (right away, or once an open editor closes). The
         // active window handles it first; this, with no window to do it.
         cx.on_action(|_: &CheckForUpdates, cx| {

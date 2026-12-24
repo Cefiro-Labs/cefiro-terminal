@@ -13,9 +13,11 @@ use gpui::*;
 use crate::text_input::InputEvent;
 use crate::theme::{theme, to_hsla};
 
-const FONT_SIZE: f32 = 12.5;
+const FONT_SIZE: f32 = 13.;
 const LINE_H: f32 = 18.;
-const PAD: f32 = 8.;
+/// The same as `TextInput`, so the text of both starts at one line.
+const PAD_X: f32 = 10.;
+const PAD_Y: f32 = 8.;
 
 impl EventEmitter<InputEvent> for TextArea {}
 
@@ -644,7 +646,8 @@ impl Render for TextArea {
         let marked = self.marked.clone();
         let placeholder = self.placeholder.clone();
         let (scroll_x, scroll_y, follow) = (self.scroll_x, self.scroll_y, self.follow_caret);
-        let height = px(self.rows as f32 * LINE_H + 2. * PAD);
+        // The last 2 are its borders.
+        let height = px(self.rows as f32 * LINE_H + 2. * PAD_Y + 2.);
 
         div()
             .id("text-area")
@@ -657,7 +660,8 @@ impl Render for TextArea {
             .on_scroll_wheel(cx.listener(Self::on_scroll))
             .h(height)
             .w_full()
-            .p(px(PAD))
+            .px(px(PAD_X))
+            .py(px(PAD_Y))
             .rounded(px(8.))
             .bg(crate::theme::surface_input(t))
             .border_1()
