@@ -1,0 +1,20 @@
+#!/bin/sh
+# Init of the test guest: X with a terminal, the SPICE agent, and a root shell
+# on the serial port for the test to look around.
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root DISPLAY=:0
+mkdir -p /proc /sys /dev; mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t devtmpfs dev /dev
+mkdir -p /dev/pts /dev/shm /run /tmp /var/log /run/spice-vdagentd
+mount -t devpts devpts /dev/pts; mount -t tmpfs shm /dev/shm
+for kv in $(cat /proc/cmdline); do case $kv in kbd=*) KBD=${kv#kbd=};; esac; done
+udevd --daemon; udevadm trigger --action=add; udevadm settle
+modprobe -a qxl virtio_pci virtio_console usbhid hid_generic evdev uinput
+udevadm trigger --action=add; udevadm settle
+(while :; do setsid sh </dev/ttyS0 >/dev/ttyS0 2>&1; done) &
+Xorg :0 -noreset >/var/log/x.log 2>&1 &
+while [ ! -S /tmp/.X11-unix/X0 ]; do sleep 1; done
+setxkbmap "$KBD"
+xsetroot -solid '#336699' -cursor_name left_ptr
+spice-vdagentd; sleep 1; spice-vdagent
+xterm -geometry 60x12+40+40 -fa 'DejaVu Sans Mono' -fs 12 -T prueba &
+touch /tmp/ready
+while :; do sleep 1000; done

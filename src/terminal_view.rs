@@ -3,7 +3,7 @@
 //! text input, mouse, focus and scroll events to it. When a remote link drops
 //! it shows why in a band at the foot of the pane, with Reconnect / Close
 //! buttons that send the same keys as the keyboard. A remote desktop (VNC,
-//! RDP, Proxmox noVNC, TrueNAS VNC) is drawn under a toolbar band, and can be
+//! RDP, Proxmox noVNC, TrueNAS SPICE or VNC) is drawn under a toolbar band, and can be
 //! switched to view-only while connected; a Proxmox or TrueNAS server pane
 //! shows its dashboard instead. Reports what the status bar shows about the
 //! pane (`PaneStatus`).
@@ -166,9 +166,8 @@ pub struct PaneStatus {
     pub own_hops: Vec<String>,
     /// Keyboard, paste and mouse input to the terminal are blocked (⇧⌘L).
     pub read_only: bool,
-    /// `Some` only while a remote desktop (VNC, RDP, Proxmox noVNC, TrueNAS
-    /// VNC) is shown
-    /// instead of the text grid: whether input to the desktop is blocked.
+    /// `Some` only while a remote desktop (VNC, RDP, a display of Proxmox or
+    /// TrueNAS) is shown instead of the text grid: whether input to the desktop is blocked.
     pub view_only: Option<bool>,
     /// macOS Secure Keyboard Input is held by this pane (password prompt).
     pub secure_input: bool,
@@ -6213,8 +6212,14 @@ impl TerminalView {
                                             if let Some((_, o)) = old {
                                                 let _ = window.drop_image(o);
                                             }
+                                            // With a clear border, cut off below: scaled up, its edge
+                                            // would show what lies next to it on the graphics card.
                                             let made = image::RgbaImage::from_raw(c.width, c.height, c.bgra.clone())
-                                                .map(|b| Arc::new(RenderImage::new(vec![image::Frame::new(b)])));
+                                                .map(|b| {
+                                                    let mut framed = image::RgbaImage::new(c.width + 2, c.height + 2);
+                                                    image::imageops::replace(&mut framed, &b, 1, 1);
+                                                    Arc::new(RenderImage::new(vec![image::Frame::new(framed)]))
+                                                });
                                             entity.update(cx, |v, _| {
                                                 v.cursor_img = made.clone().map(|i| (c.generation, i))
                                             });
@@ -6225,13 +6230,11 @@ impl TerminalView {
                                         let at =
                                             point(mouse.x - px(c.hot_x as f32 * k), mouse.y - px(c.hot_y as f32 * k));
                                         let csize = size(px(c.width as f32 * k), px(c.height as f32 * k));
-                                        let _ = window.paint_image(
-                                            Bounds::new(at, csize),
-                                            Corners::default(),
-                                            cimg,
-                                            0,
-                                            false,
-                                        );
+                                        let bounds = Bounds::new(at, csize);
+                                        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                                            let framed = bounds.dilate(px(k));
+                                            let _ = window.paint_image(framed, Corners::default(), cimg, 0, false);
+                                        });
                                     }
                                 }
                             },

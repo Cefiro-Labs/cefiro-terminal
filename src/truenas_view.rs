@@ -5,16 +5,15 @@
 //! above the list; and what the server runs in aligned rows (name, type,
 //! console, state). Each one shows one action (open its console, or start
 //! it); its ⋯ button and right click open a menu with the rest: the other
-//! console of a VM, splits, a shell in each container of an app, a SPICE
-//! display in the browser, start and connect, save as a linked profile, and
-//! restart / shut down (stop, for an app) after a confirmation naming it.
+//! consoles of a VM, splits, a shell in each container of an app, start and
+//! connect, save as a linked profile, and restart / shut down (stop, for an
+//! app) after a confirmation naming it.
 //!
 //! The list is live: one API connection per dashboard follows TrueNAS's
 //! events (`truenas::watch`) and reads again only what changed; it
 //! reconnects by itself and reconciles what it missed. Servers without
 //! events (older or restricted) are refreshed by hand. App containers also
-//! open their live log (read-only) in a pane, and a SPICE display opened in
-//! the browser goes through the gateway on a loopback tunnel.
+//! open their live log (read-only) in a pane.
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -75,9 +74,6 @@ enum LiveMsg {
     Event(LiveEvent),
 }
 
-/// How long a display tunnel to the browser stays without connections.
-const DISPLAY_TUNNEL_IDLE: Duration = Duration::from_secs(10 * 60);
-
 pub struct TrueNasView {
     /// The window it is in, only to give the focus to its fields.
     window: AnyWindowHandle,
@@ -109,8 +105,6 @@ pub struct TrueNasView {
     live_secret: Option<String>,
     /// API calls and time of the last full reading.
     stats: Option<(usize, Duration)>,
-    /// Loopback tunnels through the gateway for displays in the browser.
-    display_tunnels: Vec<crate::web::Tunnel>,
     _subs: Vec<Subscription>,
 }
 
@@ -172,7 +166,7 @@ fn busy_label(action: PowerAction, kind: ResourceKind) -> &'static str {
 /// Name of a console of `res` in buttons and menus.
 fn console_label(res: &TrueNasResource, console: Option<ResolvedConsole>) -> &'static str {
     match (console, res.kind) {
-        (Some(ResolvedConsole::Vnc), _) => "VNC",
+        (Some(ResolvedConsole::Display(kind)), _) => kind.label(),
         (_, ResourceKind::Vm) => tr!("Serial"),
         _ => tr!("Shell"),
     }
@@ -180,7 +174,7 @@ fn console_label(res: &TrueNasResource, console: Option<ResolvedConsole>) -> &'s
 
 fn console_icon(console: Option<ResolvedConsole>) -> &'static str {
     match console {
-        Some(ResolvedConsole::Vnc) => "monitor",
+        Some(ResolvedConsole::Display(_)) => "monitor",
         _ => "terminal",
     }
 }
@@ -277,7 +271,6 @@ impl TrueNasView {
             live_state: None,
             live_secret: None,
             stats: None,
-            display_tunnels: Vec::new(),
             _subs: subs,
         };
         this.refresh_saved();
@@ -680,90 +673,6 @@ impl TrueNasView {
         });
     }
 
-    fn open_display_in_browser(&mut self, res: TrueNasResource, cx: &mut Context<Self>) {
-        let target = self.target.clone();
-        let (cached, keychain_id) = self.secret_source();
-        let (tx, rx) = flume::bounded(1);
-        crate::ssh::runtime().spawn(async move {
-            let secret = match cached {
-                Some(s) if !s.is_empty() => s,
-                _ => crate::keychain::get_async(keychain_id).await.unwrap_or_default(),
-            };
-            let r = async {
-                let url = crate::truenas::display_web_uri(
-                    &target.host,
-                    target.port,
-                    target.auth,
-                    &target.user,
-                    &secret,
-                    target.gateway.as_ref(),
-                    &res,
-                )
-                .await?;
-                // Through the gateway: the browser goes to a loopback tunnel.
-                let Some(gw) = target.gateway.clone() else {
-                    return Ok((url, None));
-                };
-                let display_port = crate::truenas::display_uri_port(&url, target.port);
-                let tunnel = crate::web::Tunnel::open(
-                    Some(gw),
-                    target.host.clone(),
-                    display_port,
-                    target.user.clone(),
-                    DISPLAY_TUNNEL_IDLE,
-                )
-                .await
-                .map_err(|e| ListError::Other(format!("{e:#}")))?;
-                let local = crate::truenas::via_local_port(&url, tunnel.local_port)
-                    .ok_or_else(|| ListError::Other(tr!("TrueNAS returned an untrusted display address.").into()))?;
-                Ok((local, Some(tunnel)))
-            }
-            .await;
-            let _ = tx.send(r);
-        });
-        cx.spawn(async move |this, cx| {
-            let Ok(r) = rx.recv_async().await else { return };
-            let _ = this.update(cx, |v, cx| match r {
-                Ok((url, tunnel)) => {
-                    cx.open_url(&url);
-                    match tunnel {
-                        Some(t) => {
-                            v.show_notice(
-                                tr!(
-                                    "Opened in the browser through the gateway (local port {port}).",
-                                    port = t.local_port
-                                ),
-                                cx,
-                            );
-                            v.display_tunnels.retain(|t| t.is_open());
-                            v.display_tunnels.push(t);
-                        }
-                        None => v.show_notice(tr!("Opened in the browser"), cx),
-                    }
-                }
-                Err(ListError::Other(e) | ListError::Rejected(e)) => {
-                    v.dashboard.error = Some(e);
-                    cx.notify();
-                }
-                Err(ListError::UntrustedCert {
-                    host,
-                    key_id,
-                    fingerprint,
-                    changed,
-                }) => {
-                    v.dashboard.untrusted = Some(UntrustedPrompt {
-                        host,
-                        key_id,
-                        fingerprint,
-                        changed,
-                    });
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-    }
-
     fn trigger_power(&mut self, res: TrueNasResource, action: PowerAction, auto_connect: bool, cx: &mut Context<Self>) {
         let key = key_of(&res);
         if self.busy.contains_key(&key) {
@@ -1015,7 +924,7 @@ impl TrueNasView {
                 })
                 .into_any_element()
         } else if running {
-            let mode = console_label(res, probe.primary);
+            let mode = console_label(res, probe.consoles.first().copied());
             let b = crate::ui::btn(id("con"), tr!("Connect · {mode}", mode = mode), ButtonKind::Secondary);
             if inert {
                 crate::ui::disabled(b).into_any_element()
@@ -1115,7 +1024,7 @@ impl TrueNasView {
 
         let mut items = vec![Entry::label(format!("{} · {}", res.name, kind_name(res.kind)))];
         if running && probe.compatible {
-            let primary = probe.primary;
+            let primary = probe.consoles.first().copied();
             let mode = console_label(res, primary);
             items.push(
                 Entry::item(
@@ -1137,7 +1046,7 @@ impl TrueNasView {
                 .icon("split")
                 .enabled(!busy),
             );
-            if let Some(sec) = probe.secondary {
+            for sec in probe.consoles.iter().skip(1).copied() {
                 let label = console_label(res, Some(sec));
                 items.push(
                     Entry::item(
@@ -1235,20 +1144,10 @@ impl TrueNasView {
                         },
                         row_action(&view, res, move |v, r, _, cx| v.trigger_power(r, act, true, cx)),
                     )
-                    .icon(console_icon(probe.primary))
+                    .icon(console_icon(probe.consoles.first().copied()))
                     .enabled(!busy),
                 );
             }
-        }
-        if probe.browser_display {
-            items.push(
-                Entry::item(
-                    tr!("Open display in the browser"),
-                    row_action(&view, res, |v, r, _, cx| v.open_display_in_browser(r, cx)),
-                )
-                .icon("link")
-                .enabled(running && !busy),
-            );
         }
         items.push(Entry::Separator);
         let save = Entry::item(
@@ -1689,7 +1588,7 @@ mod tests {
             cpus: Some(2),
             memory: Some(2 << 30),
             detail: String::new(),
-            display: None,
+            displays: Vec::new(),
             containers: Vec::new(),
             api: Api::Vm,
         };

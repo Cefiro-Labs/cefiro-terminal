@@ -37,6 +37,7 @@ CEFIRO_TERMINAL_RZSZ_BIN=~/.cargo/bin cargo test with_rzsz -- --ignored
 CEFIRO_TERMINAL_RDP_SERVER="path/to/server cert.pem key.pem" cargo test against_ironrdp_server -- --ignored
 CEFIRO_TERMINAL_XRDP_PORT=3389 cargo test against_xrdp -- --ignored   # docs/reviews/backlog/xrdp-test-server
 CEFIRO_TERMINAL_TIGERVNC="15901 container" cargo test against_tigervnc -- --ignored   # docs/reviews/backlog/vnc-test-server
+CEFIRO_TERMINAL_SPICE="15900 15901 15910" cargo test against_qemu_spice -- --ignored   # docs/reviews/backlog/spice-test-server
 ```
 
 ## How much to check

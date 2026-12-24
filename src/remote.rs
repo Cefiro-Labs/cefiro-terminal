@@ -1,4 +1,4 @@
-//! Shared pieces for remote desktops (VNC, RDP): the framebuffer the view
+//! Shared pieces for remote desktops (VNC, RDP, SPICE): the framebuffer the view
 //! paints, the input events it sends back (and which of them a view-only
 //! desktop still lets through), when the remote may use the Mac's clipboard
 //! (`Remote::clipboard_open`), key tables (layouts in `remote/keyboard.rs`),

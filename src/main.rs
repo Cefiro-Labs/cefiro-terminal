@@ -52,6 +52,7 @@ mod shell_integration;
 mod sidebar;
 mod snippets;
 mod snippets_dialog;
+mod spice;
 mod ssh;
 mod ssh_config;
 mod ssh_keys;
@@ -400,6 +401,7 @@ fn main() {
         workspace::bind_keys(cx);
         program_status::install(cx);
         menu::install_keyboard(cx);
+        remote::keyboard::follow_mac_layout(cx);
         let initial_gws = load_vm_gateways();
         install_menus(&initial_gws, cx);
         watch_gateways_menu(cx);

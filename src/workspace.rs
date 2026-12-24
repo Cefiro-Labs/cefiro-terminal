@@ -1837,7 +1837,7 @@ impl Workspace {
                                     ..
                                 })
                                 | Launch::TrueNas(crate::truenas::TrueNasTarget {
-                                    console: crate::truenas::ConsoleKind::Vnc,
+                                    console: crate::truenas::ConsoleKind::Vnc | crate::truenas::ConsoleKind::Spice,
                                     ..
                                 })
                         );

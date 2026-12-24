@@ -432,6 +432,19 @@ pub(crate) struct Tty {
     pub(crate) secret_prompt: Arc<std::sync::atomic::AtomicBool>,
     /// See [`Tty::hold_retries`].
     held: Arc<std::sync::atomic::AtomicBool>,
+    /// See [`Tty::sharing_tunnels`].
+    tunnels: Option<Tunnels>,
+}
+
+/// The SSH gateways that several connections share, while one signs in.
+type Tunnels = Arc<tokio::sync::Mutex<SharedJumps>>;
+
+#[derive(Default)]
+struct SharedJumps {
+    open: Vec<Arc<JumpHost>>,
+    /// The last one that couldn't be signed in to, and why: the user may have
+    /// said no, and the others would only ask again.
+    failed: Option<(JumpTo, String)>,
 }
 
 impl Tty {
@@ -441,7 +454,27 @@ impl Tty {
             keys,
             secret_prompt: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             held: Default::default(),
+            tunnels: None,
         }
+    }
+
+    /// The same, for something that makes several connections: the ones that
+    /// go through the same SSH gateway sign in to it once. It is left when
+    /// this and the connections are dropped.
+    pub(crate) fn sharing_tunnels(&self) -> Tty {
+        Tty {
+            tunnels: Some(Default::default()),
+            ..self.clone()
+        }
+    }
+
+    /// Whether an SSH gateway of [`Tty::sharing_tunnels`] is gone: what went
+    /// through it ends as if the other side had closed it.
+    pub(crate) async fn lost_a_tunnel(&self) -> bool {
+        let Some(tunnels) = &self.tunnels else { return false };
+        // The gateway's own connection ends right after those inside it.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        tunnels.lock().await.open.iter().any(|j| j.handle.is_closed())
     }
 
     /// If this attempt to connect fails, don't try again without the user: it
@@ -499,6 +532,8 @@ impl Tty {
             keys: self.keys.clone(),
             secret_prompt: self.secret_prompt.clone(),
             held: self.held.clone(),
+            // The gateways' own connections keep one of these.
+            tunnels: None,
         }
     }
 
@@ -1353,30 +1388,49 @@ async fn tunnel(
     via: Option<&crate::gateway::Gateway>,
     tty: &Tty,
 ) -> Result<Box<dyn crate::proxy::Stream>> {
-    let hops: Vec<&str> = jump.split(',').map(str::trim).filter(|h| !h.is_empty()).collect();
-    let Some((last, earlier)) = hops.split_last() else {
-        tty.hold_retries();
-        bail!("{}", tr!("the gateway's SSH server is missing"));
+    let to = JumpTo {
+        jump: jump.to_string(),
+        host_key,
+        via: via.cloned(),
     };
-    let cfg = tokio::task::spawn_blocking(SshConfig::load_default)
-        .await
-        .unwrap_or_default();
-    let mut jt = SshTarget::resolve(last, &cfg);
-    if !earlier.is_empty() {
-        jt.proxy_jump = Some(earlier.join(","));
-    }
-    jt.options.host_key = host_key;
-    // A jump gateway that hangs from another gateway is reached through it.
-    jt.gateway = via.cloned();
-    tty.info(&tr!("Jumping through {}…", jt.label()));
-    let (jh, hops) = connect_and_auth(&jt, tty, 1, None).await.inspect_err(|e| {
-        if refused_for_good(e) {
-            tty.hold_retries();
+    let jump = match &tty.tunnels {
+        None => {
+            let (handle, _hops) = to.sign_in(tty).await?;
+            Arc::new(JumpHost { to, handle, _hops })
         }
-    })?;
+        Some(tunnels) => {
+            // The others wait for the one that signs in.
+            let mut shared = tunnels.lock().await;
+            shared.open.retain(|j| !j.handle.is_closed());
+            if let Some(j) = shared.open.iter().find(|j| j.to == to) {
+                j.clone()
+            } else if let Some((_, why)) = shared.failed.as_ref().filter(|(at, _)| *at == to) {
+                bail!("{why}");
+            } else {
+                // Without them: a gateway behind this one would wait for the
+                // lock held here.
+                let alone = Tty {
+                    tunnels: None,
+                    ..tty.clone()
+                };
+                match to.sign_in(&alone).await {
+                    Ok((handle, _hops)) => {
+                        let j = Arc::new(JumpHost { to, handle, _hops });
+                        shared.open.push(j.clone());
+                        j
+                    }
+                    Err(e) => {
+                        shared.failed = Some((to, format!("{e:#}")));
+                        return Err(e);
+                    }
+                }
+            }
+        }
+    };
     let ch = tokio::time::timeout(
         std::time::Duration::from_secs(20),
-        jh.channel_open_direct_tcpip(host.to_string(), u32::from(port), "127.0.0.1", 0),
+        jump.handle
+            .channel_open_direct_tcpip(host.to_string(), u32::from(port), "127.0.0.1", 0),
     )
     .await
     .map_err(|_| {
@@ -1392,14 +1446,55 @@ async fn tunnel(
     .with_context(|| tr!("opening the tunnel to {host}:{port}", host = host, port = port))?;
     Ok(Box::new(Tunnel {
         stream: ch.into_stream(),
-        _jumps: (jh, hops),
+        _jump: jump,
     }))
 }
 
-/// A direct-tcpip channel plus the SSH connections it rides on.
+/// Which SSH gateway, and how to get to it.
+#[derive(PartialEq)]
+struct JumpTo {
+    jump: String,
+    host_key: HostKeyPolicy,
+    via: Option<crate::gateway::Gateway>,
+}
+
+impl JumpTo {
+    async fn sign_in(&self, tty: &Tty) -> Result<(Handle<Client>, Vec<Handle<Client>>)> {
+        let hops: Vec<&str> = self.jump.split(',').map(str::trim).filter(|h| !h.is_empty()).collect();
+        let Some((last, earlier)) = hops.split_last() else {
+            tty.hold_retries();
+            bail!("{}", tr!("the gateway's SSH server is missing"));
+        };
+        let cfg = tokio::task::spawn_blocking(SshConfig::load_default)
+            .await
+            .unwrap_or_default();
+        let mut jt = SshTarget::resolve(last, &cfg);
+        if !earlier.is_empty() {
+            jt.proxy_jump = Some(earlier.join(","));
+        }
+        jt.options.host_key = self.host_key;
+        // A jump gateway that hangs from another gateway is reached through it.
+        jt.gateway = self.via.clone();
+        tty.info(&tr!("Jumping through {}…", jt.label()));
+        connect_and_auth(&jt, tty, 1, None).await.inspect_err(|e| {
+            if refused_for_good(e) {
+                tty.hold_retries();
+            }
+        })
+    }
+}
+
+/// An SSH gateway signed in to, with the connections it rides on.
+struct JumpHost {
+    to: JumpTo,
+    handle: Handle<Client>,
+    _hops: Vec<Handle<Client>>,
+}
+
+/// A direct-tcpip channel plus the gateway it goes through.
 struct Tunnel {
     stream: russh::ChannelStream<client::Msg>,
-    _jumps: (Handle<Client>, Vec<Handle<Client>>),
+    _jump: Arc<JumpHost>,
 }
 
 impl tokio::io::AsyncRead for Tunnel {

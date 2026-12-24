@@ -8,7 +8,7 @@ VNC, Proxmox VE and TrueNAS profiles, folders, gateways and SFTP.
 [Tabs, panes and windows](#tabs-panes-and-windows) · [Settings](#settings-) ·
 [Profiles and folders](#profiles-and-folders) · [Gateways](#gateways) · [SSH](#ssh) ·
 [Remote desktop](#remote-desktop-rdp-and-vnc) · [Proxmox VE](#proxmox-ve-server--cluster-machine-novnc-and-termproxy) ·
-[TrueNAS](#truenas-server-machine-vnc-and-text-consoles) · [SFTP](#sftp) · [Tests](#tests) ·
+[TrueNAS](#truenas-server-machine-spice-vnc-and-text-consoles) · [SFTP](#sftp) · [Tests](#tests) ·
 [License](#license)
 
 ## Install
@@ -461,7 +461,7 @@ The sidebar shows your profiles in folders (which can be nested) and, separately
 | Serial | device (`/dev/cu.*`, detected automatically), baud rate; port and text in their sections |
 | VNC / RDP | host, port, user, domain (RDP), save password; display and control in their sections |
 | Proxmox VE | host, port (`8006`), API token or user+password (2FA), node, resource (QEMU/LXC/Node), VMID, console (`noVNC` or `Terminal`) and the **Detect compatible VMs…** button |
-| TrueNAS | mode (Server or Machine), linked server, host, port (`443`), API key or user+password (2FA), target (VM, container, app or system shell) with its name (and an app's container), VM console (`Auto`, `VNC` or `Serial`), auto-start and the **Choose from the server…** button |
+| TrueNAS | mode (Server or Machine), linked server, host, port (`443`), API key or user+password (2FA), target (VM, container, app or system shell) with its name (and an app's container), VM console (`Auto`, `SPICE`, `VNC` or `Serial`), auto-start and the **Choose from the server…** button |
 
 They are saved in `~/.config/cefiro-terminal/profiles.toml`; hosts from the old `config.toml` are
 imported the first time.
@@ -913,7 +913,7 @@ Tabs, splits and session restore work the same as with a terminal.
     to change resolution once the pane size settles. This can affect everyone
     sharing the desktop and is off by default. In view-only mode, on a server
     with several displays or if the request fails, Cefiro fits the image locally.
-    The same option applies to VNC consoles in Proxmox and TrueNAS profiles.
+    The same option applies to the desktops of Proxmox and TrueNAS profiles.
   - The clipboard carries any text with servers that have the extended clipboard (TigerVNC,
     UltraVNC, noVNC…). Classic VNC only has Latin-1: `año` and `café` arrive as they are, typographic quotes,
     dashes, `…`, `•`, `€` and `™` become `"`, `-`, `...`, `*`, `EUR` and `(TM)`, and anything else
@@ -1056,7 +1056,7 @@ compatible with gateways (VPN, SSH jump host, proxy), in **two modes**:
   server profile (and linked machines) use it from then on. If Proxmox refuses a saved one when
   opening a console, it is asked for again there; the saved one is replaced only by one that works.
 
-### TrueNAS (`Server`, `Machine`, VNC and text consoles)
+### TrueNAS (`Server`, `Machine`, SPICE, VNC and text consoles)
 
 **TrueNAS** profiles that talk to the TrueNAS API over WebSocket on HTTPS
 (port `443`): JSON-RPC at `/api/current` (25.04 and later) or the older protocol at
@@ -1069,40 +1069,49 @@ server and gateway. Each connection still checks the TLS certificate.
   (`⌥+click` opens it in a split pane). Above the list the filters stay fixed: **All /
   Running / Stopped**, the type ones (**VMs**, **Containers**, **Apps**, if there is more than
   one) and search by name, type or image.
-  - Each VM, container or app takes a row with name, detected console (`VNC · Serial`,
-    `Serial`, `Shell`…), vCPU, memory and state, and a single action: **Connect ·
-    VNC/Serial/Shell** if it is running (`⌥+click` in a split pane) or **Start** /
+  - Each VM, container or app takes a row with name, detected consoles (`SPICE · Serial`,
+    `VNC · Serial`, `Shell`…), vCPU, memory and state, and a single action: **Connect ·
+    SPICE/VNC/Serial/Shell** if it is running (`⌥+click` in a split pane) or **Start** /
     **Resume** if not. **⋯** or a right-click opens the rest: **Open in a split**, the
-    other console of a VM with VNC, a **Shell in** each container of an app with several,
-    the **Logs** of each container of an app,
-    **Open display in the browser** for VMs with SPICE (TrueNAS's web client),
-    **Start and connect**, **Save as connection** (linked to the server) and
-    **Restart…** / **Shut down…**, with confirmation. An app has **Stop…** instead, and is
-    "restarted" by redeploying it.
+    other consoles of a VM (**Open with Serial**, and **SPICE** if it also has VNC), a **Shell in** each
+    container of an app with several, the **Logs** of each container of an app, **Start and connect**,
+    **Save as connection** (linked to the server) and **Restart…** / **Shut down…**, with
+    confirmation. An app has **Stop…** instead, and is "restarted" by redeploying it.
   - The list is **live**: the header says **Live** while TrueNAS tells the dashboard what
     changes, and only that is read again. If the connection drops it says **Reconnecting…**,
     tries again with a growing wait (**Refresh** tries now) and then reads everything, so nothing that
     changed meanwhile is missed. On servers without events, or with an account that may not receive
     them, it says **Not live** and why, and **Refresh** reads the list as before.
-  - With a gateway, **Open display in the browser** goes through it: the browser opens a port
-    on this Mac only (`127.0.0.1`), which closes with the dashboard or after ten minutes
-    without use. The certificate is the server's, so the browser warns that it doesn't match
-    that address.
 - **Machine mode**: connects directly to a **VM**, a **container**, an **app** or the
   **system shell**. It can inherit host, Keychain credentials and gateway from an already saved
   **Server** profile, or carry its own. **Choose from the server…** lists what the
   server runs and fills in the type and name. If the machine is stopped or paused, it asks whether to
   start or resume it (or does it by itself with *"Start automatically if stopped when connecting"*).
 - **Consoles**:
-  - **VM**: in `Auto`, the **VNC** screen if the VM has one (TrueNAS 25.10 and later;
-    before that there was only SPICE) and otherwise the **serial console** (`virsh console`, exit with `Ctrl+]`).
-    VNC opens in Cefiro Terminal's viewer (clipboard, view only, OCR, typed paste)
-    directly on the port TrueNAS provides, at the address the display listens on if it is a
-    single one, or else the server's. If the display listens only on `127.0.0.1` (what
-    TrueNAS sets by default), it goes through TrueNAS's own **web display** when the VM has it on,
-    at the API's address and through the profile's gateway. When the display can't be reached,
-    Cefiro Terminal explains it and in `Auto` opens the serial console. If the
-    user cannot see the VNC password, Cefiro Terminal asks for it.
+  - **VM**: in `Auto`, its **VNC** display if it has one (TrueNAS 25.10 and later), else its **SPICE**
+    display (what TrueNAS gives a VM by default), and otherwise the **serial console** (`virsh console`, exit with
+    `Ctrl+]`). A display that can't be reached is explained, and in `Auto` the next console opens
+    instead.
+  - Both displays open in a pane, with view only, text recognition (**⇧⌘C**, or **⌥** and drag) and
+    **⌘V**, which types the Mac's text key by key: it works at a boot menu or a sign-in screen too. TrueNAS's
+    password for the display is used by itself; Cefiro Terminal asks for it only if the user may not see it, or if
+    a SPICE display refuses it. A password changed in TrueNAS while the VM runs applies when the VM starts again.
+  - **SPICE** goes through TrueNAS's **web display** when the VM has it on (it is by default): encrypted, at the API's
+    address and through the profile's gateway. With the web display off it goes straight to the display's port, unencrypted.
+    With the SPICE agent in the VM (`spice-vdagent` on Linux, the SPICE guest tools on Windows) the
+    clipboard goes both ways and **Resize desktop** changes its resolution, as far as its desktop
+    environment follows. Sound, USB devices and shared folders aren't supported.
+  - A SPICE display shows to **one viewer at a time**: opening it takes it from whoever had it. When that happens to
+    a pane, or the VM stops, the pane says so and waits for you instead of reconnecting by itself.
+  - Through an SSH jump host, the API and the display share one connection to it: one sign-in, also with a code.
+  - SPICE sends which key is pressed, not what it writes. **Control › Keyboard of the VM** says the layout the VM
+    uses, so that typed and pasted text comes out right; by default, the one closest to the Mac's, or the US one if
+    none is close. What that keyboard can't write is left out. Windows types a few characters differently from Linux
+    (`~` on a Spanish keyboard, for one): Cefiro Terminal knows it is Windows by the SPICE guest tools. Keys
+    pressed while pasted text is still being typed wait for it to end; **Esc** stops it.
+  - **VNC** goes to the port TrueNAS provides, at the address the display listens on if it is a
+    single one, or else the server's. If it only listens on `127.0.0.1`, it can't be reached: change that address in
+    TrueNAS, or give the VM a SPICE display.
   - **Containers** (Incus in 25.04/25.10, LXC from 27), **apps** (Docker; a specific
     container with *Container (service)*, or the first one running) and the **system shell**:
     a native terminal over TrueNAS's web shell (`/websocket/shell`), with a single-use

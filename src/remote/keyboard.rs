@@ -7,6 +7,12 @@
 //! layout. [`rdp_stroke`] finds the position: with the Windows layout the
 //! profile announces, where that layout has the character; without one, the
 //! position of the key pressed on the Mac, like Microsoft's clients.
+//!
+//! SPICE only has key positions too, also for text: [`text_strokes`] says
+//! which keys write it on the guest's layout (AltGr and dead keys included),
+//! by default the one closest to the Mac's ([`mac_layout`]).
+
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use super::{Input, Mod, scancode};
 
@@ -247,39 +253,85 @@ fn keypad(code: u16) -> Option<u16> {
 struct WindowsLayout {
     plain: [&'static str; 4],
     shift: [&'static str; 4],
+    /// Pairs: what AltGr writes and the character of its key without it (the
+    /// one with Shift when it takes both).
+    altgr: &'static str,
+    /// Characters of the above that wait for the next key.
+    dead: &'static str,
+    /// Where Windows and Linux differ on the same keyboard: more pairs of
+    /// each, and more characters that wait on Windows.
+    linux_altgr: &'static str,
+    windows_altgr: &'static str,
+    windows_dead: &'static str,
 }
+
+/// To name only what a layout has.
+const EMPTY: WindowsLayout = WindowsLayout {
+    plain: [""; 4],
+    shift: [""; 4],
+    altgr: "",
+    dead: "",
+    linux_altgr: "",
+    windows_altgr: "",
+    windows_dead: "",
+};
 
 const US: WindowsLayout = WindowsLayout {
     plain: ["`1234567890-=", "qwertyuiop[]", "asdfghjkl;'\\", "\\zxcvbnm,./"],
     shift: ["~!@#$%^&*()_+", "QWERTYUIOP{}", "ASDFGHJKL:\"|", "|ZXCVBNM<>?"],
+    ..EMPTY
 };
 const UK: WindowsLayout = WindowsLayout {
     plain: ["`1234567890-=", "qwertyuiop[]", "asdfghjkl;'#", "\\zxcvbnm,./"],
     shift: ["¬!\"£$%^&*()_+", "QWERTYUIOP{}", "ASDFGHJKL:@~", "|ZXCVBNM<>?"],
+    altgr: "€4",
+    windows_altgr: "áaéeíióoúuÁAÉEÍIÓOÚU",
+    ..EMPTY
 };
 const SPANISH: WindowsLayout = WindowsLayout {
     plain: ["º1234567890'¡", "qwertyuiop`+", "asdfghjklñ´ç", "<zxcvbnm,.-"],
     shift: ["ª!\"·$%&/()=?¿", "QWERTYUIOP^*", "ASDFGHJKLÑ¨Ç", ">ZXCVBNM;:_"],
+    altgr: "\\º|1@2#3~4€e¬6[`]+{´}ç",
+    dead: "`^´¨",
+    windows_dead: "~",
+    ..EMPTY
 };
 const LATIN_AMERICAN: WindowsLayout = WindowsLayout {
     plain: ["|1234567890'¿", "qwertyuiop´+", "asdfghjklñ{}", "<zxcvbnm,.-"],
     shift: ["°!\"#$%&/()=?¡", "QWERTYUIOP¨*", "ASDFGHJKLÑ[]", ">ZXCVBNM;:_"],
+    altgr: "\\'@q~+^{`}¬|",
+    dead: "´¨^`",
+    ..EMPTY
 };
 const FRENCH: WindowsLayout = WindowsLayout {
     plain: ["²&é\"'(-è_çà)=", "azertyuiop^$", "qsdfghjklmù*", "<wxcvbn,;:!"],
     shift: ["²1234567890°+", "AZERTYUIOP¨£", "QSDFGHJKLM%µ", ">WXCVBN?./§"],
+    altgr: "~é#\"{'[(|-`è\\_^ç@à])}=€e¤$",
+    dead: "^¨",
+    windows_dead: "~`",
+    ..EMPTY
 };
 const GERMAN: WindowsLayout = WindowsLayout {
     plain: ["^1234567890ß´", "qwertzuiopü+", "asdfghjklöä#", "<yxcvbnm,.-"],
     shift: ["°!\"§$%&/()=?`", "QWERTZUIOPÜ*", "ASDFGHJKLÖÄ'", ">YXCVBNM;:_"],
+    altgr: "²2³3{7[8]9}0\\ß@q€e~+|<µm",
+    dead: "^´`",
+    ..EMPTY
 };
 const ITALIAN: WindowsLayout = WindowsLayout {
     plain: ["\\1234567890'ì", "qwertyuiopè+", "asdfghjklòàù", "<zxcvbnm,.-"],
     shift: ["|!\"£$%&/()=?^", "QWERTYUIOPé*", "ASDFGHJKLç°§", ">ZXCVBNM;:_"],
+    altgr: "€e@ò#à[è]+{é}*",
+    // Windows only has them by their number, with Alt.
+    linux_altgr: "~ì`'",
+    ..EMPTY
 };
 const PORTUGUESE: WindowsLayout = WindowsLayout {
     plain: ["\\1234567890'«", "qwertyuiop+´", "asdfghjklçº~", "<zxcvbnm,.-"],
     shift: ["|!\"#$%&/()=?»", "QWERTYUIOP*`", "ASDFGHJKLÇª^", ">ZXCVBNM;:_"],
+    altgr: "@2£3§4€e{7[8]9}0¨+",
+    dead: "´`~^¨",
+    ..EMPTY
 };
 
 /// The layouts a profile can announce (`rdp_client::KEYBOARD_LAYOUTS`).
@@ -323,6 +375,142 @@ impl WindowsLayout {
                 })
             })
     }
+}
+
+/// The accents of dead keys, with the letters they write and what goes under them.
+const ACCENTS: [(char, &str, &str); 5] = [
+    ('´', "áéíóúýÁÉÍÓÚÝ", "aeiouyAEIOUY"),
+    ('`', "àèìòùÀÈÌÒÙ", "aeiouAEIOU"),
+    ('^', "âêîôûÂÊÎÔÛ", "aeiouAEIOU"),
+    ('¨', "äëïöüÿÄËÏÖÜ", "aeiouyAEIOU"),
+    ('~', "ãõñÃÕÑ", "aonAON"),
+];
+
+/// A key to press to write something, and what to hold meanwhile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextStroke {
+    /// PC set-1 scancode.
+    pub code: u16,
+    pub shift: bool,
+    pub altgr: bool,
+}
+
+impl WindowsLayout {
+    /// The key that writes `c`, dead or not.
+    fn key(&self, c: char, windows: bool) -> Option<TextStroke> {
+        let plain = |s: Stroke| TextStroke {
+            code: s.code,
+            shift: s.shift == Some(true),
+            altgr: false,
+        };
+        self.find(c).map(plain).or_else(|| {
+            let more = if windows { self.windows_altgr } else { self.linux_altgr };
+            let pairs: Vec<char> = self.altgr.chars().chain(more.chars()).collect();
+            let [_, on] = pairs.as_chunks::<2>().0.iter().find(|[to, _]| *to == c)?;
+            Some(TextStroke {
+                altgr: true,
+                ..plain(self.find(*on)?)
+            })
+        })
+    }
+
+    fn write(&self, c: char, windows: bool) -> Option<Vec<TextStroke>> {
+        let dead = |c| self.dead.contains(c) || windows && self.windows_dead.contains(c);
+        let space = TextStroke {
+            code: 0x39,
+            shift: false,
+            altgr: false,
+        };
+        if let Some(k) = self.key(c, windows) {
+            // On its own, an accent takes a space after it. On Linux that
+            // makes quotes of these two, which come out if pressed twice.
+            return Some(match c {
+                '´' | '¨' if dead(c) && !windows => vec![k, k],
+                _ if dead(c) => vec![k, space],
+                _ => vec![k],
+            });
+        }
+        ACCENTS.iter().find_map(|(accent, letters, under)| {
+            let i = letters.chars().position(|l| l == c)?;
+            let base = under.chars().nth(i)?;
+            let accent = self.key(*accent, windows).filter(|_| dead(*accent))?;
+            Some(vec![accent, self.key(base, windows)?])
+        })
+    }
+}
+
+/// The keys that write `c` on a machine with the Windows layout `layout`
+/// (US if unknown); none when that keyboard can't. `windows`: it runs Windows.
+pub fn text_strokes(c: char, layout: u32, windows: bool) -> Vec<TextStroke> {
+    let special = match c {
+        '\n' | '\r' => Some(0x1c),
+        '\t' => Some(0x0f),
+        ' ' | '\u{a0}' => Some(0x39),
+        _ => None,
+    };
+    if let Some(code) = special {
+        return vec![TextStroke {
+            code,
+            shift: false,
+            altgr: false,
+        }];
+    }
+    windows_layout(layout)
+        .unwrap_or(&US)
+        .write(c, windows)
+        .unwrap_or_default()
+}
+
+static MAC_LAYOUT: AtomicU32 = AtomicU32::new(0);
+
+/// The Windows layout closest to the one the Mac uses now; 0 if there is none.
+pub fn mac_layout() -> u32 {
+    MAC_LAYOUT.load(Ordering::Relaxed)
+}
+
+/// Keep [`mac_layout`] as the user changes it.
+pub fn follow_mac_layout(cx: &mut gpui::App) {
+    let read = |cx: &mut gpui::App| MAC_LAYOUT.store(layout_of_mac(cx.keyboard_layout().id()), Ordering::Relaxed);
+    read(cx);
+    cx.on_keyboard_layout_change(read).detach();
+}
+
+/// `id`: `com.apple.keylayout.Spanish-ISO`.
+fn layout_of_mac(id: &str) -> u32 {
+    let name = id.rsplit('.').next().unwrap_or(id);
+    const NAMES: [(&str, u32); 22] = [
+        ("Spanish", 0x040A),
+        ("Catalan", 0x0403),
+        ("LatinAmerican", 0x080A),
+        ("British", 0x0809),
+        ("Irish", 0x0809),
+        ("French", 0x040C),
+        ("ABC-AZERTY", 0x040C),
+        ("Belgian", 0x040C),
+        ("German", 0x0407),
+        ("Austrian", 0x0407),
+        ("ABC-QWERTZ", 0x0407),
+        // With the letters where the German one has them.
+        ("SwissGerman", 0x0407),
+        ("SwissFrench", 0x0407),
+        ("Croatian", 0x0407),
+        ("Czech", 0x0407),
+        ("Hungarian", 0x0407),
+        ("Slovak", 0x0407),
+        ("Slovenian", 0x0407),
+        ("Italian", 0x0410),
+        ("Portuguese", 0x0816),
+        ("US", 0x0409),
+        ("ABC", 0x0409),
+    ];
+    // "Czech-QWERTY".
+    if name.ends_with("-QWERTY") {
+        return 0x0409;
+    }
+    NAMES
+        .iter()
+        .find(|(n, _)| name.starts_with(n))
+        .map_or(0, |(_, layout)| *layout)
 }
 
 /// How to press a key over RDP.
@@ -401,11 +589,81 @@ mod tests {
                 let sizes = rows.map(|r| r.chars().count());
                 assert_eq!(sizes, [13, 12, 12, 11], "{name}");
             }
+            for pairs in [l.altgr, l.linux_altgr, l.windows_altgr] {
+                assert_eq!(pairs.chars().count() % 2, 0, "{name}");
+                for [_, on] in pairs.chars().collect::<Vec<_>>().as_chunks::<2>().0 {
+                    assert!(l.find(*on).is_some(), "{name}: no key {on}");
+                }
+            }
+            let mut dead = l.dead.chars().chain(l.windows_dead.chars());
+            assert!(dead.all(|c| l.key(c, true).is_some()), "{name}");
             // Every letter and digit is there, at the key that writes it.
             for c in ('a'..='z').chain('0'..='9') {
                 let s = l.find(c).unwrap_or_else(|| panic!("{name}: no {c}"));
                 assert_eq!(on_windows(id, s), c, "{name}");
             }
+        }
+    }
+
+    /// Text as keys: Shift, AltGr and accents, each on its layout.
+    #[test]
+    fn text_as_keys() {
+        let on = |c, layout, windows| -> Vec<(u16, bool, bool)> {
+            text_strokes(c, layout, windows)
+                .iter()
+                .map(|s| (s.code, s.shift, s.altgr))
+                .collect()
+        };
+        let keys = |c, layout| on(c, layout, false);
+        assert_eq!(keys('ñ', ES_ID), [(0x27, false, false)]);
+        assert_eq!(keys('Ñ', ES_ID), [(0x27, true, false)]);
+        assert_eq!(keys('@', ES_ID), [(0x03, false, true)]);
+        assert_eq!(keys('á', ES_ID), [(0x28, false, false), (0x1e, false, false)]);
+        assert_eq!(keys('Ü', ES_ID), [(0x28, true, false), (0x16, true, false)]);
+        assert_eq!(keys('^', ES_ID), [(0x1a, true, false), (0x39, false, false)]);
+        assert_eq!(keys('@', US_ID), [(0x03, true, false)]);
+        assert_eq!(keys('^', US_ID), [(0x07, true, false)]);
+        assert_eq!(keys('ñ', US_ID), []);
+        // Written straight there, not with its dead key.
+        assert_eq!(keys('à', FR_ID), [(0x0b, false, false)]);
+        assert_eq!(keys('ê', FR_ID), [(0x1a, false, false), (0x12, false, false)]);
+        assert_eq!(keys('{', 0x0410), [(0x1a, true, true)]);
+        assert_eq!(keys('\n', ES_ID), [(0x1c, false, false)]);
+        assert_eq!(keys('´', ES_ID), [(0x28, false, false); 2]);
+        assert_eq!(on('´', ES_ID, true), [(0x28, false, false), (0x39, false, false)]);
+        // Windows waits for the next key after some that Linux writes at once.
+        assert_eq!(keys('~', ES_ID), [(0x05, false, true)]);
+        assert_eq!(on('~', ES_ID, true), [(0x05, false, true), (0x39, false, false)]);
+        assert_eq!(on('õ', ES_ID, true), [(0x05, false, true), (0x18, false, false)]);
+        assert_eq!(on('`', FR_ID, true), [(0x08, false, true), (0x39, false, false)]);
+        // And has accents on the British keyboard.
+        assert_eq!(on('É', 0x0809, true), [(0x12, true, true)]);
+        assert_eq!(keys('É', 0x0809), []);
+        // What a command line needs, on every layout.
+        for (id, name) in crate::rdp_client::KEYBOARD_LAYOUTS {
+            for (c, windows) in (' '..='~').flat_map(|c| [(c, false), (c, true)]) {
+                let missing = windows && id == 0x0410 && "~`".contains(c);
+                assert_eq!(text_strokes(c, id, windows).is_empty(), missing, "{name}: {c}");
+            }
+        }
+    }
+
+    #[test]
+    fn layouts_of_the_mac() {
+        for (id, layout) in [
+            ("com.apple.keylayout.Spanish-ISO", ES_ID),
+            ("com.apple.keylayout.US", US_ID),
+            ("com.apple.keylayout.USInternational-PC", US_ID),
+            ("com.apple.keylayout.ABC", US_ID),
+            ("com.apple.keylayout.ABC-AZERTY", FR_ID),
+            ("com.apple.keylayout.German-DIN-2137", DE_ID),
+            ("com.apple.keylayout.Belgian", FR_ID),
+            ("com.apple.keylayout.SwissFrench", DE_ID),
+            ("com.apple.keylayout.Czech", DE_ID),
+            ("com.apple.keylayout.Czech-QWERTY", US_ID),
+            ("com.apple.keylayout.Greek", 0),
+        ] {
+            assert_eq!(layout_of_mac(id), layout, "{id}");
         }
     }
 

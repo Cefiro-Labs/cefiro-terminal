@@ -465,7 +465,8 @@ pub async fn connect_tcp(
             let tcp = tokio::time::timeout(Duration::from_secs(15), tokio::net::TcpStream::connect((clean, port)))
                 .await
                 .map_err(|_| anyhow!("{}", tr!("timed out")))??;
-            let _ = tcp.set_nodelay(true);
+            // It may be a display's own port, where nothing else notices.
+            crate::remote::tune_socket(&tcp);
             Ok(crate::gateway::SyncStream::new(Box::new(tcp)))
         }
     }
@@ -1575,21 +1576,43 @@ fn parse_frame(buf: &[u8]) -> Result<Option<Frame>> {
     Ok(Some((fin, opcode, payload, pos + len)))
 }
 
-/// Adapt a binary WebSocket into an `AsyncRead + AsyncWrite` byte stream for `vnc-rs`.
+/// Adapt a binary WebSocket into an `AsyncRead + AsyncWrite` byte stream for a
+/// display (VNC or SPICE).
 /// Splits `pump_end` and drains large server frames incrementally so frames over
 /// 128 KiB cannot deadlock full-duplex writes from `vnc-rs`.
-pub fn ws_into_byte_stream<S>(mut ws: WsConn<S>) -> tokio::io::DuplexStream
+/// Pings go with it (see [`Silence`]): the proxy in front of a display may
+/// close a connection that says nothing for a minute, as a still screen does.
+pub fn ws_into_byte_stream<S>(mut ws: WsConn<S>) -> WsBytes
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let (client_end, pump_end) = tokio::io::duplex(128 * 1024);
     let (mut pump_r, mut pump_w) = tokio::io::split(pump_end);
+    let broke = Arc::new(std::sync::OnceLock::new());
+    let bytes = WsBytes {
+        stream: client_end,
+        broke: broke.clone(),
+    };
     runtime().spawn(async move {
         let mut out_buf = [0u8; 32 * 1024];
         let mut to_client: Vec<u8> = Vec::new();
         let mut sent = 0usize;
+        let mut keepalive = tokio::time::interval(ws.silence.every);
+        keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        keepalive.tick().await;
         loop {
             tokio::select! {
+                _ = keepalive.tick() => {
+                    let pinged = if ws.queue_ping() {
+                        ws.flush_out().await
+                    } else {
+                        Err(anyhow!("{}", tr!("The connection stopped answering.")))
+                    };
+                    if let Err(e) = pinged {
+                        let _ = broke.set(format!("{e:#}"));
+                        break;
+                    }
+                }
                 msg = ws.read_msg(), if to_client.is_empty() => {
                     match msg {
                         Ok(Some(WsMsg::Binary(data) | WsMsg::Text(data))) => {
@@ -1598,7 +1621,11 @@ where
                                 sent = 0;
                             }
                         }
-                        Ok(None) | Err(_) => break,
+                        Ok(None) => break,
+                        Err(e) => {
+                            let _ = broke.set(format!("{e:#}"));
+                            break;
+                        }
                     }
                 }
                 res = pump_w.write(&to_client[sent..]), if !to_client.is_empty() => {
@@ -1620,7 +1647,8 @@ where
                             break;
                         }
                         Ok(n) => {
-                            if ws.write_binary(&out_buf[..n]).await.is_err() {
+                            if let Err(e) = ws.write_binary(&out_buf[..n]).await {
+                                let _ = broke.set(format!("{e:#}"));
                                 break;
                             }
                         }
@@ -1629,7 +1657,56 @@ where
             }
         }
     });
-    client_end
+    bytes
+}
+
+/// What [`ws_into_byte_stream`] gives. It ends where the server closed the
+/// WebSocket; one that broke is an error to who reads it, not an end.
+pub struct WsBytes {
+    stream: tokio::io::DuplexStream,
+    /// Why it broke: set before the stream ends.
+    broke: Arc<std::sync::OnceLock<String>>,
+}
+
+impl AsyncRead for WsBytes {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        std::task::ready!(std::pin::Pin::new(&mut self.stream).poll_read(cx, buf))?;
+        if buf.filled().len() == before
+            && buf.remaining() > 0
+            && let Some(why) = self.broke.get()
+        {
+            let e = std::io::Error::new(std::io::ErrorKind::ConnectionAborted, why.clone());
+            return std::task::Poll::Ready(Err(e));
+        }
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for WsBytes {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.stream).poll_flush(cx)
+    }
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
 }
 
 #[cfg(test)]
@@ -2070,6 +2147,28 @@ pub(crate) mod tests {
         server_send_ws(stream, 0x02, payload).await
     }
 
+    /// The server's end of a display's WebSocket, as the bytes it carries.
+    pub(crate) fn server_byte_stream(mut ws: WsConn<tokio::net::TcpStream>) -> tokio::io::DuplexStream {
+        let (theirs, mut ours) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            let mut buf = vec![0; 16 * 1024];
+            loop {
+                tokio::select! {
+                    m = ws.read_msg() => match m {
+                        Ok(Some(WsMsg::Binary(b))) => ours.write_all(&b).await.unwrap_or_default(),
+                        Ok(Some(_)) => {}
+                        _ => return,
+                    },
+                    n = ours.read(&mut buf) => match n {
+                        Ok(n) if n > 0 => server_send_ws_bin(&mut ws.stream, &buf[..n]).await,
+                        _ => return,
+                    },
+                }
+            }
+        });
+        theirs
+    }
+
     #[test]
     fn http_rejects_crlf_and_bad_chunks_and_ws_controls() {
         runtime().block_on(async {
@@ -2113,6 +2212,70 @@ pub(crate) mod tests {
             assert!(ws.read_msg().await.is_err());
             assert!(parse_frame(&[0x09, 0x00]).is_err()); // fragmented ping
             assert!(parse_frame(&[0x89, 126, 0, 126]).is_err()); // >125-byte ping
+        });
+    }
+
+    /// A still screen says nothing: the pings keep the proxy in front of it
+    /// from closing it.
+    #[test]
+    fn ws_byte_stream_pings_a_silent_server() {
+        runtime().block_on(async {
+            let (c, mut s) = tokio::io::duplex(4096);
+            let stream = ws_into_byte_stream(WsConn {
+                stream: c,
+                buf: Vec::new(),
+                frag: None,
+                out: Vec::new(),
+                pending_close: None,
+                silence: Silence {
+                    every: Duration::from_millis(20),
+                    ..Silence::default()
+                },
+            });
+            let mut buf = Vec::new();
+            let ping = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Ok(Some((_, opcode, _, _))) = parse_frame(&buf) {
+                        return opcode;
+                    }
+                    assert!(s.read_buf(&mut buf).await.unwrap() > 0);
+                }
+            })
+            .await
+            .expect("no ping");
+            assert_eq!(ping, 0x09);
+            drop(stream);
+        });
+    }
+
+    /// A server that closes is an end; a connection that breaks, an error.
+    #[test]
+    fn ws_byte_stream_tells_an_end_from_a_failure() {
+        runtime().block_on(async {
+            let read = |last: &'static [u8]| async move {
+                let (c, mut s) = tokio::io::duplex(4096);
+                let mut stream = ws_into_byte_stream(WsConn {
+                    stream: c,
+                    buf: Vec::new(),
+                    frag: None,
+                    out: Vec::new(),
+                    pending_close: None,
+                    silence: Silence::default(),
+                });
+                // "hi", and then how it ends.
+                s.write_all(&[0x82, 2, b'h', b'i']).await.unwrap();
+                s.write_all(last).await.unwrap();
+                drop(s);
+                let mut got = Vec::new();
+                let r = stream.read_to_end(&mut got).await;
+                assert_eq!(got, b"hi");
+                r.map_err(|e| e.kind())
+            };
+            // 1000, 1011 and nothing.
+            assert_eq!(read(&[0x88, 2, 0x03, 0xe8]).await, Ok(2));
+            let broken = Err(std::io::ErrorKind::ConnectionAborted);
+            assert_eq!(read(&[0x88, 2, 0x03, 0xf3]).await, broken);
+            assert_eq!(read(&[]).await, broken);
         });
     }
 

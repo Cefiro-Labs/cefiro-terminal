@@ -2329,7 +2329,7 @@ impl ProfileEditor {
                 match (self.truenas_mode, self.truenas_resource, self.truenas_console) {
                     (TrueNasMode::Server, _, _) => Opens::Dashboard,
                     (_, ResourceKind::Vm, ConsoleKind::Auto) => Opens::Either,
-                    (_, ResourceKind::Vm, ConsoleKind::Vnc) => Opens::Desktop,
+                    (_, ResourceKind::Vm, ConsoleKind::Vnc | ConsoleKind::Spice) => Opens::Desktop,
                     _ => Opens::Text,
                 }
             }
@@ -3693,9 +3693,17 @@ impl ProfileEditor {
     }
 
     fn render_vnc_page(&self, tab: EditorTab, col: Div, cx: &mut Context<Self>) -> Div {
-        use crate::rdp_client::ClipboardMode;
+        use crate::rdp_client::{ClipboardMode, KEYBOARD_LAYOUTS};
+        use crate::truenas::{ConsoleKind, TrueNasMode};
         use crate::vnc_client::{VncEncryption, VncOptions, VncQuality};
         let o = &self.vnc;
+        // What a TrueNAS connection may open says which options mean something.
+        let (spice, vnc) = match (self.kind, self.truenas_mode, self.truenas_console) {
+            (KindTag::TrueNas, TrueNasMode::Machine, ConsoleKind::Spice) => (true, false),
+            (KindTag::TrueNas, TrueNasMode::Machine, ConsoleKind::Vnc) => (false, true),
+            (KindTag::TrueNas, ..) => (true, true),
+            _ => (false, true),
+        };
         let row = || div().flex().flex_wrap().gap(px(6.));
         fn pick(
             id: impl Into<ElementId>,
@@ -3795,23 +3803,42 @@ impl ProfileEditor {
                         )))
                     }),
                 )
-                .child(field(tr!("Quality"), quality))
-                .child(check_hint(
-                    check(
-                        "vnc-cursor",
-                        o.local_cursor,
-                        tr!("Draw the pointer here (no lag)"),
-                        cx,
-                        |o| o.local_cursor = !o.local_cursor,
-                    ),
-                    tr!("Only with millions of colors and if the server can send the pointer shape."),
-                ));
+                .when(vnc, |d| {
+                    d.child(field(tr!("Quality"), quality)).child(check_hint(
+                        check(
+                            "vnc-cursor",
+                            o.local_cursor,
+                            tr!("Draw the pointer here (no lag)"),
+                            cx,
+                            |o| o.local_cursor = !o.local_cursor,
+                        ),
+                        tr!("Only with millions of colors and if the server can send the pointer shape."),
+                    ))
+                });
         }
         let clip = ClipboardMode::ALL.iter().copied().enumerate().fold(row(), |d, (i, m)| {
             d.child(pick(("vnc-clip", i), m.label(), o.clipboard == m, cx, move |o| {
                 o.clipboard = m
             }))
         });
+        let layouts = KEYBOARD_LAYOUTS.iter().enumerate().fold(row(), |d, (i, (id, label))| {
+            let label = if *id == 0 {
+                tr!("Like this Mac's")
+            } else {
+                crate::i18n::tr(label)
+            };
+            let id = *id;
+            d.child(pick(("vnc-kbd", i), label, o.keyboard_layout == id, cx, move |o| {
+                o.keyboard_layout = id
+            }))
+        });
+        let layouts = field_hint(
+            tr!("Keyboard of the VM"),
+            layouts,
+            tr!(
+                "SPICE sends which key is pressed, not what it writes: with another layout than the VM's, other characters come out."
+            ),
+        );
         col.child(check(
             "vnc-view",
             o.view_only,
@@ -3819,13 +3846,20 @@ impl ProfileEditor {
             cx,
             |o| o.view_only = !o.view_only,
         ))
-        .child(field_hint(
-            tr!("Clipboard"),
-            clip,
-            tr!(
-                "Any text with servers that have the extended clipboard; with the others, Latin-1, as classic VNC allows. What you copy on the Mac is sent when you click the desktop."
-            ),
-        ))
+        .child(
+            field(tr!("Clipboard"), clip)
+                .when(vnc, |d| {
+                    d.child(note(tr!(
+                        "Any text with servers that have the extended clipboard; with the others, Latin-1, as classic VNC allows. What you copy on the Mac is sent when you click the desktop."
+                    )))
+                })
+                .when(spice, |d| {
+                    d.child(note(tr!(
+                        "SPICE needs its agent in the VM: spice-vdagent on Linux, the SPICE guest tools on Windows."
+                    )))
+                }),
+        )
+        .when(spice, |d| d.child(layouts))
         .child(
             checks()
                 .child(check(
@@ -3835,16 +3869,18 @@ impl ProfileEditor {
                     cx,
                     |o| o.cmd_as_ctrl = !o.cmd_as_ctrl,
                 ))
-                .child(check_hint(
-                    check(
-                        "vnc-shared",
-                        o.shared,
-                        tr!("Share the session with other viewers"),
-                        cx,
-                        |o| o.shared = !o.shared,
-                    ),
-                    tr!("If you turn it off, the server disconnects the other viewers."),
-                ))
+                .when(vnc, |d| {
+                    d.child(check_hint(
+                        check(
+                            "vnc-shared",
+                            o.shared,
+                            tr!("Share the session with other viewers"),
+                            cx,
+                            |o| o.shared = !o.shared,
+                        ),
+                        tr!("If you turn it off, the server disconnects the other viewers."),
+                    ))
+                })
                 .child(check(
                     "vnc-reconnect",
                     o.auto_reconnect,
@@ -4170,6 +4206,7 @@ impl ProfileEditor {
                 } else {
                     n(o.view_only != d.view_only)
                         + n(o.clipboard != d.clipboard)
+                        + n(o.keyboard_layout != d.keyboard_layout)
                         + n(o.cmd_as_ctrl != d.cmd_as_ctrl)
                         + n(o.shared != d.shared)
                         + n(o.auto_reconnect != d.auto_reconnect)
@@ -6471,7 +6508,7 @@ impl ProfileEditor {
                 "Opens a live dashboard with the server's VMs, containers and apps, to connect to them, start or stop them, and open its system shell."
             ),
             TrueNasMode::Machine => {
-                tr!("Connects directly to one VM (VNC display or serial console), container, app or the system shell.")
+                tr!("Connects directly to one VM (its display or serial console), container, app or the system shell.")
             }
         };
         let is_server = self.truenas_mode == TrueNasMode::Server;
@@ -6713,17 +6750,21 @@ impl ProfileEditor {
                         "Detected: {} ({}). Opens {}, and adapts if you change the VM's display later.",
                         probe.badge,
                         probe.detail,
-                        match probe.primary {
-                            Some(crate::truenas::ResolvedConsole::Vnc) => "VNC",
+                        match probe.consoles.first() {
+                            Some(crate::truenas::ResolvedConsole::Display(kind)) => kind.label(),
                             _ => tr!("the serial console"),
                         }
                     ),
                     (ConsoleKind::Auto, _) => {
-                        tr!("Opens the VNC display when the VM has one (TrueNAS 25.10 and later), else its serial console.")
+                        tr!("Opens the VM's display (VNC or SPICE), or its serial console if it has none that can be reached.")
                             .into()
                     }
+                    (ConsoleKind::Spice, _) => tr!(
+                        "The VM's SPICE display, TrueNAS's usual one: through its web display, or directly on its port if that is off. The password comes from TrueNAS."
+                    )
+                    .into(),
                     (ConsoleKind::Vnc, _) => tr!(
-                        "Connects to the VM's VNC display. If it only listens on the server itself, it goes through TrueNAS's web display."
+                        "The VM's VNC display (TrueNAS 25.10 and later), on its port. The password comes from TrueNAS."
                     )
                     .into(),
                     (ConsoleKind::Serial | ConsoleKind::Logs, _) => {
