@@ -261,6 +261,8 @@ pub enum Mod {
     Shift,
     Control,
     Alt,
+    /// The Windows key (Super); only from the on-screen keys.
+    Win,
 }
 
 /// A click with Alt held at that pixel, while `held` buttons stay down.
@@ -718,6 +720,7 @@ pub fn keysym(key: &str) -> Option<u32> {
         "pagedown" => 0xff56,
         "end" => 0xff57,
         "insert" => 0xff63,
+        "printscreen" => 0xff61,
         "space" => 0x20,
         k if k.len() > 1 && k.starts_with('f') => {
             let n: u32 = k[1..].parse().ok()?;
@@ -751,6 +754,7 @@ pub fn mod_keysym(m: Mod) -> u32 {
         Mod::Shift => 0xffe1,
         Mod::Control => 0xffe3,
         Mod::Alt => 0xffe9,
+        Mod::Win => 0xffeb,
     }
 }
 
@@ -789,6 +793,7 @@ pub fn scancode(key: &str) -> Option<u16> {
         "pagedown" => 0xe051,
         "insert" => 0xe052,
         "delete" => 0xe053,
+        "printscreen" => 0xe037,
         "f11" => 0x57,
         "f12" => 0x58,
         "f24" => 0x76,
@@ -811,6 +816,7 @@ pub fn mod_scancode(m: Mod) -> u16 {
         Mod::Shift => 0x2a,
         Mod::Control => 0x1d,
         Mod::Alt => 0x38,
+        Mod::Win => 0xe05b,
     }
 }
 
@@ -909,6 +915,10 @@ mod tests {
         assert_eq!(scancode("f13"), Some(0x64));
         assert_eq!(scancode("f23"), Some(0x6e));
         assert_eq!(scancode("f25"), None);
+        // Every on-screen key exists on both sides.
+        for (key, _) in keyboard::SCREEN_KEYS.iter().copied().flatten() {
+            assert!(keysym(key).is_some() && scancode(key).is_some(), "{key}");
+        }
         assert_eq!(scancode("left"), Some(0xe04b));
         assert_eq!(scancode("ñ"), None);
     }

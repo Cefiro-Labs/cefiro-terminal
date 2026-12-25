@@ -909,6 +909,7 @@ async fn run_vnc_loop(
                                 X11Event::KeyEvent((mod_keysym(Mod::Shift), false).into()),
                                 X11Event::KeyEvent((mod_keysym(Mod::Control), false).into()),
                                 X11Event::KeyEvent((mod_keysym(Mod::Alt), false).into()),
+                                X11Event::KeyEvent((mod_keysym(Mod::Win), false).into()),
                             ]
                         } else {
                             norm.chars()
@@ -932,6 +933,7 @@ async fn run_vnc_loop(
                                 X11Event::KeyEvent((mod_keysym(Mod::Shift), false).into()),
                                 X11Event::KeyEvent((mod_keysym(Mod::Control), false).into()),
                                 X11Event::KeyEvent((mod_keysym(Mod::Alt), false).into()),
+                                X11Event::KeyEvent((mod_keysym(Mod::Win), false).into()),
                             ]
                         } else {
                             Vec::new()
@@ -1331,9 +1333,14 @@ mod tests {
             })
             .unwrap();
         r.input.send(Input::Text("ñ".into())).unwrap();
+        // Win+F10, from the on-screen keys.
+        for input in crate::remote::keyboard::Held::default().chord(&[crate::remote::Mod::Win], "f10", None) {
+            r.input.send(input).unwrap();
+        }
+        let mut chord = Vec::new();
         let (mut mouse, mut key) = (false, false);
         let start = Instant::now();
-        while !(mouse && key) {
+        while !(mouse && key && chord.len() == 4) {
             match events.try_recv() {
                 Ok(ServerEvent::PointerMove {
                     x: 40,
@@ -1344,11 +1351,23 @@ mod tests {
                 Ok(ServerEvent::KeyPress {
                     key: 0xf1, down: true, ..
                 }) => key = true,
+                Ok(ServerEvent::KeyPress {
+                    key: k @ (0xffeb | 0xffc7),
+                    down,
+                    ..
+                }) => chord.push((k, down)),
                 Ok(_) => {}
                 Err(_) => std::thread::sleep(Duration::from_millis(20)),
             }
-            assert!(start.elapsed() < Duration::from_secs(5), "ratón={mouse} tecla={key}");
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "ratón={mouse} tecla={key} {chord:?}"
+            );
         }
+        assert_eq!(
+            chord,
+            [(0xffeb, true), (0xffc7, true), (0xffc7, false), (0xffeb, false)]
+        );
     }
 
     /// Thousands of colours (16-bit pixels) and watching only: the picture
