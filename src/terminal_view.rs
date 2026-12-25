@@ -352,6 +352,15 @@ pub struct TerminalView {
     /// Keys, modifiers and buttons held on the remote desktop, let go when
     /// the window or the pane stops being active.
     remote_held: keyboard::Held,
+    /// The on-screen keys of a remote desktop are open, and their modifiers
+    /// waiting for the next key.
+    screen_keys: bool,
+    latched: keyboard::Latched,
+    /// The key being held went with on-screen modifiers: its repeats would
+    /// arrive without them.
+    chord_held: bool,
+    /// Asking whether to send Ctrl+Alt+Del.
+    asking_cad: bool,
     /// The connection (`Link::epoch`) that `remote_held` is about.
     held_epoch: u64,
     /// True while the pointer is hovering the remote desktop pane (not behind a modal).
@@ -1073,6 +1082,7 @@ impl TerminalView {
                     let epoch = view.session.link.epoch();
                     if std::mem::replace(&mut view.held_epoch, epoch) != epoch {
                         view.remote_held = Default::default();
+                        view.latched.clear();
                     }
                     let redraw = needs_redraw(&batch, view.on_screen);
                     for ev in batch {
@@ -1319,6 +1329,10 @@ impl TerminalView {
             picture: None,
             cursor_img: None,
             remote_held: Default::default(),
+            screen_keys: false,
+            latched: Default::default(),
+            chord_held: false,
+            asking_cad: false,
             held_epoch: 0,
             remote_hovered: false,
             remote_toolbar_hovered: false,
@@ -2343,6 +2357,12 @@ impl TerminalView {
         }
         let native = keyboard::native_key();
         let code = native.map(|n| n.code);
+        if !native.map_or(ev.is_held, |n| n.repeat) {
+            self.chord_held = false;
+        } else if self.chord_held {
+            cx.stop_propagation();
+            return;
+        }
         if m.platform && r.cmd_as_ctrl.load(std::sync::atomic::Ordering::Relaxed) && !cefiro_terminal_shortcut(k) {
             if k.key == "v"
                 && (r.offer_clipboard.load(std::sync::atomic::Ordering::Relaxed)
@@ -2350,6 +2370,15 @@ impl TerminalView {
                 && let Some(t) = cx.read_from_clipboard().and_then(|c| c.text())
             {
                 Self::send_remote(r, RemoteInput::Clipboard(t.to_string()));
+            }
+            if !self.latched.is_empty() {
+                if !self.latched.has(Mod::Control) {
+                    self.latched.click(Mod::Control);
+                }
+                self.chord_held = true;
+                self.send_chord(r, &k.key, code, false, window, cx);
+                cx.stop_propagation();
+                return;
             }
             Self::send_remote(
                 r,
@@ -2380,6 +2409,9 @@ impl TerminalView {
         }
         if m.platform {
             if k.key == "v" {
+                // It pastes: the on-screen modifiers are not for what comes next.
+                self.latched.clear();
+                cx.notify();
                 if let Some(t) = cx.read_from_clipboard().and_then(|c| c.text()) {
                     if r.clipboard_sync.load(std::sync::atomic::Ordering::Relaxed) {
                         Self::send_remote(r, RemoteInput::Clipboard(t.to_string()));
@@ -2415,7 +2447,9 @@ impl TerminalView {
             }
             return;
         }
-        if !keyboard::goes_as_key(&k.key, m.control, m.alt, self.marked.is_some()) {
+        // With an on-screen modifier waiting, a letter is a shortcut (Win+R).
+        let with_latched = !self.latched.is_empty() && self.marked.is_none();
+        if !with_latched && !keyboard::goes_as_key(&k.key, m.control, m.alt, self.marked.is_some()) {
             return;
         }
         // Back in this window with ⌃ or ⇧ already held, no change is reported.
@@ -2423,6 +2457,12 @@ impl TerminalView {
             for input in self.remote_held.set_modifiers(n.shift, n.control) {
                 Self::send_remote(r, input);
             }
+        }
+        if with_latched {
+            self.chord_held = true;
+            self.send_chord(r, &k.key, code, m.alt, window, cx);
+            cx.stop_propagation();
+            return;
         }
         let key = keyboard::key_with_shift(&k.key, m.shift);
         if m.alt {
@@ -2448,8 +2488,220 @@ impl TerminalView {
         }
     }
 
+    /// Confirm before sending Ctrl+Alt+Del, since some systems reboot immediately.
+    fn ask_ctrl_alt_del(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.asking_cad, true) {
+            return;
+        }
+        self.latched.clear();
+        cx.notify();
+        let epoch = self.session.link.epoch();
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &tr!("Send Ctrl+Alt+Del to “{}”?", self.origin),
+            Some(tr!(
+                "Some systems restart immediately on Ctrl+Alt+Del, losing any unsaved work."
+            )),
+            &[
+                PromptButton::ok(tr!("Send Ctrl+Alt+Del")),
+                PromptButton::cancel(tr!("Cancel")),
+            ],
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            let yes = answer.await == Ok(0);
+            let _ = this.update(cx, |v, _| {
+                v.asking_cad = false;
+                // Do not send to a connection that replaced the original one.
+                if yes
+                    && v.session.link.epoch() == epoch
+                    && let Some(r) = v.active_remote()
+                {
+                    Self::send_remote(&r, RemoteInput::CtrlAltDel);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Send a key chord using the latched on-screen modifiers (plus ⌥ if held).
+    fn send_chord(
+        &mut self,
+        r: &Remote,
+        key: &str,
+        code: Option<u16>,
+        alt: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut mods = self.latched.take();
+        if alt && !mods.contains(&Mod::Alt) {
+            mods.push(Mod::Alt);
+        }
+        cx.notify();
+        let has = |m| mods.contains(&m) || self.remote_held.holds(m);
+        if key == "delete" && has(Mod::Control) && has(Mod::Alt) {
+            self.ask_ctrl_alt_del(window, cx);
+            return;
+        }
+        let shifted = (code.is_some() && mods.contains(&Mod::Shift) && key.chars().count() == 1)
+            .then(keyboard::shifted_char)
+            .flatten();
+        let key = match shifted {
+            Some(c) => c.to_string(),
+            None => keyboard::key_with_shift(key, has(Mod::Shift)),
+        };
+        for input in self.remote_held.chord(&mods, &key, code) {
+            Self::send_remote(r, input);
+        }
+    }
+
+    /// On-screen key tray below the remote desktop toolbar.
+    fn render_screen_keys(&self, th: &crate::theme::Theme, cx: &mut Context<Self>) -> Div {
+        let fg = to_hsla(th.foreground);
+        let accent = to_hsla(th.accent);
+        let accent_fg = crate::theme::accent_text(th);
+        let active_fg = crate::theme::tone_text(th.accent, th);
+        let mod_label = |m: Mod| match m {
+            Mod::Control => "Ctrl",
+            Mod::Shift => tr!("Shift"),
+            Mod::Alt => "Alt",
+            Mod::Win => "Win",
+        };
+        let key_label = |text: &'static str| match text {
+            "PrtSc" => tr!("PrtSc"),
+            "Ins" => tr!("Ins"),
+            "Del" => tr!("Del"),
+            "Home" => tr!("Home"),
+            "End" => tr!("End"),
+            "PgUp" => tr!("PgUp"),
+            "PgDn" => tr!("PgDn"),
+            same => same,
+        };
+        let key_tip = |key: &'static str| -> Option<&'static str> {
+            match key {
+                "escape" => Some(tr!("Escape")),
+                "printscreen" => Some(tr!("Print Screen")),
+                "insert" => Some(tr!("Insert")),
+                "delete" => Some(tr!("Delete key")),
+                "pageup" => Some(tr!("Page Up")),
+                "pagedown" => Some(tr!("Page Down")),
+                _ => None,
+            }
+        };
+        let keycap = |id: SharedString, text: &'static str, active: bool| {
+            div()
+                .id(id)
+                .flex_none()
+                .h(px(24.))
+                .min_w(px(26.))
+                .px(px(7.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .whitespace_nowrap()
+                .rounded(px(4.))
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .cursor_pointer()
+                .border_1()
+                .when(active, |d| {
+                    d.border_color(accent.opacity(0.75))
+                        .bg(accent.opacity(0.14))
+                        .text_color(active_fg)
+                })
+                .when(!active, |d| {
+                    d.border_color(crate::theme::hairline_strong(th))
+                        .bg(crate::theme::surface_elevated(th))
+                        .text_color(fg)
+                        .hover(|d| d.bg(crate::theme::surface_elevated_hover(th)))
+                })
+                .child(text)
+        };
+
+        let row = div()
+            .w_full()
+            .px(px(8.))
+            .py(px(6.))
+            .border_t_1()
+            .border_color(crate::theme::hairline(th))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(4.));
+        let modifiers = [Mod::Control, Mod::Shift, Mod::Alt, Mod::Win];
+        let row = row.children(modifiers.into_iter().map(|m| {
+            let active = self.latched.has(m);
+            let tip = if !active {
+                tr!("Hold for the next key; click twice to send alone")
+            } else if self.latched.len() == 1 {
+                tr!("Active for the next key · Click again to send alone")
+            } else {
+                tr!("Active for the next key · Click again to release")
+            };
+            keycap(SharedString::from(format!("remote-mod-{m:?}")), mod_label(m), active)
+                .tooltip(crate::ui::tooltip(tip))
+                .on_click(cx.listener(move |v, _, window, cx| {
+                    if v.latched.click(m)
+                        && let Some(r) = v.active_remote()
+                    {
+                        for down in [true, false] {
+                            Self::send_remote(&r, RemoteInput::Modifier { which: m, down });
+                        }
+                    }
+                    window.focus(&v.focus);
+                    cx.notify();
+                }))
+        }));
+        let row = keyboard::SCREEN_KEYS.into_iter().fold(row, |row, group| {
+            row.child(crate::ui::vsep()).children(group.iter().map(|&(key, text)| {
+                keycap(SharedString::from(format!("remote-key-{key}")), key_label(text), false)
+                    .when_some(key_tip(key), |d, tip| d.tooltip(crate::ui::tooltip(tip)))
+                    .on_click(cx.listener(move |v, ev: &ClickEvent, window, cx| {
+                        window.focus(&v.focus);
+                        if let Some(r) = v.active_remote() {
+                            if key == "escape" && r.typing_paste.load(std::sync::atomic::Ordering::Relaxed) {
+                                Self::send_remote(&r, RemoteInput::CancelType);
+                                return;
+                            }
+                            v.send_chord(&r, key, None, ev.modifiers().alt, window, cx);
+                        }
+                    }))
+            }))
+        });
+        row.when(!self.latched.is_empty(), |d| {
+            let combo = self.latched.iter().map(mod_label).collect::<Vec<_>>().join(" + ");
+            d.child(
+                div()
+                    .ml_auto()
+                    .pl(px(6.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(accent_fg)
+                            .child(format!("{combo} + …")),
+                    )
+                    .child(
+                        crate::ui::icon_btn("remote-clear-mods", "close", 20., false)
+                            .tooltip(crate::ui::tooltip(tr!("Release active modifiers")))
+                            .on_click(cx.listener(|v, _, window, cx| {
+                                v.latched.clear();
+                                window.focus(&v.focus);
+                                cx.notify();
+                            })),
+                    ),
+            )
+        })
+    }
+
     /// Let go of every key and modifier held on the remote desktop.
     fn release_remote_input(&mut self) {
+        self.latched.clear();
         let Some(r) = self.session.remote.clone() else { return };
         for input in self.remote_held.release_all() {
             Self::send_remote(&r, input);
@@ -5844,7 +6096,6 @@ impl TerminalView {
         let hints = band_w == 0. || band_w >= 460.;
         let shortcut = |keys: &'static str| hints.then(|| div().text_size(px(11.)).text_color(muted).child(keys));
         let r_paste = r.clone();
-        let r_cad = r.clone();
         let red = to_hsla(th.ansi[1]);
         let tool = |id: &'static str, icon: &'static str, label: &'static str, on: bool| {
             crate::ui::toggle_btn(id, icon, Some(label.into()), on)
@@ -5873,10 +6124,13 @@ impl TerminalView {
                 .children(word.filter(|_| hints))
                 .tooltip(crate::ui::tooltip(tip))
         });
+        let keys_tip = if self.screen_keys {
+            tr!("Hide on-screen keys")
+        } else {
+            tr!("Show on-screen keys (F1–F12, Win, PrtSc…)")
+        };
         // A band above the picture, so it never hides part of the desktop.
-        let toolbar = div()
-            .id("remote-toolbar")
-            .flex_none()
+        let main_bar = div()
             .w_full()
             .min_h(px(36.))
             .py(px(5.))
@@ -5886,22 +6140,6 @@ impl TerminalView {
             .items_center()
             .gap(px(4.))
             .overflow_hidden()
-            .bg(crate::theme::chrome_bg(th))
-            .border_b_1()
-            .border_color(crate::theme::hairline(th))
-            .font_family(".SystemUIFont")
-            .cursor(CursorStyle::Arrow)
-            .on_hover(cx.listener(|v, &hovered, window, cx| {
-                v.remote_toolbar_hovered = hovered;
-                if let Some(r) = v.active_remote() {
-                    v.sync_remote_cursor(&r, window.mouse_position(), window.is_window_active(), cx);
-                }
-                cx.notify();
-            }))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-            .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
-            .on_mouse_move(|_, _, cx| cx.stop_propagation())
             .child(
                 tool(
                     "remote-ocr",
@@ -5954,23 +6192,36 @@ impl TerminalView {
                     tool("remote-paste", "clipboard", tr!("Paste"), false)
                         .children(shortcut("⇧⌘V"))
                         .on_click(cx.listener(move |v, _, window, cx| {
+                            v.latched.clear();
                             v.type_clipboard_to_remote(&r_paste, cx);
                             window.focus(&v.focus);
                         }))
                 };
-                d.child(paste).child(crate::ui::vsep()).child(
-                    tool("remote-cad", "keyboard", tr!("Ctrl+Alt+Del"), false)
-                        .tooltip(crate::ui::tooltip(tr!("Send Ctrl+Alt+Del to “{}”", self.origin)))
-                        .on_click(cx.listener(move |v, _, window, _| {
-                            Self::send_remote(&r_cad, RemoteInput::CtrlAltDel);
-                            window.focus(&v.focus);
-                        })),
-                )
+                d.child(paste)
+                    .child(crate::ui::vsep())
+                    .child(
+                        tool("remote-cad", "zap", tr!("Ctrl+Alt+Del"), false)
+                            .tooltip(crate::ui::tooltip(tr!("Send Ctrl+Alt+Del to “{}”", self.origin)))
+                            .on_click(cx.listener(|v, _, window, cx| {
+                                window.focus(&v.focus);
+                                v.ask_ctrl_alt_del(window, cx);
+                            })),
+                    )
+                    .child(
+                        tool("remote-keys", "keyboard", tr!("Keys"), self.screen_keys)
+                            .tooltip(crate::ui::tooltip(keys_tip))
+                            .on_click(cx.listener(|v, _, window, cx| {
+                                v.screen_keys = !v.screen_keys;
+                                v.latched.clear();
+                                window.focus(&v.focus);
+                                cx.notify();
+                            })),
+                    )
             })
             .child(div().flex_1())
             .children(shield)
-            // The status bar has the switch: here it only says why Paste and
-            // Ctrl+Alt+Del are gone, unless the bar is hidden.
+            // The status bar has the switch: here it only says why Paste,
+            // Ctrl+Alt+Del and Keys are gone, unless the bar is hidden.
             .map(|d| {
                 if !crate::settings::get().show_status_bar {
                     d.child(
@@ -6015,6 +6266,32 @@ impl TerminalView {
                         .tooltip(crate::ui::tooltip(tr!("Edit connection…")))
                         .on_click(cx.listener(|v, _, _, cx| v.request_edit_profile(cx))),
                 )
+            });
+        let toolbar = div()
+            .id("remote-toolbar")
+            .flex_none()
+            .w_full()
+            .flex()
+            .flex_col()
+            .bg(crate::theme::chrome_bg(th))
+            .border_b_1()
+            .border_color(crate::theme::hairline(th))
+            .font_family(".SystemUIFont")
+            .cursor(CursorStyle::Arrow)
+            .on_hover(cx.listener(|v, &hovered, window, cx| {
+                v.remote_toolbar_hovered = hovered;
+                if let Some(r) = v.active_remote() {
+                    v.sync_remote_cursor(&r, window.mouse_position(), window.is_window_active(), cx);
+                }
+                cx.notify();
+            }))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+            .on_mouse_move(|_, _, cx| cx.stop_propagation())
+            .child(main_bar)
+            .when(self.screen_keys && !view_only, |d| {
+                d.child(self.render_screen_keys(th, cx))
             });
         let hint = |id: &'static str, border: Hsla, mark: Option<(&'static str, Hsla)>, text: SharedString| {
             div().flex().justify_center().child(

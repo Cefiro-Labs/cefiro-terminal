@@ -1600,7 +1600,7 @@ async fn run(
                     remote.wake_view();
                     // ⇧⌘V: the Shift still held would turn its Enter into Shift+Enter.
                     let events = db.apply(
-                        [Mod::Shift, Mod::Control, Mod::Alt]
+                        [Mod::Shift, Mod::Control, Mod::Alt, Mod::Win]
                             .map(|m| Operation::KeyReleased(Scancode::from_u16(mod_scancode(m)))),
                     );
                     if events.is_empty() {

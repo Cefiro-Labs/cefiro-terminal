@@ -79,6 +79,7 @@ struct Keyboard {
     shift: bool,
     control: bool,
     alt: bool,
+    win: bool,
     /// The locks that are on, as the server says.
     locks: u16,
 }
@@ -106,6 +107,7 @@ impl Keyboard {
             Mod::Shift => &mut self.shift,
             Mod::Control => &mut self.control,
             Mod::Alt => &mut self.alt,
+            Mod::Win => &mut self.win,
         };
         *held = down;
         self.key(mod_scancode(which), down);
@@ -142,6 +144,7 @@ impl Keyboard {
             (self.shift, Mod::Shift),
             (self.control, Mod::Control),
             (self.alt, Mod::Alt),
+            (self.win, Mod::Win),
         ] {
             if held {
                 self.modifier(which, false);
@@ -476,6 +479,7 @@ pub async fn show(
         shift: false,
         control: false,
         alt: false,
+        win: false,
         locks: 0,
     };
     let mut mouse = Mouse::new(inputs.1);
@@ -822,6 +826,7 @@ mod tests {
             shift: false,
             control: false,
             alt: false,
+            win: false,
             locks: 0,
         };
         k.tap(0xe048);
@@ -838,6 +843,10 @@ mod tests {
         k.release_modifiers();
         k.release_modifiers();
         assert_eq!(keys(&rx), [[0xaa]]);
+        // Win modifier uses the extended 0xE0 0x5B scancode and releases cleanly.
+        k.modifier(Mod::Win, true);
+        k.release_modifiers();
+        assert_eq!(keys(&rx), [[0xe0, 0x5b], [0xe0, 0xdb]]);
         // Only Caps Lock changes what is typed.
         let mut m = Mouse::new(k.out.clone());
         on_inputs(msg::INPUTS_LOCKS, &[0b011, 0], &mut k, &mut m).unwrap();

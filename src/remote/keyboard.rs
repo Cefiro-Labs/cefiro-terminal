@@ -11,6 +11,10 @@
 //! SPICE only has key positions too, also for text: [`text_strokes`] says
 //! which keys write it on the guest's layout (AltGr and dead keys included),
 //! by default the one closest to the Mac's ([`mac_layout`]).
+//!
+//! For function keys intercepted by macOS and PC keys absent from Mac
+//! keyboards, the pane provides an on-screen key bar with latching modifiers
+//! ([`Latched`]).
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -68,6 +72,30 @@ impl Held {
         out
     }
 
+    /// A key pressed and let go with `mods` down around it. The ones the
+    /// user already holds stay as they are.
+    pub fn chord(&self, mods: &[Mod], key: &str, code: Option<u16>) -> Vec<Input> {
+        let mods: Vec<Mod> = mods.iter().copied().filter(|m| !self.holds(*m)).collect();
+        let key = |down| Input::Key {
+            key: key.into(),
+            code,
+            down,
+        };
+        let modifier = |down| move |which: &Mod| Input::Modifier { which: *which, down };
+        let mut out: Vec<Input> = mods.iter().map(modifier(true)).collect();
+        out.extend([key(true), key(false)]);
+        out.extend(mods.iter().rev().map(modifier(false)));
+        out
+    }
+
+    pub fn holds(&self, m: Mod) -> bool {
+        match m {
+            Mod::Shift => self.shift,
+            Mod::Control => self.control,
+            Mod::Alt | Mod::Win => false,
+        }
+    }
+
     /// Let go of the keys, not of the modifiers or buttons.
     pub fn release_keys(&mut self) -> Vec<Input> {
         std::mem::take(&mut self.keys)
@@ -86,6 +114,82 @@ impl Held {
             out.push(Input::Mouse { x, y, buttons: 0 });
         }
         out
+    }
+}
+
+/// The on-screen keys, by groups: gpui's name, and what they show (English;
+/// the pane translates it).
+pub const SCREEN_KEYS: [&[(&str, &str)]; 3] = [
+    &[("escape", "Esc"), ("tab", "Tab")],
+    &[
+        ("f1", "F1"),
+        ("f2", "F2"),
+        ("f3", "F3"),
+        ("f4", "F4"),
+        ("f5", "F5"),
+        ("f6", "F6"),
+        ("f7", "F7"),
+        ("f8", "F8"),
+        ("f9", "F9"),
+        ("f10", "F10"),
+        ("f11", "F11"),
+        ("f12", "F12"),
+    ],
+    &[
+        ("printscreen", "PrtSc"),
+        ("insert", "Ins"),
+        ("delete", "Del"),
+        ("home", "Home"),
+        ("end", "End"),
+        ("pageup", "PgUp"),
+        ("pagedown", "PgDn"),
+    ],
+];
+
+/// The on-screen modifiers waiting for the next key. Nothing goes to the
+/// desktop until then, so none can be left held down there.
+#[derive(Debug, Default)]
+pub struct Latched(Vec<Mod>);
+
+impl Latched {
+    /// Click on a modifier. `true`: it was the only one waiting, and is to be
+    /// pressed by itself (Win opens the Start menu).
+    pub fn click(&mut self, m: Mod) -> bool {
+        match self.0.iter().position(|x| *x == m) {
+            Some(i) => {
+                self.0.remove(i);
+                self.0.is_empty()
+            }
+            None => {
+                self.0.push(m);
+                false
+            }
+        }
+    }
+
+    pub fn has(&self, m: Mod) -> bool {
+        self.0.contains(&m)
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = Mod> + '_ {
+        self.0.iter().copied()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    /// The ones for the key being pressed; none are left waiting.
+    pub fn take(&mut self) -> Vec<Mod> {
+        std::mem::take(&mut self.0)
     }
 }
 
@@ -129,6 +233,9 @@ pub struct NativeKey {
     pub code: u16,
     pub shift: bool,
     pub control: bool,
+    /// Sent again because the key is held; gpui doesn't say so for keys
+    /// without a character (arrows, Backspace, F5).
+    pub repeat: bool,
 }
 
 /// Read from the current AppKit event; gpui only gives the character.
@@ -136,6 +243,15 @@ pub struct NativeKey {
 pub fn native_key() -> Option<NativeKey> {
     #[cfg(target_os = "macos")]
     return mac::native_key();
+    #[cfg(not(target_os = "macos"))]
+    None
+}
+
+/// What the key of the current AppKit event writes with ⇧, for the on-screen
+/// Shift: with ⇧ really held, gpui would name the key by it ("!", not "1").
+pub fn shifted_char() -> Option<char> {
+    #[cfg(target_os = "macos")]
+    return mac::shifted_char();
     #[cfg(not(target_os = "macos"))]
     None
 }
@@ -151,7 +267,7 @@ fn ansi_code(code: u16, iso: bool) -> u16 {
 
 #[cfg(target_os = "macos")]
 mod mac {
-    use std::ffi::{c_char, c_void};
+    use std::ffi::{CStr, c_char, c_void};
 
     use super::NativeKey;
 
@@ -175,6 +291,37 @@ mod mac {
 
     const KEYBOARD_ISO: u32 = u32::from_be_bytes(*b"ISO ");
 
+    pub fn shifted_char() -> Option<char> {
+        native_key()?;
+        // SAFETY: as in `native_key`, which checked that there is a key
+        // event; the string is read before the autorelease pool drains.
+        unsafe {
+            let id_fn: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc_msgSend as *const c_void);
+            let chars_fn: unsafe extern "C" fn(Id, Sel, usize) -> Id =
+                std::mem::transmute(objc_msgSend as *const c_void);
+            let utf8_fn: unsafe extern "C" fn(Id, Sel) -> *const c_char =
+                std::mem::transmute(objc_msgSend as *const c_void);
+            let event = id_fn(NSApp, sel_registerName(c"currentEvent".as_ptr()));
+            let text = chars_fn(
+                event,
+                sel_registerName(c"charactersByApplyingModifiers:".as_ptr()),
+                1 << 17,
+            );
+            if text.is_null() {
+                return None;
+            }
+            let utf8 = utf8_fn(text, sel_registerName(c"UTF8String".as_ptr()));
+            if utf8.is_null() {
+                return None;
+            }
+            let mut chars = CStr::from_ptr(utf8).to_str().ok()?.chars();
+            match (chars.next(), chars.next()) {
+                (Some(c), None) if !c.is_control() => Some(c),
+                _ => None,
+            }
+        }
+    }
+
     pub fn native_key() -> Option<NativeKey> {
         // SAFETY: plain property reads, on the main thread (key handlers);
         // `keyCode` raises for other events, so the type is checked first.
@@ -190,12 +337,14 @@ mod mac {
             if event.is_null() || !matches!(word_fn(event, sel_registerName(c"type".as_ptr())), 10 | 11) {
                 return None;
             }
+            let bool_fn: unsafe extern "C" fn(Id, Sel) -> i8 = std::mem::transmute(objc_msgSend as *const c_void);
             let flags = word_fn(event, sel_registerName(c"modifierFlags".as_ptr()));
             let iso = KBGetLayoutType(i16::from(LMGetKbdType())) == KEYBOARD_ISO;
             Some(NativeKey {
                 code: super::ansi_code(short_fn(event, sel_registerName(c"keyCode".as_ptr())), iso),
                 shift: flags & (1 << 17) != 0,
                 control: flags & (1 << 18) != 0,
+                repeat: bool_fn(event, sel_registerName(c"isARepeat".as_ptr())) != 0,
             })
         }
     }
@@ -847,6 +996,54 @@ mod tests {
                 down: true
             }]
         );
+    }
+
+    /// On-screen Ctrl and Alt, then F2: down in order, up in reverse, and the
+    /// Ctrl the user holds is neither pressed nor let go.
+    #[test]
+    fn on_screen_chords() {
+        let modifier = |which, down| Input::Modifier { which, down };
+        let f2 = |down| Input::Key {
+            key: "f2".into(),
+            code: None,
+            down,
+        };
+        let mut latched = Latched::default();
+        assert!(!latched.click(Mod::Control) && !latched.click(Mod::Alt));
+        assert!(latched.has(Mod::Alt) && !latched.has(Mod::Win));
+        let mods = latched.take();
+        assert!(latched.is_empty());
+        let mut h = Held::default();
+        assert_eq!(
+            h.chord(&mods, "f2", None),
+            [
+                modifier(Mod::Control, true),
+                modifier(Mod::Alt, true),
+                f2(true),
+                f2(false),
+                modifier(Mod::Alt, false),
+                modifier(Mod::Control, false),
+            ]
+        );
+        h.set_modifiers(false, true);
+        assert_eq!(
+            h.chord(&mods, "f2", None),
+            [modifier(Mod::Alt, true), f2(true), f2(false), modifier(Mod::Alt, false)]
+        );
+    }
+
+    /// Clicked twice, a modifier goes by itself, unless it was only taken out
+    /// of a combination.
+    #[test]
+    fn on_screen_modifier_by_itself() {
+        let mut latched = Latched::default();
+        assert!(!latched.click(Mod::Win));
+        assert!(latched.click(Mod::Win));
+        assert!(latched.is_empty());
+        latched.click(Mod::Control);
+        latched.click(Mod::Win);
+        assert!(!latched.click(Mod::Win));
+        assert!(latched.has(Mod::Control));
     }
 
     /// ⌘ pressed with a key down: macOS won't say when that one is let go.

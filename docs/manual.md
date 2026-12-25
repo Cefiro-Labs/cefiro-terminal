@@ -941,12 +941,21 @@ Tabs, splits and session restore work the same as with a terminal.
   to a full window (the first time, macOS needs some seconds to prepare it); ⌥ + click, without dragging, is an Alt + click on the remote; the other ⌘ shortcuts
   remain Cefiro Terminal's. A bar over the image (not covering it) offers **Copy text**
   (OCR, ⇧⌘C), **Paste** (⇧⌘V; while it types it becomes **Stop pasting** and a notice says
-  which desktop it is typing into), **Ctrl+Alt+Del** and, if the pane was opened from a profile,
-  a button to edit the connection (as long as the profile is still saved).
+  which desktop it is typing into), **Ctrl+Alt+Del** (asks for confirmation first, since some systems
+  restart immediately), **Keys** and, if the pane was opened from a profile, a button to edit the
+  connection (as long as the profile is still saved).
+- **Function and special keys**: macOS maps the top row to system controls (brightness, volume, Mission
+  Control), so function keys require **fn** (for example `fn+F10`) unless *Use F1, F2, etc. keys as
+  standard function keys* is enabled in macOS Keyboard settings. For function keys and PC keys absent
+  from a Mac keyboard (**Esc**, **Tab**, **F1–F12**, **PrtSc**, **Ins**, **Del**, **Home**, **End**,
+  **PgUp**, **PgDn**), open **Keys** in the desktop toolbar. **Ctrl**, **Shift**, **Alt** and **Win**
+  stay active for the next key pressed—either on screen or on your physical keyboard (such as **Win**
+  then **R**, or **Ctrl**, **Alt**, then **F2**); click an active modifier a second time to send it on
+  its own (for example **Win** to open the Start menu).
 - **Remote control / View only**: **⇧⌘L**, the **⋯** menu or the status bar lock
   switch live between controlling the desktop and only watching it, without saving it in the
   profile (the VNC profile's "View only" option only sets how it starts). In view only, nothing from the keyboard, mouse or clipboard
-  reaches the remote; Paste and Ctrl+Alt+Del are hidden and
+  reaches the remote; Paste, Ctrl+Alt+Del and Keys are hidden and
   OCR keeps working. With the status bar hidden, the toggle is in the desktop's
   bar.
 - An RDP or VNC desktop can only read or replace the Mac's clipboard while you are working on it: with a click,

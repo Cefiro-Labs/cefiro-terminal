@@ -74,6 +74,7 @@ fn icon_bytes(path: &str) -> Option<&'static [u8]> {
         "icons/alert.svg" => svg_icon!(r#"<path d="M7.1 2.9a1 1 0 0 1 1.8 0l5.2 9.3a1 1 0 0 1-.9 1.5H2.8a1 1 0 0 1-.9-1.5z"/><line x1="8" y1="6.3" x2="8" y2="9.2"/><circle cx="8" cy="11.5" r=".8" fill="black" stroke="none"/>"#),
         "icons/play.svg" => svg_icon!(r#"<polygon points="5 3.5 12.5 8 5 12.5 5 3.5"/>"#),
         "icons/power.svg" => svg_icon!(r#"<line x1="8" y1="2.2" x2="8" y2="7.6"/><path d="M11.3 4.3a5.2 5.2 0 1 1-6.6 0"/>"#),
+        "icons/zap.svg" => svg_icon!(r#"<polygon points="8.8 2 3.5 9 8 9 7.2 14 12.5 7 8 7 8.8 2"/>"#),
         "icons/keyboard.svg" => svg_icon!(r#"<rect x="1.8" y="4" width="12.4" height="8" rx="1.4"/><circle cx="4.6" cy="6.7" r=".75" fill="black" stroke="none"/><circle cx="6.9" cy="6.7" r=".75" fill="black" stroke="none"/><circle cx="9.1" cy="6.7" r=".75" fill="black" stroke="none"/><circle cx="11.4" cy="6.7" r=".75" fill="black" stroke="none"/><line x1="5.2" y1="9.6" x2="10.8" y2="9.6"/>"#),
         "icons/split-down.svg" => svg_icon!(r#"<rect x="1.5" y="2" width="13" height="12" rx="2"/><line x1="1.5" y1="8" x2="14.5" y2="8"/>"#),
         "icons/equalize.svg" => svg_icon!(r#"<rect x="1.5" y="2" width="13" height="12" rx="2"/><line x1="6" y1="2" x2="6" y2="14"/><line x1="10" y1="2" x2="10" y2="14"/>"#),
