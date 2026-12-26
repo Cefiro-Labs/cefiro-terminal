@@ -2022,12 +2022,21 @@ impl Store {
     /// moves under X, and X takes the place of the first one that moves if it
     /// was still at the root. "Direct" choices are dropped.
     pub fn migrate_gateway_choices(&mut self) {
+        self.migrate_gateway_choices_of(|_| true);
+    }
+
+    /// [`Self::migrate_gateway_choices`] for the items `ours` accepts only:
+    /// their choices become places, and a gateway takes a new place only if
+    /// it is one of them. An import folds in the choices of its file this
+    /// way: a gateway that isn't in the file stays where the user has it,
+    /// whatever the file chose, and what chose it goes under it there.
+    pub(crate) fn migrate_gateway_choices_of(&mut self, ours: impl Fn(&str) -> bool) {
         let mut placed: std::collections::HashSet<String> = std::collections::HashSet::new();
         // Outermost folders first, so inner ones that chose the same gateway are already under it.
         let mut order: Vec<(usize, String)> = self
             .groups
             .iter()
-            .filter(|g| g.gateway.is_some())
+            .filter(|g| g.gateway.is_some() && ours(&g.id))
             .map(|g| {
                 let mut depth = 0;
                 let mut cur = g.parent.clone();
@@ -2052,18 +2061,21 @@ impl Store {
                 continue;
             };
             let parent = self.groups.iter().find(|g| g.id == fid).and_then(|g| g.parent.clone());
-            self.place_under_gateway(&choice, parent, &mut placed, |s, gw| {
+            self.place_under_gateway(&choice, parent, &mut placed, ours(&choice), |s, gw| {
                 if let Some(f) = s.groups.iter_mut().find(|g| g.id == fid) {
                     f.parent = Some(gw.to_string());
                 }
             });
         }
         for i in 0..self.profiles.len() {
+            if !ours(&self.profiles[i].id) {
+                continue;
+            }
             let Some(choice) = self.profiles[i].gateway.take() else {
                 continue;
             };
             let parent = self.profiles[i].group.clone();
-            self.place_under_gateway(&choice, parent, &mut placed, |s, gw| {
+            self.place_under_gateway(&choice, parent, &mut placed, ours(&choice), |s, gw| {
                 s.profiles[i].group = Some(gw.to_string());
             });
         }
@@ -2071,18 +2083,20 @@ impl Store {
 
     /// Part of [`Self::migrate_gateway_choices`]: put something that was in
     /// `parent` under gateway `choice`, unless it already goes through it.
+    /// The gateway itself only moves when it is `movable`.
     fn place_under_gateway(
         &mut self,
         choice: &str,
         parent: Option<String>,
         placed: &mut std::collections::HashSet<String>,
+        movable: bool,
         apply: impl FnOnce(&mut Self, &str),
     ) {
         if choice == crate::gateway::DIRECT || self.gateway_chain(parent.as_deref()).is_some_and(|g| g.id == choice) {
             return;
         }
         let exists = self.gateways.iter().any(|g| g.id == choice);
-        if exists && placed.insert(choice.to_string()) {
+        if exists && movable && placed.insert(choice.to_string()) {
             let at_root = self.gateways.iter().any(|g| g.id == choice && g.group.is_none());
             if at_root
                 && parent.as_deref().is_none_or(|p| !self.is_descendant(p, choice))
@@ -2845,6 +2859,37 @@ mod tests {
         let once = s.clone();
         s.migrate_gateway_choices();
         assert_eq!(s, once);
+    }
+
+    /// For some items only (an import's): their choices become places, a
+    /// gateway that isn't one of them never moves, and nobody else's choice
+    /// is touched.
+    #[test]
+    fn migrating_the_choices_of_some_items_leaves_the_rest_alone() {
+        let mut s = Store::default();
+        s.upsert_gateway(gw("gwmine", None));
+        s.upsert_gateway(gw("gwtheirs", None));
+        let mine = s.create_folder("Mine", None);
+        let theirs = s.create_folder("Theirs", None);
+        let inner = s.create_folder("Inner", Some(theirs.clone()));
+        s.groups.iter_mut().find(|g| g.id == mine).unwrap().gateway = Some("gwtheirs".into());
+        s.groups.iter_mut().find(|g| g.id == inner).unwrap().gateway = Some("gwmine".into());
+        s.profiles.push(telnet("p1", Some(theirs.clone()), Some("gwtheirs")));
+        s.profiles.push(telnet("p2", Some(mine.clone()), Some("gwmine")));
+        let before = s.clone();
+        let ours = [theirs.as_str(), inner.as_str(), "gwtheirs", "p1"];
+        s.migrate_gateway_choices_of(|id| ours.contains(&id));
+        let folder = |s: &Store, id: &str| s.groups.iter().find(|g| g.id == id).unwrap().clone();
+        // What isn't theirs is as it was, pending choice included.
+        assert_eq!(s.gateways[0], before.gateways[0]);
+        assert_eq!(folder(&s, &mine), folder(&before, &mine));
+        assert_eq!(s.profiles[1], before.profiles[1]);
+        // Their folder goes under my gateway, where I have it.
+        assert_eq!(folder(&s, &inner).parent.as_deref(), Some("gwmine"));
+        // Their own gateway takes the place of what chose it.
+        assert_eq!(s.gateways[1].group.as_deref(), Some(theirs.as_str()));
+        assert_eq!(s.profiles[0].group.as_deref(), Some("gwtheirs"));
+        assert_eq!(s.profiles[0].gateway, None);
     }
 
     /// Deleting a gateway or a folder hands what hung from it to its parent.

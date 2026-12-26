@@ -4,7 +4,8 @@
 //! Export: tick folders, gateways and connections (a ticked folder or
 //! gateway ticks what is inside it, and what they need goes with them,
 //! marked «needed»), tick the saved secrets to take along and type a
-//! password twice. The file is written off the interface thread.
+//! password twice. The file is written off the interface thread. A catalogue
+//! that can't be read is said to be so, not listed as empty.
 //!
 //! Import: choose a file and type its password. The preview lists every
 //! item with what will happen to it (new, replaces, copy, skipped), what is
@@ -74,6 +75,9 @@ pub struct TransferDialog {
     mode: Mode,
     /// The catalogue as it was read (export list; import preview).
     store: Arc<Store>,
+    /// Export: why the catalogue couldn't be read, when it couldn't. Then
+    /// there is nothing to export, which is not having no connections.
+    unreadable: Option<String>,
     /// Export: ticked items and ticked secrets (Keychain accounts).
     selected: BTreeSet<String>,
     chosen: BTreeSet<String>,
@@ -114,7 +118,7 @@ impl TransferDialog {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let store = Store::load().unwrap_or_default();
+        let (store, unreadable) = load_catalogue();
         let mut selected = BTreeSet::new();
         if let Some(id) =
             preselect.filter(|id| store.container_exists(id) || store.profiles.iter().any(|p| p.id == *id))
@@ -163,6 +167,7 @@ impl TransferDialog {
             workspace,
             mode,
             store: Arc::new(store),
+            unreadable,
             selected,
             chosen: BTreeSet::new(),
             shown: (0..items.len()).collect(),
@@ -287,7 +292,7 @@ impl TransferDialog {
     }
 
     fn export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy.is_some() {
+        if self.busy.is_some() || self.unreadable.is_some() {
             return;
         }
         if self.needed.is_empty() {
@@ -603,6 +608,14 @@ impl TransferDialog {
 
     fn render_export(&self, cx: &mut Context<Self>) -> Div {
         let t = theme();
+        if let Some(why) = &self.unreadable {
+            return div().child(ui::info_box(
+                "alert",
+                to_hsla(t.ansi[1]),
+                tr!("Your connections couldn't be read"),
+                why.clone(),
+            ));
+        }
         let busy = self.busy.is_some();
         let what = if self.items.is_empty() {
             empty_card(tr!("There are no saved connections yet."))
@@ -879,6 +892,15 @@ impl TransferDialog {
     }
 }
 
+/// The catalogue a sheet starts with, and why it couldn't be read when it
+/// couldn't: the sheet says so instead of showing it as empty.
+fn load_catalogue() -> (Store, Option<String>) {
+    match Store::load() {
+        Ok(store) => (store, None),
+        Err(e) => (Store::default(), Some(e)),
+    }
+}
+
 /// Where a list starts in the scrolling body, measured on its last frame.
 #[derive(Default)]
 struct ListTop(Rc<Cell<f32>>);
@@ -1013,7 +1035,7 @@ impl Render for TransferDialog {
                 } else {
                     tr!("Export…")
                 },
-                busy.is_none(),
+                busy.is_none() && self.unreadable.is_none(),
             ),
             (None, Mode::Import) if self.bundle.is_none() => (
                 if busy == Some(Busy::Opening) {
@@ -1038,7 +1060,7 @@ impl Render for TransferDialog {
         } else {
             ButtonKind::Primary
         };
-        let summary = (self.done.is_none() && self.mode == Mode::Export).then(|| {
+        let summary = (self.done.is_none() && self.mode == Mode::Export && self.unreadable.is_none()).then(|| {
             let secrets = (self.secrets.iter())
                 .filter(|s| self.chosen.contains(&s.account))
                 .count();
@@ -1125,7 +1147,7 @@ impl Render for TransferDialog {
 
 #[cfg(test)]
 mod tests {
-    use super::{OVERSCAN, ROW_H, rows_in_sight, transfer, write_export};
+    use super::{OVERSCAN, ROW_H, load_catalogue, rows_in_sight, transfer, write_export};
     use std::fs;
     use std::os::unix::fs::{PermissionsExt, symlink};
 
@@ -1149,6 +1171,20 @@ mod tests {
         // Before the first frame.
         assert_eq!(rows_in_sight(5000, 0., 0.).start, 0);
         assert!(rows_in_sight(5000, 0., 0.).len() >= 16);
+    }
+
+    /// A `profiles.toml` that can't be read is told apart from having no
+    /// connections yet.
+    #[test]
+    fn an_unreadable_catalogue_is_not_an_empty_one() {
+        let _dir = crate::profiles::test_dir::fresh("export-unreadable");
+        let (store, why) = load_catalogue();
+        assert!(store.profiles.is_empty() && why.is_none(), "{why:?}");
+        fs::create_dir_all(crate::profiles::config_dir()).unwrap();
+        fs::write(crate::profiles::path(), "[[profiles]]\nid = \"p-1\"\nname = ").unwrap();
+        let (store, why) = load_catalogue();
+        assert!(store.profiles.is_empty());
+        assert!(why.is_some_and(|e| e.contains("profiles.toml")));
     }
 
     #[test]
