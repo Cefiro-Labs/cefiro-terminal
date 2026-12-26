@@ -14,6 +14,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/github/license/Cefiro-Labs/cefiro-terminal?style=flat&color=0F766E" alt="License"></a>
   <img src="https://img.shields.io/badge/Rust-2024-DEA584?style=flat&logo=rust&logoColor=white" alt="Rust 2024">
   <img src="https://img.shields.io/badge/macOS-13%2B%20Apple%20Silicon-18181B?style=flat&logo=apple&logoColor=white" alt="macOS 13+ Apple Silicon">
+  <a href="https://www.bestpractices.dev/projects/18410"><img src="https://www.bestpractices.dev/projects/18410/badge" alt="OpenSSF Best Practices"></a>
 </p>
 
 <p align="center">
