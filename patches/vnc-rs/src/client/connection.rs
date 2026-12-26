@@ -22,6 +22,8 @@ use crate::{codec, PixelFormat, Rect, VncEncoding, VncError, VncEvent, X11Event}
 const NETWORK_CHANNEL_SIZE: usize = 4096;
 const INPUT_CHANNEL_SIZE: usize = 4096;
 const OUTPUT_CHANNEL_SIZE: usize = 2;
+/// A server that takes nothing of what is written to it for this long is gone.
+const STALLED: std::time::Duration = std::time::Duration::from_secs(30);
 
 mod output;
 
@@ -243,9 +245,14 @@ impl VncInner {
         // start the traffic process thread
         spawn(async move {
             trace!("Net Connection thread starts");
-            let _ =
-                async_connection_process_loop(stream, input_ch_rx, conn_ch_tx, net_conn_stop_rx)
-                    .await;
+            let _ = async_connection_process_loop(
+                stream,
+                input_ch_rx,
+                conn_ch_tx,
+                net_conn_stop_rx,
+                STALLED,
+            )
+            .await;
             network_desktop.close();
             trace!("Net Connection thread stops");
         });
@@ -613,7 +620,6 @@ where
     let mut raw_decoder = codec::RawDecoder::new();
     let mut zrle_decoder = codec::ZrleDecoder::new();
     let mut tight_decoder = codec::TightDecoder::new();
-    let mut trle_decoder = codec::TrleDecoder::new();
     let mut cursor = codec::CursorDecoder::new();
     let mut screen = unpack_screen(shared_screen.load(Ordering::Acquire));
     let extended_clipboard = encodings.contains(&VncEncoding::ExtendedClipboardPseudo);
@@ -669,11 +675,6 @@ where
                         }
                         VncEncoding::Tight => {
                             tight_decoder
-                                .decode(pf, &rect.rect, stream, output_func)
-                                .await?;
-                        }
-                        VncEncoding::Trle => {
-                            trle_decoder
                                 .decode(pf, &rect.rect, stream, output_func)
                                 .await?;
                         }
@@ -801,11 +802,45 @@ where
     }
 }
 
+/// Writes one message. A write that gets nowhere for `stalled` ends with
+/// [`VncError::Stalled`]: a server that stopped reading would otherwise hold
+/// the connection, and whatever waits behind this message, for good.
+async fn write_message<S>(
+    stream: &mut S,
+    message: ClientMsg,
+    stalled: std::time::Duration,
+) -> Result<(), VncError>
+where
+    S: AsyncWrite + Unpin,
+{
+    let mut bytes = Vec::new();
+    message.write(&mut bytes).await?;
+    let mut rest = bytes.as_slice();
+    while !rest.is_empty() {
+        // Without a time driver (wasm) the write waits as long as it takes.
+        #[cfg(not(target_arch = "wasm32"))]
+        let written = tokio::time::timeout(stalled, stream.write(rest))
+            .await
+            .map_err(|_| VncError::Stalled)??;
+        #[cfg(target_arch = "wasm32")]
+        let written = {
+            let _ = stalled;
+            stream.write(rest).await?
+        };
+        if written == 0 {
+            return Err(std::io::Error::from(std::io::ErrorKind::WriteZero).into());
+        }
+        rest = &rest[written..];
+    }
+    Ok(())
+}
+
 async fn async_connection_process_loop<S>(
     mut stream: S,
     mut input_ch: Receiver<ClientMsg>,
     conn_ch: Sender<std::io::Result<Vec<u8>>>,
     mut stop_ch: oneshot::Receiver<()>,
+    stalled: std::time::Duration,
 ) -> Result<(), VncError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -834,11 +869,21 @@ where
             }
             message = input_ch.recv() => {
                 let Some(message) = message else { break; };
-                tokio::select! {
+                let result = tokio::select! {
                     biased;
                     _ = &mut stop_ch => break,
-                    result = message.write(&mut stream) => result?,
+                    result = write_message(&mut stream, message, stalled) => result,
+                };
+                if matches!(result, Err(VncError::Stalled)) {
+                    // The decoder says why, after what it still has to read.
+                    let why = std::io::Error::from(std::io::ErrorKind::TimedOut);
+                    tokio::select! {
+                        biased;
+                        _ = &mut stop_ch => {}
+                        _ = conn_ch.send(Err(why)) => {}
+                    }
                 }
+                result?;
             }
         }
     }

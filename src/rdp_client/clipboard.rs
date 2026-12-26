@@ -6,7 +6,8 @@
 //! any of it, so [`ChannelGuard`] looks at each frame first. A clipboard
 //! message over the limit is swapped, at its first chunk, for the refusal
 //! the server could have sent itself: every request still gets its answer,
-//! in order.
+//! in order. It does the same with the pieces of a dynamic channel message,
+//! up to the length the first piece says, and that one is looked at too.
 //!
 //! [`ClipState`] decides what crosses: only while the user controls the
 //! desktop and is working on it (`Remote::clipboard_open`), and an answer
@@ -42,6 +43,9 @@ const MAX_CLIP_DATA: usize = MAX_CLIP * 2 + 2 + CLIP_HEADER;
 const MAX_CLIP_CONTROL: usize = 256 * 1024;
 /// Messages of the other channels: printing, the shared folder, sound.
 const MAX_OTHER: usize = 64 * 1024 * 1024;
+/// A message of a dynamic channel, where the picture can come: a desktop of
+/// the largest size shown, without compression.
+const MAX_DYNAMIC: usize = 280 * 1024 * 1024;
 /// Requests for the remote clipboard waiting for their answer.
 const MAX_ASKED: usize = 16;
 /// An answer this late is thrown away once the user has left the pane, and
@@ -76,6 +80,8 @@ struct Pending {
 /// Watches the static channels for messages that would take too much memory.
 pub(super) struct ChannelGuard {
     clipboard: Option<u16>,
+    /// The channel that carries the dynamic ones.
+    dynamic: Option<u16>,
     channels: HashMap<u16, Pending>,
 }
 
@@ -83,6 +89,7 @@ impl ChannelGuard {
     pub(super) fn new(channels: &StaticChannelSet) -> Self {
         Self {
             clipboard: channels.get_channel_id_by_type::<CliprdrClient>(),
+            dynamic: channels.get_channel_id_by_type::<ironrdp_dvc::DrdynvcClient>(),
             channels: channels.channel_ids().map(|id| (id, Pending::default())).collect(),
         }
     }
@@ -114,6 +121,9 @@ impl ChannelGuard {
         }
         let total = pending.received.saturating_add(chunk.len());
         pending.received = if last { 0 } else { total };
+        if first && self.dynamic == Some(data.channel_id) && dynamic_length(chunk)? > MAX_DYNAMIC {
+            bail!("{}", tr!("RDP: the server sent a message that is too large"));
+        }
         let is_clipboard = self.clipboard == Some(data.channel_id);
         let kind = match chunk.first_chunk::<2>() {
             Some(b) if is_clipboard && first => Some(u16::from_le_bytes(*b)),
@@ -141,6 +151,31 @@ impl ChannelGuard {
             _ => Verdict::Drop,
         })
     }
+}
+
+/// The length of the whole dynamic channel message whose first piece starts
+/// at `message` (MS-RDPEDYC 2.2.3.1, and 2.2.3.3 when compressed); 0 for
+/// anything else. The first byte has the command and how wide the channel's
+/// number and the length that follow it are.
+fn dynamic_length(message: &[u8]) -> Result<usize> {
+    const DATA_FIRST: u8 = 2;
+    const DATA_FIRST_COMPRESSED: u8 = 6;
+    let Some(&head) = message.first() else {
+        return Ok(0);
+    };
+    if !matches!(head >> 4, DATA_FIRST | DATA_FIRST_COMPRESSED) {
+        return Ok(0);
+    }
+    // A width that doesn't exist is IronRDP's to refuse.
+    let width = |bits: u8| [1usize, 2, 4, 0][usize::from(bits & 3)];
+    let at = 1 + width(head);
+    let Some(length) = message.get(at..at + width(head >> 2)) else {
+        // Cut before the length, which would then go by unseen.
+        bail!("RDP: a dynamic channel message without its length");
+    };
+    let mut bytes = [0; 4];
+    bytes[..length.len()].copy_from_slice(length);
+    Ok(u32::from_le_bytes(bytes) as usize)
 }
 
 /// A clipboard message without data, as if it came in place of `original`.
@@ -742,6 +777,47 @@ mod tests {
             b.guard.check(&frame(CLIP, 100, flags, &chunk))
         });
         assert!(results.any(|r| r.is_err()));
+    }
+
+    /// IronRDP joins the pieces of a dynamic channel message up to the
+    /// length the first one says: here as IronRDP itself writes them.
+    #[test]
+    fn dynamic_channel_messages_have_a_limit() {
+        use ironrdp_dvc::pdu::{DataFirstCompressedPdu, DataFirstPdu, DataPdu, DrdynvcDataPdu, FieldType};
+        const DVC: u16 = 1007;
+        let mut guard = ChannelGuard {
+            clipboard: None,
+            dynamic: Some(DVC),
+            channels: [DVC, OTHER].map(|id| (id, Pending::default())).into(),
+        };
+        let whole = ChannelControlFlags::FLAG_FIRST | ChannelControlFlags::FLAG_LAST;
+        let mut check = |channel: u16, bytes: &[u8]| guard.check(&frame(channel, bytes.len(), whole, bytes));
+        let bytes = |pdu: DrdynvcDataPdu| ironrdp_pdu::ironrdp_core::encode_vec(&pdu).unwrap();
+        let most = MAX_DYNAMIC as u32;
+        for id in [FieldType::U8, FieldType::U16, FieldType::U32] {
+            let first = |length: u32, width: FieldType| {
+                let pdu = DataFirstPdu::new(7, length, vec![1, 2, 3]);
+                bytes(DrdynvcDataPdu::DataFirst(pdu.with_cb_id_type(id).with_sp_type(width)))
+            };
+            assert_eq!(check(DVC, &first(200, FieldType::U8)).unwrap(), Verdict::Pass);
+            assert_eq!(check(DVC, &first(60_000, FieldType::U16)).unwrap(), Verdict::Pass);
+            assert_eq!(check(DVC, &first(most, FieldType::U32)).unwrap(), Verdict::Pass);
+            assert!(check(DVC, &first(most + 1, FieldType::U32)).is_err());
+        }
+        let packed = |length| {
+            let pdu = DataFirstCompressedPdu::new(7, length, vec![1]);
+            bytes(DrdynvcDataPdu::DataFirstCompressed(pdu))
+        };
+        assert_eq!(check(DVC, &packed(most)).unwrap(), Verdict::Pass);
+        assert!(check(DVC, &packed(u32::MAX)).is_err());
+        // The pieces that follow have no length: IronRDP counts them.
+        let piece = bytes(DrdynvcDataPdu::Data(DataPdu::new(7, vec![0xff; 1500])));
+        assert_eq!(check(DVC, &piece).unwrap(), Verdict::Pass);
+        // One that stops before its length can't hide it in the next chunk.
+        let huge = bytes(DrdynvcDataPdu::DataFirst(DataFirstPdu::new(7, u32::MAX, vec![1, 2, 3])));
+        assert!(check(DVC, &huge[..3]).is_err());
+        // On any other channel those bytes mean something else.
+        assert_eq!(check(OTHER, &huge).unwrap(), Verdict::Pass);
     }
 
     /// Another pane, or another app, has the keyboard.

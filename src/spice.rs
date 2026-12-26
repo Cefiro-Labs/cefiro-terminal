@@ -317,6 +317,28 @@ struct Clipboards {
     asked: bool,
 }
 
+impl Clipboards {
+    /// The Mac's clipboard has `text` now. Whether the guest was told
+    /// something, which has to get there before what the user does next.
+    fn copied_on_mac(&mut self, text: String, agent: &mut Agent) -> bool {
+        if text.len() > agent::MAX_TEXT {
+            // It can't be sent, and the text offered before is no longer
+            // what the Mac has: left offered, the guest would paste that one.
+            let offered = self.ours.take().is_some();
+            if offered {
+                agent.withdraw_text();
+            }
+            offered
+        } else if self.ours.as_deref() != Some(text.as_str()) {
+            self.ours = Some(text);
+            agent.offer_text();
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// What the channels bring to the session's loop.
 enum FromServer {
     Main(u16, Vec<u8>),
@@ -619,11 +641,7 @@ pub async fn show(
                         keys.iter().rev().for_each(|k| keyboard.key(*k, false));
                     }
                     Input::Clipboard(t) => {
-                        if to_guest && agent.has_clipboard() && t.len() <= agent::MAX_TEXT
-                            && clip.ours.as_deref() != Some(t.as_str())
-                        {
-                            clip.ours = Some(t);
-                            agent.offer_text();
+                        if to_guest && agent.has_clipboard() && clip.copied_on_mac(t, &mut agent) {
                             hold = Some(Instant::now() + OFFER_FIRST);
                         }
                     }
@@ -816,6 +834,40 @@ mod tests {
     fn keys(rx: &flume::Receiver<Vec<u8>>) -> Vec<Vec<u8>> {
         let trim = |b: Vec<u8>| b.into_iter().take_while(|b| *b != 0).collect();
         sent(rx).into_iter().map(|(_, b)| trim(b)).collect()
+    }
+
+    /// A text too long to send takes back the one offered before it, which
+    /// the guest would otherwise go on pasting.
+    #[test]
+    fn a_text_too_long_withdraws_the_one_offered_before() {
+        let (out, rx) = Outgoing::for_tests();
+        let mut agent = Agent::new(out);
+        agent.connect(100);
+        // The agent's capabilities: the clipboard, on demand.
+        let caps = [1u32, 6, 0, 0, 8, 0, 1 << 5].map(u32::to_le_bytes).concat();
+        assert!(agent.receive(&caps).unwrap().is_empty());
+        assert!(agent.has_clipboard());
+        assert_eq!(rx.drain().count(), 2);
+        // The agent's messages sent, by their type: 7 offers, 9 takes back.
+        let told = || -> Vec<u32> {
+            let kind = |b: Vec<u8>| u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
+            sent(&rx).into_iter().map(|(_, b)| kind(b)).collect()
+        };
+        let mut clip = Clipboards::default();
+        let long = "x".repeat(agent::MAX_TEXT + 1);
+
+        // Nothing was offered: nothing to take back.
+        assert!(!clip.copied_on_mac(long.clone(), &mut agent));
+        assert!(clip.copied_on_mac("a password".into(), &mut agent));
+        assert!(!clip.copied_on_mac("a password".into(), &mut agent));
+        assert_eq!(told(), [7]);
+        assert!(clip.copied_on_mac(long.clone(), &mut agent));
+        assert_eq!(told(), [9]);
+        assert_eq!(clip.ours, None);
+        assert!(!clip.copied_on_mac(long, &mut agent));
+        // The same text again is new: the guest no longer has it.
+        assert!(clip.copied_on_mac("a password".into(), &mut agent));
+        assert_eq!(told(), [7]);
     }
 
     #[test]
