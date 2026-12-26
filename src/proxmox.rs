@@ -12,7 +12,8 @@
 //! the editor and consoles (so a 2FA code is typed once per ticket). A ticket
 //! that expires while reading is replaced once; a request that changes
 //! something (a power action, a snapshot, an ISO) is sent once and never
-//! repeated. Also here: snapshots and CD/DVD media of a guest, followed as
+//! repeated; a console that reconnects by itself doesn't start or resume its
+//! machine. Also here: snapshots and CD/DVD media of a guest, followed as
 //! server tasks (UPID) to their end, and SPICE viewer files routed through
 //! the gateway.
 
@@ -33,9 +34,9 @@ use crate::ssh::{ChanReader, ChanWriter, Tty, runtime};
 pub use crate::web::AccessError;
 pub use crate::web::ListError;
 use crate::web::{
-    BoxStream, HttpResponse, Refused, Service, WsConn, WsMsg, WsNext, ask, connect_unchecked, error_body, host_header,
-    http_request_keepalive, next_typed, open_checked, open_verified, url_encode, verify_tofu_interactive,
-    ws_into_byte_stream,
+    Attempt, BoxStream, HttpResponse, Refused, Service, Wake, WsConn, WsMsg, WsNext, ask, connect_unchecked,
+    error_body, host_header, http_request_keepalive, next_typed, open_checked, open_verified, retry_countdown,
+    url_encode, verify_tofu_interactive, ws_into_byte_stream,
 };
 
 /// Certificates of Proxmox servers are pinned in `~/.config/cefiro-terminal/proxmox_known_hosts`.
@@ -557,6 +558,8 @@ pub fn connect_session_with_snapshot(target: ProxmoxTarget, snapshot: Option<&[u
         use crate::session::{DownInfo, DownWait, set_down, set_down_wait};
         let mut last_size = GridSize { cols: 80, rows: 24 };
         let mut auto = crate::session::AutoRetry::new(target.vnc_options.auto_reconnect);
+        // Who is behind each attempt: the user, until a countdown runs out.
+        let mut attempt = Attempt::Asked;
         loop {
             crate::session::set_link(&remote.link, crate::session::LINK_CONNECTING);
             set_down(&down, None);
@@ -579,7 +582,7 @@ pub fn connect_session_with_snapshot(target: ProxmoxTarget, snapshot: Option<&[u
                     let mut sz = sz_init;
                     // Closing the pane stops it wherever it is.
                     let res = tokio::select! {
-                        r = run_machine(&t, &y, &rm, &i, &stx, &krx, &rrx, &mut sz) => r,
+                        r = run_machine(&t, attempt, &y, &rm, &i, &stx, &krx, &rrx, &mut sz) => r,
                         _ = crate::remote::until_pane_gone(&krx) => Ok(()),
                     };
                     (res, sz)
@@ -610,7 +613,8 @@ pub fn connect_session_with_snapshot(target: ProxmoxTarget, snapshot: Option<&[u
             if let Some(wait) = auto.after(up_for, may_retry) {
                 set_down(&down, Some(info.retry_in(wait)));
                 tty.info(&crate::session::auto_reconnect_hint(wait));
-                if crate::session::auto_reconnect_wait(&tty.keys, wait, up_for.is_none()).await {
+                if let Some(next) = retry_countdown(&tty.keys, wait, up_for.is_none()).await {
+                    attempt = next;
                     continue;
                 }
                 set_down_wait(&down, DownWait::Choice);
@@ -622,6 +626,7 @@ pub fn connect_session_with_snapshot(target: ProxmoxTarget, snapshot: Option<&[u
             if !crate::session::wait_reconnect_choice_async(&tty.keys).await {
                 break;
             }
+            attempt = Attempt::Asked;
         }
     });
     session
@@ -784,6 +789,14 @@ enum AuthCreds {
 }
 
 impl AuthCreds {
+    /// The ticket signed in with (none with an API token).
+    fn ticket(&self) -> Option<&str> {
+        match self {
+            AuthCreds::ApiToken { .. } => None,
+            AuthCreds::Ticket { cookie, .. } => cookie.strip_prefix("PVEAuthCookie="),
+        }
+    }
+
     fn headers(&self, is_post: bool) -> Vec<(&'static str, &str)> {
         match self {
             AuthCreds::ApiToken { header } => vec![("Authorization", header.as_str())],
@@ -1254,7 +1267,7 @@ async fn authenticate_interactive(target: &ProxmoxTarget, api: &mut ApiClient, t
                 keep_ticket(&slot, renewed);
                 return Ok(creds);
             }
-            forget_ticket(&slot);
+            forget_ticket(&slot, &t.ticket);
         }
     }
     let prompt = match target.auth {
@@ -1537,8 +1550,13 @@ fn keep_ticket(slot: &TicketSlot, ticket: Ticket) {
     }
 }
 
-fn forget_ticket(slot: &TicketSlot) {
-    tickets().kept.remove(&slot.key);
+/// Forget `ticket`, which Proxmox turned down. Another request may have
+/// signed in again meanwhile: the ticket it got stays.
+fn forget_ticket(slot: &TicketSlot, ticket: &str) {
+    let mut map = tickets();
+    if map.kept.get(&slot.key).is_some_and(|t| t.ticket == ticket) {
+        map.kept.remove(&slot.key);
+    }
 }
 
 /// Sign `target`'s account out: forget its tickets on its hosts (and
@@ -1630,10 +1648,12 @@ async fn relocate_vm_node(
 
 /// Unified Proxmox machine session: handles failover, HA node relocation,
 /// stopped-VM startup, hardware console auto-detection (`Auto`), and opens
-/// either `noVNC` or native `termproxy`.
+/// either `noVNC` or native `termproxy`. `attempt`: who is behind it; one
+/// nobody asked for leaves a stopped or paused machine as it is.
 #[allow(clippy::too_many_arguments)]
 async fn run_machine(
     target: &ProxmoxTarget,
+    attempt: Attempt,
     tty: &Tty,
     remote: &Arc<Remote>,
     input: &flume::Receiver<Input>,
@@ -1642,6 +1662,8 @@ async fn run_machine(
     resize_rx: &flume::Receiver<GridSize>,
     last_size: &mut GridSize,
 ) -> Result<()> {
+    // The API and the console's WebSocket sign in to an SSH gateway once.
+    let tty = &tty.sharing_tunnels();
     tty.info(&tr!(
         "Connecting to {}:{} (Proxmox — {})…",
         target.host,
@@ -1696,25 +1718,31 @@ async fn run_machine(
             };
             if let Some(action) = action {
                 let paused = state == GuestState::Paused;
-                let go = if target.auto_start {
-                    tty.info(&if paused {
-                        tr!("“{}” is paused; resuming it automatically…", target.label())
-                    } else {
-                        tr!("“{}” is stopped; starting it automatically…", target.label())
-                    });
-                    true
-                } else {
-                    let prompt = if paused {
-                        tr!("“{}” is paused. Resume it now? (y/N) ", target.label())
-                    } else {
-                        tr!("“{}” is stopped. Start it now? (y/N) ", target.label())
-                    };
-                    let ans = tokio::select! {
-                        r = ask(tty, &prompt, true) => r?,
-                        _ = crate::remote::until_closed(input) => return Ok(()),
-                    };
-                    let a = ans.trim().to_ascii_lowercase();
-                    matches!(a.as_str(), "y" | "yes" | "s" | "si" | "sí")
+                let go = match attempt.wake(target.auto_start) {
+                    Wake::Alone => {
+                        tty.info(&if paused {
+                            tr!("“{}” is paused; resuming it automatically…", target.label())
+                        } else {
+                            tr!("“{}” is stopped; starting it automatically…", target.label())
+                        });
+                        true
+                    }
+                    Wake::Ask => {
+                        let prompt = if paused {
+                            tr!("“{}” is paused. Resume it now? (y/N) ", target.label())
+                        } else {
+                            tr!("“{}” is stopped. Start it now? (y/N) ", target.label())
+                        };
+                        let ans = tokio::select! {
+                            r = ask(tty, &prompt, true) => r?,
+                            _ = crate::remote::until_closed(input) => return Ok(()),
+                        };
+                        let a = ans.trim().to_ascii_lowercase();
+                        matches!(a.as_str(), "y" | "yes" | "s" | "si" | "sí")
+                    }
+                    // Reconnecting by itself sends no power action: the pane
+                    // says how the machine is and waits for the user.
+                    Wake::Never => false,
                 };
                 if go {
                     tty.info(tr!("Waiting for the machine to start…"));
@@ -2119,7 +2147,9 @@ impl Pve {
             return Ok(resp);
         }
         if let Some((slot, username, secret)) = self.relogin.take() {
-            forget_ticket(&slot);
+            if let Some(refused) = self.creds.ticket() {
+                forget_ticket(&slot, refused);
+            }
             self.creds = ticket_login(&mut self.api, &slot, &username, &secret, None).await?;
             let resp = self
                 .api
@@ -2152,8 +2182,8 @@ impl Pve {
             .request_non_interactive(method, path, &self.creds.headers(true), body)
             .await?;
         if resp.status == 401 {
-            if let Some((slot, ..)) = &self.relogin {
-                forget_ticket(slot);
+            if let (Some((slot, ..)), Some(refused)) = (&self.relogin, self.creds.ticket()) {
+                forget_ticket(slot, refused);
             }
             return Err(ListError::Other(
                 tr!("The Proxmox session expired before the request was carried out; nothing was changed. Try again.")
@@ -2250,7 +2280,7 @@ async fn renew_ticket(
             Ok(Some(creds))
         }
         None => {
-            forget_ticket(slot);
+            forget_ticket(slot, &t.ticket);
             Ok(None)
         }
     }
@@ -4362,8 +4392,13 @@ mod tests {
         tokio::task::JoinHandle<Result<()>>,
     );
 
-    /// A machine session against the fake.
+    /// A machine session against the fake, as the user asks for it.
     fn machine_session(target: ProxmoxTarget) -> Console {
+        machine_attempt(target, Attempt::Asked)
+    }
+
+    /// One attempt of a machine session against the fake.
+    fn machine_attempt(target: ProxmoxTarget, attempt: Attempt) -> Console {
         let (stx, srx) = flume::unbounded();
         let (ktx, krx) = flume::unbounded();
         let task = runtime().spawn(async move {
@@ -4372,7 +4407,7 @@ mod tests {
             let (_rtx, rrx) = flume::unbounded();
             let tty = Tty::new(stx.clone(), krx.clone());
             let mut size = GridSize { cols: 80, rows: 24 };
-            run_machine(&target, &tty, &remote, &input, &stx, &krx, &rrx, &mut size).await
+            run_machine(&target, attempt, &tty, &remote, &input, &stx, &krx, &rrx, &mut size).await
         });
         (srx, ktx, task)
     }
@@ -4450,6 +4485,74 @@ mod tests {
             assert_eq!(lines.iter().filter(|l| l.ends_with("/status/resume")).count(), 1);
             assert!(!lines.iter().any(|l| l.ends_with("/status/start")));
         });
+    }
+
+    /// "Start automatically" is for the attempts the user asks for: a console
+    /// that reconnects by itself sends no power action.
+    #[test]
+    fn reconnecting_by_itself_never_starts_or_resumes_a_machine() {
+        let host = "pve-retry.test";
+        let id = crate::profiles::new_id("pve-retry");
+        crate::keychain::set(&id, "pw");
+        let mut sim = Sim::new(1, 1);
+        sim.current = serde_json::json!({ "status": "stopped" });
+        let (port, sim, log) = fake_pve(host, Duration::ZERO, sim);
+        runtime().block_on(async {
+            let target = ProxmoxTarget {
+                auto_start: true,
+                ..machine(host, port, &id)
+            };
+            // Power actions sent.
+            let power = |lines: &[String]| {
+                let action = |l: &&String| l.starts_with("POST") && l.contains("/status/");
+                lines.iter().filter(action).count()
+            };
+            // Shut down from inside: the retry finds it stopped, says so and waits.
+            let (_screen, _keys, task) = machine_attempt(target.clone(), Attempt::Alone);
+            let e = task.await.unwrap().unwrap_err();
+            assert!(e.is::<Refused>() && e.to_string().contains("is stopped"), "{e:#}");
+            assert_eq!(power(&lines(&log)), 0);
+            // Paused: left so, and its screen is asked for (the fake has none).
+            sim.lock().unwrap().current = serde_json::json!({ "status": "running", "qmpstatus": "paused" });
+            let (_screen, _keys, task) = machine_attempt(target.clone(), Attempt::Alone);
+            let e = task.await.unwrap().unwrap_err();
+            assert!(e.to_string().contains("not in the fake") && !e.is::<Refused>(), "{e:#}");
+            assert_eq!(power(&lines(&log)), 0);
+            // The user reconnects: started, once.
+            sim.lock().unwrap().current = serde_json::json!({ "status": "stopped" });
+            let (_screen, _keys, task) = machine_attempt(target, Attempt::Asked);
+            let e = task.await.unwrap().unwrap_err();
+            assert!(e.to_string().contains("not in the fake"), "{e:#}");
+            let lines = lines(&log);
+            assert_eq!(power(&lines), 1, "{lines:?}");
+            assert!(lines.iter().any(|l| l.ends_with("/status/start")));
+        });
+    }
+
+    #[test]
+    fn a_refused_ticket_is_forgotten_but_not_the_one_that_replaced_it() {
+        let slot = TicketSlot::new("root@pam", "pve-forget.test", DEFAULT_PORT, None);
+        let ticket = |t: &str| Ticket {
+            ticket: t.into(),
+            csrf: String::new(),
+            username: "root@pam".into(),
+            issued: Instant::now(),
+            secret: secret_digest("pw"),
+        };
+        let kept = || match cached_ticket(&slot, None) {
+            Some(Cached::Fresh(t) | Cached::Renew(t)) => Some(t.ticket),
+            None => None,
+        };
+        keep_ticket(&slot, ticket("old"));
+        // Another request signs in again before this one hears that "old" is no good.
+        keep_ticket(&slot, ticket("new"));
+        forget_ticket(&slot, "old");
+        assert_eq!(kept().as_deref(), Some("new"));
+        forget_ticket(&slot, "new");
+        assert_eq!(kept(), None);
+        // The ticket a console or the dashboard signed in with.
+        assert_eq!(ticket("new").creds().ticket(), Some("new"));
+        assert_eq!(AuthCreds::ApiToken { header: "x".into() }.ticket(), None);
     }
 
     #[test]

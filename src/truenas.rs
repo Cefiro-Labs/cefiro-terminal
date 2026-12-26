@@ -8,25 +8,30 @@
 //! (24.10 and CORE). Text consoles go through the web shell at
 //! `/websocket/shell` with a single-use token, resized through the API.
 //!
-//! A display is reached on the address and port TrueNAS opens for it or
+//! A display is reached on the port TrueNAS opens for it (at the server's
+//! address, then at the one it listens on: [`display_hosts`]) or
 //! through its web display, a WebSocket on the API's address that takes the
 //! gateway too ([`Display::web`]). SPICE goes through the web display when it
 //! is on, because it encrypts; VNC only when it listens on the server's
 //! loopback alone. The password comes with the display, and is asked for only
 //! if the account may not see it. With the console in `Auto`, one that can't
-//! be opened gives way to the next. The logs of an app's
+//! be opened gives way to the next. A console that reconnects by itself
+//! doesn't start or resume its machine. The logs of an app's
 //! container follow `app.container_log_follow` (read-only, [`run_logs`]).
 //!
 //! The dashboard stays live on one connection ([`watch`]): it subscribes to
 //! the events of its lists (`core.subscribe`, or `sub` in the older
 //! protocol), reads again only what changed, and everything after a
-//! reconnection; servers or accounts without events are refreshed by hand.
+//! reconnection or when more events came at once than it keeps; servers or
+//! accounts without events are refreshed by hand.
 //!
 //! Signs in
 //! with an API key or a user and password (with a one-time code when 2FA is
 //! on), goes through Cefiro Terminal gateways (VPN, SSH jump, proxy), and pins
 //! self-signed certificates Trust-On-First-Use per gateway in
-//! `~/.config/cefiro-terminal/truenas_known_hosts`.
+//! `~/.config/cefiro-terminal/truenas_known_hosts`. A console never forgets a
+//! saved secret that the server turns down: it asks for another, and only one
+//! that works replaces it.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -43,8 +48,8 @@ use crate::session::{GridSize, Resizer, Session};
 use crate::ssh::{ChanReader, ChanWriter, Tty, runtime};
 pub use crate::web::ListError;
 use crate::web::{
-    BoxStream, Refused, Service, UpgradeRefused, WsConn, WsMsg, WsNext, ask, host_header, next_typed, open_checked,
-    short_text,
+    Attempt, BoxStream, Refused, Service, UpgradeRefused, Wake, WsConn, WsMsg, WsNext, ask, host_header, next_typed,
+    open_checked, retry_countdown, short_text,
 };
 
 /// Certificates of TrueNAS servers are pinned in `~/.config/cefiro-terminal/truenas_known_hosts`.
@@ -729,6 +734,8 @@ pub fn connect_session_with_snapshot(target: TrueNasTarget, snapshot: Option<&[u
         use crate::session::{DownInfo, DownWait, set_down, set_down_wait};
         let mut last_size = GridSize { cols: 80, rows: 24 };
         let mut auto = crate::session::AutoRetry::new(target.vnc_options.auto_reconnect);
+        // Who is behind each attempt: the user, until a countdown runs out.
+        let mut attempt = Attempt::Asked;
         loop {
             crate::session::set_link(&remote.link, crate::session::LINK_CONNECTING);
             set_down(&down, None);
@@ -751,7 +758,7 @@ pub fn connect_session_with_snapshot(target: TrueNasTarget, snapshot: Option<&[u
                     let mut sz = sz_init;
                     // Closing the pane stops it wherever it is.
                     let res = tokio::select! {
-                        r = run_machine(&t, &y, &rm, &i, &stx, &krx, &rrx, &mut sz) => r,
+                        r = run_machine(&t, attempt, &y, &rm, &i, &stx, &krx, &rrx, &mut sz) => r,
                         _ = crate::remote::until_pane_gone(&krx) => Ok(()),
                     };
                     (res, sz)
@@ -784,7 +791,8 @@ pub fn connect_session_with_snapshot(target: TrueNasTarget, snapshot: Option<&[u
             if let Some(wait) = auto.after(up_for, may_retry) {
                 set_down(&down, Some(info.retry_in(wait)));
                 tty.info(&crate::session::auto_reconnect_hint(wait));
-                if crate::session::auto_reconnect_wait(&tty.keys, wait, up_for.is_none()).await {
+                if let Some(next) = retry_countdown(&tty.keys, wait, up_for.is_none()).await {
+                    attempt = next;
                     continue;
                 }
                 set_down_wait(&down, DownWait::Choice);
@@ -796,6 +804,7 @@ pub fn connect_session_with_snapshot(target: TrueNasTarget, snapshot: Option<&[u
             if !crate::session::wait_reconnect_choice_async(&tty.keys).await {
                 break;
             }
+            attempt = Attempt::Asked;
         }
     });
     session
@@ -879,6 +888,9 @@ struct Rpc<S> {
     /// Subscription events that arrived while waiting for an answer, kept
     /// for the live dashboard (`None`: dropped, as anywhere else).
     events: Option<Vec<Value>>,
+    /// Some of them didn't fit ([`MAX_STASHED_EVENTS`]): what they said is
+    /// only known by reading everything again.
+    events_lost: bool,
 }
 
 /// Methods a server version doesn't have, per route and version, so a
@@ -888,7 +900,8 @@ static MISSING: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<String, std::collections::HashSet<String>>>,
 > = std::sync::LazyLock::new(Default::default);
 
-/// Events kept while calls wait (beyond that, a full reload reconciles).
+/// Events kept while a call waits. Those beyond are dropped and noted
+/// ([`Rpc::events_lost`]), and the dashboard reads everything again.
 const MAX_STASHED_EVENTS: usize = 4096;
 
 /// What a subscription event says happened to an item.
@@ -984,6 +997,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Rpc<S> {
             route: String::new(),
             version: String::new(),
             events: None,
+            events_lost: false,
         };
         if flavor == Flavor::Legacy {
             let deadline = tokio::time::Instant::now() + CALL_TIMEOUT;
@@ -1148,10 +1162,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Rpc<S> {
             {
                 answers[i] = Some(r);
             } else if let Some(events) = &mut self.events
-                && events.len() < MAX_STASHED_EVENTS
                 && Event::of(&v).is_some()
             {
-                events.push(v);
+                if events.len() < MAX_STASHED_EVENTS {
+                    events.push(v);
+                } else {
+                    self.events_lost = true;
+                }
             }
         }
         Ok(answers.into_iter().flatten().collect())
@@ -1397,18 +1414,35 @@ fn login_ex_result(r: &Value) -> Result<Login> {
 }
 
 /// Sign in for a session, asking in the terminal for what's missing (the
-/// secret if none is saved, a one-time code). Returns a secret typed now,
-/// to save in the Keychain once it proved right.
+/// secret if none is saved, a one-time code). A saved secret that TrueNAS
+/// turns down is asked for again, and stays in the Keychain until one that
+/// works replaces it. Returns a secret typed now, to save in the Keychain
+/// once it proved right.
 async fn login_interactive(target: &TrueNasTarget, api: &mut ApiConn, tty: &Tty) -> Result<Option<String>> {
     let saved = crate::keychain::get_async(target.keychain_id.clone()).await;
     let user = target.user.trim();
     if user.is_empty() && target.auth == TrueNasAuth::Password {
         bail!("{}", tr!("The TrueNAS user is missing."));
     }
-    let mut newly_typed = None;
-    let secret = match saved.clone() {
-        Some(s) if !s.is_empty() => s,
-        _ => {
+    // As it is sent: a pasted API key may bring spaces around it.
+    let sent = |secret: String| match target.auth {
+        TrueNasAuth::ApiKey => secret.trim().to_string(),
+        TrueNasAuth::Password => secret,
+    };
+    let mut signed_in = None;
+    if let Some(secret) = saved.filter(|s| !s.is_empty()).map(&sent) {
+        match login(api, target.auth, user, &secret).await {
+            Ok(step) => signed_in = Some((step, secret, None)),
+            // Kept: the server may be the one that is wrong (a directory
+            // that is down or an account locked for a while answers the
+            // same). One that works replaces it.
+            Err(e) if e.is::<Rejected>() => tty.error(&e.to_string()),
+            Err(e) => return Err(e),
+        }
+    }
+    let (step, secret, newly_typed) = match signed_in {
+        Some(done) => done,
+        None => {
             let who = if user.is_empty() {
                 target.host.clone()
             } else {
@@ -1418,33 +1452,20 @@ async fn login_interactive(target: &TrueNasTarget, api: &mut ApiConn, tty: &Tty)
                 TrueNasAuth::ApiKey => tr!("TrueNAS API key for {}: ", who),
                 TrueNasAuth::Password => tr!("Password for {} on {}: ", user, target.host),
             };
-            let s = ask(tty, &prompt, false).await?;
-            newly_typed = Some(s.clone());
-            s
+            let typed = ask(tty, &prompt, false).await?;
+            let secret = sent(typed.clone());
+            let step = login(api, target.auth, user, &secret)
+                .await
+                .map_err(|e| match e.downcast::<Rejected>() {
+                    Ok(Rejected(why)) => Refused(why).into(),
+                    Err(e) => e,
+                })?;
+            (step, secret, Some(typed))
         }
     };
-    let secret = if target.auth == TrueNasAuth::ApiKey {
-        secret.trim()
-    } else {
-        secret.as_str()
-    };
-    let res = login(api, target.auth, user, secret).await;
-    // Only a secret TrueNAS turned down is forgotten: not one that met a
-    // dropped connection, a timeout or an account without API access.
-    if let Err(e) = &res
-        && e.downcast_ref::<Rejected>().is_some()
-        && saved.is_some()
-        && let Some(id) = &target.keychain_id
-    {
-        crate::keychain::forget(id);
-    }
-    let res = res.map_err(|e| match e.downcast::<Rejected>() {
-        Ok(Rejected(why)) => Refused(why).into(),
-        Err(e) => e,
-    });
-    if let Login::NeedsOtp = res? {
+    if let Login::NeedsOtp = step {
         let code = ask(tty, tr!("TrueNAS one-time code (2FA): "), true).await?;
-        login_otp(api, user, secret, &code).await?;
+        login_otp(api, user, &secret, &code).await?;
     }
     Ok(newly_typed)
 }
@@ -1978,6 +1999,22 @@ async fn wait_running<S: AsyncRead + AsyncWrite + Unpin>(
     wait_until(api, res, timeout, input, up, timed_out).await
 }
 
+/// [`wait_running`] for a console. `told`: this attempt told the machine to
+/// start; one that then doesn't get to run is a refusal, like a start that
+/// TrueNAS turns down: the pane says so and waits for the user.
+async fn wait_started<S: AsyncRead + AsyncWrite + Unpin>(
+    api: &mut Rpc<S>,
+    res: &TrueNasResource,
+    timeout: Duration,
+    input: Option<&flume::Receiver<Input>>,
+    told: bool,
+) -> Result<Option<TrueNasResource>> {
+    match wait_running(api, res, timeout, input).await {
+        Err(e) if told => Err(Refused(format!("{e:#}")).into()),
+        waited => waited,
+    }
+}
+
 /// Wait until `res` is no longer on its way down, and say how it ended up;
 /// `None` if the session was closed meanwhile.
 async fn wait_settled<S: AsyncRead + AsyncWrite + Unpin>(
@@ -2081,19 +2118,18 @@ fn is_loopback(addr: &str) -> bool {
     a.eq_ignore_ascii_case("localhost") || a.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
-/// Where to look for a display: the IP address it listens on, when it is a
-/// single one, and then the server's (the only one that works behind NAT).
+/// Where to look for a display: the server's address, the one the profile
+/// names and whose certificate was checked (and the only one that works
+/// behind NAT), and then the IP address the display listens on, when it is a
+/// single one and nothing answered at the server's. In that order: seen from
+/// this Mac's network, the display's own address may be another machine.
 fn display_hosts(bind: Option<&str>, host: &str) -> Vec<String> {
     let host = host.trim();
-    bind.map(str::trim)
-        .filter(|b| {
-            let ip = b.trim_start_matches('[').trim_end_matches(']');
-            ip.parse::<std::net::IpAddr>().is_ok() && !b.eq_ignore_ascii_case(host)
-        })
-        .into_iter()
-        .chain([host])
-        .map(String::from)
-        .collect()
+    let own = bind.map(str::trim).filter(|b| {
+        let ip = b.trim_start_matches('[').trim_end_matches(']');
+        ip.parse::<std::net::IpAddr>().is_ok() && !b.eq_ignore_ascii_case(host)
+    });
+    [host].into_iter().chain(own).map(String::from).collect()
 }
 
 /// A [`ListError`] as a console session reports it.
@@ -2125,9 +2161,29 @@ fn unreachable_display(res: &TrueNasResource, d: &Display) -> String {
     }
 }
 
-/// Connect to the port of display `d`: on the address it listens on, then the
-/// server's (the one that works behind NAT), through the gateway when there
-/// is one. Returns the address that worked too.
+/// What to warn of before opening display `kind` on its own port at `host`,
+/// where nothing encrypts it: all the way, or from the gateway on. Nothing
+/// for a loopback address, which no network carries.
+fn unencrypted_warning(kind: DisplayKind, host: &str, gateway: Option<&crate::gateway::Gateway>) -> Option<String> {
+    if is_loopback(host) {
+        return None;
+    }
+    Some(match gateway {
+        Some(gw) => tr!(
+            "Warning: {kind} doesn't encrypt traffic. From the gateway “{}” to the server it travels in the clear.",
+            gw.name,
+            kind = kind.label()
+        ),
+        None => tr!(
+            "Warning: {kind} doesn't encrypt screen or keyboard traffic. Use an SSH tunnel on untrusted networks.",
+            kind = kind.label()
+        ),
+    })
+}
+
+/// Connect to the port of display `d`: on the server's address, then the one
+/// it listens on ([`display_hosts`]), through the gateway when there is one.
+/// Returns the address that worked too.
 async fn open_port(
     target: &TrueNasTarget,
     res: &TrueNasResource,
@@ -2137,13 +2193,12 @@ async fn open_port(
     let gw = target.gateway.as_ref();
     let mut hosts = display_hosts(d.bind.as_deref(), &target.host).into_iter();
     let mut host = hosts.next().unwrap_or_default();
-    if gw.is_none() && !is_loopback(&host) {
-        tty.info(&tr!(
-            "Warning: {kind} doesn't encrypt screen or keyboard traffic. Use an SSH tunnel on untrusted networks.",
-            kind = d.kind.label()
-        ));
-    }
+    let mut warned = false;
     loop {
+        if !warned && let Some(warning) = unencrypted_warning(d.kind, &host, gw) {
+            tty.info(&warning);
+            warned = true;
+        }
         tty.info(&tr!(
             "Opening the {kind} display of “{}” ({}:{})…",
             res.name,
@@ -2209,13 +2264,14 @@ enum Route {
 }
 
 impl Route {
-    async fn web(api: &mut ApiConn, target: &TrueNasTarget, res: &TrueNasResource) -> Result<Route> {
+    /// The web display of the `kind` display of `res`.
+    async fn web(api: &mut ApiConn, target: &TrueNasTarget, res: &TrueNasResource, kind: DisplayKind) -> Result<Route> {
         let id: u64 = res.id.parse().map_err(|_| anyhow!("VM id {}", res.id))?;
         let hh = host_header(&target.host, target.port);
         let v = api
             .call("vm.get_display_web_uri", json!([id, hh, {"protocol": "HTTPS"}]))
             .await?;
-        let uri = web_uri_from(&v, &hh).map_err(list_err)?;
+        let uri = web_uri_from(&v, &hh, kind).map_err(list_err)?;
         Ok(Route::Web {
             path: display_ws_path(&uri)
                 .ok_or_else(|| anyhow!("{}", tr!("TrueNAS returned an untrusted display address.")))?,
@@ -2291,7 +2347,7 @@ async fn open_display(
             res.name,
             kind = kind
         ));
-        let web = Route::web(api, target, res).await?;
+        let web = Route::web(api, target, res, d.kind).await?;
         let stream = web.open(target, tty).await?;
         (web, stream)
     } else {
@@ -2336,10 +2392,12 @@ async fn open_display(
 
 /// One machine session: signs in, finds the machine, offers to start it,
 /// and opens a display or a text console (or follows the log of an app
-/// container).
+/// container). `attempt`: who is behind it; one nobody asked for doesn't
+/// start or resume the machine.
 #[allow(clippy::too_many_arguments)]
 async fn run_machine(
     target: &TrueNasTarget,
+    attempt: Attempt,
     tty: &Tty,
     remote: &Arc<Remote>,
     input: &flume::Receiver<Input>,
@@ -2393,31 +2451,39 @@ async fn run_machine(
     if let Some(r) = res.clone()
         && !r.running()
     {
+        // This attempt told it to start.
+        let mut told = false;
         if r.starting() {
             tty.info(&tr!("“{}” is starting; waiting for it…", r.name));
         } else {
             let paused = r.paused();
-            let should_start = if target.auto_start {
-                tty.info(&if paused {
-                    tr!("“{}” is paused; resuming it automatically…", r.name)
-                } else {
-                    tr!("“{}” is stopped; starting it automatically…", r.name)
-                });
-                true
-            } else {
-                let prompt = if paused {
-                    tr!("“{}” is paused. Resume it now? (y/N) ", r.name)
-                } else {
-                    tr!("“{}” is stopped. Start it now? (y/N) ", r.name)
-                };
-                let ans = tokio::select! {
-                    a = ask(tty, &prompt, true) => a?,
-                    _ = crate::remote::until_closed(input) => return Ok(()),
-                };
-                matches!(
-                    ans.trim().to_ascii_lowercase().as_str(),
-                    "y" | "yes" | "s" | "si" | "sí"
-                )
+            let should_start = match attempt.wake(target.auto_start) {
+                Wake::Alone => {
+                    tty.info(&if paused {
+                        tr!("“{}” is paused; resuming it automatically…", r.name)
+                    } else {
+                        tr!("“{}” is stopped; starting it automatically…", r.name)
+                    });
+                    true
+                }
+                Wake::Ask => {
+                    let prompt = if paused {
+                        tr!("“{}” is paused. Resume it now? (y/N) ", r.name)
+                    } else {
+                        tr!("“{}” is stopped. Start it now? (y/N) ", r.name)
+                    };
+                    let ans = tokio::select! {
+                        a = ask(tty, &prompt, true) => a?,
+                        _ = crate::remote::until_closed(input) => return Ok(()),
+                    };
+                    matches!(
+                        ans.trim().to_ascii_lowercase().as_str(),
+                        "y" | "yes" | "s" | "si" | "sí"
+                    )
+                }
+                // Reconnecting by itself sends no power action: the pane
+                // says how the machine is and waits for the user.
+                Wake::Never => false,
             };
             if !should_start {
                 let why = if paused {
@@ -2437,9 +2503,10 @@ async fn run_machine(
                 p = power(&mut api, &r, action) => p.map_err(|e| Refused(format!("{e:#}")))?,
                 _ = crate::remote::until_closed(input) => return Ok(()),
             }
+            told = true;
             tty.info(tr!("Waiting for the machine to start…"));
         }
-        match wait_running(&mut api, &r, START_TIMEOUT, Some(input)).await? {
+        match wait_started(&mut api, &r, START_TIMEOUT, Some(input), told).await? {
             Some(now) => res = Some(now),
             None => return Ok(()),
         }
@@ -2754,16 +2821,21 @@ fn log_container<'a>(res: &'a TrueNasResource, wanted: &str) -> Result<&'a AppCo
             .or_else(|| res.containers.iter().find(|c| c.service == wanted))
     };
     found.ok_or_else(|| {
-        let short = if wanted.len() > 12 { &wanted[..12] } else { wanted };
         anyhow!(
             "{}",
             tr!(
                 "Container {id} of “{app}” is gone (the app was redeployed or changed); open its logs again from the dashboard.",
-                id = short,
+                id = short_id(wanted),
                 app = res.name
             )
         )
     })
+}
+
+/// The first 12 characters of a container's id (or of the name it was asked
+/// for by), as Docker shortens them.
+fn short_id(id: &str) -> &str {
+    id.char_indices().nth(12).map_or(id, |(end, _)| &id[..end])
 }
 
 /// A piece of log as the terminal shows it: one line, `\r\n` ended.
@@ -2795,7 +2867,7 @@ async fn run_logs(
         bail!("{}", tr!("Logs are only for app containers."));
     }
     let c = log_container(res, &target.service)?.clone();
-    let short = if c.id.len() > 12 { &c.id[..12] } else { c.id.as_str() };
+    let short = short_id(&c.id);
     tty.info(&tr!(
         "Logs of {service} in “{app}” · container {id} · {image}",
         service = if c.service.is_empty() {
@@ -3123,6 +3195,17 @@ async fn follow(
             }
         }
         tokio::select! {
+            // More arrived than are kept: nobody knows what the rest said, so
+            // everything is read again.
+            _ = std::future::ready(()), if api.events_lost => {
+                api.events_lost = false;
+                if let Some(end) = reload(api, events).await {
+                    return end;
+                }
+                heard = tokio::time::Instant::now();
+                dirty.clear();
+                flush_at = None;
+            }
             msg = api.ws.read_msg() => match msg {
                 Ok(Some(WsMsg::Text(b) | WsMsg::Binary(b))) => {
                     heard = tokio::time::Instant::now();
@@ -3137,23 +3220,14 @@ async fn follow(
             cmd = commands.recv_async() => match cmd {
                 Err(_) => return Followed::Closed,
                 Ok(LiveCommand::Reload) => {
-                    let (started, before) = (std::time::Instant::now(), api.next_id);
-                    let Ok((snapshot, _)) = load(api).await else {
-                        return Followed::Lost;
-                    };
+                    if let Some(end) = reload(api, events).await {
+                        return end;
+                    }
                     heard = tokio::time::Instant::now();
                     // Events that arrived meanwhile are still read: their
                     // list may have been answered before the change.
                     dirty.clear();
                     flush_at = None;
-                    let ev = LiveEvent::Snapshot {
-                        snapshot,
-                        calls: (api.next_id - before) as usize,
-                        elapsed: started.elapsed(),
-                    };
-                    if events.send(ev).is_err() {
-                        return Followed::Closed;
-                    }
                 }
             },
             _ = tokio::time::sleep_until(flush_at.unwrap_or_else(tokio::time::Instant::now)), if flush_at.is_some() => {
@@ -3189,6 +3263,21 @@ async fn follow(
             }
         }
     }
+}
+
+/// Read everything again on `api` and pass it on. `Some` when following has
+/// to end.
+async fn reload(api: &mut ApiConn, events: &flume::Sender<LiveEvent>) -> Option<Followed> {
+    let (started, before) = (std::time::Instant::now(), api.next_id);
+    let Ok((snapshot, _)) = load(api).await else {
+        return Some(Followed::Lost);
+    };
+    let ev = LiveEvent::Snapshot {
+        snapshot,
+        calls: (api.next_id - before) as usize,
+        elapsed: started.elapsed(),
+    };
+    events.send(ev).is_err().then_some(Followed::Closed)
 }
 
 /// Take note of event `v`: a removal is passed on at once, a change waits
@@ -3447,26 +3536,52 @@ fn authority_host(authority: &str) -> Option<String> {
     }
 }
 
-/// The address in a `vm.get_display_web_uri` answer: `{uri, error}` (or,
-/// in older versions, a map of device id → `{uri, error}`).
-fn web_uri_from(v: &Value, host_header: &str) -> std::result::Result<String, ListError> {
+/// Which display the web display page at `uri` shows, when its name says so
+/// (noVNC's `vnc.html`, `spice_auto.html`).
+fn web_page_kind(uri: &str) -> Option<DisplayKind> {
+    let page = uri.split(['?', '#']).next().unwrap_or(uri);
+    let name = page.rsplit('/').next().unwrap_or(page).to_ascii_lowercase();
+    if name.starts_with("vnc") {
+        Some(DisplayKind::Vnc)
+    } else if name.starts_with("spice") {
+        Some(DisplayKind::Spice)
+    } else {
+        None
+    }
+}
+
+/// The address of the web display of a VM's `kind` display in a
+/// `vm.get_display_web_uri` answer: `{uri, error}` (or, in older versions, a
+/// map of device id → `{uri, error}`). TrueNAS answers for the VM, with the
+/// first of its displays that has one: the page of the other display is not
+/// taken for this one's.
+fn web_uri_from(v: &Value, host_header: &str, kind: DisplayKind) -> std::result::Result<String, ListError> {
     let entries: Vec<&Value> = if v.get("uri").is_some() || v.get("error").is_some() {
         vec![v]
     } else {
         v.as_object().map(|m| m.values().collect()).unwrap_or_default()
     };
-    let uri = entries
+    let mut uris = entries
         .iter()
-        .find_map(|o| o.get("uri").and_then(Value::as_str).filter(|u| !u.is_empty()));
+        .filter_map(|o| o.get("uri").and_then(Value::as_str).filter(|u| !u.is_empty()))
+        .peekable();
+    let has_pages = uris.peek().is_some();
+    let uri = uris.find(|u| web_page_kind(u).is_none_or(|shown| shown == kind));
     let error = entries
         .iter()
         .find_map(|o| o.get("error").and_then(Value::as_str).filter(|e| !e.is_empty()));
     let Some(u) = uri else {
-        return Err(ListError::Other(
+        // Only the other display's.
+        return Err(ListError::Other(if has_pages {
+            tr!(
+                "TrueNAS has no web display for the {kind} display of this VM.",
+                kind = kind.label()
+            )
+        } else {
             error
                 .map(String::from)
-                .unwrap_or_else(|| tr!("TrueNAS has no web display for this VM.").into()),
-        ));
+                .unwrap_or_else(|| tr!("TrueNAS has no web display for this VM.").into())
+        }));
     };
     if u.bytes().any(|b| b <= 0x20 || b == 0x7f) || u.contains('@') {
         return Err(ListError::Other(
@@ -3572,13 +3687,41 @@ mod tests {
     }
 
     #[test]
-    fn a_display_on_one_address_is_tried_there_first() {
-        assert_eq!(display_hosts(Some("10.0.5.2"), "nas.lan"), ["10.0.5.2", "nas.lan"]);
+    fn a_display_is_looked_for_at_the_server_before_its_own_address() {
+        assert_eq!(display_hosts(Some("10.0.5.2"), "nas.lan"), ["nas.lan", "10.0.5.2"]);
         assert_eq!(display_hosts(Some("10.0.5.2"), " 10.0.5.2 "), ["10.0.5.2"]);
-        assert_eq!(display_hosts(Some("fd00::2"), "nas.lan"), ["fd00::2", "nas.lan"]);
+        assert_eq!(display_hosts(Some("fd00::2"), "nas.lan"), ["nas.lan", "fd00::2"]);
         assert_eq!(display_hosts(None, "nas.lan"), ["nas.lan"]);
         // Only an address: the server does not get to name another host.
         assert_eq!(display_hosts(Some("evil.example"), "nas.lan"), ["nas.lan"]);
+    }
+
+    #[test]
+    fn an_unencrypted_display_is_warned_of_with_and_without_a_gateway() {
+        let direct = unencrypted_warning(DisplayKind::Vnc, "nas.lan", None).unwrap();
+        assert!(direct.contains("VNC") && direct.contains("SSH tunnel"), "{direct}");
+        let gw = crate::gateway::Gateway {
+            name: "office".into(),
+            ..crate::gateway::testing::socks5_gateway(1080)
+        };
+        let behind = unencrypted_warning(DisplayKind::Spice, "nas.lan", Some(&gw)).unwrap();
+        assert!(behind.contains("SPICE") && behind.contains("“office”"), "{behind}");
+        assert!(
+            behind.contains("in the clear") && !behind.contains("SSH tunnel"),
+            "{behind}"
+        );
+        // No network carries it.
+        assert_eq!(unencrypted_warning(DisplayKind::Vnc, "127.0.0.1", Some(&gw)), None);
+        assert_eq!(unencrypted_warning(DisplayKind::Vnc, "localhost", None), None);
+    }
+
+    #[test]
+    fn short_ids_are_cut_at_characters() {
+        assert_eq!(short_id("0123456789abcdef"), "0123456789ab");
+        assert_eq!(short_id("short"), "short");
+        // Twelve characters, whatever each one takes.
+        assert_eq!(short_id("контейнер-базы-данных"), "контейнер-ба");
+        assert_eq!(short_id("データベースのコンテナ"), "データベースのコンテナ");
     }
 
     #[test]
@@ -3838,19 +3981,51 @@ mod tests {
         assert!(e.not_authenticated() && !e.no_such_method());
 
         let uri = "https://nas:443/vm/display/7/spice_auto.html?path=vm/display/7/&autoconnect=1";
+        let spice = DisplayKind::Spice;
         assert_eq!(
-            web_uri_from(&json!({"error": null, "uri": uri}), "nas:443").unwrap(),
+            web_uri_from(&json!({"error": null, "uri": uri}), "nas:443", spice).unwrap(),
             uri
         );
         assert_eq!(
             web_uri_from(
                 &json!({"7": {"error": null, "uri": "/vm/display/7/spice_auto.html"}}),
-                "nas:443"
+                "nas:443",
+                spice
             )
             .unwrap(),
             "https://nas:443/vm/display/7/spice_auto.html"
         );
-        assert!(web_uri_from(&json!({"error": "no display", "uri": null}), "nas:443").is_err());
+        assert!(web_uri_from(&json!({"error": "no display", "uri": null}), "nas:443", spice).is_err());
+
+        // TrueNAS answers for the VM: the page of its other display isn't this one's.
+        assert_eq!(web_page_kind(uri), Some(spice));
+        assert_eq!(
+            web_page_kind("/vm/display/8/vnc.html?autoconnect=1"),
+            Some(DisplayKind::Vnc)
+        );
+        assert_eq!(web_page_kind("/vm/display/8/"), None);
+        let Err(ListError::Other(why)) = web_uri_from(&json!({"error": null, "uri": uri}), "nas:443", DisplayKind::Vnc)
+        else {
+            panic!("the SPICE page was taken for the VNC display");
+        };
+        assert!(why.contains("VNC"), "{why}");
+        let both = json!({
+            "7": {"error": null, "uri": "/vm/display/7/spice_auto.html"},
+            "8": {"error": null, "uri": "/vm/display/8/vnc.html"}
+        });
+        assert_eq!(
+            web_uri_from(&both, "nas:443", DisplayKind::Vnc).unwrap(),
+            "https://nas:443/vm/display/8/vnc.html"
+        );
+        assert_eq!(
+            web_uri_from(&both, "nas:443", spice).unwrap(),
+            "https://nas:443/vm/display/7/spice_auto.html"
+        );
+        // A page that doesn't say which one it shows is taken as before.
+        assert_eq!(
+            web_uri_from(&json!({"error": null, "uri": "/vm/display/9/"}), "nas:443", spice).unwrap(),
+            "https://nas:443/vm/display/9/"
+        );
 
         // Subscription-ended events treat JSON `error: null` as an empty reason.
         assert_eq!(
@@ -4395,6 +4570,8 @@ mod tests {
         delay: Duration,
         /// Connections taken so far.
         accepted: usize,
+        /// The only API key or password that signs in (`None`: any does).
+        secret: Option<&'static str>,
     }
 
     impl Nas {
@@ -4427,6 +4604,7 @@ mod tests {
                 stops_meanwhile: false,
                 delay: Duration::ZERO,
                 accepted: 0,
+                secret: None,
             }
         }
 
@@ -4474,10 +4652,23 @@ mod tests {
         nas.log
             .push(format!("call:{method}{}", if filter { "[filtered]" } else { "" }));
         match method {
-            "auth.login_ex" => Ok(json!({"response_type": "SUCCESS"})),
-            "auth.login_with_api_key" => Ok(json!(true)),
+            "auth.login_ex" => {
+                let given = &params[0];
+                let right = nas
+                    .secret
+                    .is_none_or(|s| given["api_key"] == s || given["password"] == s);
+                Ok(json!({"response_type": if right { "SUCCESS" } else { "AUTH_ERR" }}))
+            }
+            "auth.login_with_api_key" => Ok(json!(nas.secret.is_none_or(|s| params[0] == s))),
             "system.info" => Ok(json!({"hostname": "nas", "version": nas.version, "cores": 4})),
             "vm.query" => Ok(Value::Array(filtered(&nas.vms, params))),
+            // Told to start or resume: it runs from then on.
+            "vm.start" | "vm.resume" => {
+                for vm in nas.vms.iter_mut().filter(|vm| vm["id"] == params[0]) {
+                    vm["status"]["state"] = json!("RUNNING");
+                }
+                Ok(Value::Null)
+            }
             "app.query" => Ok(Value::Array(filtered(&nas.apps, params))),
             // Some versions take a subscription to a list they lack, others don't.
             "core.subscribe" if params[0] == "virt.instance.query" => Err(("ENOENT", "Not found", -32001)),
@@ -5007,7 +5198,7 @@ mod tests {
             let (stx, _srx) = flume::unbounded();
             let (_ktx, krx) = flume::unbounded();
             let tty = Tty::new(stx, krx);
-            let route = Route::web(&mut api, &target, &res).await.unwrap();
+            let route = Route::web(&mut api, &target, &res, DisplayKind::Vnc).await.unwrap();
             let mut stream = route.open(&target, &tty).await.unwrap();
             let mut banner = [0u8; 12];
             stream.read_exact(&mut banner).await.unwrap();
@@ -5046,7 +5237,15 @@ mod tests {
             let err = tokio::time::timeout(
                 Duration::from_secs(5),
                 run_machine(
-                    &target, &tty, &remote, &input, &screen_tx, &keys_rx, &resize_rx, &mut size,
+                    &target,
+                    Attempt::Asked,
+                    &tty,
+                    &remote,
+                    &input,
+                    &screen_tx,
+                    &keys_rx,
+                    &resize_rx,
+                    &mut size,
                 ),
             )
             .await
@@ -5095,7 +5294,15 @@ mod tests {
             let tty = Tty::new(screen_tx.clone(), keys_rx.clone());
             let mut size = GridSize { cols: 80, rows: 24 };
             let run = run_machine(
-                &target, &tty, &remote, &input, &screen_tx, &keys_rx, &resize_rx, &mut size,
+                &target,
+                Attempt::Asked,
+                &tty,
+                &remote,
+                &input,
+                &screen_tx,
+                &keys_rx,
+                &resize_rx,
+                &mut size,
             );
             let read = async {
                 let mut text = String::new();
@@ -5171,7 +5378,15 @@ mod tests {
                 let tty = Tty::new(screen_tx.clone(), keys_rx.clone());
                 let mut size = GridSize { cols: 80, rows: 24 };
                 run_machine(
-                    &target, &tty, &shown, &input, &screen_tx, &keys_rx, &resize_rx, &mut size,
+                    &target,
+                    Attempt::Asked,
+                    &tty,
+                    &shown,
+                    &input,
+                    &screen_tx,
+                    &keys_rx,
+                    &resize_rx,
+                    &mut size,
                 )
                 .await
             });
@@ -5198,6 +5413,199 @@ mod tests {
             assert_eq!(nas.lock().unwrap().closed, 1);
             remote.input.send(Input::Close).unwrap();
             run.await.unwrap().unwrap();
+        });
+    }
+
+    /// One attempt at the console `target` names, typing `typed` when asked:
+    /// how it ended (it leaves once its shell is up) and what it printed.
+    fn machine_attempt(target: &TrueNasTarget, attempt: Attempt, typed: &[&str]) -> (Result<()>, String) {
+        runtime().block_on(async {
+            let (screen_tx, screen_rx) = flume::unbounded();
+            let (keys_tx, keys_rx) = flume::unbounded();
+            let (_resize, resize_rx) = flume::unbounded();
+            let (wake, _woken) = flume::unbounded();
+            let (remote, input) = Remote::new(wake);
+            for line in typed {
+                keys_tx.send(format!("{line}\r").into_bytes()).unwrap();
+            }
+            let tty = Tty::new(screen_tx.clone(), keys_rx.clone());
+            let mut size = GridSize { cols: 80, rows: 24 };
+            let run = run_machine(
+                target, attempt, &tty, &remote, &input, &screen_tx, &keys_rx, &resize_rx, &mut size,
+            );
+            tokio::pin!(run);
+            let (mut keys, mut text) = (Some(keys_tx), String::new());
+            let ended = tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    tokio::select! {
+                        r = &mut run => break r,
+                        chunk = screen_rx.recv_async() => {
+                            text.push_str(&String::from_utf8_lossy(&chunk.unwrap()));
+                            if text.contains("login: ") {
+                                keys.take();
+                            }
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("the attempt didn't end");
+            text.extend(screen_rx.drain().map(|c| String::from_utf8_lossy(&c).into_owned()));
+            (ended, text)
+        })
+    }
+
+    #[test]
+    fn reconnecting_by_itself_never_starts_or_resumes_a_machine() {
+        let host = "nas-retry.test";
+        let mut off = Nas::new(false);
+        off.vms[0]["status"]["state"] = json!("STOPPED");
+        off.vms[1]["status"]["state"] = json!("SUSPENDED");
+        let (port, nas) = fake_nas(host, off);
+        let console = |machine: &str| TrueNasTarget {
+            mode: TrueNasMode::Machine,
+            machine: machine.into(),
+            auto_start: true,
+            ..nas_target(host, port)
+        };
+        let told = || {
+            let n = nas.lock().unwrap();
+            (n.calls("vm.start"), n.calls("vm.resume"))
+        };
+        // "Start automatically" is for an attempt the user asked for.
+        for (machine, how) in [("web", "is stopped"), ("db", "is paused")] {
+            let (ended, text) = machine_attempt(&console(machine), Attempt::Alone, &["1-key"]);
+            let e = ended.unwrap_err();
+            assert!(e.is::<Refused>() && format!("{e:#}").contains(how), "{e:#}\n{text}");
+            assert_eq!(told(), (0, 0), "{text}");
+        }
+        // The first one of a tab, or R: started, once.
+        let (ended, text) = machine_attempt(&console("web"), Attempt::Asked, &["1-key"]);
+        ended.unwrap();
+        assert!(text.contains("starting it automatically"), "{text}");
+        assert_eq!(told(), (1, 0));
+        let (ended, text) = machine_attempt(&console("db"), Attempt::Asked, &["1-key"]);
+        ended.unwrap();
+        assert!(text.contains("resuming it automatically"), "{text}");
+        assert_eq!(told(), (1, 1));
+        // Running: nothing to start, whoever is behind the attempt.
+        machine_attempt(&console("web"), Attempt::Alone, &["1-key"]).0.unwrap();
+        assert_eq!(told(), (1, 1));
+    }
+
+    #[test]
+    fn a_start_that_times_out_is_a_refusal_for_the_attempt_that_asked_for_it() {
+        let host = "nas-slow.test";
+        let mut off = Nas::new(false);
+        off.vms[0]["status"]["state"] = json!("STOPPED");
+        let (port, _nas) = fake_nas(host, off);
+        runtime().block_on(async {
+            let mut api = open_quiet(host, port, TrueNasAuth::ApiKey, "admin", "1-key", None)
+                .await
+                .unwrap();
+            let res = parse_vm(&json!({"id": 1, "name": "web", "status": {"state": "STOPPED"}})).unwrap();
+            // Told to start by this attempt: the next one must not tell it again by itself.
+            let e = wait_started(&mut api, &res, Duration::ZERO, None, true)
+                .await
+                .unwrap_err();
+            assert!(e.is::<Refused>(), "{e:#}");
+            assert!(format!("{e:#}").contains("Timed out waiting for the machine to start"));
+            // It was starting already: waiting for it again tells it nothing.
+            let e = wait_started(&mut api, &res, Duration::ZERO, None, false)
+                .await
+                .unwrap_err();
+            assert!(!e.is::<Refused>(), "{e:#}");
+        });
+    }
+
+    #[test]
+    fn a_refused_saved_secret_is_replaced_only_by_one_that_works() {
+        let host = "nas-saved.test";
+        let id = crate::profiles::new_id("nas-saved");
+        crate::keychain::set(&id, "old");
+        let mut strict = Nas::new(false);
+        strict.secret = Some("new");
+        let (port, _nas) = fake_nas(host, strict);
+        let target = TrueNasTarget {
+            mode: TrueNasMode::Machine,
+            resource: ResourceKind::Host,
+            keychain_id: Some(id.clone()),
+            ..nas_target(host, port)
+        };
+        // TrueNAS turns down the saved one: it is asked for, and stays saved.
+        let (ended, text) = machine_attempt(&target, Attempt::Asked, &["bad"]);
+        assert!(ended.unwrap_err().is::<Refused>(), "{text}");
+        assert!(text.contains("TrueNAS API key for admin@nas-saved.test: "), "{text}");
+        assert_eq!(crate::keychain::get(&id).as_deref(), Some("old"));
+        // One that works takes its place…
+        let (ended, text) = machine_attempt(&target, Attempt::Asked, &["new"]);
+        ended.unwrap();
+        assert!(text.contains("TrueNAS rejected the credentials."), "{text}");
+        assert_eq!(crate::keychain::get(&id).as_deref(), Some("new"));
+        // …and signs in by itself from then on.
+        let (ended, text) = machine_attempt(&target, Attempt::Asked, &[]);
+        ended.unwrap();
+        assert!(!text.contains("TrueNAS API key for"), "{text}");
+    }
+
+    #[test]
+    fn more_events_than_are_kept_read_everything_again() {
+        runtime().block_on(async {
+            // As many as are kept, and then one more, before the answer to a call.
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (sock, _) = listener.accept().await.unwrap();
+                let (_, _, mut ws) = accept_ws(sock).await;
+                let event = json!({"jsonrpc": "2.0", "method": "collection_update",
+                    "params": {"msg": "changed", "collection": "vm.query", "id": 1, "fields": {}}})
+                .to_string();
+                for extra in [0, 1] {
+                    let Ok(Some(WsMsg::Text(b))) = ws.read_msg().await else {
+                        panic!("expected a call");
+                    };
+                    let call: Value = serde_json::from_slice(&b).unwrap();
+                    for _ in 0..MAX_STASHED_EVENTS + extra {
+                        server_send_ws(&mut ws.stream, 0x01, event.as_bytes()).await;
+                    }
+                    let answer = json!({"jsonrpc": "2.0", "id": call["id"], "result": "pong"});
+                    server_send_ws(&mut ws.stream, 0x01, answer.to_string().as_bytes()).await;
+                }
+            });
+            let sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let ws = WsConn::connect(sock, "/api/current", &addr.to_string(), &[], None)
+                .await
+                .unwrap();
+            let mut api = Rpc::handshake(ws, Flavor::JsonRpc).await.unwrap();
+            for lost in [false, true] {
+                api.events = Some(Vec::new());
+                api.call("core.ping", json!([])).await.unwrap();
+                assert_eq!(api.events.as_ref().map(Vec::len), Some(MAX_STASHED_EVENTS));
+                assert_eq!(api.events_lost, lost);
+            }
+            server.await.unwrap();
+
+            // The dashboard then reads everything again, without being asked.
+            let host = "nas-flood.test";
+            let (port, nas) = fake_nas(host, Nas::new(false));
+            let mut api = open_quiet(host, port, TrueNasAuth::ApiKey, "admin", "1-key", None)
+                .await
+                .unwrap();
+            let (_, answered, mut subs) = load_live(&mut api).await.unwrap();
+            let lists = nas.lock().unwrap().calls("vm.query");
+            api.events_lost = true;
+            let (etx, erx) = flume::unbounded();
+            let (ctx, crx) = flume::unbounded();
+            let told = async {
+                let ev = next_event(&erx).await;
+                drop(ctx);
+                ev
+            };
+            let (end, ev) = tokio::join!(follow(&mut api, &mut subs, &answered, &etx, &crx), told);
+            assert!(matches!(ev, LiveEvent::Snapshot { .. }), "{ev:?}");
+            assert!(matches!(end, Followed::Closed));
+            assert!(!api.events_lost);
+            assert_eq!(nas.lock().unwrap().calls("vm.query"), lists + 1);
         });
     }
 

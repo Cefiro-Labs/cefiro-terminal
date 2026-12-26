@@ -13,7 +13,8 @@
 //! account asks for a one-time code, and [`Tunnel`], a listener on the Mac's
 //! loopback that relays a browser or viewer to a display through the route;
 //! and what the consoles of both share: [`Refused`] (they don't connect again
-//! by themselves) and [`Silence`] (a link that died without a word).
+//! by themselves), [`Attempt`] (who is behind each try: one nobody asked for
+//! never starts a machine) and [`Silence`] (a link that died without a word).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -72,6 +73,48 @@ pub async fn ask(tty: &Tty, prompt: &str, echo: bool) -> Result<String> {
     tty.read_line(prompt, echo)
         .await
         .map_err(|e| Refused(format!("{e:#}")).into())
+}
+
+/// Who is behind an attempt to open a console.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Attempt {
+    /// The user: the first one of a tab, or one asked for with R or Return.
+    Asked,
+    /// "Reconnect by itself", when its countdown ran out.
+    Alone,
+}
+
+/// What a console does about a machine it finds stopped or paused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Wake {
+    /// Start or resume it without asking: the profile says so.
+    Alone,
+    /// Ask first.
+    Ask,
+    /// Leave it as it is.
+    Never,
+}
+
+impl Attempt {
+    /// What to do about a machine that is not running, with the profile's
+    /// "Start automatically" on or off. A power action is a change on the
+    /// server: a retry nobody asked for never sends one, or a machine shut
+    /// down from inside would be turned back on every time.
+    pub(crate) fn wake(self, auto_start: bool) -> Wake {
+        match (auto_start, self) {
+            (false, _) => Wake::Ask,
+            (true, Attempt::Asked) => Wake::Alone,
+            (true, Attempt::Alone) => Wake::Never,
+        }
+    }
+}
+
+/// Wait out the countdown of "Reconnect by itself"
+/// ([`crate::session::auto_reconnect_asked`]): who is behind the attempt that
+/// follows, or `None` if the user cancelled it.
+pub(crate) async fn retry_countdown(keys: &flume::Receiver<Vec<u8>>, wait: Duration, trying: bool) -> Option<Attempt> {
+    let asked = crate::session::auto_reconnect_asked(keys, wait, trying).await?;
+    Some(if asked { Attempt::Asked } else { Attempt::Alone })
 }
 
 /// What a dashboard request ends in besides its answer: a [`ListError`], or
@@ -1580,6 +1623,9 @@ fn parse_frame(buf: &[u8]) -> Result<Option<Frame>> {
 /// display (VNC or SPICE).
 /// Splits `pump_end` and drains large server frames incrementally so frames over
 /// 128 KiB cannot deadlock full-duplex writes from `vnc-rs`.
+/// What the display's client writes is queued and goes out while the server's
+/// bytes are taken ([`WsConn::next`]), one piece at a time, so a server that
+/// reads nothing until its output is taken can't block both ends.
 /// Pings go with it (see [`Silence`]): the proxy in front of a display may
 /// close a connection that says nothing for a minute, as a still screen does.
 pub fn ws_into_byte_stream<S>(mut ws: WsConn<S>) -> WsBytes
@@ -1601,34 +1647,39 @@ where
         keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         keepalive.tick().await;
         loop {
+            // With a message still to hand over, no other is taken: only
+            // what is queued goes out.
+            let (taking, writing) = (to_client.is_empty(), !ws.idle());
             tokio::select! {
                 _ = keepalive.tick() => {
-                    let pinged = if ws.queue_ping() {
-                        ws.flush_out().await
-                    } else {
-                        Err(anyhow!("{}", tr!("The connection stopped answering.")))
-                    };
-                    if let Err(e) = pinged {
-                        let _ = broke.set(format!("{e:#}"));
+                    if !ws.queue_ping() {
+                        let _ = broke.set(tr!("The connection stopped answering.").to_string());
                         break;
                     }
                 }
-                msg = ws.read_msg(), if to_client.is_empty() => {
-                    match msg {
-                        Ok(Some(WsMsg::Binary(data) | WsMsg::Text(data))) => {
+                io = async {
+                    if taking {
+                        ws.next().await
+                    } else {
+                        ws.flush_out().await.map(|()| WsNext::Written)
+                    }
+                }, if taking || writing => {
+                    match io {
+                        Ok(WsNext::Msg(WsMsg::Binary(data) | WsMsg::Text(data))) => {
                             if !data.is_empty() {
                                 to_client = data;
                                 sent = 0;
                             }
                         }
-                        Ok(None) => break,
+                        Ok(WsNext::Written) => {}
+                        Ok(WsNext::Closed) => break,
                         Err(e) => {
                             let _ = broke.set(format!("{e:#}"));
                             break;
                         }
                     }
                 }
-                res = pump_w.write(&to_client[sent..]), if !to_client.is_empty() => {
+                res = pump_w.write(&to_client[sent..]), if !taking => {
                     match res {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
@@ -1640,18 +1691,14 @@ where
                         }
                     }
                 }
-                n = pump_r.read(&mut out_buf) => {
+                // The next piece, once the one before has left.
+                n = pump_r.read(&mut out_buf), if !writing => {
                     match n {
                         Ok(0) | Err(_) => {
                             ws.write_close().await;
                             break;
                         }
-                        Ok(n) => {
-                            if let Err(e) = ws.write_binary(&out_buf[..n]).await {
-                                let _ = broke.set(format!("{e:#}"));
-                                break;
-                            }
-                        }
+                        Ok(n) => ws.queue_binary(&out_buf[..n]),
                     }
                 }
             }
@@ -2333,6 +2380,80 @@ pub(crate) mod tests {
             .expect("full-duplex >128 KiB must not deadlock");
             assert!(server_got.iter().all(|&b| b == 0x55));
             assert!(client_got.iter().all(|&b| b == 0x42));
+        });
+    }
+
+    /// Both ends send more than the pipe holds, and the server reads nothing
+    /// until its output is taken.
+    #[test]
+    fn ws_byte_stream_reads_while_it_writes() {
+        const SIZE: usize = 300 * 1024;
+        runtime().block_on(async {
+            let (c, mut s) = tokio::io::duplex(1024);
+            let stream = ws_into_byte_stream(ws_over(c));
+            let srv = tokio::spawn(async move {
+                let mut frame = vec![0x82u8, 127];
+                frame.extend_from_slice(&(SIZE as u64).to_be_bytes());
+                frame.resize(frame.len() + SIZE, 0x42);
+                s.write_all(&frame).await.unwrap();
+                let (mut got, mut buf) = (0, Vec::new());
+                while got < SIZE {
+                    assert!(s.read_buf(&mut buf).await.unwrap() > 0);
+                    while let Some((_, opcode, payload, used)) = parse_frame(&buf).unwrap() {
+                        buf.drain(..used);
+                        assert!(opcode == 0x02 && payload.iter().all(|&b| b == 0x55));
+                        got += payload.len();
+                    }
+                }
+                got
+            });
+            let (mut from_server, mut to_server) = tokio::io::split(stream);
+            let typed = tokio::spawn(async move {
+                to_server.write_all(&vec![0x55u8; SIZE]).await.unwrap();
+                to_server
+            });
+            let both = async {
+                let mut shown = vec![0u8; SIZE];
+                from_server.read_exact(&mut shown).await.unwrap();
+                (shown, srv.await.unwrap(), typed.await.unwrap())
+            };
+            let (shown, got, _open) = tokio::time::timeout(Duration::from_secs(10), both)
+                .await
+                .expect("both ends waited for each other");
+            assert!(shown.iter().all(|&b| b == 0x42));
+            assert_eq!(got, SIZE);
+        });
+    }
+
+    #[test]
+    fn a_retry_nobody_asked_for_never_starts_a_machine() {
+        // "Start automatically" off: it asks, whoever is behind the attempt.
+        assert_eq!(Attempt::Asked.wake(false), Wake::Ask);
+        assert_eq!(Attempt::Alone.wake(false), Wake::Ask);
+        // On: only for the user.
+        assert_eq!(Attempt::Asked.wake(true), Wake::Alone);
+        assert_eq!(Attempt::Alone.wake(true), Wake::Never);
+
+        runtime().block_on(async {
+            let wait = Duration::from_millis(150);
+            let (keys, typed) = flume::unbounded::<Vec<u8>>();
+            // The countdown runs out: nobody asked.
+            assert_eq!(retry_countdown(&typed, wait, false).await, Some(Attempt::Alone));
+            // R or Return before it does: the user asked.
+            for key in [&b"r"[..], b"\r"] {
+                let (keys, key) = (keys.clone(), key.to_vec());
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    keys.send(key).unwrap();
+                });
+                assert_eq!(retry_countdown(&typed, wait, false).await, Some(Attempt::Asked));
+            }
+            // Esc cancels it.
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                keys.send(vec![0x1b]).unwrap();
+            });
+            assert_eq!(retry_countdown(&typed, wait, false).await, None);
         });
     }
 
