@@ -11,11 +11,19 @@
 //! - `{"op":"vmd_idle","id":GW,"idle_s":N}`: brings gateway `GW` down once it
 //!   has had no `connect` stream open for `N` seconds (0: never).
 //!
-//! With no gateway up and no connection for [`DaemonConfig::idle_exit`], it
-//! powers off and exits on its own. Only one daemon runs per user (a lock,
-//! `vmd.lock`, which holds its pid: [`lock_holder`]).
+//! A request the agent doesn't answer in time, or one over 1 MiB, gets an
+//! error from the daemon. A gateway is forgotten (its idle limit, what goes
+//! through it) only once it is out of the VM.
+//!
+//! With no connection and no gateway whose tunnel is up or coming up for
+//! [`DaemonConfig::idle_exit`], it powers off and exits on its own: a gateway
+//! that stays down that long ([`DownSince`]) doesn't keep the VM running,
+//! and nothing takes it down meanwhile, so the app still shows why it failed
+//! and a connection through it keeps its kill switch. Only one daemon runs
+//! per user (a lock, `vmd.lock`, which holds its pid: [`lock_holder`]).
 //! When the Mac wakes up or changes networks ([`Watch`]) it sets the VM's
-//! clock and asks the agent to renew every tunnel (`gw_kick`).
+//! clock and asks the agent to renew every tunnel (`gw_kick`), unless the
+//! network only gained addresses and every tunnel is up ([`only_added`]).
 
 pub use crate::bridge::same_user;
 use crate::bridge::{self, Dial};
@@ -189,6 +197,74 @@ fn down_gateways(list: &serde_json::Value) -> BTreeSet<String> {
         .collect()
 }
 
+/// Since when each gateway's tunnel has been down, as the idle check saw it.
+/// It tells a tunnel that dropped a moment ago, which may come back by
+/// itself or with the app's next attempt, from one nobody is bringing back.
+/// In time the Mac was awake ([`Instant`] stops while it sleeps): a tunnel
+/// that reads down on waking gets its time to reconnect.
+#[derive(Default)]
+struct DownSince(BTreeMap<String, Instant>);
+
+impl DownSince {
+    /// Takes the `gw_list` answer of `now` and returns how many gateways keep
+    /// the VM running: those whose tunnel is up or coming up, and those down
+    /// for less than `grace`. `None` if the answer has no list.
+    fn holding(&mut self, list: &serde_json::Value, now: Instant, grace: Duration) -> Option<usize> {
+        let listed = list["gateways"].as_array()?.len();
+        let down = down_gateways(list);
+        self.0.retain(|id, _| down.contains(id));
+        for id in down {
+            self.0.entry(id).or_insert(now);
+        }
+        let given_up = self
+            .0
+            .values()
+            .filter(|since| now.duration_since(**since) >= grace)
+            .count();
+        Some(listed.saturating_sub(given_up))
+    }
+}
+
+/// Whether every gateway of a `gw_list` answer has its tunnel up.
+fn all_up(list: &serde_json::Value) -> bool {
+    list["gateways"]
+        .as_array()
+        .is_some_and(|gateways| gateways.iter().all(|g| g["state"] == "up"))
+}
+
+/// Whether the VM still has gateway `id`; `None` if its agent doesn't say.
+fn listed(dial: &Dial, id: &str) -> Option<bool> {
+    let list = bridge::request_timeout(dial, &serde_json::json!({ "op": "gw_list" }), Duration::from_secs(5)).ok()?;
+    Some(list["gateways"].as_array()?.iter().any(|g| g["id"] == id))
+}
+
+/// The answer for a client whose request the agent didn't take or answer.
+fn no_answer(e: &std::io::Error) -> String {
+    serde_json::json!({ "ok": false, "error": msg!("the VM doesn't answer: {e}") }).to_string()
+}
+
+/// Sends the request `line` to the agent and waits up to `wait` for its
+/// answer. `Err` is the answer for the client when the agent gave none.
+fn ask_agent(dial: &Dial, line: &str, wait: Duration) -> Result<String, String> {
+    use std::io::{ErrorKind, Write};
+    let mut agent = dial().map_err(|e| no_answer(&e))?;
+    writeln!(agent, "{line}").map_err(|e| no_answer(&e))?;
+    let _ = agent.set_read_timeout(Some(wait));
+    bridge::read_line_unbuffered(&mut agent).map_err(|e| match e.kind() {
+        // What a read that ran out of time gives.
+        ErrorKind::WouldBlock | ErrorKind::TimedOut => {
+            let secs = wait.as_secs();
+            serde_json::json!({ "ok": false, "error": msg!("the VM didn't answer in {secs} s") }).to_string()
+        }
+        _ => no_answer(&e),
+    })
+}
+
+/// Whether the agent's answer `reply` says the request was done.
+fn answered_ok(reply: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(reply).is_ok_and(|v| v["ok"] == true)
+}
+
 /// Registers in [`PARENTS`] the gateway a new one goes out through, before
 /// the agent creates it: idle expiry then leaves the parent alone without
 /// anybody holding its transition for as long as the child takes to come up.
@@ -353,8 +429,20 @@ pub fn serve(
             let _guard = guard;
             let mut client = client;
             let _ = client.set_read_timeout(Some(Duration::from_secs(30)));
-            let Ok(line) = bridge::read_line_unbuffered(&mut client) else {
-                return;
+            let line = match bridge::read_line_unbuffered(&mut client) {
+                Ok(line) => line,
+                Err(e) => {
+                    // Told once the rest of the line is read: the app is still writing it.
+                    if bridge::too_long(&e) {
+                        bridge::skip_line(&mut client);
+                        let _ = writeln!(
+                            client,
+                            "{}",
+                            serde_json::json!({ "ok": false, "error": msg!("request too long") })
+                        );
+                    }
+                    return;
+                }
             };
             let _ = client.set_read_timeout(None);
             let req = serde_json::from_str::<serde_json::Value>(&line).unwrap_or_default();
@@ -398,26 +486,16 @@ pub fn serve(
                         .iter()
                         .map(|g| g.lock().unwrap_or_else(|e| e.into_inner()))
                         .collect();
-                    if let Some(id) = req["id"].as_str() {
+                    let reply = ask_agent(&dial, &line, Duration::from_secs(30));
+                    // Forgotten once it is out of the VM: the agent took it down, or doesn't
+                    // have it. After an error or no answer it may still be there, with its
+                    // idle limit and whatever goes out through it.
+                    if let Some(id) = req["id"].as_str()
+                        && (reply.as_deref().is_ok_and(answered_ok) || listed(&dial, id) == Some(false))
+                    {
                         forget(id);
                     }
-                    match dial() {
-                        Ok(mut agent) => {
-                            if writeln!(agent, "{line}").is_ok() {
-                                let _ = agent.set_read_timeout(Some(Duration::from_secs(30)));
-                                if let Ok(reply) = bridge::read_line_unbuffered(&mut agent) {
-                                    let _ = writeln!(client, "{reply}");
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            let _ = writeln!(
-                                client,
-                                "{}",
-                                serde_json::json!({"ok": false, "error": msg!("the VM doesn't answer: {e}")})
-                            );
-                        }
-                    }
+                    let _ = writeln!(client, "{}", reply.unwrap_or_else(|e| e));
                 }
                 Some("gw_up") => {
                     // Lock `id` and `parent` (if any) in canonical order so `expire_idle_gateways`
@@ -438,44 +516,24 @@ pub fn serve(
                         .collect();
                     let nested = Nested::register(id, parent);
                     guards.retain(|(own, _)| *own);
-                    match dial() {
-                        Ok(mut agent) => {
-                            if writeln!(agent, "{line}").is_ok() {
-                                let _ = agent.set_read_timeout(Some(Duration::from_secs(60)));
-                                if let Ok(reply) = bridge::read_line_unbuffered(&mut agent) {
-                                    if serde_json::from_str::<serde_json::Value>(&reply).is_ok_and(|v| v["ok"] == true)
-                                    {
-                                        uses().remove(id);
-                                        nested.keep();
-                                    } else {
-                                        drop(nested);
-                                    }
-                                    let _ = writeln!(client, "{reply}");
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            drop(nested);
-                            let _ = writeln!(
-                                client,
-                                "{}",
-                                serde_json::json!({"ok": false, "error": msg!("the VM doesn't answer: {e}")})
-                            );
-                        }
+                    let reply = ask_agent(&dial, &line, Duration::from_secs(60));
+                    if reply.as_deref().is_ok_and(answered_ok) {
+                        uses().remove(id);
+                        nested.keep();
+                    } else {
+                        drop(nested);
                     }
+                    let _ = writeln!(client, "{}", reply.unwrap_or_else(|e| e));
                 }
                 _ => match dial() {
-                    Ok(mut agent) => {
-                        if writeln!(agent, "{line}").is_ok() {
-                            bridge::pipe(agent, client);
+                    Ok(mut agent) => match writeln!(agent, "{line}") {
+                        Ok(()) => bridge::pipe(agent, client),
+                        Err(e) => {
+                            let _ = writeln!(client, "{}", no_answer(&e));
                         }
-                    }
+                    },
                     Err(e) => {
-                        let _ = writeln!(
-                            client,
-                            "{}",
-                            serde_json::json!({"ok": false, "error": msg!("the VM doesn't answer: {e}")})
-                        );
+                        let _ = writeln!(client, "{}", no_answer(&e));
                     }
                 },
             }
@@ -650,12 +708,43 @@ fn signature_of(addrs: &[(String, IpAddr)]) -> String {
     out.into_iter().collect::<Vec<_>>().join(" ")
 }
 
+/// The address the Mac's traffic to the Internet leaves from, or `None`
+/// without a route there. Connecting a UDP socket sends nothing: the kernel
+/// only picks the route and, with it, the local address.
+fn internet_source() -> Option<IpAddr> {
+    let socket = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    // TEST-NET-1 (RFC 5737): routed like any public address.
+    socket.connect((Ipv4Addr::new(192, 0, 2, 1), 9)).ok()?;
+    let ip = socket.local_addr().ok()?.ip();
+    (!ip.is_unspecified() && !ip.is_loopback()).then_some(ip)
+}
+
+/// Whether the network went from `old` to `new` ([`signature_of`]) only by
+/// gaining addresses, with the traffic to the Internet leaving from the same
+/// one before and after (`source`, [`internet_source`]). Every address a
+/// tunnel was using is then still there, and so is its way out: joining a
+/// Wi-Fi with the cable plugged in. Losing an address, another way out or
+/// not knowing it are changes for every tunnel.
+fn only_added(old: &str, new: &str, source: (Option<IpAddr>, Option<IpAddr>)) -> bool {
+    old.split(' ').all(|addr| new.split(' ').any(|a| a == addr)) && source.0.is_some() && source.0 == source.1
+}
+
+/// What [`Watch::check`] noticed.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Change {
+    /// What happened, for the log.
+    pub(crate) why: String,
+    /// The network only gained addresses ([`only_added`]).
+    pub(crate) only_added: bool,
+}
+
 /// Notices the Mac waking up (the wall clock jumps ahead of the monotonic
 /// one, which stops while asleep) and network changes.
 pub(crate) struct Watch {
     wall: std::time::SystemTime,
     mono: Instant,
     net: String,
+    source: Option<IpAddr>,
 }
 
 impl Watch {
@@ -664,31 +753,38 @@ impl Watch {
             wall: std::time::SystemTime::now(),
             mono: Instant::now(),
             net: network_signature(),
+            source: internet_source(),
         }
     }
 
     /// What changed since the last call, if anything.
-    pub(crate) fn check(&mut self) -> Option<String> {
+    pub(crate) fn check(&mut self) -> Option<Change> {
         let (wall, mono) = (std::time::SystemTime::now(), Instant::now());
         let slept = wall
             .duration_since(self.wall)
             .unwrap_or_default()
             .saturating_sub(mono.duration_since(self.mono));
-        let net = network_signature();
-        let why = if slept > Duration::from_secs(10) {
-            Some(msg!("the Mac slept {} s", slept.as_secs()))
+        let (net, source) = (network_signature(), internet_source());
+        let change = if slept > Duration::from_secs(10) {
+            Some(Change {
+                why: msg!("the Mac slept {} s", slept.as_secs()),
+                only_added: false,
+            })
         } else if net != self.net {
             let now = if net.is_empty() {
                 msg!("no network")
             } else {
                 net.clone()
             };
-            Some(msg!("the Mac's network changed ({now})"))
+            Some(Change {
+                why: msg!("the Mac's network changed ({now})"),
+                only_added: only_added(&self.net, &net, (self.source, source)),
+            })
         } else {
             None
         };
-        (self.wall, self.mono, self.net) = (wall, mono, net);
-        why
+        (self.wall, self.mono, self.net, self.source) = (wall, mono, net, source);
+        change
     }
 }
 
@@ -721,17 +817,20 @@ fn expire_idle_gateways(dial: &Dial) {
         if !still_idle {
             continue;
         }
-        if bridge::request_timeout(
+        let taken_down = bridge::request_timeout(
             dial,
             &serde_json::json!({ "op": "gw_down", "id": id }),
             Duration::from_secs(10),
         )
-        .is_ok()
-        {
+        .is_ok();
+        // One the agent no longer has is forgotten too, instead of asking every minute.
+        if taken_down || listed(dial, &id) == Some(false) {
             let idle = uses().get(&id).filter(|e| e.active == 0).map(|e| e.idle_s / 60);
             if let Some(mins) = idle {
                 forget(&id);
-                log(&msg!("{id}: {mins} min without connections, disconnected"));
+                if taken_down {
+                    log(&msg!("{id}: {mins} min without connections, disconnected"));
+                }
             }
         }
     }
@@ -832,6 +931,7 @@ pub fn run(cfg: DaemonConfig) -> Result<(), String> {
 
     let mut last_tick = Instant::now();
     let mut watch = Watch::new();
+    let mut down_since = DownSince::default();
     while !STOP.load(Ordering::Relaxed) && machine.is_running() {
         std::thread::sleep(Duration::from_secs(2));
         if let Some(console) = &opts.console {
@@ -841,16 +941,24 @@ pub fn run(cfg: DaemonConfig) -> Result<(), String> {
             log(&msg!("gvproxy ended unexpectedly; stopping the VM"));
             break;
         }
-        if let Some(why) = watch.check() {
+        if let Some(Change { why, only_added }) = watch.check() {
             // Right time first (TLS, TOTP), disconnect gateways that expired during
             // sleep before kicking the remaining live ones.
             set_time(&dial);
             expire_idle_gateways(&dial);
-            let kicked =
-                bridge::request_timeout(&dial, &serde_json::json!({ "op": "gw_kick" }), Duration::from_secs(10))
-                    .map(|r| r["kicked"].as_array().map_or(0, Vec::len))
-                    .unwrap_or(0);
-            log(&msg!("{why}: clock set and {kicked} tunnels renewed"));
+            // A network that was only added can help a tunnel that isn't up. One that is up
+            // lost nothing, and renewing it would cut it for a moment, or for good if its
+            // VPN asks for a code again.
+            let list = serde_json::json!({ "op": "gw_list" });
+            if only_added && bridge::request_timeout(&dial, &list, Duration::from_secs(5)).is_ok_and(|l| all_up(&l)) {
+                log(&msg!("{why}: clock set, every tunnel is up and stays as it is"));
+            } else {
+                let kicked =
+                    bridge::request_timeout(&dial, &serde_json::json!({ "op": "gw_kick" }), Duration::from_secs(10))
+                        .map(|r| r["kicked"].as_array().map_or(0, Vec::len))
+                        .unwrap_or(0);
+                log(&msg!("{why}: clock set and {kicked} tunnels renewed"));
+            }
         }
         // After the Mac sleeps the guest clock is behind: TLS and TOTP need it right.
         if last_tick.elapsed() > Duration::from_secs(60) {
@@ -861,14 +969,22 @@ pub fn run(cfg: DaemonConfig) -> Result<(), String> {
             if any_active {
                 LAST_USE.store(now_secs(), Ordering::Relaxed);
             }
-            // Only treat the VM as empty when `gw_list` genuinely succeeded with 0 gateways.
-            let gateways =
-                bridge::request_timeout(&dial, &serde_json::json!({ "op": "gw_list" }), Duration::from_secs(5))
-                    .ok()
-                    .and_then(|r| r["gateways"].as_array().map(Vec::len));
+            // Only treat the VM as empty when `gw_list` genuinely succeeded, with no gateway
+            // or only ones whose tunnel stayed down all that time.
+            let list =
+                bridge::request_timeout(&dial, &serde_json::json!({ "op": "gw_list" }), Duration::from_secs(5)).ok();
+            let holding = list
+                .as_ref()
+                .and_then(|l| down_since.holding(l, Instant::now(), cfg.idle_exit));
             let idle = now_secs().saturating_sub(LAST_USE.load(Ordering::Relaxed));
-            if gateways == Some(0) && !any_active && idle > cfg.idle_exit.as_secs() {
-                log(&msg!("no gateways or connections for {idle} s: shutting down"));
+            if holding == Some(0) && !any_active && idle > cfg.idle_exit.as_secs() {
+                if list.is_some_and(|l| down_gateways(&l).is_empty()) {
+                    log(&msg!("no gateways or connections for {idle} s: shutting down"));
+                } else {
+                    log(&msg!(
+                        "no connections for {idle} s and every gateway down: shutting down"
+                    ));
+                }
                 break;
             }
         }
@@ -907,9 +1023,182 @@ mod tests {
         assert!(!network_signature().contains("lo="));
         assert_eq!(w.check(), None);
         w.net = "en0=10.9.9.9".into();
-        assert!(w.check().unwrap().contains("Mac's network"));
+        assert!(w.check().unwrap().why.contains("Mac's network"));
         w.wall -= Duration::from_secs(3600);
-        assert!(w.check().unwrap().contains("slept"));
+        let woke = w.check().unwrap();
+        assert!(woke.why.contains("slept") && !woke.only_added);
+    }
+
+    #[test]
+    fn a_network_that_is_only_added_is_told_apart() {
+        let ip = |s: &str| Some(s.parse::<IpAddr>().unwrap());
+        let (cable, wifi) = (ip("10.0.0.5"), ip("192.168.1.20"));
+        // Joining a Wi-Fi with the cable plugged in: nothing a tunnel used is gone.
+        assert!(only_added(
+            "en7=10.0.0.5",
+            "en0=192.168.1.20 en7=10.0.0.5",
+            (cable, cable)
+        ));
+        // The Wi-Fi comes first on this Mac: the way out moved.
+        assert!(!only_added(
+            "en7=10.0.0.5",
+            "en0=192.168.1.20 en7=10.0.0.5",
+            (cable, wifi)
+        ));
+        // Leaving a network, or another address on the same one.
+        assert!(!only_added(
+            "en0=192.168.1.20 en7=10.0.0.5",
+            "en7=10.0.0.5",
+            (cable, cable)
+        ));
+        assert!(!only_added("en7=10.0.0.5", "en7=10.0.0.9", (cable, ip("10.0.0.9"))));
+        assert!(
+            !only_added("en0=192.168.1.20", "en0=192.168.1.2", (wifi, wifi)),
+            "no prefixes"
+        );
+        // From no network, or with no way to know where the traffic leaves from.
+        assert!(!only_added("", "en0=192.168.1.20", (None, wifi)));
+        assert!(!only_added(
+            "en7=10.0.0.5",
+            "en0=192.168.1.20 en7=10.0.0.5",
+            (None, None)
+        ));
+
+        let list = |states: &[&str]| {
+            let gateways: Vec<_> = states.iter().map(|s| serde_json::json!({ "state": s })).collect();
+            serde_json::json!({ "ok": true, "gateways": gateways })
+        };
+        assert!(all_up(&list(&["up", "up"])) && all_up(&list(&[])));
+        assert!(!all_up(&list(&["up", "connecting (no handshake)"])));
+        assert!(!all_up(&list(&["down (pid 7 exited)"])));
+        assert!(!all_up(&serde_json::json!({ "ok": true })), "no list, nothing known");
+    }
+
+    #[test]
+    fn a_gateway_that_stays_down_does_not_keep_the_vm() {
+        let list = |states: &[(&str, &str)]| {
+            let gateways: Vec<_> = states
+                .iter()
+                .map(|(id, state)| serde_json::json!({ "id": id, "state": state }))
+                .collect();
+            serde_json::json!({ "ok": true, "gateways": gateways })
+        };
+        let grace = Duration::from_secs(600);
+        let start = Instant::now();
+        let at = |secs: u64| start + Duration::from_secs(secs);
+        let mut seen = DownSince::default();
+        // It never came up (a refused password): it stays for the next attempt,
+        // and to show why, but not for good.
+        let failed = list(&[("a", "down (pid 7 exited)")]);
+        assert_eq!(seen.holding(&failed, at(0), grace), Some(1));
+        assert_eq!(seen.holding(&failed, at(540), grace), Some(1));
+        assert_eq!(seen.holding(&failed, at(600), grace), Some(0));
+        // Tried again: while it comes up it counts, and if it fails its time starts over.
+        assert_eq!(seen.holding(&list(&[("a", "starting")]), at(660), grace), Some(1));
+        assert_eq!(seen.holding(&failed, at(720), grace), Some(1));
+        assert_eq!(seen.holding(&failed, at(1320), grace), Some(0));
+        // It was up and dropped: it has that long to come back, as WireGuard does by itself.
+        let mut seen = DownSince::default();
+        let dropped = list(&[("a", "down (last handshake 200 s ago)"), ("b", "up")]);
+        assert_eq!(seen.holding(&list(&[("a", "up"), ("b", "up")]), at(0), grace), Some(2));
+        assert_eq!(seen.holding(&dropped, at(60), grace), Some(2));
+        assert_eq!(
+            seen.holding(&list(&[("a", "up"), ("b", "up")]), at(120), grace),
+            Some(2)
+        );
+        assert_eq!(seen.holding(&dropped, at(180), grace), Some(2));
+        // Down for good, it leaves the VM to the one that is up.
+        assert_eq!(seen.holding(&dropped, at(780), grace), Some(1));
+        assert_eq!(seen.holding(&list(&[("a", "down (no wg0)")]), at(840), grace), Some(0));
+        assert_eq!(seen.holding(&list(&[]), at(900), grace), Some(0));
+        // An answer without the list says nothing.
+        assert_eq!(seen.holding(&serde_json::json!({ "ok": true }), at(900), grace), None);
+    }
+
+    /// An agent that has the gateways `kept` and `silent`: it refuses to take
+    /// any down, and closes without an answer when asked about the second.
+    fn stubborn_agent() -> Dial {
+        Arc::new(|| {
+            let (ours, theirs) = UnixStream::pair()?;
+            std::thread::spawn(move || {
+                let mut s = theirs;
+                let Ok(line) = bridge::read_line_unbuffered(&mut s) else {
+                    return;
+                };
+                let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let answer = match (req["op"].as_str(), req["id"].as_str()) {
+                    (Some("gw_list"), _) => serde_json::json!({ "ok": true, "gateways": [
+                        { "id": "kept", "state": "up" },
+                        { "id": "silent", "state": "up" },
+                    ]}),
+                    (Some("gw_down" | "gw_up"), Some("silent")) => return,
+                    (Some("gw_down"), Some(id)) => {
+                        serde_json::json!({ "ok": false, "error": format!("can't take {id} down") })
+                    }
+                    _ => serde_json::json!({ "ok": true }),
+                };
+                let _ = writeln!(s, "{answer}");
+            });
+            Ok(ours)
+        })
+    }
+
+    #[test]
+    fn a_gateway_is_forgotten_only_once_it_is_out_of_the_vm() {
+        let _test = DAEMON_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("cefiro-terminal-vmd-down-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = control_path(&dir);
+        let _ = std::fs::remove_file(&path);
+        let l = UnixListener::bind(&path).unwrap();
+        std::thread::spawn(move || serve(l, stubborn_agent(), Arc::new(|| serde_json::json!({}))));
+        let ask = |line: &str| {
+            let mut s = UnixStream::connect(&path).unwrap();
+            writeln!(s, "{line}").unwrap();
+            let mut r = String::new();
+            BufReader::new(s).read_line(&mut r).unwrap();
+            serde_json::from_str::<serde_json::Value>(&r).unwrap()
+        };
+        for id in ["kept", "silent", "gone"] {
+            assert_eq!(
+                ask(&format!(r#"{{"op":"vmd_idle","id":"{id}","idle_s":900}}"#))["ok"],
+                true
+            );
+            parents().insert(format!("in-{id}"), id.to_string());
+        }
+        let known = |id: &str| uses().contains_key(id) && parents().contains_key(&format!("in-{id}"));
+        // The agent refuses: the gateway is still there, with its idle limit.
+        let refused = ask(r#"{"op":"gw_down","id":"kept"}"#);
+        assert_eq!(refused["error"], "can't take kept down");
+        assert!(known("kept"));
+        // It never answers: the client is told, and nothing is forgotten.
+        let unanswered = ask(r#"{"op":"gw_down","id":"silent"}"#);
+        assert_eq!(unanswered["ok"], false);
+        assert!(
+            unanswered["error"].as_str().unwrap().contains("doesn't answer"),
+            "{unanswered}"
+        );
+        assert!(known("silent"));
+        // An error for one the VM doesn't have: nothing is left to know.
+        assert_eq!(ask(r#"{"op":"gw_down","id":"gone"}"#)["ok"], false);
+        assert!(!uses().contains_key("gone") && !parents().contains_key("in-gone"));
+        // The same for a `gw_up` with no answer, and for a request that is too long.
+        let unanswered = ask(r#"{"op":"gw_up","id":"silent","parent":"kept"}"#);
+        assert!(
+            unanswered["error"].as_str().unwrap().contains("doesn't answer"),
+            "{unanswered}"
+        );
+        assert!(!parents().contains_key("silent"), "it never came up");
+        let long = ask(&format!(
+            r#"{{"op":"gw_up","id":"big","pad":"{}"}}"#,
+            "x".repeat(1 << 20)
+        ));
+        assert_eq!(long["ok"], false);
+        assert_eq!(long["error"], "request too long");
+        for id in ["kept", "silent"] {
+            forget(id);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
