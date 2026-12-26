@@ -19,7 +19,13 @@
 //! What fails in a folder, or before anything was copied, can be retried.
 //! A file transfer that stops part-way keeps what it copied ([`Partial`]) and
 //! resumes on the same host and route once that part checks out against the
-//! source; the destination is only replaced by a complete copy.
+//! source; the destination is only replaced by a complete copy. Nothing can
+//! resume a download once the app quits, so its temporary copy goes then
+//! ([`remove_parts`]).
+//!
+//! A row carries the folder it was listed in ([`Entry::remote`]): what a menu
+//! or a question does goes to the path the user saw, whatever folder is
+//! listed by the time it is answered.
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -182,13 +188,64 @@ async fn on_tokio<T: Send + 'static>(f: impl std::future::Future<Output = T> + S
     rx.await.expect("tokio task dropped")
 }
 
+/// A row of a listed folder.
 #[derive(Clone)]
 struct Entry {
+    /// The folder it was listed in. Whatever is done with a row goes to
+    /// [`Self::remote`] and never to the folder listed by then: a menu or a
+    /// question can stay open while another folder loads.
+    dir: Arc<str>,
     name: String,
     is_dir: bool,
     is_link: bool,
     size: u64,
     mode: Option<u32>,
+}
+
+impl Entry {
+    /// Its path on the server.
+    fn remote(&self) -> String {
+        join_remote(&self.dir, &self.name)
+    }
+}
+
+/// The folder `path` leads to (symbolic links and ".." resolved) and its
+/// rows, folders first.
+async fn read_entries(sftp: &SftpSession, path: String, cancel: &Cancel) -> Result<(String, Vec<Entry>), String> {
+    let path = sftp.canonicalize(path).await.map_err(|e| e.to_string())?;
+    cancel.check()?;
+    let rd = sftp.read_dir(&path).await.map_err(|e| e.to_string())?;
+    cancel.check()?;
+    let dir: Arc<str> = path.as_str().into();
+    let mut v: Vec<Entry> = rd
+        .into_iter()
+        .map(|(name, m)| Entry {
+            dir: dir.clone(),
+            name,
+            is_dir: m.is_dir(),
+            is_link: m.is_symlink(),
+            size: m.len(),
+            mode: m.permissions,
+        })
+        .collect();
+    v.sort_by_cached_key(|e| (!e.is_dir, e.name.to_lowercase()));
+    Ok((path, v))
+}
+
+/// Delete each of `entries` where it was listed (a folder with all it
+/// holds), and say how each went, by name.
+async fn delete_entries(sftp: &SftpSession, entries: Vec<Entry>) -> Vec<(String, Result<(), String>)> {
+    let mut out = Vec::with_capacity(entries.len());
+    for e in entries {
+        let remote = e.remote();
+        let r = if e.is_dir {
+            remove_dir_all(sftp, &remote).await
+        } else {
+            sftp.remove_file(remote).await.map_err(|e| e.to_string())
+        };
+        out.push((e.name, r.map_err(|e| sftp.lost().unwrap_or(e))));
+    }
+    out
 }
 
 /// Automatic relists reflect a completed operation. Its error must remain
@@ -389,7 +446,7 @@ mod names;
 mod session;
 pub(crate) use edits::delete_profile_checkouts;
 pub use edits::edit_scope;
-use edits::{Editing, Origin, remote_stamp, save_copy};
+use edits::{Editing, Origin, Stamp, remote_stamp, save_copy};
 use names::{DownloadJob, LocalPlan, RemoteTree, name_key, numbered, quarantine};
 pub use session::SftpSession;
 use session::{encode_name, local_name, shown};
@@ -553,9 +610,23 @@ pub(crate) fn transfer_config() -> russh_sftp::client::Config {
     }
 }
 
-/// Apply metadata to the open file before publishing it. Network mounts
-/// can block for seconds even on a timestamp or permission change.
-async fn finish_download(dst: tokio::fs::File, attrs: Option<&FileAttributes>, private: bool) -> std::io::Result<()> {
+/// Apply metadata to the open file and write it out before publishing it.
+/// Network mounts can block for seconds even on a timestamp or permission
+/// change.
+///
+/// With `replaces` it is about to take the place of a file that is already
+/// there, so it waits until the disk says it has every byte (`F_FULLFSYNC`,
+/// milliseconds each time): a power cut right after the swap must not leave
+/// less than there was. A file under a new name is handed to the disk without
+/// that wait (`fsync`), like any other download on a Mac: a folder of
+/// thousands of small files would spend most of its time there, and all a
+/// power cut can cost is a copy to download again.
+async fn finish_download(
+    dst: tokio::fs::File,
+    attrs: Option<&FileAttributes>,
+    private: bool,
+    replaces: bool,
+) -> std::io::Result<()> {
     let dst = dst.into_std().await;
     let mtime = attrs.and_then(|a| a.mtime);
     let permissions = attrs.and_then(|a| a.permissions).filter(|_| !private);
@@ -568,9 +639,57 @@ async fn finish_download(dst: tokio::fs::File, attrs: Option<&FileAttributes>, p
         if let Some(mode) = permissions {
             let _ = dst.set_permissions(std::fs::Permissions::from_mode(mode & 0o777));
         }
-        dst.sync_all()
+        if replaces { dst.sync_all() } else { fsync(&dst) }
     })
     .await?
+}
+
+/// Hand the bytes of `file` to the disk without waiting for it to confirm
+/// them, which is what `sync_all` does on macOS.
+fn fsync(file: &std::fs::File) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    loop {
+        // SAFETY: the descriptor is open while `file` is borrowed.
+        if unsafe { libc::fsync(file.as_raw_fd()) } == 0 {
+            return Ok(());
+        }
+        let e = std::io::Error::last_os_error();
+        if e.kind() != std::io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    }
+}
+
+/// The temporary copies of the downloads under way, and of those that stopped
+/// part-way and wait to be resumed. Nothing is left to resume them once the
+/// app quits: [`remove_parts`] takes them away then.
+static PARTS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+fn parts() -> std::sync::MutexGuard<'static, Vec<PathBuf>> {
+    PARTS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The temporary copy `tmp` is gone, or has become the downloaded file.
+fn part_done(tmp: &Path) {
+    let mut parts = parts();
+    if let Some(i) = parts.iter().position(|p| p == tmp) {
+        parts.swap_remove(i);
+    }
+}
+
+/// Remove the temporary copies of downloads that `which` picks: every one
+/// when the app quits. A download still writing to its own ends with an
+/// error nobody is left to see; the file it was going to isn't touched.
+fn remove_parts(which: impl Fn(&Path) -> bool) {
+    let gone: Vec<PathBuf> = {
+        let mut parts = parts();
+        let (gone, kept) = std::mem::take(&mut *parts).into_iter().partition(|p| which(p));
+        *parts = kept;
+        gone
+    };
+    for tmp in gone {
+        let _ = std::fs::remove_file(tmp);
+    }
 }
 
 /// Bytes of each window compared between a source and a partial copy
@@ -791,6 +910,7 @@ pub async fn download_file(
         Ok(v) => Ok(v),
         Err(Fail::Partial(m, p)) => {
             let _ = tokio::fs::remove_file(&p.local_part).await;
+            part_done(&p.local_part);
             Err(m)
         }
         Err(f) => Err(f.message().to_owned()),
@@ -860,6 +980,16 @@ pub(crate) async fn download_core(
     use sha2::Digest;
     let attrs = cancel.or(sftp.metadata(remote.clone())).await.ok();
     cancel.check()?;
+    // Opening a FIFO waits for someone to write to it, and every other
+    // request of the session waits behind it; a device may never end.
+    if attrs
+        .as_ref()
+        .is_some_and(|a| a.permissions.is_some() && !a.is_regular())
+    {
+        return Err(Fail::Plain(
+            tr!("Not a regular file, so it can't be downloaded.").into(),
+        ));
+    }
     let original = tokio::fs::symlink_metadata(local).await.ok();
     if let Some(m) = original.as_ref().filter(|_| resume.is_none()) {
         let src = attrs.as_ref().and_then(|a| a.mtime).map(u64::from);
@@ -885,6 +1015,7 @@ pub(crate) async fn download_core(
                 .open(&tmp)
                 .await
                 .map_err(|e| e.to_string())?;
+            parts().push(tmp.clone());
             (tmp, dst, sha2::Sha256::new(), 0)
         }
         Some(p) => {
@@ -940,8 +1071,11 @@ pub(crate) async fn download_core(
             }
         }
         let _ = tokio::fs::remove_file(&tmp).await;
+        part_done(&tmp);
         return Err(Fail::Plain(e));
     }
+    // Only a copy that is going to take the place of a file waits for the disk.
+    let replaces = target.is_some() && !matches!(x.on_exists, OnExists::Skip | OnExists::Ask);
     let r: Result<bool, String> = async {
         // More than announced is fine: a log that grows, or a file that says
         // it is empty (/proc). Less means that part of it is missing.
@@ -952,7 +1086,7 @@ pub(crate) async fn download_core(
         if resume.is_some() && received != source.len {
             return Err(tr!("Remote file changed during download.").into());
         }
-        finish_download(dst, attrs.as_ref().filter(|_| x.preserve), x.private)
+        finish_download(dst, attrs.as_ref().filter(|_| x.preserve), x.private, replaces)
             .await
             .map_err(|e| e.to_string())?;
         cancel.check()?;
@@ -980,6 +1114,7 @@ pub(crate) async fn download_core(
     if !matches!(r, Ok(true)) || matches!(x.on_exists, OnExists::Skip | OnExists::Ask) {
         let _ = tokio::fs::remove_file(&tmp).await;
     }
+    part_done(&tmp);
     r.map_err(Fail::Plain)
 }
 
@@ -1024,7 +1159,7 @@ async fn commit_exclusive(
             let copy_res = async {
                 tokio::io::copy(&mut src, &mut dst).await?;
                 dst.flush().await?;
-                finish_download(dst, attrs.filter(|_| preserve), private).await
+                finish_download(dst, attrs.filter(|_| preserve), private, false).await
             }
             .await;
             if let Err(err) = copy_res {
@@ -1082,10 +1217,16 @@ async fn check_upload_resume(
     if target != p.target {
         return Err(Fail::Changed(tr!("Destination changed during the transfer.").into()));
     }
-    let part_ok = sftp
-        .symlink_metadata(p.remote_part.clone())
-        .await
-        .is_ok_and(|a| a.is_regular() && a.size.is_some_and(|n| n >= p.offset));
+    let part_ok = match sftp.symlink_metadata(p.remote_part.clone()).await {
+        Ok(a) => a.is_regular() && a.size.is_some_and(|n| n >= p.offset),
+        Err(russh_sftp::client::error::Error::Status(s))
+            if s.status_code == russh_sftp::protocol::StatusCode::NoSuchFile =>
+        {
+            false
+        }
+        // Not known (the connection dropped again, say): it may well be there.
+        Err(e) => return Err(Fail::Plain(e.to_string())),
+    };
     if !part_ok {
         return Err(again(tr!("The part already sent is no longer on the server.")));
     }
@@ -1421,6 +1562,27 @@ async fn upload_core_inner(
     }))
 }
 
+/// Whether the file on the server already holds the local copy of an edit,
+/// byte for byte: then it is this copy that got there (a save whose answer
+/// was lost on the way back), not a change made by someone else, and there
+/// is nothing to send. Returns what to record for it.
+async fn already_saved(sftp: &SftpSession, local: &Path, remote: &str) -> Option<(Stamp, Uploaded)> {
+    let modified = mtime(local)?;
+    let stamp = remote_stamp(sftp, remote).await.ok()?;
+    // Only a file of the same size is worth reading.
+    if stamp.0 != Some(tokio::fs::metadata(local).await.ok()?.len()) {
+        return None;
+    }
+    let digest = local_digest_hex(local).await.ok()?;
+    let there = remote_digest_hex(sftp, remote, u64::MAX).await.ok()??;
+    // Neither of them changed while it was read.
+    let still = mtime(local) == Some(modified) && remote_stamp(sftp, remote).await.ok() == Some(stamp);
+    (there == digest && still).then(|| {
+        let modified = Some(modified);
+        (stamp, Uploaded { digest, modified })
+    })
+}
+
 /// Write `src` straight into the existing file `remote`, checking first that
 /// it still has what an edit expects. If it stops half-way the file on the
 /// server is left incomplete, which is why it is only done when asked for.
@@ -1591,6 +1753,8 @@ macro_rules! run_jobs {
     }};
 }
 
+/// A file to upload and its path on the server. In what failed, also a
+/// folder that couldn't be made there: it stands for all it holds.
 type UploadJob = (PathBuf, String);
 #[derive(Default)]
 pub struct UploadReport {
@@ -1600,6 +1764,12 @@ pub struct UploadReport {
 }
 
 impl UploadReport {
+    fn add(&mut self, other: UploadReport) {
+        self.skipped += other.skipped;
+        self.copied += other.copied;
+        self.failed.extend(other.failed);
+    }
+
     fn finish(self, idx: usize, tx: &flume::Sender<Progress>) -> Result<(), String> {
         if self.failed.is_empty() && self.skipped == 0 {
             return Ok(());
@@ -1667,7 +1837,9 @@ async fn upload_jobs(
     })
 }
 
-/// Scan before starting transfers. Keep per-file failures for an explicit retry.
+/// Scan before starting transfers. What fails inside doesn't stop the rest:
+/// the files, and the folders that couldn't be made (each once, for all it
+/// holds), are in the result for an explicit retry.
 pub async fn upload_dir(
     sftp: &SftpSession,
     local: &Path,
@@ -1688,8 +1860,14 @@ pub async fn upload_dir(
         .map_err(|e| e.to_string())??;
     on_total(files.iter().map(|f| f.2).sum());
     let base = join_remote(remote_parent, &name);
+    let mut report = UploadReport::default();
+    // Folders nothing can go into. Parents come before what they hold.
+    let mut shut: Vec<PathBuf> = Vec::new();
     for d in dirs {
         cancel.check()?;
+        if shut.iter().any(|s| d.starts_with(s)) {
+            continue;
+        }
         let rel = remote_name(d.strip_prefix(local).unwrap_or(&d));
         let target = if rel.is_empty() {
             base.clone()
@@ -1697,18 +1875,76 @@ pub async fn upload_dir(
             join_remote(&base, &rel)
         };
         // Merge with a directory, never a link into an unrelated tree.
-        if sftp.create_dir(target.clone()).await.is_err()
+        if let Err(e) = sftp.create_dir(target.clone()).await
             && !sftp.symlink_metadata(target.clone()).await.is_ok_and(|a| a.is_dir())
         {
-            return Err(tr!("couldn't create {target}", target = shown(&target)));
+            // Not even the folder itself, or no session to go on with.
+            if rel.is_empty() || sftp.is_closed() {
+                return Err(tr!("couldn't create {target}", target = shown(&target)));
+            }
+            let why = tr!("the folder couldn't be created: {e}", e = e);
+            report.failed.push(((d.clone(), target), why));
+            shut.push(d);
         }
     }
-    let jobs: Vec<(PathBuf, String)> = files
+    let files: Vec<_> = files
+        .into_iter()
+        .filter(|(p, _, _)| !shut.iter().any(|s| p.starts_with(s)))
+        .collect();
+    if !shut.is_empty() {
+        on_total(files.iter().map(|f| f.2).sum());
+    }
+    let jobs: Vec<UploadJob> = files
         .into_iter()
         .map(|(p, rel, _)| (p, join_remote(&base, &rel)))
         .collect();
-    let mut report = upload_jobs(sftp, jobs, cancel, x, on_bytes).await?;
+    report.add(upload_jobs(sftp, jobs, cancel, x, on_bytes).await?);
     report.skipped += excluded;
+    Ok(report)
+}
+
+/// Upload again what a folder upload couldn't: its files, and each folder
+/// that couldn't be made, with all it holds by now.
+async fn upload_again(
+    sftp: &SftpSession,
+    jobs: Vec<UploadJob>,
+    cancel: &Cancel,
+    x: &XferOpts,
+    mut on_total: impl FnMut(u64),
+    mut on_bytes: impl FnMut(u64) + Send,
+) -> Result<UploadReport, String> {
+    // Which ones are folders, and how much the files add up to.
+    let look = move || {
+        let (mut dirs, mut files, mut total) = (Vec::new(), Vec::new(), 0u64);
+        for job in jobs {
+            match job.0.symlink_metadata() {
+                Ok(m) if m.is_dir() => dirs.push(job),
+                m => {
+                    total += m.map(|m| m.len()).unwrap_or(0);
+                    files.push(job);
+                }
+            }
+        }
+        (dirs, files, total)
+    };
+    let (dirs, files, mut total) = tokio::task::spawn_blocking(look).await.map_err(|e| e.to_string())?;
+    on_total(total);
+    let mut report = UploadReport::default();
+    for (local, remote) in dirs {
+        cancel.check()?;
+        let mut inside = 0;
+        let grown = |n| {
+            inside = n;
+            on_total(total + n);
+        };
+        match upload_dir(sftp, &local, &parent_remote(&remote), cancel, x, grown, &mut on_bytes).await {
+            Ok(r) => report.add(r),
+            Err(e) if e == CANCELLED => return Err(e),
+            Err(e) => report.failed.push(((local, remote), sftp.lost().unwrap_or(e))),
+        }
+        total += inside;
+    }
+    report.add(upload_jobs(sftp, files, cancel, x, on_bytes).await?);
     Ok(report)
 }
 
@@ -1726,11 +1962,33 @@ fn validate_remote_name(name: &str) -> Result<&str, String> {
     }
 }
 
+/// What a remote folder is walked for, which sets how much of it is taken on.
+#[derive(Clone, Copy)]
+enum Walk {
+    Download,
+    Delete,
+}
+
+impl Walk {
+    /// How many entries the folder may hold, with all there is inside it,
+    /// and what to say beyond that.
+    fn limit(self) -> (usize, &'static str) {
+        match self {
+            // Each one takes memory until its turn comes; the row shows how
+            // it goes and can be cancelled.
+            Walk::Download => (1_000_000, tr!("too many items in the folder (>1,000,000)")),
+            // One request after another, with nothing on screen to follow
+            // them or to stop them.
+            Walk::Delete => (50_000, tr!("too many items in the folder (>50,000)")),
+        }
+    }
+}
+
 /// Everything under a remote folder. Symlinks are never followed; a folder
 /// inside that can't be listed is reported, not the end of it.
-async fn walk_remote(sftp: &SftpSession, root: &str, cancel: &Cancel) -> Result<RemoteTree, String> {
+async fn walk_remote(sftp: &SftpSession, root: &str, cancel: &Cancel, walk: Walk) -> Result<RemoteTree, String> {
     const MAX_DEPTH: usize = 64;
-    const MAX_ENTRIES: usize = 50_000;
+    let (max_entries, too_many) = walk.limit();
     let mut tree = RemoteTree::default();
     let mut stack = vec![(root.to_string(), String::new(), 0usize)];
     let mut seen = 0usize;
@@ -1750,8 +2008,8 @@ async fn walk_remote(sftp: &SftpSession, root: &str, cancel: &Cancel) -> Result<
         for (name, m) in entries {
             validate_remote_name(&name)?;
             seen += 1;
-            if seen > MAX_ENTRIES {
-                return Err(tr!("too many items in the folder (>50,000)").into());
+            if seen > max_entries {
+                return Err(too_many.into());
             }
             let r = if rel.is_empty() {
                 name.clone()
@@ -1901,7 +2159,7 @@ async fn download_items(
             files.push(item);
             continue;
         }
-        let tree = match walk_remote(sftp, &item.remote, cancel).await {
+        let tree = match walk_remote(sftp, &item.remote, cancel, Walk::Download).await {
             Ok(tree) => tree,
             Err(e) if e == CANCELLED => return Err(e),
             Err(e) => {
@@ -1991,7 +2249,7 @@ async fn download_items(
 
 /// Delete a remote folder and everything in it (symlinks are unlinked, never followed).
 pub async fn remove_dir_all(sftp: &SftpSession, remote: &str) -> Result<(), String> {
-    let mut tree = walk_remote(sftp, remote, &Cancel::default()).await?;
+    let mut tree = walk_remote(sftp, remote, &Cancel::default(), Walk::Delete).await?;
     // Nothing is deleted from a folder that can't go away whole.
     if let Some((path, e)) = tree.unread.pop() {
         return Err(format!("{}: {e}", shown(&path)));
@@ -2063,14 +2321,28 @@ fn mtime(p: &Path) -> Option<SystemTime> {
     std::fs::metadata(p).and_then(|m| m.modified()).ok()
 }
 
+/// Whether opening this file hands it to Terminal, which runs it: its shell
+/// scripts and its settings and session files, which carry a command. They
+/// are told by their name, as macOS does.
+fn runs_when_opened(path: &Path) -> bool {
+    const RUN_BY_TERMINAL: [&str; 4] = ["command", "tool", "terminal", "term"];
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| RUN_BY_TERMINAL.iter().any(|r| e.eq_ignore_ascii_case(r)))
+}
+
+/// Open the local copy of an edit with the app the Mac has for it; with the
+/// text editor when it has none, or when that app would run the file instead
+/// of showing it.
 fn open_in_editor(path: &Path) {
     let path = path.to_path_buf();
     // Run off the UI thread so LaunchServices never blocks rendering.
     std::thread::spawn(move || {
-        let ok = std::process::Command::new("open")
-            .arg(&path)
-            .status()
-            .is_ok_and(|s| s.success());
+        let ok = !runs_when_opened(&path)
+            && std::process::Command::new("open")
+                .arg(&path)
+                .status()
+                .is_ok_and(|s| s.success());
         if !ok {
             let _ = std::process::Command::new("open").arg("-t").arg(&path).spawn();
         }
@@ -2160,7 +2432,7 @@ enum Job {
     },
     /// Go on from what was copied.
     Resume(Box<Partial>),
-    /// The files a folder upload couldn't copy.
+    /// What a folder upload couldn't copy: files, and folders it couldn't make.
     UploadFiles(Vec<UploadJob>),
     /// What a folder download couldn't copy, and that folder on the Mac.
     DownloadFiles(PathBuf, Vec<DownloadJob>),
@@ -2308,15 +2580,10 @@ impl Run {
                 let r = upload_core(sftp, local, remote, cancel, &x, None, bytes).await;
                 self.copied(sftp, r, tr!("Already existed; not uploaded"))
             }
-            Job::UploadFiles(jobs) => {
-                let paths: Vec<PathBuf> = jobs.iter().map(|(p, _)| p.clone()).collect();
-                let sizes = move || paths.iter().filter_map(|p| p.metadata().ok()).map(|m| m.len()).sum();
-                total(tokio::task::spawn_blocking(sizes).await.map_err(|e| e.to_string())?);
-                upload_jobs(sftp, jobs.clone(), cancel, x, bytes)
-                    .await?
-                    .finish(id, &self.tx)
-                    .map_err(Stop::Kept)
-            }
+            Job::UploadFiles(jobs) => upload_again(sftp, jobs.clone(), cancel, x, total, bytes)
+                .await?
+                .finish(id, &self.tx)
+                .map_err(Stop::Kept),
             Job::DownloadFiles(root, jobs) => download_items(sftp, root, jobs.clone(), cancel, x, total, bytes)
                 .await?
                 .finish(root, id, &self.tx)
@@ -2398,6 +2665,7 @@ async fn remove_partial(sftp: Option<&SftpSession>, part: &Partial) {
         }
     } else {
         let _ = tokio::fs::remove_file(&part.local_part).await;
+        part_done(&part.local_part);
     }
 }
 
@@ -2529,6 +2797,13 @@ impl SftpPanel {
 
         let filter = cx.new(|cx| TextInput::new(tr!("Filter this folder"), cx).with_icon("search"));
         let filter_sub = Self::bind_filter(&filter, window, cx);
+        // A download under way has no time to take its temporary copy away
+        // when the app quits: without this it would stay there, hidden.
+        let quit_sub = cx.on_app_quit(|p, _| {
+            p.leave();
+            remove_parts(|_| true);
+            async {}
+        });
 
         let mut panel = Self {
             label: String::new(),
@@ -2577,7 +2852,7 @@ impl SftpPanel {
             cd_cancel: Cancel::default(),
             cd_gen: 0,
             _tasks: vec![progress_task, watch_task],
-            _subs: vec![sub],
+            _subs: vec![sub, quit_sub],
             _filter_sub: filter_sub,
             window: window.window_handle(),
         };
@@ -2914,26 +3189,7 @@ impl SftpPanel {
         cx.notify();
         let task = cx.spawn(async move |this, cx| {
             let p = path.clone();
-            let res = on_tokio(async move {
-                // Resolve symlinks and "..".
-                let p = sftp.canonicalize(p).await.map_err(|e| e.to_string())?;
-                cancel.check()?;
-                let rd = sftp.read_dir(&p).await.map_err(|e| e.to_string())?;
-                cancel.check()?;
-                let mut v: Vec<Entry> = rd
-                    .into_iter()
-                    .map(|(name, m)| Entry {
-                        name,
-                        is_dir: m.is_dir(),
-                        is_link: m.is_symlink(),
-                        size: m.len(),
-                        mode: m.permissions,
-                    })
-                    .collect();
-                v.sort_by_cached_key(|e| (!e.is_dir, e.name.to_lowercase()));
-                Ok::<_, String>((p, v))
-            })
-            .await;
+            let res = on_tokio(async move { read_entries(&sftp, p, &cancel).await }).await;
             let _ = this.update(cx, |p, cx| {
                 if p.cd_gen != epoch {
                     return;
@@ -2966,6 +3222,8 @@ impl SftpPanel {
                             p.anchor = listed(&p.anchor);
                             p.cursor = listed(&p.cursor);
                         } else {
+                            // Its rows are no longer the ones on screen.
+                            p.menu = None;
                             p.anchor = None;
                             p.cursor = None;
                             p.query.clear();
@@ -3083,11 +3341,10 @@ impl SftpPanel {
 
     /// Download each of `entries` (one transfer each, queued).
     fn download(&mut self, entries: Vec<Entry>, cx: &mut Context<Self>) {
-        let cwd = self.cwd.clone();
-        self.when_fresh(cx, move |p, cx| p.start_download(&entries, &cwd, cx));
+        self.when_fresh(cx, move |p, cx| p.start_download(&entries, cx));
     }
 
-    fn start_download(&mut self, entries: &[Entry], cwd: &str, cx: &mut Context<Self>) {
+    fn start_download(&mut self, entries: &[Entry], cx: &mut Context<Self>) {
         self.error = None;
         let o = self.options();
         let mut names = std::collections::HashSet::new();
@@ -3096,7 +3353,7 @@ impl SftpPanel {
                 self.error = Some(tr!("Invalid remote name: {}", shown(&entry.name)));
                 continue;
             }
-            let remote = join_remote(cwd, &entry.name);
+            let remote = entry.remote();
             let name = shown(&entry.name);
             let label = if entry.is_dir {
                 format!("{name}/")
@@ -3348,22 +3605,21 @@ impl SftpPanel {
 
     fn rename(&mut self, entry: Entry, window: &mut Window, cx: &mut Context<Self>) {
         let this = cx.entity().downgrade();
-        let cwd = self.cwd.clone();
         window.defer(cx, move |window, cx| {
             let old = entry.name.clone();
             let title = tr!("Rename “{old}”", old = shown(&old));
-            prompt_text(window, cx, title, old.clone(), tr!("Rename"), move |name, _, cx| {
+            prompt_text(window, cx, title, old, tr!("Rename"), move |name, _, cx| {
                 let name = name.trim().to_string();
                 if name.is_empty() {
                     return Err(tr!("Invalid name.").into());
                 }
-                // A path moves the file; a plain name renames it here.
+                // A path moves the file; a plain name renames it where it is.
                 let to = if name.starts_with('/') {
                     name
                 } else {
-                    join_remote(&cwd, &name)
+                    join_remote(&entry.dir, &name)
                 };
-                let from = join_remote(&cwd, &old);
+                let from = entry.remote();
                 let _ = this.update(cx, |p, cx| {
                     p.remote_op(
                         tr!("Couldn't rename"),
@@ -3378,7 +3634,7 @@ impl SftpPanel {
 
     fn chmod(&mut self, entry: Entry, window: &mut Window, cx: &mut Context<Self>) {
         let this = cx.entity().downgrade();
-        let path = join_remote(&self.cwd, &entry.name);
+        let path = entry.remote();
         let mode = entry.mode.map(|m| m & 0o7777);
         let current = mode.map(|m| format!("{m:o}")).unwrap_or_else(|| "644".into());
         let shown = mode.map(|m| format!(" ({})", mode_string(m))).unwrap_or_default();
@@ -3408,8 +3664,9 @@ impl SftpPanel {
         });
     }
 
+    /// Delete one row after a confirmation that names it by its whole path.
     fn delete(&mut self, entry: Entry, window: &mut Window, cx: &mut Context<Self>) {
-        let remote = join_remote(&self.cwd, &entry.name);
+        let remote = entry.remote();
         let detail = if entry.is_dir {
             tr!("The folder and everything in it will be deleted on the server. This can't be undone.")
         } else {
@@ -3417,7 +3674,7 @@ impl SftpPanel {
         };
         let answer = window.prompt(
             PromptLevel::Warning,
-            &tr!("Delete “{}”?", shown(&entry.name)),
+            &tr!("Delete “{}”?", shown(&remote)),
             Some(detail),
             &[tr!("Delete"), tr!("Cancel")],
             cx,
@@ -3448,7 +3705,7 @@ impl SftpPanel {
     /// Download to a private (0700/0600) cache folder and open with the default editor;
     /// saves are uploaded back by `check_edits` and cleaned up on stop/drop.
     fn edit(&mut self, entry: &Entry, cx: &mut Context<Self>) {
-        let (entry, remote) = (entry.clone(), join_remote(&self.cwd, &entry.name));
+        let (entry, remote) = (entry.clone(), entry.remote());
         self.when_fresh(cx, move |p, cx| {
             if entry.is_link {
                 p.edit_target(remote, cx);
@@ -3471,6 +3728,7 @@ impl SftpPanel {
                 }
                 let name = path.rsplit('/').next().unwrap_or_default().to_string();
                 let entry = Entry {
+                    dir: parent_remote(&path).into(),
                     name,
                     is_dir: false,
                     is_link: false,
@@ -3632,6 +3890,11 @@ impl SftpPanel {
                                     }
                                     Err(_) => false,
                                 });
+                        // Changed, but into this very copy: an earlier save got
+                        // there and its answer was lost on the way back.
+                        if conflict && let Some(saved) = already_saved(&sftp, &path, &remote).await {
+                            return (Ok(saved), EditFail::Other, leftover);
+                        }
                         let how = if conflict {
                             EditFail::Conflict
                         } else if matches!(fail, Fail::NoRoom(_)) {
@@ -3807,13 +4070,12 @@ impl SftpPanel {
     fn open_entry(&mut self, entry: &Entry, cx: &mut Context<Self>) {
         // Symlinks are tried as folders; cd reports an error if they aren't.
         if entry.is_dir || entry.is_link {
-            let path = join_remote(&self.cwd, &entry.name);
-            self.cd(path, cx);
+            self.cd(entry.remote(), cx);
         }
     }
 
     fn copy_path(&mut self, entry: &Entry, cx: &mut Context<Self>) {
-        let path = join_remote(&self.cwd, &entry.name);
+        let path = entry.remote();
         cx.write_to_clipboard(ClipboardItem::new_string(shown(&path).into_owned()));
         self.show_notice(tr!("Path copied"), cx);
     }
@@ -4055,16 +4317,13 @@ impl SftpPanel {
     }
 
     fn copy_paths(&mut self, entries: &[Entry], cx: &mut Context<Self>) {
-        let paths: Vec<String> = entries
-            .iter()
-            .map(|e| shown(&join_remote(&self.cwd, &e.name)).into_owned())
-            .collect();
+        let paths: Vec<String> = entries.iter().map(|e| shown(&e.remote()).into_owned()).collect();
         cx.write_to_clipboard(ClipboardItem::new_string(paths.join("\n")));
         self.show_notice(tr!("{} paths copied", paths.len()), cx);
     }
 
-    /// Delete the picked rows after one confirmation that names them, then
-    /// say how each went.
+    /// Delete the picked rows after one confirmation that names them by
+    /// their whole paths, then say how each went.
     fn delete_many(&mut self, entries: Vec<Entry>, window: &mut Window, cx: &mut Context<Self>) {
         if entries.is_empty() || self.sftp.is_none() {
             return;
@@ -4074,7 +4333,7 @@ impl SftpPanel {
         let mut names: Vec<String> = entries
             .iter()
             .take(5)
-            .map(|e| format!("• {}", shown(&e.name)))
+            .map(|e| format!("• {}", shown(&e.remote())))
             .collect();
         if n > 5 {
             names.push(tr!("…and {} more", n - 5));
@@ -4093,37 +4352,24 @@ impl SftpPanel {
             &[confirm.as_str(), tr!("Cancel")],
             cx,
         );
-        let cwd = self.cwd.clone();
         cx.spawn(async move |this, cx| {
             if answer.await == Ok(0) {
-                let _ = this.update(cx, |p, cx| {
-                    p.when_fresh(cx, move |p, cx| p.start_delete(entries, cwd, cx))
-                });
+                let _ = this.update(cx, |p, cx| p.when_fresh(cx, move |p, cx| p.start_delete(entries, cx)));
             }
         })
         .detach();
     }
 
-    fn start_delete(&mut self, entries: Vec<Entry>, cwd: String, cx: &mut Context<Self>) {
+    fn start_delete(&mut self, entries: Vec<Entry>, cx: &mut Context<Self>) {
         let Some(sftp) = self.sftp.clone() else { return };
+        let dir = entries.first().map(|e| e.dir.clone());
         cx.spawn(async move |this, cx| {
-            let results = on_tokio(async move {
-                let mut out = Vec::with_capacity(entries.len());
-                for e in entries {
-                    let remote = join_remote(&cwd, &e.name);
-                    let r = if e.is_dir {
-                        remove_dir_all(&sftp, &remote).await
-                    } else {
-                        sftp.remove_file(remote).await.map_err(|e| e.to_string())
-                    };
-                    out.push((e.name, r.map_err(|e| sftp.lost().unwrap_or(e))));
-                }
-                out
-            })
-            .await;
+            let results = on_tokio(async move { delete_entries(&sftp, entries).await }).await;
             let _ = this.update(cx, |p, cx| {
+                // The names picked are those of the folder listed now.
+                let listed = dir.as_deref() == Some(p.cwd.as_str());
                 for (name, r) in &results {
-                    if r.is_ok() {
+                    if r.is_ok() && listed {
                         p.selected.remove(name);
                     }
                 }
@@ -4206,6 +4452,19 @@ impl SftpPanel {
             }
         } else {
             let _ = std::fs::remove_file(&part.local_part);
+            part_done(&part.local_part);
+        }
+    }
+
+    /// Nobody will be left to show or resume the transfers: those under way
+    /// stop, and the parts left to resume go.
+    fn leave(&mut self) {
+        for t in self.transfers.iter().filter(|t| t.status.is_none()) {
+            t.cancel.cancel();
+        }
+        let parts: Vec<_> = self.transfers.iter_mut().filter_map(|t| t.partial.take()).collect();
+        for part in parts {
+            self.discard_partial(*part);
         }
     }
 
@@ -5307,18 +5566,7 @@ impl Drop for SftpPanel {
     /// Parts left to resume go with the panel, and the transfers under way
     /// stop: nobody would be left to show or resume them.
     fn drop(&mut self) {
-        for t in self.transfers.iter().filter(|t| t.status.is_none()) {
-            t.cancel.cancel();
-        }
-        for part in self.transfers.iter_mut().filter_map(|t| t.partial.take()) {
-            if part.up {
-                if let Some(sftp) = self.sftp.clone() {
-                    runtime().spawn(async move { remove_partial(Some(&sftp), &part).await });
-                }
-            } else {
-                let _ = std::fs::remove_file(&part.local_part);
-            }
-        }
+        self.leave();
     }
 }
 
@@ -6144,6 +6392,7 @@ pub(crate) mod tests {
         use super::{Entry, Listing};
         let entries: Vec<Entry> = (0..40_000)
             .map(|i| Entry {
+                dir: "/srv".into(),
                 name: format!("a-rather-long-file-name-{i}"),
                 is_dir: false,
                 is_link: false,
@@ -6382,6 +6631,7 @@ pub(crate) mod tests {
     fn filter_rows_follow_hidden_files_and_the_query() {
         use super::{Entry, filter_rows};
         let entry = |name: &str| Entry {
+            dir: "/srv".into(),
             name: name.into(),
             is_dir: false,
             is_link: false,
@@ -6449,6 +6699,7 @@ pub(crate) mod tests {
         );
         assert!(!dest.exists());
         assert_eq!(fs::read(&part.local_part).unwrap(), data[..part.offset as usize]);
+        assert!(super::parts().contains(&part.local_part), "known while it is there");
 
         // A tampered partial copy is refused and kept as it is.
         let (sftp, _child) = local_sftp(&root).await;
@@ -6529,6 +6780,17 @@ pub(crate) mod tests {
         assert_eq!(progress, data.len() as u64);
         assert_eq!(fs::read(&dest).unwrap(), data);
         assert!(!part.local_part.exists());
+        assert!(!super::parts().contains(&part.local_part));
+
+        // Quitting takes away what a download has copied so far: nothing
+        // would be left to resume it, and the file stays hidden.
+        fs::remove_file(&dest).unwrap();
+        let (sftp, child) = local_sftp(&root).await;
+        let left = cut(sftp, child).await;
+        assert!(left.local_part.exists());
+        super::remove_parts(|p| p.starts_with(&root));
+        assert!(!left.local_part.exists() && !dest.exists());
+        assert!(!super::parts().iter().any(|p| p.starts_with(&root)));
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -6581,6 +6843,10 @@ pub(crate) mod tests {
         assert!(fs::metadata(&remote_part).unwrap().len() >= part.offset);
         // Asked over the dead session, the part isn't given up for lost.
         assert!(super::partial_exists(&sftp, &part).await);
+        // Nor by a resume that gets no answer about it: it stays to try again.
+        let mut src = tokio::fs::File::open(&local).await.unwrap();
+        let r = super::check_upload_resume(&sftp, &mut src, part.source, part.target, &part).await;
+        assert!(matches!(r, Err(Fail::Plain(_))), "{:?}", r.err());
 
         // The local file changed in the part already sent (same size and time): refused.
         let (sftp, _child) = local_sftp(&root).await;
@@ -6846,6 +7112,7 @@ pub(crate) mod tests {
             ("locked".into(), Err("permission denied".into())),
         ]);
         let entries = [Entry {
+            dir: "/srv".into(),
             name: "locked".into(),
             is_dir: false,
             is_link: false,
@@ -6861,5 +7128,167 @@ pub(crate) mod tests {
         Listing::Manual.reconcile(true, &entries, &mut selected, &mut error);
         assert!(error.is_none());
         assert!(delete_error(&[("removed".into(), Ok(()))]).is_none());
+    }
+
+    /// A row is a file of the folder it was listed in. What a menu left open
+    /// or a question does with it goes there, also when another folder with
+    /// the same names is the one listed by then.
+    #[tokio::test]
+    async fn rows_keep_the_folder_they_were_listed_in() {
+        use super::{Entry, delete_entries, read_entries};
+        use std::fs;
+        let root = std::env::temp_dir().join(crate::profiles::new_id("sftp-rows"));
+        for dir in ["old", "new"] {
+            fs::create_dir_all(root.join(dir).join("data")).unwrap();
+            fs::write(root.join(dir).join("data/inside"), dir).unwrap();
+            fs::write(root.join(dir).join("notes.txt"), dir).unwrap();
+        }
+        let (sftp, _child) = local_sftp(&root).await;
+        let cancel = Cancel::default();
+        // The menu opens on the rows of "old"...
+        let (old, picked) = read_entries(&sftp, "old".into(), &cancel).await.unwrap();
+        // ...and "new" is the folder listed when its item is clicked.
+        let (new, listed) = read_entries(&sftp, "new".into(), &cancel).await.unwrap();
+        let names = |rows: &[Entry]| rows.iter().map(|e| e.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&picked), ["data", "notes.txt"]);
+        assert_eq!(names(&picked), names(&listed));
+        assert_ne!(old, new);
+        let paths: Vec<String> = picked.iter().map(Entry::remote).collect();
+        assert_eq!(paths, [format!("{old}/data"), format!("{old}/notes.txt")]);
+        // Deleting what was picked takes those of "old", and nothing else.
+        let results = delete_entries(&sftp, picked).await;
+        assert!(results.iter().all(|(_, r)| r.is_ok()), "{results:?}");
+        assert!(!root.join("old/data").exists() && !root.join("old/notes.txt").exists());
+        assert_eq!(fs::read(root.join("new/data/inside")).unwrap(), b"new");
+        assert_eq!(fs::read(root.join("new/notes.txt")).unwrap(), b"new");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A FIFO is refused before it is opened: opening it waits for someone
+    /// to write to it, with every other request of the session behind.
+    #[tokio::test]
+    async fn special_files_are_not_downloaded() {
+        use super::{XferOpts, download_file};
+        use std::fs;
+        let root = std::env::temp_dir().join(crate::profiles::new_id("sftp-fifo"));
+        fs::create_dir(&root).unwrap();
+        let made = std::process::Command::new("mkfifo").arg(root.join("pipe")).status();
+        assert!(made.unwrap().success());
+        std::os::unix::fs::symlink("pipe", root.join("link")).unwrap();
+        fs::write(root.join("file"), b"data").unwrap();
+        let (sftp, _child) = local_sftp(&root).await;
+        let (x, cancel, copy) = (XferOpts::default(), Cancel::default(), root.join("copy"));
+        for name in ["pipe", "link"] {
+            let download = download_file(&sftp, name.into(), &copy, &cancel, &x, |_| {});
+            let r = tokio::time::timeout(std::time::Duration::from_secs(10), download).await;
+            assert!(matches!(r, Ok(Err(_))), "{name}: {r:?}");
+            assert!(!copy.exists());
+        }
+        // The session goes on as if nothing had been asked.
+        download_file(&sftp, "file".into(), &copy, &cancel, &x, |_| {})
+            .await
+            .unwrap();
+        assert_eq!(fs::read(&copy).unwrap(), b"data");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A subfolder that can't be made on the server doesn't end the upload:
+    /// the rest arrives, and that folder is left to try again with all it
+    /// holds.
+    #[tokio::test]
+    async fn folders_that_cannot_be_made_are_left_for_a_retry() {
+        use super::{OnExists, XferOpts, upload_again, upload_dir};
+        use std::fs;
+        let root = std::env::temp_dir().join(crate::profiles::new_id("sftp-shut"));
+        let src = root.join("tree");
+        fs::create_dir_all(src.join("ok")).unwrap();
+        fs::create_dir_all(src.join("shut/deep")).unwrap();
+        fs::write(src.join("top.txt"), b"1").unwrap();
+        fs::write(src.join("ok/a.txt"), b"22").unwrap();
+        fs::write(src.join("shut/b.txt"), b"333").unwrap();
+        fs::write(src.join("shut/deep/c.txt"), b"4444").unwrap();
+        // A file with the name of one of its folders is in the way.
+        fs::create_dir_all(root.join("remote/tree")).unwrap();
+        fs::write(root.join("remote/tree/shut"), b"in the way").unwrap();
+        let (sftp, _child) = local_sftp(&root).await;
+        let cancel = Cancel::default();
+        let x = XferOpts {
+            on_exists: OnExists::Overwrite,
+            ..Default::default()
+        };
+        let mut total = 0;
+        let report = upload_dir(&sftp, &src, "remote", &cancel, &x, |n| total = n, |_| {})
+            .await
+            .unwrap();
+        assert_eq!((report.copied, report.skipped, report.failed.len()), (2, 0, 1));
+        assert_eq!(report.failed[0].0, (src.join("shut"), "remote/tree/shut".to_owned()));
+        assert_eq!(total, 3, "what could be sent");
+        assert_eq!(fs::read(root.join("remote/tree/top.txt")).unwrap(), b"1");
+        assert_eq!(fs::read(root.join("remote/tree/ok/a.txt")).unwrap(), b"22");
+        assert_eq!(fs::read(root.join("remote/tree/shut")).unwrap(), b"in the way");
+        let (tx, rx) = flume::unbounded();
+        assert!(report.finish(3, &tx).is_err());
+        let Progress::Retry(3, Job::UploadFiles(jobs)) = rx.try_recv().unwrap() else {
+            panic!("missing retry")
+        };
+        // Still in the way: it fails again, and what is there stays.
+        let again = upload_again(&sftp, jobs.clone(), &cancel, &x, |_| {}, |_| {})
+            .await
+            .unwrap();
+        assert_eq!((again.copied, again.failed.len()), (0, 1));
+        assert_eq!(fs::read(root.join("remote/tree/shut")).unwrap(), b"in the way");
+        // Out of the way: the folder arrives with all it holds.
+        fs::remove_file(root.join("remote/tree/shut")).unwrap();
+        let (mut total, mut sent) = (0, 0);
+        let again = upload_again(&sftp, jobs, &cancel, &x, |n| total = n, |n| sent += n)
+            .await
+            .unwrap();
+        assert_eq!((again.copied, again.failed.len()), (2, 0));
+        assert_eq!((total, sent), (7, 7));
+        assert_eq!(fs::read(root.join("remote/tree/shut/b.txt")).unwrap(), b"333");
+        assert_eq!(fs::read(root.join("remote/tree/shut/deep/c.txt")).unwrap(), b"4444");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A save that got there while its answer was lost is told from a change
+    /// made by someone else: the file on the server holds the local copy.
+    #[tokio::test]
+    async fn a_save_that_arrived_is_not_a_change_on_the_server() {
+        use super::{already_saved, local_digest_hex};
+        use std::fs;
+        let root = std::env::temp_dir().join(crate::profiles::new_id("sftp-saved"));
+        fs::create_dir_all(root.join("srv")).unwrap();
+        let local = root.join("mine");
+        fs::write(&local, b"port = 9090\n").unwrap();
+        fs::write(root.join("srv/conf"), b"port = 9090\n").unwrap();
+        let (sftp, _child) = local_sftp(&root).await;
+        let (stamp, saved) = already_saved(&sftp, &local, "srv/conf").await.expect("the same bytes");
+        let a = sftp.symlink_metadata("srv/conf").await.unwrap();
+        assert_eq!(stamp, (a.size, a.mtime));
+        assert_eq!(saved.digest, local_digest_hex(&local).await.unwrap());
+        assert_eq!(saved.modified, fs::metadata(&local).unwrap().modified().ok());
+        // As long, with other bytes: that one is somebody else's.
+        fs::write(root.join("srv/conf"), b"port = 7070\n").unwrap();
+        assert!(already_saved(&sftp, &local, "srv/conf").await.is_none());
+        fs::write(root.join("srv/conf"), b"port = 80\n").unwrap();
+        assert!(already_saved(&sftp, &local, "srv/conf").await.is_none());
+        fs::remove_file(root.join("srv/conf")).unwrap();
+        assert!(already_saved(&sftp, &local, "srv/conf").await.is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// "Edit locally" is for editing: what Terminal would run goes to the
+    /// text editor, whatever the case of its name.
+    #[test]
+    fn files_terminal_would_run_open_as_text() {
+        use super::runs_when_opened;
+        use std::path::Path;
+        let dir = Path::new("/edits/e1/data");
+        for name in ["deploy.command", "build.TOOL", "Pro.terminal", "old.term"] {
+            assert!(runs_when_opened(&dir.join(name)), "{name}");
+        }
+        for name in ["notes.txt", "run.sh", "command", ".command", "a.command.bak"] {
+            assert!(!runs_when_opened(&dir.join(name)), "{name}");
+        }
     }
 }
