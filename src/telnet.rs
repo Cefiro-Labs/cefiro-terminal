@@ -1,5 +1,10 @@
 //! Telnet client: minimal option negotiation (ECHO, SGA, NAWS, TERMINAL-TYPE).
 //! Through a gateway, the host name is resolved by the gateway, not the Mac.
+//!
+//! Each connection has a thread that reads and one that writes (keys, pastes,
+//! resizes and the answers to the server's options), so reading never waits
+//! for a write. Telnet has no keepalives: TCP's tell when a link has died in
+//! silence (`remote::tune_socket`, also on the socket to a proxy gateway).
 
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -493,6 +498,23 @@ pub fn connect_session_with_snapshot(
     session
 }
 
+/// A direct connection to the server. Telnet has no keepalives of its own,
+/// so TCP's tell when the link has died in silence (about a minute), instead
+/// of the tab staying as it was for good.
+fn dial(host: &str, port: u16) -> Result<TcpStream, String> {
+    let mut last_err = tr!("address not found").to_string();
+    for addr in (host, port).to_socket_addrs().map_err(|e| e.to_string())? {
+        match TcpStream::connect_timeout(&addr, Duration::from_secs(15)) {
+            Ok(s) => {
+                crate::remote::tune_socket(&s);
+                return Ok(s);
+            }
+            Err(e) => last_err = e.to_string(),
+        }
+    }
+    Err(last_err)
+}
+
 /// One telnet connection, until it ends. `None` = closed cleanly (or the tab
 /// was closed); `Some(reason)` = it could not connect or the connection broke.
 #[allow(clippy::too_many_arguments)]
@@ -534,29 +556,13 @@ fn run_once(
                 .and_then(|s| crate::gateway::blocking_socket(s).map_err(|e| e.to_string()))
                 .map(Sock::Gateway)
         }
-        None => (host, port)
-            .to_socket_addrs()
-            .map_err(|e| e.to_string())
-            .and_then(|addrs| {
-                let mut last_err = tr!("address not found").to_string();
-                for addr in addrs {
-                    match TcpStream::connect_timeout(&addr, Duration::from_secs(15)) {
-                        Ok(s) => return Ok(s),
-                        Err(e) => last_err = e.to_string(),
-                    }
-                }
-                Err(last_err)
-            })
-            .map(Sock::Tcp),
+        None => dial(host, port).map(Sock::Tcp),
     };
     let stream = match stream {
         Ok(s) => s,
         Err(e) => return Some(e),
     };
     crate::session::set_link(link, crate::session::LINK_UP);
-    if let Sock::Tcp(s) = &stream {
-        let _ = s.set_nodelay(true);
-    }
     while let Ok(new) = resize_rx.try_recv() {
         *size.lock().unwrap_or_else(|e| e.into_inner()) = new;
     }
@@ -565,12 +571,17 @@ fn run_once(
     let (Ok(w_stream), Ok(s_stream)) = (stream.try_clone(), stream.try_clone()) else {
         return Some(tr!("Couldn't duplicate the socket.").into());
     };
-    let writer = Arc::new(Mutex::new(w_stream));
+    let writer = Mutex::new(w_stream);
     let (stop_tx, stop_rx) = flume::bounded::<()>(1);
+    // What the reader answers to the server's options. Only one thread
+    // writes: the reader doesn't wait for a long paste to go out, which would
+    // stop it reading what the server sends back and leave both sides stuck.
+    // Bounded, so a server that only asks and never reads can't fill memory.
+    let (reply_tx, reply_rx) = flume::bounded::<Vec<u8>>(256);
 
-    // Keys and resizes -> server.
+    // Keys, resizes and those answers -> server.
     let keys_thread = {
-        let (writer, size, naws_on, server_echo) = (writer.clone(), size.clone(), naws_on.clone(), server_echo.clone());
+        let (size, naws_on, server_echo) = (size.clone(), naws_on.clone(), server_echo.clone());
         let (keys_rx, binary_rx, resize_rx) = (keys_rx.clone(), binary_rx.clone(), resize_rx.clone());
         // What is left of a transfer cut by a disconnection.
         while binary_rx.try_recv().is_ok() {}
@@ -586,6 +597,10 @@ fn run_once(
             loop {
                 let stop: Option<Option<String>> = flume::Selector::new()
                     .recv(&stop_rx, |_| Some(None))
+                    .recv(&reply_rx, |r| match r {
+                        Ok(bytes) => send(&bytes),
+                        Err(_) => Some(None),
+                    })
                     .recv(&keys_rx, |k| match k {
                         Ok(bytes) => {
                             let echo = match o.local_echo {
@@ -660,10 +675,8 @@ fn run_once(
                 let (out, reply) = dec.feed(&buf[..n], cur_size);
                 naws_on.store(dec.naws, std::sync::atomic::Ordering::Relaxed);
                 server_echo.store(dec.server_echo, std::sync::atomic::Ordering::Relaxed);
-                if !reply.is_empty()
-                    && let Err(e) = writer.lock().unwrap_or_else(|e| e.into_inner()).write_all(&reply)
-                {
-                    failure = Some(tr!("Connection lost: {e}", e = e));
+                // The writer thread is gone only when the connection is.
+                if !reply.is_empty() && reply_tx.send(reply).is_err() {
                     break;
                 }
                 if !out.is_empty() && screen_tx.send(out).is_err() {
@@ -769,6 +782,57 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(5), "{}", screen());
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    #[test]
+    fn a_direct_socket_notices_a_dead_link() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let s = dial("127.0.0.1", l.local_addr().unwrap().port()).unwrap();
+        assert!(s.nodelay().unwrap() && crate::proxy::keepalive_on(&s));
+    }
+
+    /// A paste larger than the sockets hold, to a server that asks for an
+    /// option and answers at length before it reads any of it: the answer to
+    /// the option waits for the paste, and reading doesn't wait for either.
+    #[test]
+    fn a_long_paste_does_not_stop_the_reader() {
+        use std::net::TcpListener;
+        const PASTE: usize = 24 << 20;
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let (done_tx, done) = flume::bounded::<()>(1);
+        std::thread::spawn(move || {
+            let (mut c, _) = l.accept().unwrap();
+            c.write_all(b"ready").unwrap();
+            // The paste has started; leave it until it fills what it can.
+            let mut b = vec![0u8; 64 * 1024];
+            let mut got = c.read(&mut b[..1]).unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+            c.write_all(&[IAC, DO, NAWS]).unwrap();
+            // Commands that say nothing, so the screen has nothing to draw.
+            c.write_all(&[IAC, 241].repeat(PASTE / 2)).unwrap();
+            while got < PASTE {
+                match c.read(&mut b) {
+                    Ok(n) if n > 0 => got += n,
+                    _ => return,
+                }
+            }
+            c.write_all(b" done").unwrap();
+            let _ = done_tx.send(());
+            // Until the test ends.
+            let _ = c.read(&mut b);
+        });
+        let s = connect_session("127.0.0.1".into(), port, Default::default(), None);
+        let start = std::time::Instant::now();
+        while !s.screen_text().contains("ready") {
+            assert!(start.elapsed() < Duration::from_secs(5), "{}", s.screen_text());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        s.write(vec![b'x'; PASTE]);
+        assert!(
+            done.recv_timeout(Duration::from_secs(30)).is_ok(),
+            "the server is still waiting to be read"
+        );
     }
 
     /// "Reconnect by itself" goes on while the server is down, not just once,

@@ -117,6 +117,10 @@ pub enum Error {
     #[error("Inconsistent state of the protocol")]
     Inconsistent,
 
+    /// Patch: the peer kept sending on a channel well past its window.
+    #[error("The peer sent more data than the channel's window allows")]
+    WindowOverrun,
+
     /// The client is not yet authenticated.
     #[error("Not yet authenticated")]
     NotAuthenticated,

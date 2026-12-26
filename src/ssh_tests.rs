@@ -108,13 +108,27 @@ impl russh::server::Handler for Srv {
         )
     }
 
-    /// "mfa" signs in with a one-time code only.
+    /// "mfa" signs in with a one-time code only. "pam" with its password,
+    /// asked for the way PAM does: again in the same exchange after "almost",
+    /// and by refusing the exchange after anything else that is wrong.
     async fn auth_keyboard_interactive<'a>(
         &'a mut self,
         user: &str,
         _submethods: &str,
         response: Option<russh::server::Response<'a>>,
     ) -> Result<Auth, Self::Error> {
+        if user == "pam" {
+            let answer = response.and_then(|mut answers| answers.next());
+            return Ok(match answer.as_deref() {
+                Some(b"secret") => Auth::Accept,
+                None | Some(b"almost") => Auth::Partial {
+                    name: "".into(),
+                    instructions: "".into(),
+                    prompts: vec![("Password: ".into(), false)].into(),
+                },
+                Some(_) => Auth::reject(),
+            });
+        }
         if user != "mfa" && !self.halfway {
             return Ok(Auth::reject());
         }
@@ -453,6 +467,28 @@ fn ssh_end_to_end() {
     wait_exited(&s2);
     assert_eq!(screen(&s2).matches("Press R").count(), 1, "exit no ofrece reconectar");
 
+    // The same through a ProxyCommand, which runs for as long as the
+    // connection: what it writes to stderr is shown, and with the connection
+    // still in use (as the SFTP panel or a second tab would) `exit` closes
+    // the tab all the same.
+    let s4 = connect_session(SshTarget {
+        proxy: crate::proxy::Proxy {
+            kind: crate::proxy::ProxyKind::Command,
+            value: "/bin/sh -c 'echo aviso >&2; exec nc %h %p'".into(),
+            ..Default::default()
+        },
+        ..target.clone()
+    });
+    wait_for(&s4, "ProxyCommand: aviso");
+    wait_for(&s4, "password:");
+    s4.write(b"secret\r".to_vec());
+    wait_for(&s4, "bienvenido");
+    let in_use = s4.ssh_handle.lock().unwrap().clone().expect("conectado");
+    s4.write(b"exit\r".to_vec());
+    wait_exited(&s4);
+    assert!(!in_use.is_closed(), "the connection is still up");
+    drop(in_use);
+
     // Through a SOCKS5 gateway: the name is resolved by the proxy, and the
     // host key goes to the gateway's own known_hosts, so the same address
     // on the gateway's network is asked about again instead of matching.
@@ -568,6 +604,30 @@ fn wait_forwards(s: &Session) {
     }
 }
 
+/// The saved profile `id` as one that opens `t` and keeps its password: the
+/// profile a tab with that target was opened from.
+fn save_profile(id: &str, t: &SshTarget) {
+    use crate::profiles::{Profile, ProfileKind, Store};
+    let mut p = Profile::new_ssh(None, t.host.clone());
+    p.id = id.into();
+    if let ProfileKind::Ssh {
+        port,
+        port_explicit,
+        user,
+        save_password,
+        ..
+    } = &mut p.kind
+    {
+        (*port, *port_explicit, *save_password) = (t.port, true, true);
+        user.clone_from(&t.user);
+    }
+    Store::edit(|s| {
+        s.upsert(p);
+        Ok(())
+    })
+    .unwrap();
+}
+
 /// Servers that ask for a code after the password or the key, whatever the
 /// method chosen in the profile. The saved password is the password, never
 /// the code, and stays saved when the connection drops while it is checked.
@@ -592,6 +652,7 @@ fn logins_in_several_steps() {
         keychain_id: Some("steps".into()),
         ..target_for("password+code", port)
     };
+    save_profile("steps", &by_password(AuthMethod::Auto));
     let s = connect_session(by_password(AuthMethod::Auto));
     wait_for(&s, "password:");
     s.write(b"secret\r".to_vec());
@@ -628,13 +689,74 @@ fn logins_in_several_steps() {
         ..by_key(AuthMethod::Agent)
     }));
 
-    let s = connect_session(SshTarget {
+    let cut = SshTarget {
         user: "cut".into(),
         ..by_password(AuthMethod::Password)
-    });
+    };
+    save_profile("steps", &cut);
+    let s = connect_session(cut);
     wait_for(&s, "Press R");
     assert!(screen(&s).contains("connection was lost"), "{}", screen(&s));
     assert_eq!(keychain::get("steps").as_deref(), Some("secret"));
+}
+
+/// Keyboard-interactive as PAM does it: a wrong password is asked for again,
+/// in the same exchange or in a new one, and the one saved is the one that
+/// signed in. It is saved for the profile as it is then: a tab outlives
+/// changes to its profile, and neither takes the password of what the
+/// profile points at now, nor leaves its own there or for a profile that is
+/// gone.
+#[test]
+fn passwords_are_saved_for_what_they_were_typed_for() {
+    use crate::keychain;
+    use crate::profiles::Store;
+    if !isolated_home("pam") {
+        return;
+    }
+    let port = serve(Srv::default(), keygen(&home_dir().join("hostkey")));
+    let target = SshTarget {
+        keychain_id: Some("pam-profile".into()),
+        ..target_for("pam", port)
+    };
+    save_profile("pam-profile", &target);
+
+    let s = connect_session(target.clone());
+    wait_for(&s, "Password:");
+    s.write(b"wrong\r".to_vec());
+    // Refused: asked again without signing in from the start.
+    wait_for(&s, "Permission denied");
+    wait_count(&s, "Password:", 2);
+    assert!(!screen(&s).contains("Press R"), "{}", screen(&s));
+    s.write(b"almost\r".to_vec());
+    wait_count(&s, "Password:", 3);
+    s.write(b"secret\r".to_vec());
+    wait_for(&s, "bienvenido");
+    assert_eq!(keychain::get("pam-profile").as_deref(), Some("secret"));
+    drop(s);
+
+    // The profile now signs in as someone else, with another password saved.
+    save_profile("pam-profile", &target_for("other", port));
+    keychain::set("pam-profile", "of-the-other");
+    let s = connect_session(target.clone());
+    wait_for(&s, "Password:");
+    assert!(!screen(&s).contains("no longer valid"), "{}", screen(&s));
+    s.write(b"secret\r".to_vec());
+    wait_for(&s, "bienvenido");
+    assert_eq!(keychain::get("pam-profile").as_deref(), Some("of-the-other"));
+    drop(s);
+
+    // The profile is gone: nothing is left in the Keychain for it.
+    keychain::forget("pam-profile");
+    Store::edit(|store| {
+        store.profiles.retain(|p| p.id != "pam-profile");
+        Ok(())
+    })
+    .unwrap();
+    let s = connect_session(target);
+    wait_for(&s, "Password:");
+    s.write(b"secret\r".to_vec());
+    wait_for(&s, "bienvenido");
+    assert!(keychain::mock::items("pam-profile").is_empty());
 }
 
 /// A paste much larger than what the server takes at once, to a server that

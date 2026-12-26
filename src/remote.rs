@@ -77,13 +77,14 @@ pub(crate) fn is_io_trouble(e: &(dyn std::error::Error + 'static)) -> bool {
 
 /// For the socket of a remote desktop: keys and mouse moves go out at once,
 /// and a link that died in silence is noticed (about a minute, also with
-/// something on its way), instead of showing a frozen desktop.
-pub(crate) fn tune_socket(tcp: &tokio::net::TcpStream) {
-    use std::os::fd::AsRawFd;
+/// something on its way), instead of showing a frozen desktop. Also for the
+/// TCP socket (Tokio's or a blocking one) of anything else that has no
+/// keepalives of its own: Telnet, and what reaches them through a proxy.
+pub(crate) fn tune_socket(tcp: &impl std::os::fd::AsRawFd) {
     /// `<netinet/tcp.h>`: seconds retransmitting before the connection drops.
     const TCP_RXT_CONNDROPTIME: libc::c_int = 0x80;
-    let _ = tcp.set_nodelay(true);
     for (level, option, value) in [
+        (libc::IPPROTO_TCP, libc::TCP_NODELAY, 1),
         (libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1),
         (libc::IPPROTO_TCP, libc::TCP_KEEPALIVE, 30),
         (libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, 10),

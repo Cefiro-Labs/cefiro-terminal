@@ -334,9 +334,15 @@ pub fn check_host_key(
     Ok(check_text(&text, host, port, key))
 }
 
+/// The host as a line of `known_hosts` names it. A name that the file would
+/// read as something else is refused, since there is no way to escape it:
+/// `*`, `?` and `!` make a pattern and a comma a list (here and in OpenSSH),
+/// so the line would vouch for other hosts too; `|`, `@` and `#` start a
+/// hashed name, a marker and a comment.
 fn format_host_entry(host: &str, port: u16) -> Result<String, String> {
     let h = clean_host(host);
-    if h.is_empty() || h.bytes().any(|b| b <= 0x20 || b == 0x7f || b == b',') {
+    let not_a_name = |b: u8| b <= 0x20 || b == 0x7f || matches!(b, b',' | b'*' | b'?' | b'!' | b'[' | b']');
+    if h.is_empty() || h.bytes().any(not_a_name) || h.starts_with(['|', '@', '#']) {
         return Err(tr!("invalid host name for known_hosts: “{host}”", host = host));
     }
     Ok(if port == 22 {
@@ -596,6 +602,59 @@ mod tests {
         let pat = format!("|1|{}|{}", b64.encode(salt), b64.encode(digest));
         assert!(matches_patterns(&pat, "10.0.0.5", 2222));
         assert!(!matches_patterns(&pat, "10.0.0.5", 22));
+    }
+
+    /// A name taken from a profile or the address bar is written as a name
+    /// or not at all: never as a line that would match other hosts.
+    #[test]
+    fn a_host_named_as_a_pattern_is_never_written() {
+        let dir = temp_dir("kh-patterns");
+        let path = dir.join("known_hosts");
+        let key = gen_ed25519(7);
+        for host in [
+            "*",
+            "*.corp",
+            "web?.corp",
+            "!web.corp",
+            "a,b",
+            "web.corp,*",
+            "|1|c2FsdA==|aGFzaA==",
+            "@cert-authority",
+            "#web",
+            "we[b]",
+            "",
+        ] {
+            for port in [22, 2222] {
+                assert!(
+                    matches!(learn_host_key(&path, host, port, &key), Err(LearnError::Io(_))),
+                    "{host}:{port}"
+                );
+            }
+        }
+        assert!(!path.exists() || std::fs::read_to_string(&path).unwrap().is_empty());
+        // So that key vouches for nobody.
+        assert_eq!(
+            check_host_key(&path, None, "db.corp", 22, &key).unwrap(),
+            Verify::Unknown
+        );
+        // Real names, bracketed or not, are written as before.
+        for (host, port, line) in [
+            ("web.corp", 22, "web.corp "),
+            ("[2001:db8::1]", 22, "2001:db8::1 "),
+            ("fe80::1%en0", 2222, "[fe80::1%en0]:2222 "),
+            ("servidor_ñ.corp", 22, "servidor_ñ.corp "),
+        ] {
+            learn_host_key(&path, host, port, &key).unwrap();
+            assert!(
+                std::fs::read_to_string(&path)
+                    .unwrap()
+                    .lines()
+                    .any(|l| l.starts_with(line)),
+                "{host}"
+            );
+            assert_eq!(check_host_key(&path, None, host, port, &key).unwrap(), Verify::Matched);
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

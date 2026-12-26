@@ -476,17 +476,36 @@ impl Gateway {
 /// to the gateway as it is, so it is resolved there, never by the Mac's DNS.
 /// `user` fills `%r` in a proxy command; `tty` shows progress and asks for
 /// SSH passwords or host keys.
+///
+/// For what has no keepalives of its own (a remote desktop, Telnet): the
+/// socket to a proxy gateway notices a link that died in silence, as their
+/// direct connections do.
 pub async fn connect(gw: &Gateway, host: &str, port: u16, user: &str, tty: &Tty) -> Result<Box<dyn Stream>, String> {
-    connect_with_policy(gw, host, port, user, crate::ssh::HostKeyPolicy::Ask, tty).await
+    open(gw, host, port, user, crate::ssh::HostKeyPolicy::Ask, true, tty).await
 }
 
-/// Like [`connect`], propagating `host_key` to SSH jump gateways.
+/// Like [`connect`], propagating `host_key` to SSH jump gateways, for SSH:
+/// its connection has keepalives of its own, set in the profile, so the
+/// socket to a proxy gateway is left as it comes.
 pub async fn connect_with_policy(
     gw: &Gateway,
     host: &str,
     port: u16,
     user: &str,
     host_key: crate::ssh::HostKeyPolicy,
+    tty: &Tty,
+) -> Result<Box<dyn Stream>, String> {
+    open(gw, host, port, user, host_key, false, tty).await
+}
+
+/// `watched`: see `proxy::connect_as`.
+async fn open(
+    gw: &Gateway,
+    host: &str,
+    port: u16,
+    user: &str,
+    host_key: crate::ssh::HostKeyPolicy,
+    watched: bool,
     tty: &Tty,
 ) -> Result<Box<dyn Stream>, String> {
     // Something wrong in the gateway's settings, or that it refuses, stays
@@ -515,18 +534,25 @@ pub async fn connect_with_policy(
             }
             let (ph, pp) =
                 crate::proxy::proxy_addr(proxy).map_err(|e| lasting(tr!("gateway “{}”: {e}", gw.name, e = e)))?;
-            let s = Box::pin(connect_with_policy(outer, &ph, pp, user, host_key, tty)).await?;
-            tokio::time::timeout(PROXY_TIMEOUT, crate::proxy::connect_over(proxy, s, host, port))
+            // The Keychain may ask the user for the proxy's password: before
+            // connecting, so that neither gateway waits for the answer, and
+            // outside the time limit.
+            let who = crate::proxy::sign_in(proxy).await.map_err(proxy_failed)?;
+            let s = Box::pin(open(outer, &ph, pp, user, host_key, watched, tty)).await?;
+            tokio::time::timeout(PROXY_TIMEOUT, crate::proxy::connect_over(proxy, s, host, port, who))
                 .await
                 .map_err(|_| tr!("the gateway “{}” didn't answer in time", gw.name))?
                 .map_err(proxy_failed)
         }
         (GatewayKind::Proxy { proxy }, None) => {
-            let tty2 = tty.clone();
-            let open = crate::proxy::connect_logged(proxy, host, port, user, move |line| {
+            // Outside the time limit: the Keychain may wait for the user.
+            let who = crate::proxy::sign_in(proxy).await.map_err(proxy_failed)?;
+            // A command runs as long as the connection: it must not keep the tab open.
+            let tty2 = tty.weak();
+            let stream = crate::proxy::connect_as(proxy, host, port, user, who, watched, move |line| {
                 tty2.error(&format!("Gateway: {}", crate::ssh::sanitize_server_text(&line)))
             });
-            tokio::time::timeout(PROXY_TIMEOUT, open)
+            tokio::time::timeout(PROXY_TIMEOUT, stream)
                 .await
                 .map_err(|_| tr!("the gateway “{}” didn't answer in time", gw.name))?
                 .map_err(proxy_failed)
