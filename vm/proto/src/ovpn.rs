@@ -591,11 +591,7 @@ pub const CASES: &[(&str, Import, Guest)] = &[
     ("remote vpn 1194\nremote b 1 udp\\\n", Import::Refused, Guest::Refused),
     // And it ends a line at a NUL byte.
     ("remote vpn 1194\ndaemon\0\n", Import::Refused, Guest::Refused),
-    (
-        "remote vpn 1194\n<ca>\nA\0\n</ca>\n",
-        Import::Refused,
-        Guest::Refused,
-    ),
+    ("remote vpn 1194\n<ca>\nA\0\n</ca>\n", Import::Refused, Guest::Refused),
 ];
 
 #[cfg(test)]

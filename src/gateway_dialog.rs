@@ -1904,7 +1904,10 @@ impl GatewayDialog {
                     // failure of the Keychain or `profiles.toml`.
                     let mut refused: Option<fn(String) -> Failed> = None;
                     let edited = Store::edit_credentials(|s, changes| {
-                        if old_gw.as_ref().is_some_and(|opened| changed_since(s, opened, &opened_slots)) {
+                        if old_gw
+                            .as_ref()
+                            .is_some_and(|opened| changed_since(s, opened, &opened_slots))
+                        {
                             return Err(changed_elsewhere());
                         }
                         if s.gateways.iter().any(|g| g.name == name && g.id != gw.id) {
@@ -3588,7 +3591,11 @@ impl GatewayDialog {
                                 .flex_1()
                                 .child(field(tr!("Preshared key"), p.preshared_key.clone())),
                         )
-                        .child(div().w(px(150.)).child(field(tr!("Keepalive (s)"), p.keepalive.clone()))),
+                        .child(
+                            div()
+                                .w(px(150.))
+                                .child(field(tr!("Keepalive (s)"), p.keepalive.clone())),
+                        ),
                 );
             col = col.child(card);
         }
@@ -5140,7 +5147,14 @@ host = "printer"
         assert_eq!(Kind::Openvpn.key_password_input(), Some("key_password"));
         assert_eq!(Kind::Openconnect.key_password_input(), Some("cert_password"));
         assert_eq!(Kind::Ipsec.key_password_input(), Some("cert_password"));
-        for k in [Kind::Wireguard, Kind::Fortivpn, Kind::Socks5, Kind::Http, Kind::Command, Kind::Ssh] {
+        for k in [
+            Kind::Wireguard,
+            Kind::Fortivpn,
+            Kind::Socks5,
+            Kind::Http,
+            Kind::Command,
+            Kind::Ssh,
+        ] {
             assert_eq!(k.key_password_input(), None, "{k:?}");
         }
     }
@@ -5152,7 +5166,10 @@ host = "printer"
         assert_eq!(CertSource::of(""), CertSource::Unknown);
         assert_eq!(CertSource::of("File client.p12"), CertSource::File("client.p12"));
         assert_eq!(CertSource::of("Archivo client.p12"), CertSource::File("client.p12"));
-        assert_eq!(CertSource::of("Ada (Example CA)"), CertSource::Keychain("Ada (Example CA)"));
+        assert_eq!(
+            CertSource::of("Ada (Example CA)"),
+            CertSource::Keychain("Ada (Example CA)")
+        );
         let label = CertSource::file_label("client.p12");
         assert_eq!(label, "File client.p12");
         assert_eq!(CertSource::of(&label), CertSource::File("client.p12"));

@@ -78,7 +78,9 @@ Cefiro Terminal updates itself from the [GitHub releases](https://github.com/Cef
   app) and only then stops the gateway VM (its tunnels are cut; the new version
   starts its own when connecting): if macOS does not let the app be replaced, the tunnels stay up, and if the
   VM does not stop, the previous app is put back. Finally it saves the session and reopens
-  Cefiro Terminal with its windows and tabs, even if **Restore previous session** is off. If something fails, the installed app does not
+  Cefiro Terminal with its windows and tabs, even if **Restore previous session** is off. During those
+  seconds nothing else quits Cefiro Terminal (⌘Q, the Dock, logging out or shutting down, which macOS
+  then cancels): the app is never left half replaced. If something fails, the installed app does not
   change and the sheet reopens to say why, with **Retry** and **Show DMG
   in Finder** to install it by hand. If the new version is already installed but Cefiro Terminal
   cannot reopen, the sheet says so and offers **Quit Cefiro Terminal**: when you open it again
@@ -252,7 +254,7 @@ Cefiro Terminal updates itself from the [GitHub releases](https://github.com/Cef
   in `~/.config/cefiro-terminal/layouts.json`. Saved connections are referenced by ID with
   a destination and route fingerprint. Local shells without a profile use the default shell.
   The preview is offline. Select panes, then choose **Connect selected** to open them in
-  a new window. Missing profiles, unsaved remote connections and changed destinations or
+  a new window. Missing profiles, unsaved remote connections, VPN consoles and changed destinations or
   routes stay unavailable. To accept a new route, open the connection separately and save
   a new layout. Delete an old layout from the same sheet.
 - With no tabs, the window shows the welcome screen: **New local terminal** (⌘T), **Search or
@@ -392,6 +394,14 @@ notices after long commands, confirm before closing and **Option as Meta key** (
 ⌥F… send Esc + key, useful in bash, zsh and emacs). They apply instantly and are saved in
 `~/.config/cefiro-terminal/settings.toml`.
 
+If that file has values the app doesn't understand (an edit by hand, a value from a newer
+version), only those go back to their defaults: the rest are used, and a bar at the bottom of
+Settings names the ones left out. A file that can't be read at all leaves every setting at its
+default. Either way the file as it was is kept as `settings.toml.invalid` before any change is
+saved over it. A change made to the file while the app is open (by hand, or by another copy of
+the app) is taken in the next time this one saves a setting, and only the settings changed in
+it are written over the file.
+
 Appearance and Typography share a terminal preview, always visible above the
 page: the theme you choose (with its gradient; in automatic mode, the one for the Light or Dark mode
 you are editing), the font, the size, the line spacing, the weight, the cursor and the
@@ -417,7 +427,9 @@ The sidebar shows your profiles in folders (which can be nested) and, separately
 
 - At the top, the search box (⌘P) filters by name, address or folder. Results always show
   the address and, after them, **SSH · what you typed** connects directly (Return uses it
-  if there are no matches; you can also reach it with ↓ or a click).
+  if there are no matches, and also when you typed an address, `user@host[:port]`, unless a result
+  has exactly that name or SSH address: results that only resemble it are not opened in its place;
+  you can also reach it with ↓ or a click).
 - The list has two sections: **On this Mac** (local terminals; a click opens a tab) and
   **Connections** (folders, gateways and profiles). Drag connections, folders and gateways
   to move them. What is collapsed is remembered.
@@ -750,12 +762,20 @@ pages of each type, with what the official client allows:
 "Auto" authentication: ssh-agent → keys (asks for the passphrase) → keyboard-interactive →
 password. It can also be fixed to a single method. With "Save the password in the macOS
 Keychain" the password is stored in the macOS Keychain (service "Cefiro Terminal") after the first
-successful login, and is deleted automatically if it stops working. If the server asks for
+successful login, and is deleted automatically if it stops working. The saved password is the
+connection's as it is now: a tab that is still open after its connection was deleted, or changed
+to another server, port, user or route, asks for the password and neither uses nor changes the
+saved one. A password or a code typed wrong at a keyboard-interactive prompt is asked for again,
+up to three times, without signing in from the start; the password saved is the one the server
+took. If the server asks for
 something more after accepting the key or the password (a one-time code, for example), the login
 goes on with that, also with a single method chosen. If the server stops answering during the login,
 it is given up after two minutes, not counting the time you take to type. Host fingerprints are
 verified against `~/.ssh/known_hosts`; as in OpenSSH, a line without a port also counts for the
-host's other ports, but only to accept or revoke a key, never to say that it has changed.
+host's other ports, but only to accept or revoke a key, never to say that it has changed. A host
+whose name the file would read as something else (with `*`, `?`, `!`, a comma or brackets, or
+starting with `|`, `@` or `#`) is never written there, since the line would cover other hosts: its
+key is asked about on each connection.
 
 - **Agent selection** follows `IdentityAgent` in `~/.ssh/config` for both login
   and agent forwarding. Set an absolute socket path (quote paths with spaces),
@@ -793,7 +813,8 @@ host's other ports, but only to accept or revoke a key, never to say that it has
   They restart on reconnect. `LocalForward`, `RemoteForward` and
   `DynamicForward` from `~/.ssh/config` are also read. In the live dialog each forward shows whether it is
   **Saved** (it comes from the profile or `~/.ssh/config` and every one of its tabs starts it) or
-  **This tab only** (added live; it disappears when the tab closes), its state (active,
+  **Not saved** (added live: the tabs that share the connection have it too, and it disappears
+  when the last of them closes), its state (active,
   starting, on connect or failed) and, if it fails, the error right below.
   A forwarded connection whose program stops reading waits by itself: the terminal, SFTP and the
   other forwards go on.
@@ -819,7 +840,8 @@ host's other ports, but only to accept or revoke a key, never to say that it has
 What Return sends (CR NUL, CR+LF, LF or CR), local echo (no, always or only if the server does not
 do it), the terminal type announced, raw mode (TCP without negotiating anything, for
 terminal-server consoles) and reconnect by itself if it drops (see
-[Logging and reconnection](#logging-and-reconnection)).
+[Logging and reconnection](#logging-and-reconnection)). A link that dies in silence is noticed in
+about a minute, directly or through a proxy gateway, instead of leaving the tab as it was.
 
 ### Serial
 
@@ -977,10 +999,14 @@ Tabs, splits and session restore work the same as with a terminal.
   says how long until the next try. It stops, and waits for **R** or **Return**, if the server refuses
   the credentials or its key isn't the known one, or if something would have to be asked. A password you typed is
   kept in memory only while it reconnects.
+- A server that is still connected but reads nothing of what is sent to it for 30 seconds counts as a dropped
+  connection. Closing the pane ends its connection at once, also then.
 - Desktops of up to 64 megapixels and 16384 pixels per side are shown (5K, 6K and 8K included). A larger one is refused
   with its size: lower its resolution on the server.
 - If `rdp_known_hosts` or `vnc_known_hosts` exists but can't be read, Cefiro Terminal refuses the connection and leaves
   the file as it is: without it, it can't tell a known server from an impostor.
+- If a key you have just accepted can't be saved there (a folder that can't be written, a full disk), the connection
+  goes on and says so: the key is trusted for that connection only, and you are asked again next time.
 - Keyboard: text (with accents, ñ, dead keys, ⌥ symbols and input methods) is sent as text, whatever the
   layout on each side; special keys and ⌃+key as keys. RDP sends the position of the key you press, as
   Microsoft's clients do. If Windows uses another layout and a shortcut does something else (⌃Z redoes, ⌃A
@@ -1055,8 +1081,11 @@ compatible with gateways (VPN, SSH jump host, proxy), in **two modes**:
   - With a user and password, the dashboard signs in once and keeps its Proxmox ticket in
     memory, renewing it before it expires, for that account, server and route only (never on
     disk). With **2FA** it asks for the one-time code (or a recovery code) once; it asks again
-    when the ticket can no longer be renewed. The door button in the header **signs
-    out**: it forgets the ticket, and the next sign-in asks for the password again. If the session
+    when the ticket can no longer be renewed. If you are typing somewhere else when it asks (another
+    pane, a sheet, another tab), the form waits: its field takes the keyboard when you click the
+    dashboard or come back to it. The door button in the header **signs
+    out**: it forgets the ticket and asks for the password again. The dashboard then stays signed
+    out until you type it, even if it is saved in the Keychain: **Refresh** waits meanwhile. If the session
     expires just before a power action, a snapshot or a media change, Cefiro Terminal says that
     nothing was done instead of sending it twice. If the connection is lost after sending it, it says
     that the result couldn't be checked. An account whose only second factor is a
@@ -1140,7 +1169,9 @@ server and gateway. Each connection still checks the TLS certificate.
     other consoles of a VM (**Open with Serial**, and **SPICE** if it also has VNC), a **Shell in** each
     container of an app with several, the **Logs** of each container of an app, **Start and connect**,
     **Save as connection** (linked to the server) and **Restart…** / **Shut down…**, with
-    confirmation. An app has **Stop…** instead, and is "restarted" by redeploying it.
+    confirmation. An app has **Stop…** instead, and is "restarted" by redeploying it. While an action
+    is in progress the row shows it (Starting…, Shutting down…, Restarting…) and its buttons wait, until
+    the list shows what came of it.
   - The list is **live**: the header says **Live** while TrueNAS tells the dashboard what
     changes, and only that is read again. If the connection drops it says **Reconnecting…**,
     tries again with a growing wait (**Refresh** tries now) and then reads everything, so nothing that
@@ -1165,7 +1196,9 @@ server and gateway. Each connection still checks the TLS certificate.
     the pane warns of it, also through a gateway, where the traffic travels in the clear from the gateway to the server.
     With the SPICE agent in the VM (`spice-vdagent` on Linux, the SPICE guest tools on Windows) the
     clipboard goes both ways and **Resize desktop** changes its resolution, as far as its desktop
-    environment follows. Sound, USB devices and shared folders aren't supported.
+    environment follows. Texts over 1 MiB are not transferred; when you copy one on the Mac, the VM is told
+    that the text it was offered before is gone, so it can't paste that one. Sound, USB devices and shared
+    folders aren't supported.
   - A SPICE display shows to **one viewer at a time**: opening it takes it from whoever had it. When that happens to
     a pane, or the VM stops, the pane says so and waits for you instead of reconnecting by itself.
   - Through an SSH jump host, the API and the display share one connection to it: one sign-in, also with a code.
@@ -1333,6 +1366,8 @@ until it is back, waiting 3 seconds at first and up to a minute between tries. *
 tries at once and **Esc** stops it. It also stops, and leaves it to you, if the login or the host
 key is refused, a setting is wrong or that try had to ask you something, so a password is never
 asked for or sent over and over. A connection that never got to connect is not tried again by itself.
+What you type while a connection is down or coming back is not taken as the answer to the first
+thing the new attempt asks (a password, whether to trust a host key).
 
 SSH and Telnet reconnect with the latest pane dimensions. A connection change cancels
 a pending paste preview. If bracketed paste mode changes, review the new preview.

@@ -5387,13 +5387,13 @@ impl ProfileEditor {
         } else {
             (test_answer(st.summary.as_deref()?, st.detail.clone()), t.ansi[2])
         };
-        let close = crate::ui::btn("api-test-close", tr!("Close"), crate::ui::ButtonKind::Ghost).on_click(
-            cx.listener(|ed, _, _, cx| {
+        let close = crate::ui::btn("api-test-close", tr!("Close"), crate::ui::ButtonKind::Ghost).on_click(cx.listener(
+            |ed, _, _, cx| {
                 ed.proxmox_test = None;
                 ed.truenas_test = None;
                 cx.notify();
-            }),
-        );
+            },
+        ));
         Some(
             div()
                 .id("api-test")
