@@ -114,7 +114,7 @@ fn fortinet_exchange(
     use std::net::ToSocketAddrs;
     let server = server.trim();
     let (host, port) = split_host_port(server);
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let pins: Vec<String> = trusted_cert
         .split([',', ' ', '\n', '\r', '\t'])
         .map(|c| c.trim().replace(':', "").to_ascii_lowercase())

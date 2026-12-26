@@ -960,7 +960,7 @@ dependencies = [
 name = "cefiro-terminal-vm-proto"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "serde",
 ]
 
@@ -968,7 +968,7 @@ dependencies = [
 name = "cefiro-terminal-vmm"
 version = "0.2.0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "block2",
  "cefiro-terminal-vm-proto",
  "curve25519-dalek",
@@ -979,7 +979,7 @@ dependencies = [
  "objc2-virtualization",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2 0.11.3",
 ]
 
 [[package]]
