@@ -28,6 +28,8 @@ pub struct Held {
     keys: Vec<(String, Option<u16>)>,
     shift: bool,
     control: bool,
+    /// Alt doesn't follow ⌥, which on its own writes symbols: see [`Self::set_alt`].
+    alt: bool,
     /// As in [`Input::Mouse`].
     pub buttons: u8,
     /// Where the pointer was last sent.
@@ -72,6 +74,13 @@ impl Held {
         out
     }
 
+    /// Alt down or up, if it isn't already. It goes down with the first key
+    /// pressed while ⌥ is held and stays down until ⌥ is let go, so that
+    /// Alt+Tab, Tab, Tab walks the window switcher; text is typed without it.
+    pub fn set_alt(&mut self, down: bool) -> Option<Input> {
+        (std::mem::replace(&mut self.alt, down) != down).then_some(Input::Modifier { which: Mod::Alt, down })
+    }
+
     /// A key pressed and let go with `mods` down around it. The ones the
     /// user already holds stay as they are.
     pub fn chord(&self, mods: &[Mod], key: &str, code: Option<u16>) -> Vec<Input> {
@@ -92,7 +101,8 @@ impl Held {
         match m {
             Mod::Shift => self.shift,
             Mod::Control => self.control,
-            Mod::Alt | Mod::Win => false,
+            Mod::Alt => self.alt,
+            Mod::Win => false,
         }
     }
 
@@ -108,6 +118,7 @@ impl Held {
     pub fn release_all(&mut self) -> Vec<Input> {
         let mut out = self.release_keys();
         out.extend(self.set_modifiers(false, false));
+        out.extend(self.set_alt(false));
         if std::mem::take(&mut self.buttons) != 0
             && let Some((x, y)) = self.pointer
         {
@@ -684,8 +695,11 @@ pub fn rdp_stroke(key: &str, code: Option<u16>, layout: u32) -> Option<Stroke> {
     }
     let c = key.chars().next()?;
     if let Some(stroke) = windows_layout(layout).and_then(|l| l.find(lowercase(c))) {
-        // ⌃⇧letter keeps its Shift.
-        return Some(if c.is_alphabetic() { as_is(stroke.code) } else { stroke });
+        // ⌃⇧letter keeps its Shift. So does a digit where the layout writes
+        // it with Shift (French): Ctrl+1 there is Ctrl and that key, and
+        // Shift added to it would make another shortcut.
+        let keeps_shift = c.is_alphabetic() || (c.is_ascii_digit() && stroke.shift == Some(true));
+        return Some(if keeps_shift { as_is(stroke.code) } else { stroke });
     }
     code.and_then(position)
         .or_else(|| scancode(key))
@@ -876,6 +890,11 @@ mod tests {
             ("US", "/", 0x2c, ES_ID, 0x08, Some(true)),
             // Written with AltGr there: the same key as on the Mac.
             ("US", "[", 0x21, ES_ID, 0x1a, None),
+            // French writes digits with Shift: ⌃1 is still Ctrl and that key,
+            // with the Shift the user has (none here, ⇧ on an AZERTY Mac).
+            ("US", "1", 0x12, FR_ID, 0x02, None),
+            ("US", "0", 0x1d, FR_ID, 0x0b, None),
+            ("AZERTY", "1", 0x12, FR_ID, 0x02, None),
         ] {
             let got = rdp_stroke(key, Some(code), server).unwrap();
             assert_eq!(got, Stroke { code: scan, shift }, "{mac} {key} on {server:#x}");
@@ -1044,6 +1063,61 @@ mod tests {
         latched.click(Mod::Win);
         assert!(!latched.click(Mod::Win));
         assert!(latched.has(Mod::Control));
+    }
+
+    /// ⌥ held over ⇥ twice: Alt goes down once, stays down between the keys
+    /// and comes up with ⌥, or with everything else when the pane loses the
+    /// keyboard.
+    #[test]
+    fn alt_stays_down_between_keys() {
+        let alt = |down| Input::Modifier { which: Mod::Alt, down };
+        let tab = |down| Input::Key {
+            key: "tab".into(),
+            code: Some(0x30),
+            down,
+        };
+        let mut h = Held::default();
+        assert!(!h.holds(Mod::Alt));
+        let mut sent = Vec::new();
+        for _ in 0..2 {
+            sent.extend(h.set_alt(true));
+            sent.push(h.press("tab".into(), Some(0x30)));
+            sent.extend(h.release("tab", Some(0x30)));
+        }
+        sent.extend(h.set_alt(false));
+        assert_eq!(
+            sent,
+            [alt(true), tab(true), tab(false), tab(true), tab(false), alt(false)]
+        );
+        assert_eq!(h.set_alt(false), None);
+        // An on-screen chord leaves the Alt that is already down as it is.
+        h.set_alt(true);
+        assert!(h.holds(Mod::Alt));
+        assert_eq!(h.chord(&[Mod::Alt], "tab", Some(0x30)), [tab(true), tab(false)]);
+        assert_eq!(h.release_all(), [alt(false)]);
+        assert!(!h.holds(Mod::Alt) && h.release_all().is_empty());
+    }
+
+    /// ⌘C sent as Ctrl+C: Ctrl goes down and up around the key, unless the
+    /// user holds the real one, which stays down.
+    #[test]
+    fn command_as_control() {
+        let ctrl = |down| Input::Modifier {
+            which: Mod::Control,
+            down,
+        };
+        let c = |down| Input::Key {
+            key: "c".into(),
+            code: Some(0x08),
+            down,
+        };
+        let mut h = Held::default();
+        assert_eq!(
+            h.chord(&[Mod::Control], "c", Some(0x08)),
+            [ctrl(true), c(true), c(false), ctrl(false)]
+        );
+        h.set_modifiers(false, true);
+        assert_eq!(h.chord(&[Mod::Control], "c", Some(0x08)), [c(true), c(false)]);
     }
 
     /// ⌘ pressed with a key down: macOS won't say when that one is let go.
