@@ -14,7 +14,12 @@
 //! A refresh shows the list as soon as the inventory is read and fills in
 //! the console detections as they arrive. An account with 2FA is asked for
 //! its one-time code in the pane; the sign-in is then reused (and renewed) in
-//! memory, and “Sign out” forgets it.
+//! memory, and “Sign out” forgets it: the dashboard stays signed out, also
+//! for Refresh, until the secret is typed in the pane.
+//!
+//! The keyboard is the workspace's to give. A form that an answer of the
+//! server brings up (the secret, the code) takes it only when this pane
+//! already has it; otherwise its field has it as soon as the pane does.
 
 mod guest_sheet;
 
@@ -25,7 +30,7 @@ use std::time::Duration;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 
-use crate::dashboard::{self, MORE_BTN, Outcome, Refresh, Row, Rows, UntrustedPrompt};
+use crate::dashboard::{self, Asked, MORE_BTN, Outcome, Refresh, Row, Rows, UntrustedPrompt};
 use crate::menu::{Entry, context_menu_at};
 use crate::profiles::{Profile, ProfileKind, Store, new_id};
 use crate::proxmox::{
@@ -159,6 +164,9 @@ const NODE_COL_W: f32 = 110.;
 pub struct ProxmoxView {
     /// The window it is in, only to give the focus to its fields.
     window: AnyWindowHandle,
+    /// The keyboard focus of the pane the dashboard fills: what the
+    /// workspace focuses to give it the keyboard.
+    pane: FocusHandle,
     target: ProxmoxTarget,
     link: Link,
     dashboard: Refresh,
@@ -170,6 +178,9 @@ pub struct ProxmoxView {
     code_input: Entity<TextInput>,
     /// The code typed, for the next sign-in (used once).
     otp: Option<String>,
+    /// The user signed out (or asked to sign in again) and has not signed in
+    /// since: only a secret typed here does it, never the saved one.
+    signed_out: bool,
     /// Loopback listeners that take Remote Viewer through the gateway to
     /// `spiceproxy`; each closes by itself once idle, and all with the view.
     spice_tunnels: Vec<crate::web::Tunnel>,
@@ -236,6 +247,34 @@ fn may_have_changed(e: &AccessError) -> bool {
     matches!(e, AccessError::List(ListError::Other(_)))
 }
 
+/// A field of the forms the dashboard asks to fill in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FormField {
+    Secret,
+    Code,
+}
+
+/// The field of the form in sight, which has the keyboard when the pane
+/// does. The question about a certificate comes before any form.
+fn form_field(dashboard: &Refresh) -> Option<FormField> {
+    if dashboard.untrusted.is_some() {
+        None
+    } else if dashboard.needs_secret {
+        Some(FormField::Secret)
+    } else if dashboard.needs_code {
+        Some(FormField::Code)
+    } else {
+        None
+    }
+}
+
+/// Whether a reading may sign in. After “Sign out” only a secret `typed` in
+/// the pane does: neither Refresh nor the reading that follows an action goes
+/// back in with the saved one.
+fn may_sign_in(signed_out: bool, typed: Option<&str>) -> bool {
+    !signed_out || typed.is_some_and(|s| !s.is_empty())
+}
+
 /// Icon of a console transport in menus.
 fn console_icon(console: Option<ResolvedConsole>) -> &'static str {
     match console {
@@ -262,10 +301,18 @@ impl ProxmoxView {
         search: &Entity<TextInput>,
         secret_input: &Entity<TextInput>,
         code_input: &Entity<TextInput>,
+        pane: &FocusHandle,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<Subscription> {
         let mut subs = Vec::new();
+        // The pane was given the keyboard (a click on it, its tab or its
+        // turn in a split, a sheet that closed): the form in sight has it.
+        subs.push(cx.on_focus(pane, window, |v, window, cx| {
+            if let Some(input) = v.form_input() {
+                input.read(cx).focus(window);
+            }
+        }));
         subs.push(cx.subscribe_in(search, window, |_v, input, ev: &InputEvent, _, cx| {
             match ev {
                 InputEvent::Cancel => {
@@ -300,18 +347,47 @@ impl ProxmoxView {
     /// The dashboard's tab moved to another window.
     pub fn rebind_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.window = window.window_handle();
-        self._subs = Self::bind_inputs(&self.search, &self.secret_input, &self.code_input, window, cx);
+        self._subs = Self::bind_inputs(
+            &self.search,
+            &self.secret_input,
+            &self.code_input,
+            &self.pane,
+            window,
+            cx,
+        );
+    }
+
+    /// The field of the form in sight, if it is one that is filled in.
+    fn form_input(&self) -> Option<&Entity<TextInput>> {
+        match form_field(&self.dashboard)? {
+            FormField::Secret => Some(&self.secret_input),
+            FormField::Code => Some(&self.code_input),
+        }
     }
 
     /// Give the focus to `input`, in whichever window the dashboard is now.
-    fn focus_input(&self, input: &Entity<TextInput>, cx: &mut Context<Self>) {
-        let (window, input) = (self.window, input.clone());
+    /// When it is an answer of the server that asks for it, only if the
+    /// keyboard is already in this pane ([`dashboard::takes_keyboard`]): the
+    /// field has it otherwise as soon as the pane does (see `bind_inputs`).
+    fn focus_input(&self, input: &Entity<TextInput>, asked: Asked, cx: &mut Context<Self>) {
+        let (window, pane, input) = (self.window, self.pane.clone(), input.clone());
         cx.defer(move |cx| {
-            let _ = window.update(cx, |_, window, cx| input.read(cx).focus(window));
+            let _ = window.update(cx, |_, window, cx| {
+                if dashboard::takes_keyboard(asked, pane.contains_focused(window, cx)) {
+                    input.read(cx).focus(window);
+                }
+            });
         });
     }
 
-    pub fn new(target: ProxmoxTarget, link: Link, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// `pane`: the focus of the pane the dashboard is shown in.
+    pub fn new(
+        target: ProxmoxTarget,
+        link: Link,
+        pane: FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let search = cx.new(|cx| TextInput::new(tr!("Filter"), cx));
         let secret_ph = match target.auth {
             ProxmoxAuth::ApiToken => tr!("API token secret"),
@@ -320,10 +396,11 @@ impl ProxmoxView {
         let secret_input = cx.new(|cx| TextInput::new(secret_ph, cx).masked().revealable());
         let code_input = cx.new(|cx| TextInput::new(tr!("One-time code"), cx));
 
-        let subs = Self::bind_inputs(&search, &secret_input, &code_input, window, cx);
+        let subs = Self::bind_inputs(&search, &secret_input, &code_input, &pane, window, cx);
 
         let mut this = Self {
             window: window.window_handle(),
+            pane,
             target,
             link,
             dashboard: Refresh::default(),
@@ -333,6 +410,7 @@ impl ProxmoxView {
             save_secret: true,
             code_input,
             otp: None,
+            signed_out: false,
             spice_tunnels: Vec::new(),
             search,
             node_filter: None,
@@ -418,20 +496,37 @@ impl ProxmoxView {
 
     /// Save the secret typed with “Save in the macOS Keychain” now that
     /// `used` signed in, and have the profile keep it from now on.
+    ///
+    /// Off the UI thread: the Keychain may wait for a system dialog. The
+    /// save holds the lock of the catalogue from its start, and whoever reads
+    /// the entry afterwards waits for that lock to find it: the tab goes on
+    /// with the secret it has in memory, and what it opens is pointed at the
+    /// entry (and the profiles are read again) only once it is written.
     fn keep_pending_secret(&mut self, used: &str, cx: &mut Context<Self>) {
         let Some(secret) = self.dashboard.pending_save.take_if(|s| s.as_str() == used) else {
             return;
         };
         let Some(id) = self.keychain_target() else { return };
-        match crate::profiles::keep_server_secret(&id, self.target.server_id.as_deref(), &secret) {
-            Ok(changed) => {
-                self.target.keychain_id = Some(id);
-                if changed {
-                    cx.emit(ProxmoxViewEvent::ProfilesChanged);
+        let (entry, server) = (id.clone(), self.target.server_id.clone());
+        let kept = cx
+            .background_executor()
+            .spawn(async move { crate::profiles::keep_server_secret(&entry, server.as_deref(), &secret) });
+        cx.spawn(async move |this, cx| {
+            let kept = kept.await;
+            let _ = this.update(cx, |v, cx| {
+                match kept {
+                    Ok(changed) => {
+                        v.target.keychain_id = Some(id);
+                        if changed {
+                            cx.emit(ProxmoxViewEvent::ProfilesChanged);
+                        }
+                    }
+                    Err(e) => v.dashboard.error = Some(tr!("Couldn't save: {e}", e = e)),
                 }
-            }
-            Err(e) => self.dashboard.error = Some(tr!("Couldn't save: {e}", e = e)),
-        }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Sign in with the one-time code typed (accounts with 2FA).
@@ -452,11 +547,13 @@ impl ProxmoxView {
     }
 
     /// Forget this account's sign-in (its ticket, here and on the host that
-    /// last answered) and ask for the secret again.
+    /// last answered) and ask for the secret again. The dashboard stays
+    /// signed out until the user types it: see [`may_sign_in`].
     fn sign_out(&mut self, cx: &mut Context<Self>) {
         let active = self.snapshot.as_ref().map(|s| s.active_host.clone());
         crate::proxmox::sign_out(&self.target, active.as_deref());
         self.otp = None;
+        self.signed_out = true;
         self.dashboard.sign_in_again();
         crate::session::set_link(&self.link, crate::session::LINK_DOWN);
         self.snapshot = None;
@@ -465,7 +562,7 @@ impl ProxmoxView {
             i.set_text("");
             cx.notify();
         });
-        self.focus_input(&self.secret_input, cx);
+        self.focus_input(&self.secret_input, Asked::ByUser, cx);
         cx.notify();
     }
 
@@ -481,6 +578,10 @@ impl ProxmoxView {
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
+        // Signed out, the form stays as it is until the user fills it in.
+        if !may_sign_in(self.signed_out, self.dashboard.session_secret.as_deref()) {
+            return;
+        }
         let req_id = self.dashboard.start(&self.link);
         cx.notify();
 
@@ -592,6 +693,7 @@ impl ProxmoxView {
         let shown = match self.dashboard.finish(req_id, &self.link, self.snapshot.is_some(), res) {
             Outcome::Obsolete => return false,
             Outcome::Ready(mut snap, used_secret) => {
+                self.signed_out = false;
                 apply_fresh(&mut snap.resources, &mut self.fresh);
                 self.keep_pending_secret(&used_secret, cx);
                 // Persist discovered cluster failover node IPs if this is a saved Server profile.
@@ -619,11 +721,11 @@ impl ProxmoxView {
                     i.select_all();
                     cx.notify();
                 });
-                self.focus_input(&self.secret_input, cx);
+                self.focus_input(&self.secret_input, Asked::ByAnswer, cx);
                 false
             }
             Outcome::Code => {
-                self.focus_input(&self.code_input, cx);
+                self.focus_input(&self.code_input, Asked::ByAnswer, cx);
                 false
             }
             Outcome::Failed => false,
@@ -806,7 +908,7 @@ impl ProxmoxView {
                 self.dashboard.error = Some(
                     tr!("The Proxmox sign-in expired and the account asks for its one-time code. Nothing was done: enter the code, then try again.").into(),
                 );
-                self.focus_input(&self.code_input, cx);
+                self.focus_input(&self.code_input, Asked::ByAnswer, cx);
             }
         }
         cx.notify();
@@ -1433,6 +1535,8 @@ impl Render for ProxmoxView {
             facts.push(div().one_line(tr!("detecting consoles ({n} left)…", n = pending_probes)));
         }
         let loading = self.dashboard.loading;
+        // Signed out, there is nothing to read until the user signs in.
+        let signed_out = !may_sign_in(self.signed_out, self.dashboard.session_secret.as_deref());
         let refresh = crate::ui::btn_icon(
             "pve-refresh",
             "refresh",
@@ -1454,8 +1558,9 @@ impl Render for ProxmoxView {
         let buttons = div()
             .child(crate::ui::with_tip(
                 refresh,
-                loading,
+                loading || signed_out,
                 match refresh_tip {
+                    _ if signed_out => tr!("Signed out: sign in to read the list again").to_string(),
                     Some(tip) => tr!("{} · ⌥-click also reads every console again", tip),
                     None => tr!("⌥-click also reads every console again").to_string(),
                 },
@@ -1836,8 +1941,13 @@ impl Render for ProxmoxView {
 
 #[cfg(test)]
 mod tests {
-    use super::{FRESH_FOR, FreshState, StatusFilter, apply_fresh, fmt_mem, machine_meta, section_of};
-    use crate::proxmox::{ConsoleProbe, GuestState, ProxmoxResource, ResourceKind};
+    use super::{
+        FRESH_FOR, FormField, FreshState, StatusFilter, apply_fresh, fmt_mem, form_field, machine_meta, may_sign_in,
+        section_of,
+    };
+    use crate::dashboard::{Refresh, UntrustedPrompt};
+    use crate::proxmox::{ConsoleProbe, GuestState, ListError, ProxmoxResource, ResourceKind};
+    use crate::session::Link;
 
     fn vm(status: &str) -> ProxmoxResource {
         ProxmoxResource {
@@ -1882,6 +1992,44 @@ mod tests {
             assert_eq!(list[0].status, "running");
             assert!(fresh.is_empty());
         }
+    }
+
+    #[test]
+    fn signed_out_stays_signed_out_until_a_secret_is_typed() {
+        let link = Link::default();
+        let mut d = Refresh::default();
+        // What “Sign out” leaves: Refresh, and the reading that follows an
+        // action still in flight, don't go back in with the saved secret.
+        d.sign_in_again();
+        assert!(!may_sign_in(true, d.session_secret.as_deref()));
+        assert!(!may_sign_in(true, Some("")));
+        // A typed one that is refused asks again, and the saved one stays out.
+        d.submit("typed".into(), false);
+        assert!(may_sign_in(true, d.session_secret.as_deref()));
+        let id = d.start(&link);
+        let refused = Err::<((), String), _>(Some(ListError::Rejected("refused".into()).into()));
+        let _ = d.finish(id, &link, false, refused);
+        assert!(!may_sign_in(true, d.session_secret.as_deref()));
+        // Not signed out, the saved secret signs in, as when the tab opens.
+        assert!(may_sign_in(false, None));
+    }
+
+    #[test]
+    fn the_pane_gives_the_keyboard_to_the_field_of_the_form_in_sight() {
+        let mut d = Refresh::default();
+        assert_eq!(form_field(&d), None);
+        d.needs_code = true;
+        assert_eq!(form_field(&d), Some(FormField::Code));
+        d.needs_secret = true;
+        assert_eq!(form_field(&d), Some(FormField::Secret));
+        // The question about the certificate is drawn instead of the form.
+        d.untrusted = Some(UntrustedPrompt {
+            host: "pve".into(),
+            key_id: "pve:8006".into(),
+            fingerprint: "AA".into(),
+            changed: false,
+        });
+        assert_eq!(form_field(&d), None);
     }
 
     #[test]

@@ -1284,7 +1284,7 @@ impl TerminalView {
             Some(Launch::Proxmox(t)) if t.mode == crate::proxmox::ProxmoxMode::Server => {
                 let target = t.clone();
                 let link = session.link.clone();
-                let view = cx.new(|cx| crate::proxmox_view::ProxmoxView::new(target, link, window, cx));
+                let view = cx.new(|cx| crate::proxmox_view::ProxmoxView::new(target, link, focus.clone(), window, cx));
                 let sub = cx.subscribe(&view, |_, _, ev: &crate::proxmox_view::ProxmoxViewEvent, cx| match ev {
                     crate::proxmox_view::ProxmoxViewEvent::OpenMachine { target, in_split } => {
                         let title = Some(target.label());
@@ -1307,7 +1307,7 @@ impl TerminalView {
             Some(Launch::TrueNas(t)) if t.mode == crate::truenas::TrueNasMode::Server => {
                 let target = t.clone();
                 let link = session.link.clone();
-                let view = cx.new(|cx| crate::truenas_view::TrueNasView::new(target, link, window, cx));
+                let view = cx.new(|cx| crate::truenas_view::TrueNasView::new(target, link, focus.clone(), window, cx));
                 let sub = cx.subscribe(&view, |_, _, ev: &crate::truenas_view::TrueNasViewEvent, cx| match ev {
                     crate::truenas_view::TrueNasViewEvent::OpenMachine { target, in_split } => {
                         let title = Some(target.label());
@@ -7158,7 +7158,7 @@ mod tests {
     fn a_new_search_is_looked_at_before_it_is_shown() {
         let s = screen(80, 3, "");
         s.term.lock().unwrap().set_scrollback_lines(10_000);
-        s.write_to_screen(&format!("uno error\r\n{}", "x\r\n".repeat(4000)));
+        s.write_to_screen(format!("uno error\r\n{}", "x\r\n".repeat(4000)));
         let mut search = VtSearch::new(s.term.clone());
         search.set_needle("error");
         search.select_next();
