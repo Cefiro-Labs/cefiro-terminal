@@ -873,7 +873,7 @@ fn bench_high_latency() {
         report(label, mib, &secs);
     }
     sh(&s, "sha256sum z.bin | cut -c1-16");
-    let sum = format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(&data));
+    let sum = hex(&<sha2::Sha256 as sha2::Digest>::digest(&data));
     assert!(screen(&s).contains(&sum[..16]), "{}", screen(&s));
     let down: Vec<f64> = (0..RUNS)
         .map(|i| {

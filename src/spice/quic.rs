@@ -437,7 +437,8 @@ mod tests {
             for c in &p.px {
                 hash.update(if alpha { *c } else { c | 0xff00_0000 }.to_le_bytes());
             }
-            assert_eq!(format!("{:x}", hash.finalize()), sha, "{name}");
+            let got: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
+            assert_eq!(got, sha, "{name}");
         }
     }
 

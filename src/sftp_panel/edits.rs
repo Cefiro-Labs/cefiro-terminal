@@ -34,7 +34,7 @@ pub fn edit_scope(target: &crate::ssh::SshTarget, profile: Option<&str>) -> Stri
         &target.proxy,
     ))
     .expect("SSH route is serializable");
-    format!("{:x}", Sha256::digest(bytes))
+    hex(&Sha256::digest(bytes))
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]

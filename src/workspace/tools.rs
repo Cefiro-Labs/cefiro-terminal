@@ -73,7 +73,7 @@ fn route(launch: &Launch) -> String {
     };
     let bytes = serde_json::to_vec(&(format!("{:?}", launch.tag()), launch.address(), hops, own))
         .expect("serializable launch route");
-    format!("{:x}", Sha256::digest(bytes))
+    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
 struct Preview {
