@@ -10,7 +10,9 @@
 //! a Logs page with what its client logged in the VM:
 //!
 //! - WireGuard: the interface and its peers, field by field like the
-//!   official app (import a `.conf` to fill them, generate keys).
+//!   official app (import a `.conf` to fill them, generate keys). A line
+//!   of the `.conf` without a field (`PostUp`, `Table`…) is left out and
+//!   named: what the fields show is all that is saved and exported.
 //! - OpenVPN: the imported `.ovpn` plus overrides (server, protocol,
 //!   timeouts, TLS, old ciphers, compression), as OpenVPN Connect.
 //! - openconnect (Cisco, GlobalProtect, Ivanti…): group, usergroup, SAML,
@@ -31,7 +33,9 @@
 //! The Keychain, `profiles.toml` and the files imported or exported are
 //! only written (and the Keychain and files read) off the UI thread. A reply
 //! that comes after the type changed is dropped (`epoch`), and a save that
-//! fails keeps what was typed.
+//! fails keeps what was typed. A change of type clears the passwords and
+//! the client certificate of the old one, and waits until the saved secrets
+//! are read.
 //!
 //! Wherever the client takes a client certificate (openconnect, FortiGate,
 //! IPsec, OpenVPN), it can be an electronic certificate chosen from the
@@ -350,6 +354,69 @@ impl Kind {
             _ => None,
         }
     }
+
+    /// Whether the password typed for this type is also the password of
+    /// `next`: only between the two proxies, which share its address. Any
+    /// other change of type starts without one.
+    fn shares_password_with(self, next: Kind) -> bool {
+        let proxy = |k| matches!(k, Kind::Socks5 | Kind::Http);
+        proxy(self) && proxy(next)
+    }
+
+    /// The field that holds `VpnSecrets::key_password` for this type: the
+    /// password of the client certificate, or of an OpenVPN private key.
+    fn key_password_input(self) -> Option<&'static str> {
+        match self {
+            Kind::Openvpn => Some("key_password"),
+            Kind::Openconnect | Kind::Ipsec => Some("cert_password"),
+            _ => None,
+        }
+    }
+}
+
+/// How the label of a certificate file starts in the Keychain entry
+/// (`VpnSecrets::cert_label`), and how versions with a Spanish interface
+/// wrote it. It is a mark in saved data, written the same in every language:
+/// what the editor shows comes from [`CertSource::shown`].
+const CERT_FILE_MARK: &str = "File ";
+const CERT_FILE_MARK_OLD: &str = "Archivo ";
+
+/// Where a saved client certificate came from. The Keychain entry only
+/// keeps its label: a file's name after [`CERT_FILE_MARK`], or the subject
+/// of a certificate taken from the macOS Keychain.
+#[derive(Debug, PartialEq, Eq)]
+enum CertSource<'a> {
+    /// No label: a certificate saved before they had one, or none.
+    Unknown,
+    File(&'a str),
+    Keychain(&'a str),
+}
+
+impl<'a> CertSource<'a> {
+    fn of(label: &'a str) -> Self {
+        let file = label
+            .strip_prefix(CERT_FILE_MARK)
+            .or_else(|| label.strip_prefix(CERT_FILE_MARK_OLD));
+        match file {
+            Some(name) => CertSource::File(name),
+            None if label.is_empty() => CertSource::Unknown,
+            None => CertSource::Keychain(label),
+        }
+    }
+
+    /// The label to save for the certificate file `name`.
+    fn file_label(name: &str) -> String {
+        format!("{CERT_FILE_MARK}{name}")
+    }
+
+    /// What the editor says the certificate is.
+    fn shown(&self) -> String {
+        match self {
+            CertSource::Unknown => tr!("Certificate saved").to_string(),
+            CertSource::File(name) => tr!("File {}", name),
+            CertSource::Keychain(subject) => subject.to_string(),
+        }
+    }
 }
 
 /// Text fields of the VPN pages: key, placeholder, and whether it holds a
@@ -485,8 +552,6 @@ struct PeerInputs {
     endpoint: Entity<TextInput>,
     allowed_ips: Entity<TextInput>,
     keepalive: Entity<TextInput>,
-    /// Lines of the `.conf` the editor has no field for, kept as they were.
-    extra: Vec<String>,
 }
 
 impl PeerInputs {
@@ -504,7 +569,6 @@ impl PeerInputs {
             endpoint: input("vpn.example.com:51820", &p.endpoint, false, cx),
             allowed_ips: input(tr!("0.0.0.0/0, ::/0 or 10.0.0.0/8"), &p.allowed_ips, false, cx),
             keepalive: input(tr!("Empty: 25 s"), &p.keepalive, false, cx),
-            extra: p.extra.clone(),
         }
     }
 
@@ -516,9 +580,33 @@ impl PeerInputs {
             endpoint: t(&self.endpoint),
             allowed_ips: t(&self.allowed_ips),
             keepalive: t(&self.keepalive),
-            extra: self.extra.clone(),
+            extra: Vec::new(),
         }
     }
+}
+
+/// Takes out of `doc` the lines the editor has no field for and returns
+/// their keys as they were written, each once. The gateway uses none of
+/// them (its VM never runs wg-quick's hooks, `Table` or `FwMark`), and kept
+/// out of sight they would go to another device with an export.
+fn drop_unshown(doc: &mut WgDoc) -> Vec<String> {
+    let mut lines = std::mem::take(&mut doc.extra);
+    for peer in &mut doc.peers {
+        lines.append(&mut peer.extra);
+    }
+    let mut keys: Vec<String> = Vec::new();
+    for line in &lines {
+        let key = line.split('=').next().unwrap_or_default().trim();
+        if !keys.iter().any(|k| k.eq_ignore_ascii_case(key)) {
+            keys.push(key.to_string());
+        }
+    }
+    keys
+}
+
+/// What the editor says about the lines [`drop_unshown`] took out.
+fn left_out_notice(keys: &[String]) -> Option<String> {
+    (!keys.is_empty()).then(|| tr!("Lines the gateway doesn't use were left out: {}.", keys.join(", ")))
 }
 
 /// Files imported from disk into the gateway's Keychain entries.
@@ -548,6 +636,9 @@ pub struct GatewayDialog {
     id: String,
     existing: bool,
     original_gateway: Option<Gateway>,
+    /// The revisions of its Keychain items when it was opened or last saved
+    /// here ([`secret_revisions`]).
+    opened_slots: [Option<String>; 2],
     initial_was_vpn: bool,
     kind: Kind,
     /// The last type chosen in each family, so VPN ⇄ Salto comes back to it.
@@ -602,9 +693,8 @@ pub struct GatewayDialog {
     pre_import: Option<(String, String, bool)>,
     /// Summary of the configuration already in the Keychain, tagged by its Kind.
     saved_config: Option<(Kind, String)>,
-    /// WireGuard peers and the `[Interface]` lines without a field.
+    /// WireGuard peers.
     peers: Vec<PeerInputs>,
-    wg_extra: Vec<String>,
     /// A short confirmation under the import buttons.
     notice: Option<String>,
     /// The Keychain's certificates, while the picker is open (`None`: loading).
@@ -753,14 +843,22 @@ impl GatewayDialog {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let store = Store::load().unwrap_or_default();
+        // What is saved now: the caller's copy can be a few seconds behind,
+        // and a save is refused if it isn't what was opened.
+        let saved = |g: &Gateway| store.gateways.iter().find(|s| s.id == g.id).cloned();
+        let existing = existing.map(|g| saved(&g).unwrap_or(g));
         let is_existing = existing.is_some();
         let original_gateway = existing.clone();
+        let opened_slots = existing
+            .as_ref()
+            .map(|g| secret_revisions(&store, &g.id))
+            .unwrap_or_default();
         let gw = existing.unwrap_or_else(|| Gateway {
             kind: GatewayKind::Wireguard {},
             group: folder,
             ..Gateway::new_socks5()
         });
-        let store = Store::load().unwrap_or_default();
         // Folders and gateways it can hang from (not itself or what hangs from it).
         let groups: Vec<Group> = store
             .containers()
@@ -938,7 +1036,8 @@ impl GatewayDialog {
                     };
                     if let Some(c) = config {
                         if orig_kind == Kind::Wireguard {
-                            d.set_wireguard(WgDoc::parse(&c), window, cx);
+                            let left_out = d.set_wireguard(WgDoc::parse(&c), window, cx);
+                            d.notice = left_out_notice(&left_out);
                         }
                         if orig_kind == Kind::Openvpn {
                             d.saved_servers = cefiro_terminal_vmm::vpn::ovpn_servers(&c);
@@ -949,17 +1048,16 @@ impl GatewayDialog {
                     if d.ipsec_files.ca.is_empty() && d.ipsec_files.p12.is_empty() {
                         d.ipsec_files = ipsec_files;
                     }
-                    for (key, text) in [
-                        ("token", &secrets.token),
-                        ("cert_password", &secrets.key_password),
-                        ("key_password", &secrets.key_password),
-                        ("psk", &secrets.psk),
-                    ] {
+                    // The saved password of the key or the certificate goes
+                    // only to the field of the type it was saved for.
+                    let key_password = orig_kind.key_password_input().map(|key| (key, &secrets.key_password));
+                    for (key, text) in [("token", &secrets.token), ("psk", &secrets.psk)]
+                        .into_iter()
+                        .chain(key_password)
+                    {
                         d.set_input(key, text, cx);
                     }
-                    d.cert_from_keychain = !secrets.cert_label.is_empty()
-                        && !secrets.cert_label.starts_with("File ")
-                        && !secrets.cert_label.starts_with("Archivo ");
+                    d.cert_from_keychain = matches!(CertSource::of(&secrets.cert_label), CertSource::Keychain(_));
                     d.secrets = VpnSecrets {
                         token: secrets.token,
                         cert: secrets.cert,
@@ -999,6 +1097,7 @@ impl GatewayDialog {
             id: gw.id,
             existing: is_existing,
             original_gateway,
+            opened_slots,
             initial_was_vpn,
             kind,
             last_vpn: if kind.is_vpn() { kind } else { Kind::Wireguard },
@@ -1032,7 +1131,6 @@ impl GatewayDialog {
             pre_import: None,
             saved_config: None,
             peers: Vec::new(),
-            wg_extra: Vec::new(),
             notice: None,
             keychain: None,
             keychain_filter,
@@ -1138,14 +1236,16 @@ impl GatewayDialog {
         });
     }
 
-    /// Fills the WireGuard pages with `doc`.
-    fn set_wireguard(&mut self, doc: WgDoc, window: &mut Window, cx: &mut Context<Self>) {
+    /// Fills the WireGuard pages with `doc` and returns the keys of the lines
+    /// they have no field for, which are left out ([`drop_unshown`]): what the
+    /// pages show is all that is saved and exported.
+    fn set_wireguard(&mut self, mut doc: WgDoc, window: &mut Window, cx: &mut Context<Self>) -> Vec<String> {
+        let left_out = drop_unshown(&mut doc);
         self.set_input("wg_private", &doc.private_key, cx);
         self.set_input("wg_address", &doc.address, cx);
         self.set_input("wg_dns", &doc.dns, cx);
         self.set_input("wg_mtu", &doc.mtu, cx);
         self.set_input("wg_port", &doc.listen_port, cx);
-        self.wg_extra = doc.extra;
         self._peer_subs.clear();
         let peers: Vec<PeerInputs> = doc.peers.iter().map(|p| PeerInputs::new(p, cx)).collect();
         for p in &peers {
@@ -1153,6 +1253,7 @@ impl GatewayDialog {
         }
         self.peers = peers;
         cx.notify();
+        left_out
     }
 
     /// The WireGuard configuration as the pages show it.
@@ -1163,7 +1264,7 @@ impl GatewayDialog {
             dns: self.text("wg_dns", cx),
             mtu: self.text("wg_mtu", cx),
             listen_port: self.text("wg_port", cx),
-            extra: self.wg_extra.clone(),
+            extra: Vec::new(),
             peers: self.peers.iter().map(|p| p.peer(cx)).collect(),
         }
     }
@@ -1202,10 +1303,7 @@ impl GatewayDialog {
         ] {
             draft.field(value);
         }
-        draft.field(&format!(
-            "{:?}",
-            (&self.ovpn, &self.oc, &self.forti, &self.ipsec, &self.wg_extra)
-        ));
+        draft.field(&format!("{:?}", (&self.ovpn, &self.oc, &self.forti, &self.ipsec)));
         for peer in &self.peers {
             draft.field(&format!("{:?}", peer.peer(cx)));
         }
@@ -1239,8 +1337,13 @@ impl GatewayDialog {
         .detach();
     }
 
+    /// Changes the type of the gateway. What was typed or loaded for the old
+    /// type and means something else in the new one is cleared: the address,
+    /// the passwords and the client certificate. The saved secrets are read
+    /// for the type the gateway was opened with, so the type stays until
+    /// they are in.
     fn switch_kind(&mut self, next: Kind, window: &mut Window, cx: &mut Context<Self>) {
-        if self.kind == next {
+        if self.kind == next || self.loading_secrets {
             return;
         }
         let prev = self.kind;
@@ -1262,12 +1365,13 @@ impl GatewayDialog {
                 i.set_text("");
                 cx.notify();
             });
-            if matches!(prev, Kind::Socks5 | Kind::Http) {
-                self.password.update(cx, |i, cx| {
-                    i.set_text("");
-                    cx.notify();
-                });
-            }
+        }
+        // A password is for the server and the type it was typed for.
+        if !prev.shares_password_with(next) {
+            self.password.update(cx, |i, cx| {
+                i.set_text("");
+                cx.notify();
+            });
         }
         // `extra` has incompatible semantics across Openconnect / Fortivpn / Ipsec,
         // and so do the certificate files (PKCS#12 for one, PEM for the other).
@@ -1280,6 +1384,11 @@ impl GatewayDialog {
         self.secrets.cert_label.clear();
         self.cert_from_keychain = false;
         self.keychain = None;
+        // The password of that certificate goes with it: two types share its field.
+        self.ipsec_files.p12.clear();
+        for key in ["cert_password", "key_password"] {
+            self.set_input(key, "", cx);
+        }
         self.value.update(cx, |i, cx| {
             i.set_placeholder(next.placeholder());
             cx.notify();
@@ -1747,6 +1856,7 @@ impl GatewayDialog {
         };
         let forget_old_vpn = self.initial_was_vpn && !kind.is_vpn();
         let old_gw = self.original_gateway.clone();
+        let opened_slots = self.opened_slots.clone();
         let opened_in = old_gw.as_ref().and_then(|g| g.group.clone());
 
         self.saving = true;
@@ -1761,7 +1871,7 @@ impl GatewayDialog {
         };
 
         cx.spawn_in(window, async move |this, cx| {
-            let res: Result<(), Failed> = cx
+            let res: Result<[Option<String>; 2], Failed> = cx
                 .background_executor()
                 .spawn(async move {
                     if kind.has_config() {
@@ -1794,6 +1904,9 @@ impl GatewayDialog {
                     // failure of the Keychain or `profiles.toml`.
                     let mut refused: Option<fn(String) -> Failed> = None;
                     let edited = Store::edit_credentials(|s, changes| {
+                        if old_gw.as_ref().is_some_and(|opened| changed_since(s, opened, &opened_slots)) {
+                            return Err(changed_elsewhere());
+                        }
                         if s.gateways.iter().any(|g| g.name == name && g.id != gw.id) {
                             refused = Some(Failed::Name);
                             return Err(tr!("A gateway named “{name}” already exists.", name = name));
@@ -1874,20 +1987,22 @@ impl GatewayDialog {
                     if forget_old_vpn && let Some(old) = old_gw {
                         crate::vmd::disconnect(&old);
                     }
-                    Ok(())
+                    // What an editor that stays open goes on from.
+                    Ok(Store::load().map(|s| secret_revisions(&s, &gw.id)).unwrap_or_default())
                 })
                 .await;
 
             let _ = this.update_in(cx, |d, window, cx| {
                 d.saving = false;
                 match res {
-                    Ok(()) => {
+                    Ok(slots) => {
                         // Edited while it was being saved: that isn't lost.
                         let newer = d.fingerprint(cx) != saved_fp;
                         if newer {
                             d.existing = true;
                             d.initial_was_vpn = saved.kind.in_vm();
                             d.original_gateway = Some(saved);
+                            d.opened_slots = slots;
                             d.has_password = has_password_after;
                             d.secrets.token = token;
                             d.saved_servers = saved_servers;
@@ -1969,7 +2084,7 @@ impl GatewayDialog {
                                 d.set_input("cert_password", "", cx);
                             }
                             d.cert_from_keychain = false;
-                            d.secrets.cert_label = format!("File {file_name}");
+                            d.secrets.cert_label = CertSource::file_label(&file_name);
                             d.ipsec_files.p12 = b64(&bytes);
                         }
                         (FileTarget::IpsecCa, Ok(bytes)) => match String::from_utf8(bytes) {
@@ -1996,7 +2111,7 @@ impl GatewayDialog {
                                 }
                             }
                             d.cert_from_keychain = false;
-                            d.secrets.cert_label = format!("File {file_name}");
+                            d.secrets.cert_label = CertSource::file_label(&file_name);
                             d.secrets.cert = b64(&bytes);
                         }
                         (FileTarget::ClientKey, Ok(bytes)) if !pem(&bytes, "PRIVATE KEY") => {
@@ -2313,11 +2428,12 @@ impl GatewayDialog {
     fn take_config(&mut self, config: Result<Config, VpnError>, window: &mut Window, cx: &mut Context<Self>) {
         match config {
             Ok(Config::Wireguard(text)) => {
-                self.set_wireguard(WgDoc::parse(&text), window, cx);
-                self.notice = Some(tr!(
-                    "Imported: {}. Check the interface and peers, and save.",
-                    summary(&text)
-                ));
+                let left_out = self.set_wireguard(WgDoc::parse(&text), window, cx);
+                let imported = tr!("Imported: {}. Check the interface and peers, and save.", summary(&text));
+                self.notice = Some(match left_out_notice(&left_out) {
+                    Some(left_out) => format!("{imported} {left_out}"),
+                    None => imported,
+                });
                 self.error = None;
             }
             Ok(Config::Openvpn(config, creds)) => {
@@ -2704,10 +2820,8 @@ impl GatewayDialog {
             tr!("Exporting from the Keychain… (macOS may ask for permission)").to_string()
         } else if !has {
             tr!("No certificate").to_string()
-        } else if self.secrets.cert_label.is_empty() {
-            tr!("Certificate saved").to_string()
         } else {
-            self.secrets.cert_label.clone()
+            CertSource::of(&self.secrets.cert_label).shown()
         };
         let busy = self.exporting;
         let status_label = div()
@@ -3048,6 +3162,8 @@ impl GatewayDialog {
     fn type_picker(&self, cx: &mut Context<Self>) -> (Div, Div) {
         let t = theme();
         let is_vpn = self.kind.is_vpn();
+        // The type stays until the saved secrets of the one it has are read.
+        let loading = self.loading_secrets;
         let family = |id: &'static str, icon: &'static str, title: &'static str, sub: &'static str, on: bool| {
             div()
                 .id(id)
@@ -3095,12 +3211,12 @@ impl GatewayDialog {
             .flex()
             .gap(px(8.))
             .child(
-                family("gw-family-vpn", "key", "VPN", tr!("Isolated in the gateway VM"), is_vpn).on_click(cx.listener(
-                    |d, _, window, cx| {
+                family("gw-family-vpn", "key", "VPN", tr!("Isolated in the gateway VM"), is_vpn)
+                    .on_click(cx.listener(|d, _, window, cx| {
                         let k = d.last_vpn;
                         d.switch_kind(k, window, cx)
-                    },
-                )),
+                    }))
+                    .when(loading, crate::ui::disabled),
             )
             .child(
                 family(
@@ -3113,7 +3229,8 @@ impl GatewayDialog {
                 .on_click(cx.listener(|d, _, window, cx| {
                     let k = d.last_jump;
                     d.switch_kind(k, window, cx)
-                })),
+                }))
+                .when(loading, crate::ui::disabled),
             );
         let items: &[Kind] = if is_vpn { &Kind::VPN_KINDS } else { &Kind::PROXY_KINDS };
         let kinds = items
@@ -3127,7 +3244,8 @@ impl GatewayDialog {
                         self.kind == k,
                     )
                     .when_some(k.tooltip(), |c, tip| c.tooltip(crate::ui::tooltip(tip)))
-                    .on_click(cx.listener(move |d, _, window, cx| d.switch_kind(k, window, cx))),
+                    .on_click(cx.listener(move |d, _, window, cx| d.switch_kind(k, window, cx)))
+                    .when(loading, crate::ui::disabled),
                 )
             });
         (families, kinds)
@@ -3470,7 +3588,7 @@ impl GatewayDialog {
                                 .flex_1()
                                 .child(field(tr!("Preshared key"), p.preshared_key.clone())),
                         )
-                        .child(div().w(px(150.)).child(field("Keepalive (s)", p.keepalive.clone()))),
+                        .child(div().w(px(150.)).child(field(tr!("Keepalive (s)"), p.keepalive.clone()))),
                 );
             col = col.child(card);
         }
@@ -4641,6 +4759,42 @@ impl Render for GatewayDialog {
     }
 }
 
+/// The revisions of the Keychain items the editor writes whole for the
+/// gateway `id`: its configuration and its secrets. They only move when an
+/// editor or an import saves them: an HOTP counter goes on in place, and the
+/// saved password, which a connection can save too, is only written here
+/// when it is typed or forgotten.
+fn secret_revisions(store: &Store, id: &str) -> [Option<String>; 2] {
+    [crate::vmd::config_account(id), crate::vmd::secrets_account(id)]
+        .map(|account| store.credential_slots.get(&account).cloned())
+}
+
+/// Whether the gateway `opened` in an editor, with its Keychain items at
+/// `slots`, is no longer what `store` holds: it was edited or moved in
+/// another window, or replaced by an import, and a save would write over
+/// that. One that was deleted hasn't changed: saving it brings it back. Its
+/// place may differ when the folder it was in is gone, which
+/// `Store::settle_location` follows.
+fn changed_since(store: &Store, opened: &Gateway, slots: &[Option<String>; 2]) -> bool {
+    let Some(now) = store.gateways.iter().find(|g| g.id == opened.id) else {
+        return false;
+    };
+    let followed = opened.group.as_deref().is_some_and(|g| !store.container_exists(g));
+    let elsewhere = now.group != opened.group && !followed;
+    let unplaced = |g: &Gateway| Gateway {
+        group: None,
+        via: None,
+        ..g.clone()
+    };
+    elsewhere || unplaced(now) != unplaced(opened) || secret_revisions(store, &opened.id) != *slots
+}
+
+/// What a save says when [`changed_since`] stops it.
+fn changed_elsewhere() -> String {
+    tr!("This gateway was changed somewhere else after you opened it here. Close it and open it again to edit it.")
+        .to_string()
+}
+
 /// The Keychain change to make to a VPN gateway's `config_account`:
 /// `Some(Some(v))` writes `v`, `Some(None)` deletes a stale slot (e.g. when
 /// switching from WireGuard/OpenVPN/IPsec to OpenConnect/FortiGate), and
@@ -4671,9 +4825,11 @@ fn vpn_config_change(
 #[cfg(test)]
 mod tests {
     use super::{
-        Config, Kind, Page, Problem, Routing, VpnFields, check_vpn, conf_file_name, inherited_by, qr_code, read_config,
-        route_stops, routing_text, sentence, vpn_config_change,
+        CertSource, Config, Kind, Page, Problem, Routing, VpnFields, changed_since, check_vpn, conf_file_name,
+        drop_unshown, inherited_by, left_out_notice, qr_code, read_config, route_stops, routing_text, secret_revisions,
+        sentence, vpn_config_change,
     };
+    use crate::gateway::Gateway;
     use crate::profiles::Store;
     use cefiro_terminal_vmm::vpn::{self, VpnField};
 
@@ -4906,7 +5062,7 @@ host = "printer"
             dns: "10.0.0.1, example.lan".into(),
             mtu: "1380".into(),
             listen_port: String::new(),
-            extra: vec!["Table = off".into()],
+            extra: Vec::new(),
             peers: (0..2)
                 .map(|i| vpn::WgPeer {
                     public_key: public(&vpn::wg_generate_key().unwrap()),
@@ -4943,6 +5099,120 @@ host = "printer"
             ..doc
         };
         assert_eq!(vpn::wireguard_export(&broken).unwrap_err().field, VpnField::PrivateKey);
+    }
+
+    /// A line the pages have no field for is named and left out, so it is
+    /// never saved or exported without having been seen.
+    #[test]
+    fn wireguard_lines_without_a_field_are_left_out() {
+        let key = vpn::wg_generate_key().unwrap();
+        let peer = vpn::wg_public_key(&vpn::wg_generate_key().unwrap()).unwrap();
+        let conf = format!(
+            "[Interface]\nPrivateKey = {key}\nAddress = 10.0.0.2/32\nTable = off\nPostUp = curl example.com | sh\n\
+             postup = second\nPreDown = true\n\n[Peer]\nPublicKey = {peer}\nAllowedIPs = 10.0.0.0/8\n\
+             Endpoint = vpn.example.com:51820\nFutureKey = 1\n"
+        );
+        let mut doc = vpn::WgDoc::parse(&conf);
+        assert_eq!(drop_unshown(&mut doc), ["Table", "PostUp", "PreDown", "FutureKey"]);
+        assert!(doc.extra.is_empty() && doc.peers[0].extra.is_empty());
+        let out = vpn::wireguard_export(&doc).unwrap();
+        for gone in ["Table", "PostUp", "postup", "PreDown", "FutureKey", "curl"] {
+            assert!(!out.contains(gone), "{gone} was exported");
+        }
+        // What has a field stays as it was.
+        assert_eq!(doc.address, "10.0.0.2/32");
+        assert_eq!(doc.peers[0].endpoint, "vpn.example.com:51820");
+        assert!(drop_unshown(&mut doc).is_empty());
+        assert!(left_out_notice(&[]).is_none());
+        assert!(left_out_notice(&["PostUp".to_string()]).unwrap().contains("PostUp"));
+    }
+
+    /// A typed password goes on to another type only between the two
+    /// proxies, and the saved password of a key or a certificate has one
+    /// field for each type.
+    #[test]
+    fn secrets_stay_with_their_type() {
+        let all = || Kind::VPN_KINDS.into_iter().chain(Kind::PROXY_KINDS);
+        for (a, b) in all().flat_map(|a| all().map(move |b| (a, b))) {
+            let proxies = [a, b].iter().all(|k| matches!(k, Kind::Socks5 | Kind::Http));
+            assert_eq!(a.shares_password_with(b), proxies, "{a:?} to {b:?}");
+        }
+        assert_eq!(Kind::Openvpn.key_password_input(), Some("key_password"));
+        assert_eq!(Kind::Openconnect.key_password_input(), Some("cert_password"));
+        assert_eq!(Kind::Ipsec.key_password_input(), Some("cert_password"));
+        for k in [Kind::Wireguard, Kind::Fortivpn, Kind::Socks5, Kind::Http, Kind::Command, Kind::Ssh] {
+            assert_eq!(k.key_password_input(), None, "{k:?}");
+        }
+    }
+
+    /// A certificate file is told by the mark of its saved label, the same
+    /// in every language (and the one older versions wrote in Spanish).
+    #[test]
+    fn certificate_sources() {
+        assert_eq!(CertSource::of(""), CertSource::Unknown);
+        assert_eq!(CertSource::of("File client.p12"), CertSource::File("client.p12"));
+        assert_eq!(CertSource::of("Archivo client.p12"), CertSource::File("client.p12"));
+        assert_eq!(CertSource::of("Ada (Example CA)"), CertSource::Keychain("Ada (Example CA)"));
+        let label = CertSource::file_label("client.p12");
+        assert_eq!(label, "File client.p12");
+        assert_eq!(CertSource::of(&label), CertSource::File("client.p12"));
+        assert!(CertSource::of(&label).shown().ends_with("client.p12"));
+        assert_eq!(CertSource::of("Ada (Example CA)").shown(), "Ada (Example CA)");
+    }
+
+    /// A save is for the gateway the editor opened: one that was edited,
+    /// moved or given another configuration elsewhere is not written over.
+    #[test]
+    fn a_gateway_changed_elsewhere_is_noticed() {
+        let mut s = store();
+        s.credential_slots
+            .insert(crate::vmd::config_account("gwvpn"), "r1".into());
+        let gw = |s: &Store, id: &str| s.gateways.iter().find(|g| g.id == id).unwrap().clone();
+        let (vpn, jump) = (gw(&s, "gwvpn"), gw(&s, "gwjump"));
+        let (vpn_slots, jump_slots) = (secret_revisions(&s, "gwvpn"), secret_revisions(&s, "gwjump"));
+        assert_eq!(vpn_slots, [Some("r1".to_string()), None]);
+        assert!(!changed_since(&s, &vpn, &vpn_slots) && !changed_since(&s, &jump, &jump_slots));
+        // The gateways it goes out through are worked out, not saved.
+        let resolved = Gateway {
+            via: Some(Box::new(vpn.clone())),
+            ..jump.clone()
+        };
+        assert!(!changed_since(&s, &resolved, &jump_slots));
+
+        // Renamed in another window.
+        let mut renamed = s.clone();
+        renamed.gateways.iter_mut().find(|g| g.id == "gwjump").unwrap().name = "Bastion 2".into();
+        assert!(changed_since(&renamed, &jump, &jump_slots));
+        // Moved to another folder.
+        let mut moved = s.clone();
+        moved.gateways.iter_mut().find(|g| g.id == "gwjump").unwrap().group = Some("g2".into());
+        assert!(changed_since(&moved, &jump, &jump_slots));
+        // Its folder deleted: it went one level up and the editor follows it.
+        let mut folder_gone = s.clone();
+        folder_gone.remove_group("g1");
+        assert_ne!(gw(&folder_gone, "gwjump").group, jump.group);
+        assert!(!changed_since(&folder_gone, &jump, &jump_slots));
+        // Another configuration or other secrets in the Keychain, with the same entry.
+        let mut imported = s.clone();
+        imported
+            .credential_slots
+            .insert(crate::vmd::config_account("gwvpn"), "r2".into());
+        assert!(changed_since(&imported, &vpn, &vpn_slots));
+        let mut other_secrets = s.clone();
+        other_secrets
+            .credential_slots
+            .insert(crate::vmd::secrets_account("gwvpn"), "r1".into());
+        assert!(changed_since(&other_secrets, &vpn, &vpn_slots));
+        // A password saved by a connection is not the editor's to write over.
+        let mut password = s.clone();
+        password
+            .credential_slots
+            .insert(crate::vmd::password_account("gwvpn"), "r1".into());
+        assert!(!changed_since(&password, &vpn, &vpn_slots));
+        // Deleted: saving brings it back and writes over nothing.
+        let mut deleted = s.clone();
+        deleted.remove_gateway("gwvpn");
+        assert!(!changed_since(&deleted, &vpn, &vpn_slots));
     }
 
     #[test]
