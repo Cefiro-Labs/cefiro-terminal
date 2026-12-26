@@ -154,6 +154,8 @@ pub fn parse_words(text: &str) -> Vec<String> {
 #[derive(Default)]
 pub struct AnsiStripper {
     state: Strip,
+    /// A carriage return came, and no line feed or text after it yet.
+    cr: bool,
 }
 
 #[derive(Default, Clone, Copy, PartialEq)]
@@ -199,32 +201,59 @@ impl AnsiStripper {
         out
     }
 
-    /// Adds the text of `input` to `out`, a line under way that backspaces
-    /// can still edit.
-    fn extend(&mut self, input: &[u8], out: &mut Vec<u8>) {
+    /// Adds the text of `input` to `out`, whose last line is under way: a
+    /// backspace takes a character back from it, and a carriage return that
+    /// no line feed follows starts it again, so that the text after it takes
+    /// its place (a progress bar leaves its last state, not all of them in a
+    /// row). Returns the shortest `out` got: up to there it is as it was.
+    fn extend(&mut self, input: &[u8], out: &mut Vec<u8>) -> usize {
+        let mut low = out.len();
         for &b in input {
             if !self.is_text(b) {
                 continue;
             }
             match b {
+                b'\r' => self.cr = true,
+                b'\n' => {
+                    self.cr = false;
+                    out.push(b);
+                }
+                // One character of this line; at its start there is none.
                 0x08 => {
-                    if out.last() != Some(&b'\n') {
-                        while out.pop().is_some_and(|b| b & 0xc0 == 0x80) {}
+                    if !self.cr {
+                        while out.last().is_some_and(|b| *b != b'\n') && out.pop().is_some_and(|b| b & 0xc0 == 0x80) {}
+                        low = low.min(out.len());
                     }
                 }
-                b'\n' | b'\t' => out.push(b),
-                0..=0x1f | 0x7f => {}
-                _ => out.push(b),
+                0..=0x1f | 0x7f if b != b'\t' => {}
+                _ => {
+                    if std::mem::take(&mut self.cr) {
+                        out.truncate(out.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1));
+                        low = low.min(out.len());
+                    }
+                    out.push(b);
+                }
             }
         }
+        low
     }
 }
 
-/// A session log on disk.
+/// A session log on disk. What is shown reaches the file at once, also the
+/// line under way: someone can follow it, and nothing is lost if the app
+/// stops. When a backspace or a carriage return takes text back from that
+/// line, the file loses it too.
 pub struct SessionLog {
     file: std::fs::File,
     strip: AnsiStripper,
+    /// The line under way, or the end of a very long one: what can still be
+    /// taken back. All of it is in the file but a character cut short at its
+    /// end, which waits for the rest of its bytes.
     line: Vec<u8>,
+    /// Where `line` starts in the file.
+    start: u64,
+    /// The size of the file.
+    len: u64,
     pub path: PathBuf,
 }
 
@@ -248,8 +277,9 @@ impl SessionLog {
         let mut suffix = String::new();
         let (file, path) = loop {
             let path = dir.join(format!("{base}{suffix}.log"));
+            // Appending: after text is taken back, the next goes at the new end.
             match std::fs::OpenOptions::new()
-                .write(true)
+                .append(true)
                 .create_new(true)
                 .mode(0o600)
                 .open(&path)
@@ -263,31 +293,44 @@ impl SessionLog {
             file,
             strip: AnsiStripper::default(),
             line: vec![],
+            start: 0,
+            len: 0,
             path,
         })
     }
 
     pub fn write(&mut self, bytes: &[u8]) -> std::io::Result<()> {
-        self.strip.extend(bytes, &mut self.line);
-        let mut end = self.line.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
-        // Keep only a bounded editable tail, split at a character boundary.
-        if self.line.len() - end > 65536 {
-            end = self.line.len() - 8192;
-            while end < self.line.len() && self.line[end] & 0xc0 == 0x80 {
-                end += 1;
+        use crate::script::incomplete_utf8_tail as cut_short;
+        let filed = self.line.len() - cut_short(&self.line);
+        let low = self.strip.extend(bytes, &mut self.line);
+        let upto = self.line.len() - cut_short(&self.line);
+        // What the file has and is still right, never up to the middle of a
+        // character.
+        let mut keep = low.min(filed).min(upto);
+        while keep > 0 && self.line.get(keep).is_some_and(|b| b & 0xc0 == 0x80) {
+            keep -= 1;
+        }
+        if keep < filed {
+            self.len = self.start + String::from_utf8_lossy(&self.line[..keep]).len() as u64;
+            self.file.set_len(self.len)?;
+        }
+        let text = String::from_utf8_lossy(&self.line[keep..upto]);
+        self.file.write_all(text.as_bytes())?;
+        self.len += text.len() as u64;
+        // Finished lines are out of reach, and so is all but the end of a
+        // very long one, cut at a character boundary.
+        let mut done = self.line[..upto].iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+        if upto - done > 65536 {
+            done = upto - 8192;
+            while done < upto && self.line[done] & 0xc0 == 0x80 {
+                done += 1;
             }
         }
-        if end > 0 {
-            self.file
-                .write_all(String::from_utf8_lossy(&self.line[..end]).as_bytes())?;
-            self.line.drain(..end);
+        if done > 0 {
+            self.line.drain(..done);
+            self.start = self.len - String::from_utf8_lossy(&self.line[..upto - done]).len() as u64;
         }
         Ok(())
-    }
-}
-impl Drop for SessionLog {
-    fn drop(&mut self) {
-        let _ = self.file.write_all(String::from_utf8_lossy(&self.line).as_bytes());
     }
 }
 
@@ -427,6 +470,121 @@ mod tests {
         drop(log);
         assert!(path.file_name().unwrap().to_string_lossy().starts_with("user@host_22-"));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "$ ls\n");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn read_log(log: &SessionLog) -> String {
+        std::fs::read_to_string(&log.path).unwrap()
+    }
+
+    /// A line that is redrawn with carriage returns stays one line with its
+    /// last state, and the file has it while it is still under way.
+    #[test]
+    fn log_keeps_the_last_state_of_a_redrawn_line() {
+        let dir = std::env::temp_dir().join(format!("cefiro-terminal-log-cr-{}", std::process::id()));
+        let mut log = SessionLog::create(&dir, "bar").unwrap();
+        log.write(b"$ get\r\n").unwrap();
+        for n in 0..=100 {
+            log.write(format!("\r\x1b[32m{n:>3}%\x1b[0m [{:<10}]", "#".repeat(n / 10)).as_bytes())
+                .unwrap();
+            if n == 50 {
+                assert_eq!(read_log(&log), "$ get\n 50% [#####     ]");
+            }
+        }
+        assert_eq!(read_log(&log), "$ get\n100% [##########]");
+        // The line feed keeps it, however the carriage return comes.
+        log.write(b"\r").unwrap();
+        log.write(b"\r\ndone\r\r\n").unwrap();
+        // A prompt waiting for an answer is there to be read.
+        log.write(b"login: ").unwrap();
+        assert_eq!(read_log(&log), "$ get\n100% [##########]\ndone\nlogin: ");
+        // A backspace right after the carriage return has nothing to take back.
+        log.write(b"ab\r\x08").unwrap();
+        assert_eq!(read_log(&log), "$ get\n100% [##########]\ndone\nlogin: ab");
+        log.write(b"\tx\n").unwrap();
+        assert_eq!(read_log(&log), "$ get\n100% [##########]\ndone\n\tx\n");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The text there should be after `input`, worked out in one go.
+    fn logged(input: &[u8]) -> String {
+        let mut text = Vec::new();
+        AnsiStripper::default().extend(input, &mut text);
+        let whole = text.len() - crate::script::incomplete_utf8_tail(&text);
+        String::from_utf8_lossy(&text[..whole]).into_owned()
+    }
+
+    /// After every write the file is what has been shown so far, however the
+    /// output is cut: also with backspaces and carriage returns that reach
+    /// text already written, and with bytes that are not UTF-8.
+    #[test]
+    fn log_file_is_right_after_every_write() {
+        const PIECES: [&[u8]; 14] = [
+            b"abc",
+            b" ",
+            b"\r",
+            b"\n",
+            b"\r\n",
+            b"\x08",
+            b"\x08\x08\x08",
+            b"\t",
+            b"\x1b[1;31m",
+            b"\x1b]0;title\x07",
+            "é".as_bytes(),
+            "日本 🐚".as_bytes(),
+            b"\xe2\x82",
+            b"\x80\xff",
+        ];
+        let dir = std::env::temp_dir().join(format!("cefiro-terminal-log-cut-{}", std::process::id()));
+        let mut seed = 0x9e37_79b9_u32;
+        let mut next = |n: usize| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 16) as usize % n
+        };
+        for round in 0..40 {
+            let mut log = SessionLog::create(&dir, "cut").unwrap();
+            let mut input = Vec::new();
+            for _ in 0..60 {
+                input.extend_from_slice(PIECES[next(PIECES.len())]);
+            }
+            let mut at = 0;
+            while at < input.len() {
+                let end = (at + 1 + next(7)).min(input.len());
+                log.write(&input[at..end]).unwrap();
+                at = end;
+                let want = logged(&input[..at]);
+                assert_eq!(
+                    read_log(&log),
+                    want,
+                    "round {round}: {:?}",
+                    input[..at].escape_ascii().to_string()
+                );
+                assert_eq!(log.len, want.len() as u64);
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Only the end of a very long line can still be taken back; the rest of
+    /// it stays in the file.
+    #[test]
+    fn log_takes_back_only_the_end_of_a_very_long_line() {
+        let dir = std::env::temp_dir().join(format!("cefiro-terminal-log-long-{}", std::process::id()));
+        let mut log = SessionLog::create(&dir, "long").unwrap();
+        let dots = "·".repeat(50_000);
+        log.write(dots.as_bytes()).unwrap();
+        assert_eq!(read_log(&log), dots);
+        assert!(log.line.len() <= 8192 && log.start > 0);
+        log.write(b"\rnew").unwrap();
+        let text = read_log(&log);
+        assert!(
+            text.ends_with("·new") && text.len() == log.start as usize + 3,
+            "{}",
+            text.len()
+        );
+        log.write(b"\x08\x08\x08\x08\x08\n").unwrap();
+        assert_eq!(read_log(&log).len(), log.start as usize);
+        assert!(read_log(&log).ends_with("·\n") && log.line.is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 

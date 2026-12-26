@@ -124,8 +124,8 @@ pub enum SessionEvent {
 /// The sessions with a log open.
 static LOGGING: Mutex<Vec<std::sync::Weak<Shared>>> = Mutex::new(Vec::new());
 
-/// Write what is left of every session log (its last line, without a line
-/// break yet) and close it: quitting the app doesn't drop the sessions.
+/// Close every session log, whose text is already in its file: quitting the
+/// app doesn't drop the sessions.
 pub fn close_logs() {
     let open = std::mem::take(&mut *LOGGING.lock().unwrap_or_else(|e| e.into_inner()));
     for shared in open.iter().filter_map(std::sync::Weak::upgrade) {

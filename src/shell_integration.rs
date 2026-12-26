@@ -3,6 +3,10 @@
 //! Injects lightweight OSC 7 (working directory) and OSC 133 (semantic prompt /
 //! command boundaries) hooks without modifying the user's shell rc files.
 //! Scripts are materialized atomically under `~/Library/Application Support/Cefiro Terminal/shell-integration/`.
+//!
+//! fish finds its script through `XDG_DATA_DIRS`, which the script puts back to
+//! what it was, so that the programs started in the tab don't inherit ours. A
+//! fish that already does all of this by itself (4.6 and later) gets nothing else.
 
 use std::path::{Path, PathBuf};
 
@@ -264,6 +268,10 @@ _cefiro_terminal_ret() {
 _cefiro_terminal_debug_trap() {
     [[ "$_cefiro_terminal_si_at_prompt" == "1" ]] || return 0
     [[ "$BASH_COMMAND" == "_cefiro_terminal_precmd"* ]] && return 0
+    # A key bound with `bind -x` (fzf's Ctrl-R) runs its command while the line
+    # is still being edited: bash 4 and later set READLINE_LINE for it. bash
+    # 3.2 gives no sign of it, and there it still counts as the command.
+    [[ -n "${READLINE_LINE+x}" ]] && return 0
     _cefiro_terminal_si_at_prompt=0
     # Percent-encoded (cmdline_url) so ';' and '%' survive the OSC parameters.
     local cmd="${BASH_COMMAND:0:200}"
@@ -314,61 +322,66 @@ if set -q CEFIRO_TERMINAL_ORIG_XDG_DATA_DIRS
     end
     set -e CEFIRO_TERMINAL_ORIG_XDG_DATA_DIRS
 end
-status is-interactive; or return 0
-set -q _cefiro_terminal_si_loaded; and return 0
-set -g _cefiro_terminal_si_loaded 1
 
-function _cefiro_terminal_osc7 --on-variable PWD
-    set -l host (string replace -ra '[\x00-\x1f\x7f]' '' -- "$hostname")
-    set -l dir (string replace -ra '[\x00-\x1f\x7f]' '' -- "$PWD")
-    set dir (string replace -a '%' '%25' -- "$dir")
-    set dir (string replace -a ' ' '%20' -- "$dir")
-    set dir (string replace -a '#' '%23' -- "$dir")
-    set dir (string replace -a '?' '%3F' -- "$dir")
-    printf '\e]7;file://%s%s\a' "$host" "$dir"
-end
+# fish 4.6 and later report the folder and mark their prompts and commands by
+# themselves. A block, and no `return` out here: fish before 3.4 takes one only
+# inside a function, and would stop with an error at every start.
+if status is-interactive; and not set -q _cefiro_terminal_si_loaded
+    and not string match -rq '^([5-9]|\d\d|4\.([6-9]|\d\d))' -- "$version"
+    set -g _cefiro_terminal_si_loaded 1
 
-function _cefiro_terminal_preexec --on-event fish_preexec
-    # Percent-encoded (cmdline_url) so ';' and '%' survive the OSC parameters.
-    set -l cmd (string replace -ra '[\x00-\x1f\x7f]' ' ' -- "$argv[1]")
-    set cmd (string sub -l 200 -- "$cmd")
-    set cmd (string replace -a '%' '%25' -- "$cmd")
-    set cmd (string replace -a ';' '%3B' -- "$cmd")
-    if test -n "$cmd"
-        printf '\e]133;C;cmdline_url=%s\a' "$cmd"
-    else
-        printf '\e]133;C\a'
+    function _cefiro_terminal_osc7 --on-variable PWD
+        set -l host (string replace -ra '[\x00-\x1f\x7f]' '' -- "$hostname")
+        set -l dir (string replace -ra '[\x00-\x1f\x7f]' '' -- "$PWD")
+        set dir (string replace -a '%' '%25' -- "$dir")
+        set dir (string replace -a ' ' '%20' -- "$dir")
+        set dir (string replace -a '#' '%23' -- "$dir")
+        set dir (string replace -a '?' '%3F' -- "$dir")
+        printf '\e]7;file://%s%s\a' "$host" "$dir"
     end
-end
 
-function _cefiro_terminal_postexec --on-event fish_postexec
-    printf '\e]133;D;%d\a' $status
-end
-
-function _cefiro_terminal_prompt --on-event fish_prompt
-    _cefiro_terminal_osc7
-    printf '\e]133;A\a'
-    _cefiro_terminal_wrap_prompt
-end
-
-# fish has no hook after the prompt, so wrap fish_prompt to end it with OSC
-# 133;B (where typing starts). It is autoloaded lazily and themes redefine
-# it, so check before every prompt that it is still our wrapper. Needs
-# `string collect -N` (fish 3.1+); older versions keep only the A mark.
-function _cefiro_terminal_wrap_prompt
-    functions -q fish_prompt; or return 0
-    if functions -q _cefiro_terminal_user_prompt
-        string match -q '*_cefiro_terminal_user_prompt*' -- (functions fish_prompt); and return 0
-        functions -e _cefiro_terminal_user_prompt
+    function _cefiro_terminal_preexec --on-event fish_preexec
+        # Percent-encoded (cmdline_url) so ';' and '%' survive the OSC parameters.
+        set -l cmd (string replace -ra '[\x00-\x1f\x7f]' ' ' -- "$argv[1]")
+        set cmd (string sub -l 200 -- "$cmd")
+        set cmd (string replace -a '%' '%25' -- "$cmd")
+        set cmd (string replace -a ';' '%3B' -- "$cmd")
+        if test -n "$cmd"
+            printf '\e]133;C;cmdline_url=%s\a' "$cmd"
+        else
+            printf '\e]133;C\a'
+        end
     end
-    string collect -N -- x >/dev/null 2>&1; or return 0
-    functions -c fish_prompt _cefiro_terminal_user_prompt; or return 0
-    function fish_prompt
-        # Run the user's prompt first so `$status` and `$pipestatus` reach it
-        # untouched. A repaint redraws the prompt without the fish_prompt
-        # event, so mark it again: its text never counts as typed input.
-        set -l prompt (_cefiro_terminal_user_prompt $argv | string collect -N)
-        printf '\e]133;A\a%s\e]133;B\a' "$prompt"
+
+    function _cefiro_terminal_postexec --on-event fish_postexec
+        printf '\e]133;D;%d\a' $status
+    end
+
+    function _cefiro_terminal_prompt --on-event fish_prompt
+        _cefiro_terminal_osc7
+        printf '\e]133;A\a'
+        _cefiro_terminal_wrap_prompt
+    end
+
+    # fish has no hook after the prompt, so wrap fish_prompt to end it with OSC
+    # 133;B (where typing starts). It is autoloaded lazily and themes redefine
+    # it, so check before every prompt that it is still our wrapper. Needs
+    # `string collect -N` (fish 3.1+); older versions keep only the A mark.
+    function _cefiro_terminal_wrap_prompt
+        functions -q fish_prompt; or return 0
+        if functions -q _cefiro_terminal_user_prompt
+            string match -q '*_cefiro_terminal_user_prompt*' -- (functions fish_prompt); and return 0
+            functions -e _cefiro_terminal_user_prompt
+        end
+        string collect -N -- x >/dev/null 2>&1; or return 0
+        functions -c fish_prompt _cefiro_terminal_user_prompt; or return 0
+        function fish_prompt
+            # Run the user's prompt first so `$status` and `$pipestatus` reach it
+            # untouched. A repaint redraws the prompt without the fish_prompt
+            # event, so mark it again: its text never counts as typed input.
+            set -l prompt (_cefiro_terminal_user_prompt $argv | string collect -N)
+            printf '\e]133;A\a%s\e]133;B\a' "$prompt"
+        end
     end
 end
 "#;
@@ -445,7 +458,20 @@ pub fn configure_command(
     if ensure_installed(&root).is_err() {
         return false;
     }
+    configure_in(cmd, kind, &root, login, custom_env)
+}
 
+/// What fish reads when `XDG_DATA_DIRS` is not set, and Homebrew's.
+const FISH_DATA_DIRS: &str = "/opt/homebrew/share:/usr/local/share:/usr/share";
+
+/// [`configure_command`] for a shell of `kind`, with the scripts in `root`.
+fn configure_in(
+    cmd: &mut CommandBuilder,
+    kind: ShellKind,
+    root: &Path,
+    login: bool,
+    custom_env: &[(String, String)],
+) -> bool {
     match kind {
         ShellKind::Zsh => {
             // Respect explicit ZDOTDIR set by the user in this profile.
@@ -455,7 +481,7 @@ pub fn configure_command(
             if let Ok(orig) = std::env::var("ZDOTDIR") {
                 cmd.env("CEFIRO_TERMINAL_ORIG_ZDOTDIR", orig);
             }
-            cmd.env("CEFIRO_TERMINAL_SHELL_INTEGRATION_DIR", &root);
+            cmd.env("CEFIRO_TERMINAL_SHELL_INTEGRATION_DIR", root);
             cmd.env("ZDOTDIR", root.join("zsh"));
             false
         }
@@ -469,7 +495,8 @@ pub fn configure_command(
             true
         }
         ShellKind::Fish => {
-            let fish_dir = root.join("fish");
+            // fish reads `fish/vendor_conf.d` inside each entry of the
+            // variable: ours is the folder that holds `fish/`.
             let prev = custom_env
                 .iter()
                 .rev()
@@ -477,10 +504,8 @@ pub fn configure_command(
                 .map(|(_, v)| v.clone())
                 .or_else(|| std::env::var("XDG_DATA_DIRS").ok());
             cmd.env("CEFIRO_TERMINAL_ORIG_XDG_DATA_DIRS", prev.as_deref().unwrap_or(""));
-            let existing = prev
-                .filter(|v| !v.is_empty())
-                .unwrap_or_else(|| "/opt/homebrew/share:/usr/local/share:/usr/share".into());
-            cmd.env("XDG_DATA_DIRS", format!("{}:{existing}", fish_dir.display()));
+            let existing = prev.filter(|v| !v.is_empty()).unwrap_or_else(|| FISH_DATA_DIRS.into());
+            cmd.env("XDG_DATA_DIRS", format!("{}:{existing}", root.display()));
             false
         }
     }
@@ -490,28 +515,60 @@ pub fn configure_command(
 mod tests {
     use super::*;
 
+    /// fish reads `fish/vendor_conf.d` inside each entry of `XDG_DATA_DIRS`:
+    /// ours has to be the folder above `fish/`. The entries there were stay
+    /// behind it (fish's own when there were none), and the script gets the
+    /// value to put back.
     #[test]
-    fn fish_integration_returns_restores_xdg_and_keeps_homebrew() {
-        assert!(!FISH_INTEGRATION.contains("exit 0"));
-        assert!(FISH_INTEGRATION.contains("status is-interactive; or return 0"));
-        assert!(FISH_INTEGRATION.contains("set -q _cefiro_terminal_si_loaded; and return 0"));
+    fn fish_finds_its_script_through_xdg_data_dirs() {
+        let root = std::env::temp_dir().join(format!("cefiro-terminal-si-fish-dirs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        ensure_installed(&root).unwrap();
+        let inherited = std::env::var("XDG_DATA_DIRS").ok().filter(|v| !v.is_empty());
+        for custom in [None, Some("/custom/share:/usr/share")] {
+            let env: Vec<_> = custom
+                .iter()
+                .map(|v| ("XDG_DATA_DIRS".to_string(), v.to_string()))
+                .collect();
+            let mut cmd = CommandBuilder::new("/opt/homebrew/bin/fish");
+            assert!(!configure_in(&mut cmd, ShellKind::Fish, &root, true, &env));
+            let var = |name: &str| cmd.get_env(name).and_then(|v| v.to_str()).unwrap().to_string();
+            let dirs = var("XDG_DATA_DIRS");
+            let (ours, others) = dirs.split_once(':').unwrap();
+            assert!(
+                Path::new(ours)
+                    .join("fish/vendor_conf.d/cefiro-terminal.fish")
+                    .is_file(),
+                "fish would not find the script in {dirs}"
+            );
+            let before = custom.map(str::to_string).or_else(|| inherited.clone());
+            assert_eq!(others, before.as_deref().unwrap_or(FISH_DATA_DIRS));
+            assert_eq!(var("CEFIRO_TERMINAL_ORIG_XDG_DATA_DIRS"), before.unwrap_or_default());
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The script puts the variable back before anything else, and has no
+    /// `return` outside a function: fish before 3.4 stops there with an error.
+    #[test]
+    fn fish_script_restores_xdg_and_runs_in_old_fish() {
+        let restore = FISH_INTEGRATION
+            .find("set -e CEFIRO_TERMINAL_ORIG_XDG_DATA_DIRS")
+            .unwrap();
+        let block = FISH_INTEGRATION
+            .find("\nif status is-interactive; and not set -q")
+            .unwrap();
+        assert!(restore < block);
+        assert!(FISH_INTEGRATION.ends_with("\nend\n"));
+        for line in FISH_INTEGRATION[block..]
+            .lines()
+            .filter(|l| !l.trim_start().starts_with('#'))
+        {
+            assert!(!line.contains("return") || line.starts_with("        "), "{line:?}");
+            assert!(!line.contains("exit"), "{line:?}");
+        }
         assert!(FISH_INTEGRATION.contains("\"$hostname\""));
         assert!(!FISH_INTEGRATION.contains("(hostname)"));
-        assert!(FISH_INTEGRATION.contains("CEFIRO_TERMINAL_ORIG_XDG_DATA_DIRS"));
-
-        let mut cmd = CommandBuilder::new("/opt/homebrew/bin/fish");
-        let handled = configure_command(&mut cmd, "/opt/homebrew/bin/fish", true, false, &[]);
-        assert!(!handled);
-        let orig = cmd
-            .get_env("CEFIRO_TERMINAL_ORIG_XDG_DATA_DIRS")
-            .and_then(|v| v.to_str())
-            .unwrap();
-        let dirs = cmd.get_env("XDG_DATA_DIRS").and_then(|v| v.to_str()).unwrap();
-        if orig.is_empty() {
-            assert!(dirs.contains("/opt/homebrew/share"), "{dirs}");
-        } else {
-            assert!(dirs.ends_with(orig), "{dirs} vs {orig}");
-        }
     }
 
     #[test]
@@ -748,6 +805,48 @@ mod tests {
         assert!(out.contains("<PREV cmd=echo ok rc=1>"), "{out:?}");
         assert!(out.contains("<PC rc=1>"), "{out:?}");
         assert!(out.contains("\x1b]133;D;1\x07"), "{out:?}");
+    }
+
+    /// A key bound with `bind -x` runs a command while the line is still being
+    /// edited: it is not the command, and the one typed keeps its mark. Needs
+    /// bash 4 or later (macOS has 3.2, which doesn't say so).
+    #[test]
+    fn bash_bind_x_key_is_not_the_command() {
+        let Some(bash) = ["/opt/homebrew/bin/bash", "/usr/local/bin/bash"]
+            .into_iter()
+            .find(|p| Path::new(p).is_file())
+        else {
+            eprintln!("no bash 4 or later is installed: not checked");
+            return;
+        };
+        let root = std::env::temp_dir().join(format!("cefiro-terminal-si-bash-bind-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let si = root.join("si");
+        let home = root.join("home");
+        ensure_installed(&si).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(
+            home.join(".bashrc"),
+            "PS1='B$ '\nmywidget() { :; }\nbind -x '\"\\C-g\": mywidget'\n",
+        )
+        .unwrap();
+
+        let mut cmd = CommandBuilder::new(bash);
+        cmd.arg("--init-file");
+        cmd.arg(si.join("bash/cefiro-terminal.bash"));
+        cmd.env("HOME", &home);
+        cmd.env("TERM", "xterm-256color");
+
+        // The key redraws the prompt once its command is done.
+        let out = run_pty_transcript(
+            cmd,
+            &[("B$ ", "echo tw\x07"), ("B$ ", "o\n"), ("two", ""), ("B$ ", "exit\n")],
+        );
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert!(!out.contains("cmdline_url=mywidget"), "{out:?}");
+        assert!(out.contains("\x1b]133;C;cmdline_url=echo two\x07"), "{out:?}");
+        assert!(out.contains("\x1b]133;D;0\x07"), "{out:?}");
     }
 
     #[test]
@@ -1032,32 +1131,5 @@ mod tests {
         assert!(FISH_INTEGRATION.contains("printf '\\e]133;A\\a%s\\e]133;B\\a' \"$prompt\""));
         // Re-wrapped when a theme replaces fish_prompt.
         assert!(FISH_INTEGRATION.contains("functions -e _cefiro_terminal_user_prompt"));
-
-        let Some(fish) = ["/opt/homebrew/bin/fish", "/usr/local/bin/fish", "/usr/bin/fish"]
-            .into_iter()
-            .find(|p| Path::new(p).is_file())
-        else {
-            eprintln!("fish is not installed: only the script text was checked");
-            return;
-        };
-        let root = std::env::temp_dir().join(format!("cefiro-terminal-si-fish-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let si = root.join("si");
-        let home = root.join("home");
-        ensure_installed(&si).unwrap();
-        std::fs::create_dir_all(home.join(".config/fish")).unwrap();
-        std::fs::write(
-            home.join(".config/fish/config.fish"),
-            "function fish_prompt; echo -n \"F$status:$pipestatus> \"; end\n",
-        )
-        .unwrap();
-        let mut cmd = CommandBuilder::new(fish);
-        cmd.env("HOME", &home);
-        cmd.env("TERM", "xterm-256color");
-        cmd.env("XDG_CONFIG_HOME", home.join(".config"));
-        cmd.env("XDG_DATA_DIRS", format!("{}:/usr/share", si.join("fish").display()));
-        let out = run_pty_transcript(cmd, &[("F0:0> ", "false | true\n"), ("F0:1 0> ", "exit\n")]);
-        let _ = std::fs::remove_dir_all(&root);
-        assert!(out.contains("\x1b]133;A\x07F0:1 0> \x1b]133;B\x07"), "{out:?}");
     }
 }

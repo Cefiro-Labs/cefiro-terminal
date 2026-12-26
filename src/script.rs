@@ -71,7 +71,7 @@ pub fn unescape(s: &str) -> Vec<u8> {
 }
 
 /// Length of an unfinished UTF-8 sequence at the end of `data` (0 if none).
-fn incomplete_utf8_tail(data: &[u8]) -> usize {
+pub(crate) fn incomplete_utf8_tail(data: &[u8]) -> usize {
     for back in 1..=data.len().min(3) {
         let b = data[data.len() - back];
         if b & 0b1100_0000 == 0b1000_0000 {

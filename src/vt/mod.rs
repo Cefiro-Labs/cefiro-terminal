@@ -61,7 +61,8 @@ const MAX_CONTINUATION_BYTES: usize = 4096;
 /// shell starts clean: a sequence cut short, the alternate screen, mouse,
 /// focus, paste and keyboard modes, margins, charset, colors and cursor. The
 /// primary screen, its history and the cursor's place stay. Written as
-/// [`Terminal::reset_program`], or sent by a backend behind the last output.
+/// [`Terminal::reset_program`], which also sees to what these bytes can't do
+/// by themselves, or sent by a backend behind the last output.
 pub const PROGRAM_RESET: &[u8] = concat!(
     // CAN ends an unfinished sequence. The Kitty flags belong to each screen.
     "\x18\x1b[<99u\x1b[=0;1u",
@@ -1661,11 +1662,26 @@ impl Terminal {
 
     /// Leave behind the modes of a program that is gone ([`PROGRAM_RESET`]).
     pub fn reset_program(&mut self) {
+        // `?47h` and `?1047h` save no cursor for the primary screen: the one
+        // that comes back with it is an older one, or home.
+        let unsaved = self.is_alt_screen() && !self.mode(sys::ghostty_mode_new(1049, false));
         self.vt_write(PROGRAM_RESET);
         // Leaving origin mode sends the cursor home: put it back.
         if self.mode(sys::GHOSTTY_MODE_ORIGIN) {
             let (col, row) = self.cursor_pos();
             self.vt_write(format!("\x1b[?6l\x1b[{};{}H", row + 1, col + 1).as_bytes());
+        }
+        if unsaved {
+            // Unless it is already below the text, to the line after the last
+            // one with any, as when a program ends: a line feed there makes
+            // room if that was the last row.
+            let last = (0..self.rows()).rev().find(|&row| {
+                let chars = self.row_chars(sys::GHOSTTY_POINT_TAG_ACTIVE, u32::from(row));
+                chars.iter().any(|&(_, c)| c != ' ')
+            });
+            if let Some(row) = last.filter(|&row| self.cursor_pos().1 <= row) {
+                self.vt_write(format!("\x1b[{};1H\n", row + 1).as_bytes());
+            }
         }
     }
 
@@ -4000,6 +4016,53 @@ pub(crate) mod tests {
         let mut t = fresh(false);
         t.vt_write(b"\x1b[r\x1b[?6h\x1b[6;7H");
         check(&mut t, "origin mode");
+    }
+
+    /// `?47h` and `?1047h` save no cursor for the primary screen. The reset
+    /// leaves it below the text there: not at home, and not where an older
+    /// DECSC was.
+    #[test]
+    fn a_program_that_saved_no_cursor_leaves_it_below_the_text() {
+        for (enter, before) in [
+            ("\x1b[?47h", ""),
+            ("\x1b[?1047h", ""),
+            ("\x1b[?1047h", "\x1b[2;3H\x1b7"),
+            // The old way: saved by hand, where the program started.
+            ("\x1b7\x1b[?47h", ""),
+            ("\x1b[?1049h", "\x1b[2;3H\x1b7"),
+        ] {
+            let mut t = Terminal::new(20, 6, dummy_callbacks());
+            t.set_scrollback_lines(100);
+            t.vt_write(before.as_bytes());
+            t.vt_write(b"\x1b[1;1Hline 0\r\nline 1\r\n$ prog\r\n");
+            t.vt_write(enter.as_bytes());
+            t.vt_write(b"\x1b[5;3Hinside");
+            t.reset_program();
+            assert!(!t.is_alt_screen(), "{enter:?}");
+            assert_eq!(t.cursor_pos(), (0, 3), "{enter:?} after {before:?}");
+            t.vt_write(b"Connection lost");
+            assert_eq!(t.format_plain(), "line 0\nline 1\n$ prog\nConnection lost", "{enter:?}");
+        }
+        // Text down to the last row: the screen moves up to make room.
+        let mut t = Terminal::new(20, 6, dummy_callbacks());
+        t.set_scrollback_lines(100);
+        for i in 0..5 {
+            t.vt_write(format!("line {i}\r\n").as_bytes());
+        }
+        t.vt_write(b"$ prog\x1b[?47h\x1b[2;2Hinside");
+        t.reset_program();
+        assert_eq!(t.cursor_pos(), (0, 5));
+        t.vt_write(b"lost");
+        let text = t.format_plain();
+        assert!(
+            text.starts_with("line 0\n") && text.ends_with("line 4\n$ prog\nlost"),
+            "{text:?}"
+        );
+        // `?1049h` did save it: back to the very cell.
+        let mut t = Terminal::new(20, 6, dummy_callbacks());
+        t.vt_write(b"line 0\r\n$ prog\x1b[?1049h\x1b[4;4Hinside");
+        t.reset_program();
+        assert_eq!(t.cursor_pos(), (6, 1));
     }
 
     #[test]
