@@ -59,6 +59,9 @@ pub enum VncEvent {
     /// The server's desktop is larger than this client takes. The session
     /// ends with it.
     DesktopTooLarge(Screen),
+    /// The server took nothing of what was sent to it for a long time. The
+    /// session ends with it.
+    Stalled,
     /// Raw image data in the order followed by informed PixelFormat
     ///
     RawImage(Rect, ImageData),

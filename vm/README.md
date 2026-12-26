@@ -71,9 +71,11 @@ vm/
   to its own server's address, so an inner VPN whose server has the same one doesn't connect.
 - **Latency**: every 10 s the agent sends a DNS query for the root through each tunnel to its first
   DNS server and keeps the round trip (`latency` in `gw_list`).
-- **WireGuard** is configured by the agent itself (wg-quick-style config). The
+- **WireGuard** is configured by the agent itself (wg-quick-style config): `AllowedIPs` may have
+  host bits, and with several peers the tunnel is up while one of them has a recent handshake. The
   other clients run with `cefiro-terminal-vm-agent nsrun`, in their own network,
-  mount and PID namespaces, with private `/etc` and `/run`:
+  mount and PID namespaces, with private `/etc` and `/run`, four capabilities and a `/proc/sys`
+  they can only write under `net` (the settings of their own network namespace):
   - **OpenVPN**, with the hooks `cefiro-terminal-vm-agent ovpn-up` (DNS), `ovpn-route-up` (the
     tunnel is up only with its routes in place) and `ovpn-down`.
   - **openconnect** (AnyConnect, GlobalProtect, Ivanti/Pulse, Fortinet, F5,
@@ -229,6 +231,13 @@ its version (`kernel-source.txt`) in `out/`; `build-rootfs.sh`, the `copyright` 
 (kernel tarball and Ubuntu source packages); the release workflow publishes it as
 `Cefiro-Terminal-<version>-vm-sources.tar` and `scripts/bundle.sh` copies the notices to
 `Cefiro Terminal.app/Contents/Resources/licenses/vm/`.
+
+The agent is ours, but what is linked into it is not: `build-rootfs.sh` also writes
+`licenses/rootfs/cefiro-terminal-vm-agent`, with the notices of its crates
+(`scripts/third-party-licenses.py` over `vm/Cargo.lock`) and of musl, the C library its Rust
+target links statically (`image/musl-COPYRIGHT`: replace it when the toolchain changes its musl).
+A new crate in the agent needs nothing else; one under a license other than MIT or Apache-2.0
+that ships no license file does.
 
 ## Testing on the Mac (Apple silicon)
 

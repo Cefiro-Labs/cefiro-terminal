@@ -14,6 +14,14 @@
 //! reconnects by itself and reconciles what it missed. Servers without
 //! events (older or restricted) are refreshed by hand. App containers also
 //! open their live log (read-only) in a pane.
+//!
+//! A power action marks its row from the click until it has ended and the
+//! list has said how the machine is ([`BusyRows`]): the old state with live
+//! buttons would invite a second one, and none is ever sent by itself.
+//!
+//! The keyboard is the workspace's to give. The form that asks for the secret
+//! when the server refuses a sign-in takes it only when this pane already has
+//! it; otherwise its field has it as soon as the pane does.
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -22,7 +30,7 @@ use std::time::Duration;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 
-use crate::dashboard::{self, MORE_BTN, Outcome, Refresh, Row, Rows, UntrustedPrompt};
+use crate::dashboard::{self, Asked, MORE_BTN, Outcome, Refresh, Row, Rows, UntrustedPrompt};
 use crate::menu::{Entry, context_menu_at};
 use crate::profiles::{Profile, ProfileKind, Store, new_id};
 use crate::session::Link;
@@ -65,6 +73,105 @@ struct RowMenu {
     corner: Corner,
 }
 
+/// How long a row waits for the list after its power action ended. It then
+/// shows what the list has: the machine may not have changed at all.
+const SETTLE: Duration = Duration::from_secs(5);
+
+/// A power action on a machine, from the click on.
+struct Busy {
+    action: PowerAction,
+    /// Which one it is, for the wait that follows it.
+    serial: u64,
+    /// The state the list had at the click.
+    was: String,
+    /// The server has answered it.
+    ended: bool,
+    /// The list has shown another state since the click.
+    told: bool,
+}
+
+/// The rows with a power action under way. One stays marked until its
+/// action has ended and the list has caught up with it: it showed another
+/// state since the click (before or after the answer: they come by different
+/// connections), or it was read again after the answer. Until then the row
+/// would show the old state, with its buttons live.
+#[derive(Default)]
+struct BusyRows {
+    rows: HashMap<Key, Busy>,
+    serial: u64,
+}
+
+impl BusyRows {
+    /// The action under way on `key`.
+    fn get(&self, key: &Key) -> Option<PowerAction> {
+        self.rows.get(key).map(|b| b.action)
+    }
+
+    fn contains(&self, key: &Key) -> bool {
+        self.rows.contains_key(key)
+    }
+
+    /// Mark `key`, which the list has in state `was`, for `action`; `None`
+    /// when it already has one under way.
+    fn start(&mut self, key: Key, action: PowerAction, was: &str) -> Option<u64> {
+        if self.rows.contains_key(&key) {
+            return None;
+        }
+        self.serial += 1;
+        let busy = Busy {
+            action,
+            serial: self.serial,
+            was: was.to_owned(),
+            ended: false,
+            told: false,
+        };
+        self.rows.insert(key, busy);
+        Some(self.serial)
+    }
+
+    /// Action `serial` on `key` ended. With `wait` (it may have changed the
+    /// machine) the row stays until the list catches up: `true` is returned
+    /// then, and [`Self::give_up`] is due after [`SETTLE`].
+    fn ended(&mut self, key: &Key, serial: u64, wait: bool) -> bool {
+        match self.rows.get_mut(key) {
+            Some(b) if b.serial == serial && wait && !b.told => {
+                b.ended = true;
+                true
+            }
+            Some(b) if b.serial == serial => {
+                self.rows.remove(key);
+                false
+            }
+            _ => false,
+        }
+    }
+
+    /// The list says `key` is in state `status` now.
+    fn saw(&mut self, key: &Key, status: &str) {
+        let Some(b) = self.rows.get_mut(key) else { return };
+        b.told |= b.was != status;
+        if b.ended && b.told {
+            self.rows.remove(key);
+        }
+    }
+
+    /// The machines `which` picks were read again (or are gone): whatever
+    /// the list shows of those whose action has ended is what came of it.
+    fn read(&mut self, which: impl Fn(&Key) -> bool) {
+        self.rows.retain(|key, b| !(b.ended && which(key)));
+    }
+
+    /// The list said nothing of `key` after action `serial`; `true` when its
+    /// row was still waiting.
+    fn give_up(&mut self, key: &Key, serial: u64) -> bool {
+        let waiting = self.rows.get(key).is_some_and(|b| b.serial == serial && b.ended);
+        if waiting {
+            self.rows.remove(key);
+        }
+        waiting
+    }
+}
+
 /// What the live connection of the dashboard sends to the view.
 enum LiveMsg {
     /// The secret it signs in with.
@@ -77,6 +184,9 @@ enum LiveMsg {
 pub struct TrueNasView {
     /// The window it is in, only to give the focus to its fields.
     window: AnyWindowHandle,
+    /// The keyboard focus of the pane the dashboard fills: what the
+    /// workspace focuses to give it the keyboard.
+    pane: FocusHandle,
     target: TrueNasTarget,
     link: Link,
     dashboard: Refresh,
@@ -88,8 +198,8 @@ pub struct TrueNasView {
     search: Entity<TextInput>,
     kind_filter: Option<ResourceKind>,
     status_filter: StatusFilter,
-    /// Machines with a power action in flight, and which one.
-    busy: HashMap<Key, PowerAction>,
+    /// Machines with a power action under way, and which one.
+    busy: BusyRows,
     /// `(type, name)` of machine profiles already linked to this server.
     saved: HashSet<(ResourceKind, String)>,
     /// Those whose profile is being saved.
@@ -179,6 +289,13 @@ fn console_icon(console: Option<ResolvedConsole>) -> &'static str {
     }
 }
 
+/// Whether the form in sight is the one that asks for the secret: its field
+/// has the keyboard when the pane does. The question about a certificate
+/// comes before it.
+fn asks_for_secret(dashboard: &Refresh) -> bool {
+    dashboard.untrusted.is_none() && dashboard.needs_secret
+}
+
 /// A menu action on machine `res` of the dashboard `view`.
 fn row_action(
     view: &WeakEntity<TrueNasView>,
@@ -196,10 +313,18 @@ impl TrueNasView {
     fn bind_inputs(
         search: &Entity<TextInput>,
         secret_input: &Entity<TextInput>,
+        pane: &FocusHandle,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<Subscription> {
         let mut subs = Vec::new();
+        // The pane was given the keyboard (a click on it, its tab or its
+        // turn in a split, a sheet that closed): the form in sight has it.
+        subs.push(cx.on_focus(pane, window, |v, window, cx| {
+            if asks_for_secret(&v.dashboard) {
+                v.secret_input.read(cx).focus(window);
+            }
+        }));
         subs.push(cx.subscribe_in(search, window, |_v, input, ev: &InputEvent, _, cx| {
             match ev {
                 InputEvent::Cancel => {
@@ -226,19 +351,32 @@ impl TrueNasView {
     /// The dashboard's tab moved to another window.
     pub fn rebind_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.window = window.window_handle();
-        self._subs = Self::bind_inputs(&self.search, &self.secret_input, window, cx);
+        self._subs = Self::bind_inputs(&self.search, &self.secret_input, &self.pane, window, cx);
     }
 
     /// Give the focus to the secret's field, in whichever window the dashboard
-    /// is now.
-    fn focus_secret(&self, cx: &mut Context<Self>) {
-        let (window, input) = (self.window, self.secret_input.clone());
+    /// is now. When it is an answer of the server that asks for it, only if
+    /// the keyboard is already in this pane ([`dashboard::takes_keyboard`]):
+    /// the field has it otherwise as soon as the pane does (see `bind_inputs`).
+    fn focus_secret(&self, asked: Asked, cx: &mut Context<Self>) {
+        let (window, pane, input) = (self.window, self.pane.clone(), self.secret_input.clone());
         cx.defer(move |cx| {
-            let _ = window.update(cx, |_, window, cx| input.read(cx).focus(window));
+            let _ = window.update(cx, |_, window, cx| {
+                if dashboard::takes_keyboard(asked, pane.contains_focused(window, cx)) {
+                    input.read(cx).focus(window);
+                }
+            });
         });
     }
 
-    pub fn new(target: TrueNasTarget, link: Link, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// `pane`: the focus of the pane the dashboard is shown in.
+    pub fn new(
+        target: TrueNasTarget,
+        link: Link,
+        pane: FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let search = cx.new(|cx| TextInput::new(tr!("Filter"), cx));
         let secret_ph = match target.auth {
             TrueNasAuth::ApiKey => tr!("API key"),
@@ -246,10 +384,11 @@ impl TrueNasView {
         };
         let secret_input = cx.new(|cx| TextInput::new(secret_ph, cx).masked().revealable());
 
-        let subs = Self::bind_inputs(&search, &secret_input, window, cx);
+        let subs = Self::bind_inputs(&search, &secret_input, &pane, window, cx);
 
         let mut this = Self {
             window: window.window_handle(),
+            pane,
             target,
             link,
             dashboard: Refresh::default(),
@@ -260,7 +399,7 @@ impl TrueNasView {
             search,
             kind_filter: None,
             status_filter: StatusFilter::All,
-            busy: HashMap::new(),
+            busy: BusyRows::default(),
             saved: HashSet::new(),
             saving: HashSet::new(),
             rows: Rows::default(),
@@ -351,20 +490,37 @@ impl TrueNasView {
 
     /// Save the secret typed with “Save in the macOS Keychain” now that
     /// `used` signed in, and have the profile keep it from now on.
+    ///
+    /// Off the UI thread: the Keychain may wait for a system dialog. The
+    /// save holds the lock of the catalogue from its start, and whoever reads
+    /// the entry afterwards waits for that lock to find it: the tab goes on
+    /// with the secret it has in memory, and what it opens is pointed at the
+    /// entry (and the profiles are read again) only once it is written.
     fn keep_pending_secret(&mut self, used: &str, cx: &mut Context<Self>) {
         let Some(secret) = self.dashboard.pending_save.take_if(|s| s.as_str() == used) else {
             return;
         };
         let Some(id) = self.keychain_target() else { return };
-        match crate::profiles::keep_server_secret(&id, self.target.server_id.as_deref(), &secret) {
-            Ok(changed) => {
-                self.target.keychain_id = Some(id);
-                if changed {
-                    cx.emit(TrueNasViewEvent::ProfilesChanged);
+        let (entry, server) = (id.clone(), self.target.server_id.clone());
+        let kept = cx
+            .background_executor()
+            .spawn(async move { crate::profiles::keep_server_secret(&entry, server.as_deref(), &secret) });
+        cx.spawn(async move |this, cx| {
+            let kept = kept.await;
+            let _ = this.update(cx, |v, cx| {
+                match kept {
+                    Ok(changed) => {
+                        v.target.keychain_id = Some(id);
+                        if changed {
+                            cx.emit(TrueNasViewEvent::ProfilesChanged);
+                        }
+                    }
+                    Err(e) => v.dashboard.error = Some(tr!("Couldn't save: {e}", e = e)),
                 }
-            }
-            Err(e) => self.dashboard.error = Some(tr!("Couldn't save: {e}", e = e)),
-        }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// The secret to sign in with: the one typed in this tab, else the Keychain's.
@@ -510,6 +666,7 @@ impl TrueNasView {
             LiveMsg::Event(LiveEvent::Changed(items)) => {
                 if let Some(snap) = &mut self.snapshot {
                     for item in items {
+                        self.busy.saw(&key_of(&item), &item.status);
                         match snap.resources.iter_mut().find(|r| key_of(r) == key_of(&item)) {
                             Some(r) => *r = item,
                             None => snap.resources.push(item),
@@ -520,6 +677,10 @@ impl TrueNasView {
             }
             LiveMsg::Event(LiveEvent::Replace { api, items }) => {
                 if let Some(snap) = &mut self.snapshot {
+                    for item in &items {
+                        self.busy.saw(&key_of(item), &item.status);
+                    }
+                    self.busy.read(|key| key.0 == api);
                     snap.resources.retain(|r| r.api != api);
                     snap.resources.extend(items);
                     crate::truenas::sort_resources(&mut snap.resources);
@@ -527,6 +688,8 @@ impl TrueNasView {
             }
             LiveMsg::Event(LiveEvent::Removed(gone)) => {
                 if let Some(snap) = &mut self.snapshot {
+                    self.busy
+                        .read(|key| gone.iter().any(|(api, id)| key.0 == *api && key.2 == *id));
                     snap.resources
                         .retain(|r| !gone.iter().any(|(api, id)| r.api == *api && r.id == *id));
                 }
@@ -587,6 +750,10 @@ impl TrueNasView {
         {
             self.kind_filter = None;
         }
+        for r in &snap.resources {
+            self.busy.saw(&key_of(r), &r.status);
+        }
+        self.busy.read(|_| true);
         self.snapshot = Some(snap);
     }
 
@@ -603,7 +770,7 @@ impl TrueNasView {
                     i.select_all();
                     cx.notify();
                 });
-                self.focus_secret(cx);
+                self.focus_secret(Asked::ByAnswer, cx);
             }
             Outcome::Code | Outcome::Failed => {}
         }
@@ -675,10 +842,9 @@ impl TrueNasView {
 
     fn trigger_power(&mut self, res: TrueNasResource, action: PowerAction, auto_connect: bool, cx: &mut Context<Self>) {
         let key = key_of(&res);
-        if self.busy.contains_key(&key) {
+        let Some(serial) = self.busy.start(key.clone(), action, &res.status) else {
             return;
-        }
-        self.busy.insert(key.clone(), action);
+        };
         self.dashboard.error = None;
         cx.notify();
 
@@ -711,7 +877,12 @@ impl TrueNasView {
                 Err(ListError::Other(why.into()))
             });
             let _ = this.update(cx, |v, cx| {
-                v.busy.remove(&key);
+                // Refused, nothing was done; otherwise the row waits for the
+                // list, which is read again or follows the server's events.
+                let changes = !matches!(result, Err(ListError::Rejected(_) | ListError::UntrustedCert { .. }));
+                if v.busy.ended(&key, serial, changes) {
+                    v.settle_later(key, serial, cx);
+                }
                 match result {
                     Ok(()) => {
                         match action {
@@ -755,6 +926,20 @@ impl TrueNasView {
                     }
                 }
                 cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The row of `key` shows what the list has once [`SETTLE`] has passed
+    /// since action `serial` ended, if the list has not caught up by then.
+    fn settle_later(&mut self, key: Key, serial: u64, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SETTLE).await;
+            let _ = this.update(cx, |v, cx| {
+                if v.busy.give_up(&key, serial) {
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -888,7 +1073,7 @@ impl TrueNasView {
         let t = theme();
         let muted = to_hsla(t.muted);
         let key = key_of(res);
-        let busy = self.busy.get(&key).copied();
+        let busy = self.busy.get(&key);
         let running = res.running();
         let paused = res.paused();
         let moving = res.transitioning();
@@ -1007,7 +1192,7 @@ impl TrueNasView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let busy = self.busy.contains_key(&menu.key) || res.transitioning();
+        let busy = self.busy.contains(&menu.key) || res.transitioning();
         let running = res.running();
         let paused = res.paused();
         let probe = res.probe();
@@ -1538,7 +1723,7 @@ impl Render for TrueNasView {
                 crate::ui::btn("tn-sign-in-again", tr!("Sign in again"), ButtonKind::Secondary).on_click(cx.listener(
                     |v, _, _, cx| {
                         v.dashboard.sign_in_again();
-                        v.focus_secret(cx);
+                        v.focus_secret(Asked::ByUser, cx);
                         cx.notify();
                     },
                 )),
@@ -1575,8 +1760,102 @@ impl Render for TrueNasView {
 
 #[cfg(test)]
 mod tests {
-    use super::machine_meta;
-    use crate::truenas::{Api, ResourceKind, TrueNasResource};
+    use super::{BusyRows, Key, asks_for_secret, machine_meta};
+    use crate::dashboard::{Refresh, UntrustedPrompt};
+    use crate::truenas::{Api, PowerAction, ResourceKind, TrueNasResource};
+
+    fn vm_key(id: &str) -> Key {
+        (Api::Vm, ResourceKind::Vm, id.into())
+    }
+
+    #[test]
+    fn a_row_stays_busy_until_the_list_shows_what_came_of_its_action() {
+        let mut busy = BusyRows::default();
+        let key = vm_key("3");
+        let serial = busy.start(key.clone(), PowerAction::Stop, "running").unwrap();
+        // A second click on the row sends nothing.
+        assert!(busy.start(key.clone(), PowerAction::Stop, "running").is_none());
+        // The answer arrives before the list has changed: the row would show
+        // “Running” with live buttons, so it stays as it is.
+        busy.saw(&key, "running");
+        assert!(busy.ended(&key, serial, true));
+        assert_eq!(busy.get(&key), Some(PowerAction::Stop));
+        assert!(busy.start(key.clone(), PowerAction::Start, "running").is_none());
+        // The event with the new state frees it.
+        busy.saw(&key, "stopped");
+        assert!(!busy.contains(&key));
+        assert!(busy.start(key, PowerAction::Start, "stopped").is_some());
+    }
+
+    #[test]
+    fn a_state_that_changed_before_the_answer_frees_the_row_with_it() {
+        let mut busy = BusyRows::default();
+        let key = vm_key("3");
+        let serial = busy.start(key.clone(), PowerAction::Stop, "running").unwrap();
+        busy.saw(&key, "stopped");
+        // Still under way: the server has not answered.
+        assert_eq!(busy.get(&key), Some(PowerAction::Stop));
+        assert!(!busy.ended(&key, serial, true));
+        assert!(!busy.contains(&key));
+    }
+
+    #[test]
+    fn a_reading_after_the_answer_frees_the_row_whatever_it_shows() {
+        let mut busy = BusyRows::default();
+        let (key, other) = (vm_key("3"), (Api::App, ResourceKind::App, "web".to_string()));
+        let serial = busy.start(key.clone(), PowerAction::Restart, "running").unwrap();
+        let app = busy.start(other.clone(), PowerAction::Stop, "running").unwrap();
+        // One that came before the answer says nothing of it.
+        busy.read(|_| true);
+        assert!(busy.contains(&key) && busy.contains(&other));
+        assert!(busy.ended(&key, serial, true));
+        assert!(busy.ended(&other, app, true));
+        // Only the list that was read again.
+        busy.read(|key| key.0 == Api::Vm);
+        assert!(!busy.contains(&key) && busy.contains(&other));
+    }
+
+    #[test]
+    fn a_row_the_list_says_nothing_of_is_freed_after_the_wait() {
+        let mut busy = BusyRows::default();
+        let key = vm_key("3");
+        let first = busy.start(key.clone(), PowerAction::Stop, "running").unwrap();
+        // The wait only counts once the action has ended.
+        assert!(!busy.give_up(&key, first));
+        assert!(busy.ended(&key, first, true));
+        assert!(busy.give_up(&key, first));
+        assert!(!busy.contains(&key));
+        // The wait of an earlier action doesn't free the row of a later one.
+        let second = busy.start(key.clone(), PowerAction::Stop, "running").unwrap();
+        assert!(busy.ended(&key, second, true));
+        assert!(!busy.give_up(&key, first));
+        assert!(busy.contains(&key));
+    }
+
+    #[test]
+    fn a_refused_action_frees_the_row_at_once() {
+        let mut busy = BusyRows::default();
+        let key = vm_key("3");
+        let serial = busy.start(key.clone(), PowerAction::Stop, "running").unwrap();
+        assert!(!busy.ended(&key, serial, false));
+        assert!(!busy.contains(&key));
+    }
+
+    #[test]
+    fn the_pane_gives_the_keyboard_to_the_secret_only_while_it_is_asked_for() {
+        let mut d = Refresh::default();
+        assert!(!asks_for_secret(&d));
+        d.needs_secret = true;
+        assert!(asks_for_secret(&d));
+        // The question about the certificate is drawn instead of the form.
+        d.untrusted = Some(UntrustedPrompt {
+            host: "nas".into(),
+            key_id: "nas:443".into(),
+            fingerprint: "AA".into(),
+            changed: false,
+        });
+        assert!(!asks_for_secret(&d));
+    }
 
     #[test]
     fn meta_line() {

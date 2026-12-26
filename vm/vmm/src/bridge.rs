@@ -20,6 +20,8 @@ pub type Dial = Arc<dyn Fn() -> io::Result<UnixStream> + Send + Sync>;
 
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_LINE_BYTES: usize = 1 << 20;
+/// How much of a line that is too long is read to get to its end.
+const MAX_SKIP_BYTES: usize = 64 << 20;
 const MAX_BRIDGE_CONNS: usize = 256;
 
 static ACTIVE_BRIDGE_CONNS: AtomicUsize = AtomicUsize::new(0);
@@ -144,8 +146,30 @@ pub fn authorized_peer(s: &UnixStream) -> bool {
     }
 }
 
+/// Whether `e` is [`read_line_unbuffered`] giving up on a line over its limit.
+pub fn too_long(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::FileTooLarge
+}
+
+/// Reads and drops the rest of a line that was over the limit, up to
+/// [`MAX_SKIP_BYTES`]: whoever sent it is still writing it, and only reads an
+/// answer once it is done.
+pub fn skip_line(s: &mut impl Read) {
+    let mut buf = [0u8; 8192];
+    let mut left = MAX_SKIP_BYTES;
+    while left > 0 {
+        match s.read(&mut buf) {
+            Ok(0) => return,
+            Ok(n) if buf[..n].contains(&b'\n') => return,
+            Ok(n) => left = left.saturating_sub(n),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return,
+        }
+    }
+}
+
 /// Reads one line without buffering past it (the rest of the stream may be
-/// a raw pipe).
+/// a raw pipe). A line over 1 MiB is an error ([`too_long`]).
 pub fn read_line_unbuffered(s: &mut impl Read) -> io::Result<String> {
     let mut line = Vec::new();
     let mut b = [0u8; 1];
@@ -166,7 +190,7 @@ pub fn read_line_unbuffered(s: &mut impl Read) -> io::Result<String> {
         }
         line.push(b[0]);
         if line.len() > MAX_LINE_BYTES {
-            return Err(io::Error::other(msg!("answer too long")));
+            return Err(io::Error::new(io::ErrorKind::FileTooLarge, msg!("answer too long")));
         }
     }
 }

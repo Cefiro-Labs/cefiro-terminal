@@ -5,6 +5,7 @@
 //! (`Address`, `DNS`, `MTU`…) are taken out of the `[Interface]` section and
 //! the rest is fed to `wg setconf` unchanged.
 
+use crate::proto::shared::routing::Net;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 
 #[derive(Debug, Default, PartialEq)]
@@ -17,8 +18,10 @@ pub struct WgConfig {
     /// Non-IP search domains from `DNS = ...` lines.
     pub search: Vec<String>,
     pub mtu: Option<u32>,
-    /// `AllowedIPs` of every peer: routed through the tunnel.
-    pub allowed: Vec<String>,
+    /// `AllowedIPs` of every peer, as the networks routed through the tunnel:
+    /// without host bits (`10.8.0.1/24` is `10.8.0.0/24`, as `wg` itself
+    /// reads it), which the kernel refuses in a route.
+    pub allowed: Vec<Net>,
     /// Resolved peer endpoints: reached through the uplink.
     pub endpoints: Vec<IpAddr>,
     /// `(public_key, host:port)` for peers whose Endpoint was a hostname, so
@@ -128,7 +131,10 @@ pub fn parse(text: &str, resolve: impl Fn(&str) -> Result<SocketAddr, String>) -
                 cfg.setconf.push_str(&format!("PublicKey = {value}\n"));
             }
             ("peer", "allowedips") => {
-                cfg.allowed.extend(list().map(String::from));
+                for item in list() {
+                    let net = Net::parse(item).ok_or_else(|| msg!("invalid network in AllowedIPs: {item}"))?;
+                    cfg.allowed.push(net.masked());
+                }
                 cfg.setconf.push_str(&format!("AllowedIPs = {value}\n"));
             }
             ("peer", "endpoint") => {
@@ -213,6 +219,10 @@ Endpoint = vpn.example.com:51820
 PersistentKeepalive = 25
 ";
 
+    fn nets(cfg: &WgConfig) -> Vec<String> {
+        cfg.allowed.iter().map(Net::to_string).collect()
+    }
+
     #[test]
     fn splits_wg_quick_keys() {
         let cfg = parse(CONF, |h| {
@@ -224,7 +234,7 @@ PersistentKeepalive = 25
         assert_eq!(cfg.dns, ["10.8.0.1".parse::<IpAddr>().unwrap()]);
         assert_eq!(cfg.search, ["corp.example"]);
         assert_eq!(cfg.mtu, Some(1380));
-        assert_eq!(cfg.allowed, ["10.8.0.0/24", "192.168.50.0/24"]);
+        assert_eq!(nets(&cfg), ["10.8.0.0/24", "192.168.50.0/24"]);
         assert_eq!(cfg.endpoints, ["203.0.113.5".parse::<IpAddr>().unwrap()]);
         assert_eq!(
             cfg.hostname_endpoints,
@@ -243,6 +253,22 @@ PersistentKeepalive = 25
         let cfg = parse(conf, |_| unreachable!()).unwrap();
         assert!(!cfg.setconf.contains("FwMark"));
         assert!(cfg.setconf.contains("PersistentKeepalive = 25\n"));
+    }
+
+    /// `wg-quick` takes `AllowedIPs = 10.8.0.1/24`, and routes 10.8.0.0/24.
+    #[test]
+    fn allowed_ips_lose_their_host_bits() {
+        let conf = "[Interface]\nPrivateKey = a\nAddress = 10.8.0.2/24\n[Peer]\nPublicKey = b\n\
+                    AllowedIPs = 10.8.0.1/24, 192.168.50.7, fd00::1/64\n[Peer]\nPublicKey = c\nAllowedIPs = 172.16.5.4/0\n";
+        let cfg = parse(conf, |_| unreachable!()).unwrap();
+        assert_eq!(nets(&cfg), ["10.8.0.0/24", "192.168.50.7/32", "fd00::/64", "0.0.0.0/0"]);
+        // `wg` gets what the file says: it clears them itself.
+        let written = "AllowedIPs = 10.8.0.1/24, 192.168.50.7, fd00::1/64\n";
+        assert!(cfg.setconf.contains(written), "{}", cfg.setconf);
+        for bad in ["10.8.0.0/33", "10.8.0/24", "vpn.example/24", "10.8.0.0/"] {
+            let conf = format!("[Interface]\nPrivateKey = a\nAddress = 10.8.0.2\n[Peer]\nAllowedIPs = {bad}\n");
+            assert!(parse(&conf, |_| unreachable!()).unwrap_err().contains(bad), "{bad}");
+        }
     }
 
     #[test]

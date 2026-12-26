@@ -463,6 +463,7 @@ pub fn connect_session_with_snapshot(
         line_rx,
         lines,
         link: session.link.clone(),
+        waker: session.waker(),
     };
     let down = session.down.clone();
     std::thread::spawn(move || port.run(&device, &down));
@@ -483,6 +484,8 @@ struct Port {
     line_rx: flume::Receiver<Output>,
     lines: Arc<SerialLines>,
     link: crate::session::Link,
+    /// Makes the session look again once a long send is over.
+    waker: flume::Sender<crate::session::SessionEvent>,
 }
 
 impl Port {
@@ -702,6 +705,7 @@ impl Port {
             let (keys_rx, break_rx, binary_rx) = (self.keys_rx.clone(), self.break_rx.clone(), self.binary_rx.clone());
             let (line_rx, lines) = (self.line_rx.clone(), self.lines.clone());
             let (o, echo_tx) = (self.opts.clone(), self.screen_tx.clone());
+            let (link, waker) = (self.link.clone(), self.waker.clone());
             std::thread::spawn(move || {
                 enum Got {
                     Wire(Vec<u8>),
@@ -711,6 +715,8 @@ impl Port {
                     Stop,
                 }
                 let gone = || keys_rx.is_disconnected() || break_rx.is_disconnected();
+                // Since when there has been something on its way out.
+                let mut busy = None;
                 loop {
                     if done.load(Ordering::Relaxed) || gone() {
                         closed.store(true, Ordering::Relaxed);
@@ -750,7 +756,20 @@ impl Port {
                             wire
                         }
                     };
-                    if let Err(e) = send_paced(&mut writer, &o, &wire, || gone() || done.load(Ordering::Relaxed)) {
+                    // A paced or held send takes its time, and the session types nothing
+                    // of its own behind it: it is told while it lasts, what waits behind
+                    // included, and woken up after a long one to look again.
+                    link.set_sending(true);
+                    let since = *busy.get_or_insert_with(std::time::Instant::now);
+                    let sent = send_paced(&mut writer, &o, &wire, || gone() || done.load(Ordering::Relaxed));
+                    if keys_rx.is_empty() {
+                        link.set_sending(false);
+                        busy = None;
+                        if since.elapsed() >= crate::serial_fit::QUIET {
+                            let _ = waker.send(crate::session::SessionEvent::Wakeup);
+                        }
+                    }
+                    if let Err(e) = sent {
                         closed.store(true, Ordering::Relaxed);
                         return Some(e.to_string());
                     }
@@ -820,6 +839,8 @@ impl Port {
         done.store(true, Ordering::Relaxed);
         drop(stop);
         let writer_err = writer_thread.join().ok().flatten();
+        // Whatever it left unsent is not going out any more.
+        self.link.set_sending(false);
         self.lines.closed();
         failure.or(writer_err)
     }
@@ -1226,6 +1247,36 @@ mod tests {
         master.write_all(b"\x11").unwrap();
         let got = read_for(&master, 500);
         assert!(got.is_empty(), "{} bytes left after closing", got.len());
+    }
+
+    /// While a paste is paced out the session knows that it is still on its
+    /// way, and is woken up once all of it is out.
+    #[test]
+    fn a_paced_paste_is_on_its_way_until_it_is_out() {
+        use crate::session::SessionEvent;
+        let (master, _slave, path) = pty();
+        let opts = super::SerialOptions {
+            char_delay_ms: 20,
+            ..Default::default()
+        };
+        let s = super::connect_session(path, 9600, opts);
+        wait_until("connected", || up(&s), &s);
+        assert!(!s.link.is_sending());
+        // Some 800 ms, and a line behind it.
+        s.write(vec![b'a'; 40]);
+        s.write(b"b\r".to_vec());
+        wait_until("sending", || s.link.is_sending(), &s);
+        while s.events.try_recv().is_ok() {}
+        let mut got = Vec::new();
+        while got.len() < 42 {
+            assert!(s.link.is_sending(), "{} bytes out", got.len());
+            let chunk = read_for(&master, 100);
+            got.extend(chunk);
+        }
+        wait_until("all of it out", || !s.link.is_sending(), &s);
+        let end = Instant::now() + Duration::from_secs(2);
+        let woken = std::iter::from_fn(|| s.events.recv_deadline(end).ok()).any(|e| matches!(e, SessionEvent::Wakeup));
+        assert!(woken, "not woken up after the paste");
     }
 
     /// Unplugging during a paced write: the link drops at once, the tab waits

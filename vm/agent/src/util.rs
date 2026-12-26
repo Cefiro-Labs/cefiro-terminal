@@ -63,9 +63,15 @@ pub fn mount(src: &str, target: &str, fstype: &str, flags: libc::c_ulong, data: 
     check(ret, &format!("mount {target}"))
 }
 
-/// Moves the calling thread into the network namespace at `path`.
-pub fn enter_netns(path: &str) -> Result<(), String> {
-    let f = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
-    let ret = unsafe { libc::setns(std::os::fd::AsRawFd::as_raw_fd(&f), libc::CLONE_NEWNET) };
+/// Opens the network namespace at `path` (`/run/netns/<name>`). The
+/// descriptor is that namespace for as long as it is open, also after its
+/// name is deleted and given to a new one.
+pub fn open_netns(path: &str) -> Result<std::fs::File, String> {
+    std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))
+}
+
+/// Moves the calling thread into the network namespace `ns` ([`open_netns`]).
+pub fn enter_netns(ns: &std::fs::File) -> Result<(), String> {
+    let ret = unsafe { libc::setns(std::os::fd::AsRawFd::as_raw_fd(ns), libc::CLONE_NEWNET) };
     check(ret, "setns")
 }

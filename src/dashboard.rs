@@ -2,6 +2,8 @@
 //! the Proxmox and TrueNAS dashboards. Network requests and views stay separate.
 //! An account that asks for a one-time code (2FA) keeps its secret while the
 //! code is asked for; a refused code asks again, never replaying anything.
+//! A field of theirs that an answer of the server brings up takes the keyboard
+//! only inside the pane that already has it ([`takes_keyboard`]).
 //! Also the rows of their lists ([`Rows`]), of which only those in sight are built,
 //! and the parts both draw alike: header, filters, columns of a machine, questions
 //! and the state without a list. Text and buttons start and end at [`PAGE_X`].
@@ -399,6 +401,29 @@ pub enum Outcome<T> {
     Failed,
 }
 
+/// Who asks for the keyboard to go to a field of a dashboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Asked {
+    /// The user, with what they have just done in the dashboard itself
+    /// (“Sign out”, “Sign in again”).
+    ByUser,
+    /// An answer of the server, whenever it arrives: a sign-in it refused, a
+    /// ticket that expired, an account that wants its one-time code.
+    ByAnswer,
+}
+
+/// Whether the field takes the keyboard now. An answer moves it only inside
+/// the pane that already has it: with the keyboard in a sheet, in another
+/// pane or in another tab, what is being typed there would end in the field
+/// (and a one-time code is not masked, and Return sends it). The field waits
+/// otherwise, until the user gives its pane the keyboard.
+pub fn takes_keyboard(asked: Asked, pane_has_keyboard: bool) -> bool {
+    match asked {
+        Asked::ByUser => true,
+        Asked::ByAnswer => pane_has_keyboard,
+    }
+}
+
 impl Refresh {
     pub fn submit(&mut self, secret: String, remember: bool) {
         self.pending_save = remember.then(|| secret.clone());
@@ -520,6 +545,18 @@ impl Refresh {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_answer_takes_the_keyboard_only_in_the_pane_that_has_it() {
+        // A restored tab that wants a code, a ticket that expired behind a
+        // sheet, a refused reconnect in the other pane of a split: all wait.
+        assert!(!takes_keyboard(Asked::ByAnswer, false));
+        assert!(takes_keyboard(Asked::ByAnswer, true));
+        // What the user clicks in the dashboard is theirs to follow.
+        assert!(takes_keyboard(Asked::ByUser, false));
+        assert!(takes_keyboard(Asked::ByUser, true));
+    }
+
     #[test]
     fn only_a_current_rejection_discards_a_typed_password() {
         let link = Link::default();

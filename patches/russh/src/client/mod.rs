@@ -1611,7 +1611,8 @@ impl Session {
     /// Patch: hand a message to its channel without ever waiting for the
     /// reader, which would stop every other channel, window adjustments and
     /// keepalives. The window bounds what piles up; a peer that floods a
-    /// channel nobody reads with tiny messages loses that channel.
+    /// channel nobody reads with tiny messages loses that channel: its
+    /// reader gets what was queued and then `None`, with no `Close`.
     fn deliver(&mut self, id: ChannelId, msg: ChannelMsg) -> Result<(), crate::Error> {
         let Some(channel) = self.channels.get(&id) else {
             return Ok(());
@@ -1636,7 +1637,9 @@ impl Session {
     }
 
     /// Patch: data arriving on a channel uses up its window, which only
-    /// [`Self::grant_read_window`] gives back.
+    /// [`Self::grant_read_window`] gives back. A peer that ignores the window
+    /// can't be slowed down, so past a second window of data nobody granted
+    /// the whole connection ends, with [`crate::Error::WindowOverrun`].
     fn use_read_window(&mut self, id: ChannelId, len: usize) -> Result<(), crate::Error> {
         let Some(params) = self
             .common
@@ -1655,7 +1658,7 @@ impl Session {
         {
             channel.overrun = channel.overrun.saturating_add(excess);
             if channel.overrun > self.common.config.window_size {
-                return Err(crate::Error::Inconsistent);
+                return Err(crate::Error::WindowOverrun);
             }
         }
         Ok(())

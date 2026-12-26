@@ -3,7 +3,10 @@
 //! Joins the gateway's network namespace and creates private mount and PID
 //! namespaces, so the client gets its own `/etc` (an overlay), `/run`, `/tmp`,
 //! and `/var/lib/cefiro-terminal` (only its own state dir when `--dir` is given), and
-//! everything it starts dies with it. With `--dns`, its `/etc/resolv.conf`
+//! everything it starts dies with it. With `--dir` it is also left without
+//! the capabilities and the writable `/proc/sys` that would let it reach the
+//! rest of the VM: of the kernel's settings it can only change those of its
+//! own network namespace (`/proc/sys/net`). With `--dns`, its `/etc/resolv.conf`
 //! names those servers instead of the VM's uplink ones: a VPN inside another
 //! gateway resolves its server through that gateway, never through the Mac
 //! (an empty list leaves it without DNS).
@@ -55,7 +58,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     if dashdash != "--" || argv.is_empty() {
         return Err("usage: cefiro-terminal-vm-agent nsrun [--dir DIR] NETNS -- COMMAND…".into());
     }
-    util::enter_netns(netns)?;
+    util::enter_netns(&util::open_netns(netns)?)?;
     check(
         unsafe { libc::unshare(libc::CLONE_NEWNS | libc::CLONE_NEWPID | libc::CLONE_NEWIPC | libc::CLONE_NEWUTS) },
         "unshare",
@@ -84,17 +87,13 @@ pub fn run(args: &[String]) -> Result<(), String> {
         return Err(format!("fork: {}", std::io::Error::last_os_error()));
     }
     if pid == 0 {
-        // PID 1 of the gateway: its own /proc, drop dangerous capabilities, then the client.
+        // PID 1 of the gateway: its own /proc, without the kernel's settings
+        // to write, drop dangerous capabilities, then the client.
         let r = (|| -> Result<(), String> {
             check(unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) }, "prctl")?;
-            mount(
-                "proc",
-                "/proc",
-                "proc",
-                libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
-                None,
-            )?;
+            mount("proc", "/proc", "proc", PROC_FLAGS, None)?;
             if gw_dir.is_some() {
+                read_only_proc()?;
                 drop_capabilities()?;
             }
             let c_args: Vec<_> = argv.iter().map(|a| cstr(a)).collect();
@@ -306,6 +305,41 @@ fn isolate_rootfs(gw_dir: &str) -> Result<(), String> {
         "umount2 /oldroot",
     )?;
     let _ = std::fs::remove_dir("/oldroot");
+    Ok(())
+}
+
+const PROC_FLAGS: libc::c_ulong = libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
+
+/// What the client may not write in its `/proc`, although it is root: the
+/// settings of the whole VM (`/proc/sys`; `kernel/core_pattern` alone names
+/// a program the kernel runs outside every namespace) and the SysRq trigger.
+const PROC_READ_ONLY: [&str; 2] = ["/proc/sys", "/proc/sysrq-trigger"];
+/// What stays writable under them: the settings of the gateway's own network
+/// namespace, which charon and pppd may set and `CAP_NET_ADMIN` gives anyway.
+const PROC_WRITABLE: &str = "/proc/sys/net";
+
+/// Makes [`PROC_READ_ONLY`] read-only in the client's `/proc`, each with a
+/// mount of its own, and leaves [`PROC_WRITABLE`] as it is with another one
+/// on top. For good once [`drop_capabilities`] has taken `CAP_SYS_ADMIN`:
+/// the client can't mount `/proc` again or change these mounts.
+fn read_only_proc() -> Result<(), String> {
+    let bind = |path: &str| mount(path, path, "", libc::MS_BIND, None);
+    for path in PROC_READ_ONLY {
+        if !Path::new(path).exists() {
+            continue; // not in this kernel
+        }
+        bind(path)?;
+        if path == "/proc/sys" && Path::new(PROC_WRITABLE).exists() {
+            bind(PROC_WRITABLE)?;
+        }
+        mount(
+            "",
+            path,
+            "",
+            libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY | PROC_FLAGS,
+            None,
+        )?;
+    }
     Ok(())
 }
 

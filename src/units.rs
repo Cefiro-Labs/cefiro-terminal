@@ -13,6 +13,11 @@ pub fn size(bytes: u64) -> String {
         v /= 1024.0;
         unit += 1;
     }
+    // What would round to 1024 of a unit is 1 of the next one.
+    if v.round() >= 1024.0 && unit < UNITS.len() - 1 {
+        v /= 1024.0;
+        unit += 1;
+    }
     let number = if v < 100.0 {
         format!("{v:.1}")
     } else {
@@ -104,6 +109,26 @@ mod tests {
             (3 << 40, "3 TB"),
         ] {
             assert_eq!(size(bytes), text);
+        }
+    }
+
+    /// Just under a unit, the size is written in that unit and never as
+    /// 1024 of the one below.
+    #[test]
+    fn sizes_round_up_into_the_next_unit() {
+        for (bytes, text) in [
+            (1023, "1023 B"),
+            (1024, "1 KB"),
+            (1_048_063, "1023 KB"),
+            (1_048_064, "1 MB"),
+            (1_048_575, "1 MB"),
+            ((1 << 30) - 1, "1 GB"),
+            ((1 << 40) - 1, "1 TB"),
+            (102_348, "99.9 KB"),
+            (102_400, "100 KB"),
+            (2000 << 40, "2000 TB"),
+        ] {
+            assert_eq!(size(bytes), text, "{bytes}");
         }
     }
 

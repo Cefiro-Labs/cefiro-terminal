@@ -11,7 +11,8 @@ pub enum VncEncoding {
     // Rre = 2,
     // Hextile = 5,
     Tight = 7,
-    Trle = 15,
+    // Trle = 15: there is no decoder for it (the one there was read ZRLE's
+    // framing, which TRLE doesn't have), so it can't be asked for.
     Zrle = 16,
     CursorPseudo = -239,
     DesktopSizePseudo = -223,
@@ -33,7 +34,6 @@ impl VncEncoding {
             0 => Ok(Self::Raw),
             1 => Ok(Self::CopyRect),
             7 => Ok(Self::Tight),
-            15 => Ok(Self::Trle),
             16 => Ok(Self::Zrle),
             -239 => Ok(Self::CursorPseudo),
             -223 => Ok(Self::DesktopSizePseudo),
@@ -328,6 +328,19 @@ mod tests {
         let mut invalid_shift = bytes;
         invalid_shift[10] = 32;
         assert!(PixelFormat::try_from(invalid_shift).is_err());
+    }
+
+    /// A rectangle only comes in an encoding there is a decoder for: not in
+    /// TRLE (15), RRE (2) or Hextile (5).
+    #[test]
+    fn encodings_without_a_decoder_are_not_taken() {
+        use super::VncEncoding;
+        for known in [VncEncoding::Raw, VncEncoding::Tight, VncEncoding::Zrle] {
+            assert_eq!(VncEncoding::from_wire(known as u32).unwrap(), known);
+        }
+        for unknown in [2, 5, 15] {
+            assert!(VncEncoding::from_wire(unknown).is_err());
+        }
     }
 }
 

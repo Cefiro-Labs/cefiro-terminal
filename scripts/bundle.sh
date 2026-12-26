@@ -52,6 +52,12 @@ if [ -f "$VM_DIR/Image" ] && [ -f "$VM_DIR/rootfs.erofs" ]; then
     echo "Error: the VM licenses are missing from $VM_DIR/licenses (REQUIRE_VM_IMAGE=1)" >&2
     exit 1
   fi
+  # The agent in the rootfs is ours, but the crates and the C library linked
+  # into it are not: build-rootfs.sh writes their notices with the packages'.
+  if [ ! -f "$LICENSES/vm/rootfs/cefiro-terminal-vm-agent" ] && [ "${REQUIRE_VM_IMAGE:-0}" = "1" ]; then
+    echo "Error: the notices of the VM agent are missing from $VM_DIR/licenses/rootfs (REQUIRE_VM_IMAGE=1)" >&2
+    exit 1
+  fi
 elif [ "${REQUIRE_VM_IMAGE:-0}" = "1" ]; then
   echo "Error: falta Image o rootfs.erofs en $VM_DIR (REQUIRE_VM_IMAGE=1)" >&2
   exit 1
@@ -103,6 +109,14 @@ and the Ubuntu source packages listed in vm/rootfs-sources.txt) is published
 next to this release as Cefiro-Terminal-$VERSION-vm-sources.tar at
 https://github.com/Cefiro-Labs/cefiro-terminal/releases/tag/v$VERSION
 and the scripts that build the image are in vm/image of the same repository.
+README
+fi
+if [ -f "$LICENSES/vm/rootfs/cefiro-terminal-vm-agent" ]; then
+  cat >> "$LICENSES/README.txt" <<README
+
+The init of that filesystem is Cefiro Terminal's own agent, under the same
+Apache License 2.0. vm/rootfs/cefiro-terminal-vm-agent lists the crates and
+the C library (musl) linked into it, with their licenses.
 README
 fi
 cat > "$APP/Contents/Info.plist" <<PLIST

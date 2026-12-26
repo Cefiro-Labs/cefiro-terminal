@@ -2,9 +2,11 @@
 
 All notable changes to **Cefiro Terminal** are documented here. Detailed release notes for every version live in [`docs/releases/`](docs/releases/) and on [GitHub Releases](https://github.com/Cefiro-Labs/cefiro-terminal/releases). Security-relevant fixes are explicitly called out in each release entry.
 
-## [Unreleased] — v0.5.3
+## [v0.5.3] — 2026-12-26
 
-- Safer `Ctrl+Alt+Del` confirmation and an on-screen key bar for VNC, RDP, SPICE, and Proxmox VE / TrueNAS consoles. See [`docs/releases/v0.5.3.md`](docs/releases/v0.5.3.md).
+- Safer `Ctrl+Alt+Del` confirmation and an on-screen key bar for VNC, RDP, SPICE, and Proxmox VE / TrueNAS consoles.
+- Fixes from a second full codebase review: machines that turned back on after being shut down, SFTP menus acting on another folder, serial fitting typing into full-screen programs, and WireGuard gateways with several peers.
+- **Safety / security fixes:** an imported OpenVPN profile could hide directives that run programs inside the gateway VM, and a tab left open could use the saved SSH password after its connection was changed to another server. See [`docs/releases/v0.5.3.md`](docs/releases/v0.5.3.md).
 
 ## [v0.5.2] — 2026-12-24
 

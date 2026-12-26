@@ -202,7 +202,17 @@ pub fn connect_session(target: VncTarget) -> Session {
             let password = Arc::new(Mutex::new(typed.take()));
             let p = password.clone();
             tty.allow_retries();
-            let r = match runtime().spawn(async move { run(&t, &y, &rm, &i, &p).await }).await {
+            let r = match runtime()
+                .spawn(async move {
+                    // Closing the pane stops it wherever it is, also while it
+                    // waits to send to a server that reads nothing.
+                    tokio::select! {
+                        r = run(&t, &y, &rm, &i, &p) => r,
+                        _ = crate::remote::until_pane_gone(&y.keys) => Ok(()),
+                    }
+                })
+                .await
+            {
                 Ok(r) => r,
                 Err(e) => Err(anyhow!("{}", tr!("internal VNC connection error: {e}", e = e))),
             };
@@ -1242,6 +1252,12 @@ fn handle_event(ev: VncEvent, remote: &Remote, allow_clipboard: bool, pf: Pixels
             }
         }
         VncEvent::DesktopTooLarge(s) => return Err(crate::remote::too_large(s.width.into(), s.height.into())),
+        VncEvent::Stalled => {
+            return Err(anyhow!(
+                "VNC: {}",
+                tr!("the server has stopped reading what is sent to it")
+            ));
+        }
         VncEvent::Error(e) => return Err(anyhow!("VNC: {e}")),
         _ => {}
     }
@@ -1643,6 +1659,17 @@ mod tests {
         }
     }
 
+    /// The app sends nothing to a desktop that isn't shown yet: input that
+    /// comes earlier is dropped, or doesn't count as the user working there,
+    /// and then the server's clipboard stays off the Mac.
+    async fn wait_until_shown(remote: &crate::remote::Remote) {
+        let start = Instant::now();
+        while !remote.is_active() {
+            assert!(start.elapsed() < Duration::from_secs(5), "the desktop never came up");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
     #[derive(Debug)]
     enum ClientMsg {
         Encodings(Vec<i32>),
@@ -1750,6 +1777,7 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(10), async {
                 let (mut peer, _) = listener.accept().await.unwrap();
                 let encodings = rfb_handshake(&mut peer, 320, 200).await;
+                wait_until_shown(&remote).await;
                 assert!(encodings.contains(&(0xC0A1_E5CE_u32 as i32)), "{encodings:?}");
                 remote.input.send(Input::Clipboard("año café “€”".into())).unwrap();
                 let sent = loop {
@@ -1802,6 +1830,7 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(10), async {
                 let (mut peer, _) = listener.accept().await.unwrap();
                 rfb_handshake(&mut peer, 320, 200).await;
+                wait_until_shown(&remote).await;
                 let ours = CAPS | REQUEST | NOTIFY | PROVIDE | TEXT;
                 peer.write_all(&server_extended(ours, &(1u32 << 20).to_be_bytes()))
                     .await
@@ -1864,6 +1893,7 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(10), async {
                 let (mut peer, _) = listener.accept().await.unwrap();
                 rfb_handshake(&mut peer, 320, 200).await;
+                wait_until_shown(&remote).await;
                 let ours = CAPS | REQUEST | PEEK | NOTIFY | PROVIDE | TEXT;
                 peer.write_all(&server_extended(ours, &(1u32 << 20).to_be_bytes()))
                     .await
@@ -1904,6 +1934,7 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(10), async {
                 let (mut peer, _) = listener.accept().await.unwrap();
                 rfb_handshake(&mut peer, 320, 200).await;
+                wait_until_shown(&remote).await;
                 remote.input.send(Input::Clipboard("“echoed” – ✓".into())).unwrap();
                 let sent = loop {
                     if let ClientMsg::CutText(b) = next_msg(&mut peer).await {
@@ -1926,6 +1957,65 @@ mod tests {
             })
             .await
             .expect("VNC clipboard echo timed out");
+        });
+    }
+
+    /// A server that stops reading: what waits to be sent to it doesn't keep
+    /// the connection of a pane that was closed.
+    #[test]
+    fn closing_the_pane_ends_a_session_whose_server_reads_nothing() {
+        runtime().block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let session = connect_session(VncTarget {
+                host: "127.0.0.1".into(),
+                port: listener.local_addr().unwrap().port(),
+                ..Default::default()
+            });
+            let remote = session.remote.clone().unwrap();
+            tokio::time::timeout(Duration::from_secs(40), async move {
+                let (mut peer, _) = listener.accept().await.unwrap();
+                rfb_handshake(&mut peer, 320, 200).await;
+                wait_until_shown(&remote).await;
+                // More than the socket takes, then more than the client queues.
+                for n in 0..64 {
+                    let text = format!("{n:02}{}", "x".repeat(super::MAX_COPY_TEXT / 2));
+                    remote.input.send(Input::Clipboard(text)).unwrap();
+                }
+                for n in 0..6000u16 {
+                    let moved = Input::Mouse {
+                        x: n % 300,
+                        y: 0,
+                        buttons: 0,
+                    };
+                    remote.input.send(moved).unwrap();
+                }
+                // With its queue full, it takes no more input.
+                let start = Instant::now();
+                let mut waiting = remote.input.len();
+                loop {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    let now = remote.input.len();
+                    if now == waiting && now > 0 {
+                        break;
+                    }
+                    waiting = now;
+                    assert!(start.elapsed() < Duration::from_secs(20), "never blocked");
+                }
+                let gone = std::sync::Arc::downgrade(&remote);
+                drop(remote);
+                drop(session);
+                let start = Instant::now();
+                while gone.strong_count() > 0 {
+                    assert!(
+                        start.elapsed() < Duration::from_secs(5),
+                        "the connection outlived its pane"
+                    );
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                drop(peer);
+            })
+            .await
+            .expect("VNC stalled-server test timed out");
         });
     }
 
@@ -2055,6 +2145,7 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(10), async {
                 let (mut peer, _) = listener.accept().await.unwrap();
                 rfb_handshake(&mut peer, 320, 200).await;
+                wait_until_shown(&remote).await;
                 remote
                     .input
                     .send(Input::TypeText("abcdefghijklmnopqrst".into()))

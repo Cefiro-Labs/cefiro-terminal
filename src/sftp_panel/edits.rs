@@ -8,7 +8,8 @@ use super::*;
 use std::fs::{DirBuilder, File};
 use std::os::unix::fs::DirBuilderExt;
 
-type Stamp = (Option<u64>, Option<u32>);
+/// Size and modification time of a file on the server.
+pub(super) type Stamp = (Option<u64>, Option<u32>);
 
 pub(super) async fn remote_stamp(s: &SftpSession, path: &str) -> Result<Stamp, String> {
     let a = s.symlink_metadata(path.to_owned()).await.map_err(|e| e.to_string())?;

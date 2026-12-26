@@ -465,14 +465,30 @@ pub fn ppp_down() -> Result<(), String> {
     Ok(())
 }
 
-/// Character-level tokenizer for `swanctl.conf` handling quotes, escapes,
-/// backslash line continuations, `#` comments outside quotes, and braces.
+/// A token of a `swanctl.conf`.
+///
+/// The text is read as strongSwan's documented syntax says, and refused
+/// where that syntax says nothing, so that this check never reads less
+/// than charon will:
+///
+/// - `key = value` ends with its line: what the next line starts is a new
+///   statement, an `include` among them.
+/// - Only double quotes make a string, which may span lines; `\"` and `\\`
+///   are the escapes it may have. A single quote is a plain character to
+///   strongSwan and a backslash outside a string is undocumented: both are
+///   refused, and so are other escapes and control characters.
+/// - `#` starts a comment anywhere outside a string.
 #[derive(Debug, PartialEq, Eq)]
 enum SwanTok {
+    /// A bare word: a name, or part of a value.
     Word(String),
+    /// A double-quoted string: part of a value.
+    Quoted(String),
     LBrace,
     RBrace,
     Eq,
+    /// The end of a line, which ends a value.
+    Newline,
 }
 
 fn tokenize_swanctl(config: &str) -> Result<Vec<SwanTok>, String> {
@@ -480,31 +496,17 @@ fn tokenize_swanctl(config: &str) -> Result<Vec<SwanTok>, String> {
     let mut chars = config.chars().peekable();
     while let Some(&c) = chars.peek() {
         match c {
-            ' ' | '\t' | '\r' | '\n' => {
+            '\n' => {
+                chars.next();
+                if toks.last() != Some(&SwanTok::Newline) {
+                    toks.push(SwanTok::Newline);
+                }
+            }
+            ' ' | '\t' | '\r' => {
                 chars.next();
             }
-            '\\' => {
-                chars.next();
-                if matches!(chars.peek(), Some('\n')) {
-                    chars.next();
-                    continue;
-                }
-                if matches!(chars.peek(), Some('\r')) {
-                    chars.next();
-                    if matches!(chars.peek(), Some('\n')) {
-                        chars.next();
-                    }
-                    continue;
-                }
-                return Err("unexpected backslash".into());
-            }
-            '#' => {
-                for ch in chars.by_ref() {
-                    if ch == '\n' {
-                        break;
-                    }
-                }
-            }
+            // Up to the end of the line, which still ends a value.
+            '#' => while chars.next_if(|&ch| ch != '\n').is_some() {},
             '{' => {
                 chars.next();
                 toks.push(SwanTok::LBrace);
@@ -517,61 +519,33 @@ fn tokenize_swanctl(config: &str) -> Result<Vec<SwanTok>, String> {
                 chars.next();
                 toks.push(SwanTok::Eq);
             }
-            '"' | '\'' => {
-                let q = chars.next().unwrap();
+            '"' => {
+                chars.next();
                 let mut val = String::new();
-                let mut closed = false;
-                while let Some(ch) = chars.next() {
-                    if ch == '\\' {
-                        let Some(esc) = chars.next() else {
-                            return Err("trailing escape in quote".into());
-                        };
-                        if esc == '\n' {
-                            continue;
-                        }
-                        val.push(esc);
-                    } else if ch == q {
-                        closed = true;
-                        break;
-                    } else {
-                        val.push(ch);
+                loop {
+                    match chars.next() {
+                        None => return Err("unclosed quote".into()),
+                        Some('"') => break,
+                        Some('\\') => match chars.next() {
+                            Some(esc @ ('"' | '\\')) => val.push(esc),
+                            _ => return Err("unexpected escape in quote".into()),
+                        },
+                        Some(ch) => val.push(ch),
                     }
                 }
-                if !closed {
-                    return Err("unclosed quote".into());
-                }
-                toks.push(SwanTok::Word(val));
+                toks.push(SwanTok::Quoted(val));
             }
+            '\'' => return Err("unexpected single quote".into()),
+            '\\' => return Err("unexpected backslash".into()),
+            c if c.is_control() => return Err("unexpected control character".into()),
             _ => {
                 let mut word = String::new();
-                while let Some(&ch) = chars.peek() {
-                    if matches!(ch, ' ' | '\t' | '\r' | '\n' | '{' | '}' | '=' | '#' | '"' | '\'') {
-                        break;
-                    }
-                    if ch == '\\' {
-                        chars.next();
-                        if matches!(chars.peek(), Some('\n')) {
-                            chars.next();
-                            continue;
-                        }
-                        if matches!(chars.peek(), Some('\r')) {
-                            chars.next();
-                            if matches!(chars.peek(), Some('\n')) {
-                                chars.next();
-                            }
-                            continue;
-                        }
-                        let Some(esc) = chars.next() else {
-                            return Err("trailing backslash".into());
-                        };
-                        word.push(esc);
-                        continue;
-                    }
-                    word.push(chars.next().unwrap());
+                let in_word =
+                    |ch: &char| !matches!(ch, ' ' | '{' | '}' | '=' | '#' | '"' | '\'' | '\\') && !ch.is_control();
+                while let Some(ch) = chars.next_if(in_word) {
+                    word.push(ch);
                 }
-                if !word.is_empty() {
-                    toks.push(SwanTok::Word(word));
-                }
+                toks.push(SwanTok::Word(word));
             }
         }
     }
@@ -588,21 +562,33 @@ fn validate_swan_block(
     if depth > 6 {
         return Err(msg!("invalid swanctl.conf: {why}", why = "nesting too deep"));
     }
-    while *pos < toks.len() {
-        let key = match &toks[*pos] {
-            SwanTok::RBrace if depth > 0 => {
+    loop {
+        // Between statements the end of a line means nothing.
+        while toks.get(*pos) == Some(&SwanTok::Newline) {
+            *pos += 1;
+        }
+        let key = match toks.get(*pos) {
+            None => break,
+            Some(SwanTok::RBrace) if depth > 0 => {
                 *pos += 1;
                 return Ok(());
             }
-            SwanTok::Word(w) => {
+            Some(SwanTok::Word(w)) => {
                 *pos += 1;
                 w.as_str()
             }
-            _ => return Err(msg!("invalid swanctl.conf: {why}", why = "unexpected token")),
+            Some(_) => return Err(msg!("invalid swanctl.conf: {why}", why = "unexpected token")),
         };
         let lower = key.to_ascii_lowercase();
         if lower == "include" {
             return Err(msg!("`include` directive not allowed in swanctl.conf"));
+        }
+        // What a name can't have: with them a section takes the settings of others.
+        if key.contains(['.', ',', ':']) {
+            return Err(msg!(
+                "invalid swanctl.conf: {why}",
+                why = format!("unexpected name {key}")
+            ));
         }
         match toks.get(*pos) {
             Some(SwanTok::LBrace) => {
@@ -625,26 +611,23 @@ fn validate_swan_block(
             }
             Some(SwanTok::Eq) => {
                 *pos += 1;
-                // Values may span multiple adjacent unquoted tokens until the next key (`Word` followed by `=` or `{`) or `}`.
+                // The value is what is left of the line, or of the section when it closes on it.
                 let mut parts = Vec::new();
-                while *pos < toks.len() {
-                    if matches!(toks[*pos], SwanTok::RBrace) {
-                        break;
-                    }
-                    if matches!(toks[*pos], SwanTok::Word(_))
-                        && matches!(toks.get(*pos + 1), Some(SwanTok::Eq | SwanTok::LBrace))
-                    {
-                        break;
-                    }
-                    match &toks[*pos] {
-                        SwanTok::Word(w) => {
-                            if w.eq_ignore_ascii_case("include") && parts.is_empty() {
-                                return Err(msg!("`include` directive not allowed in swanctl.conf"));
-                            }
+                loop {
+                    match toks.get(*pos) {
+                        None | Some(SwanTok::Newline | SwanTok::RBrace) => break,
+                        Some(SwanTok::Word(w)) if w.eq_ignore_ascii_case("include") => {
+                            return Err(msg!("`include` directive not allowed in swanctl.conf"));
+                        }
+                        Some(SwanTok::Word(w) | SwanTok::Quoted(w)) => {
                             parts.push(w.as_str());
                             *pos += 1;
                         }
-                        _ => return Err(msg!("invalid swanctl.conf: {why}", why = "unexpected value token")),
+                        // Plain characters of the value to strongSwan, the start of
+                        // something else here: the two would read the rest differently.
+                        Some(SwanTok::Eq | SwanTok::LBrace) => {
+                            return Err(msg!("invalid swanctl.conf: {why}", why = "unexpected value token"));
+                        }
                     }
                 }
                 if parts.is_empty() {
@@ -712,8 +695,9 @@ fn validate_swan_block(
     Ok(())
 }
 
-/// Validates a swanctl.conf before writing it to the gateway namespace using
-/// a proper tokenizer and section/key allowlist.
+/// Checks a swanctl.conf before it is written for the gateway's charon:
+/// only the sections and keys of a client connection ([`validate_swan_block`]),
+/// read no more loosely than strongSwan reads them ([`SwanTok`]).
 fn validate_swanctl_conf(config: &str, allowed_updown: &str) -> Result<(), String> {
     let toks = tokenize_swanctl(config).map_err(|why| msg!("invalid swanctl.conf: {why}", why = why))?;
     let mut pos = 0;
@@ -1343,6 +1327,102 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    /// The check reads no less than strongSwan does: nothing it takes for
+    /// part of a value is a statement to charon.
+    #[test]
+    fn swanctl_conf_is_read_like_strongswan_reads_it() {
+        let allowed = "/usr/sbin/cefiro-terminal-vm-agent ipsec-updown";
+        let conn = |body: &str| validate_swanctl_conf(&format!("connections {{\n  c {{\n{body}\n  }}\n}}\n"), allowed);
+        let child = |body: &str| conn(&format!("children {{\n  x {{\n{body}\n  }}\n}}"));
+        let secret = |body: &str| validate_swanctl_conf(&format!("secrets {{\n  s {{\n{body}\n  }}\n}}\n"), allowed);
+        assert!(conn("version = 2 # IKEv2\nremote_addrs = vpn.example, 2001:db8::1").is_ok());
+        assert!(conn("local { auth = eap }").is_ok(), "a section may close on the line");
+        // A value ends with its line, and what follows is a statement.
+        let refused = conn("version = 2\ninclude /etc/shadow").unwrap_err();
+        assert!(refused.contains("include"), "{refused}");
+        assert!(conn("version = 2\r\n\tinclude /etc/shadow").is_err());
+        assert!(conn("version = 2 # x\ninclude /etc/shadow").is_err());
+        assert!(conn("version = 2\n3").is_err());
+        assert!(conn("version =\n2").is_err());
+        assert!(conn("version\n= 2").is_err());
+        assert!(conn("version = 2 include /etc/shadow").is_err(), "nor inside a value");
+        assert!(conn("version = include").is_err());
+        // Single quotes don't make a string, and a backslash doesn't join lines.
+        assert!(conn("remote_addrs = 'a\ninclude /etc/shadow\nversion = b'").is_err());
+        assert!(child("esp_proposals = 'a\nupdown = /bin/sh #'").is_err());
+        assert!(conn("remote_addrs = a\\\ninclude /etc/shadow").is_err());
+        assert!(conn("remote_addrs = a\\ b").is_err());
+        // What would start something else in the middle of a value.
+        assert!(conn("version = 2 mobike = no").is_err());
+        assert!(conn("proposals = a children {\n}").is_err());
+        assert!(conn("remote_addrs = a=b").is_err());
+        // A string holds anything, over several lines too, with its two escapes.
+        assert!(secret("secret = \"it's #1 {a} = b \\\\ \\\"c\\\"\nupdown = /bin/sh\"").is_ok());
+        assert!(secret("id = \"a\" b \"c d\"").is_ok());
+        // An escape strongSwan would turn into a line break.
+        assert!(secret("secret = \"a\\nb\"").is_err());
+        assert!(secret("secret = \"a\\\nb\"").is_err());
+        assert!(secret("secret = \"a").is_err());
+        assert!(secret("file = \"../shadow\"").is_err());
+        // Names: bare, and without what refers to other sections.
+        assert!(validate_swanctl_conf("connections {\n  c : connections.d {\n  }\n}\n", allowed).is_err());
+        assert!(validate_swanctl_conf("connections {\n  c:connections.d {\n  }\n}\n", allowed).is_err());
+        assert!(validate_swanctl_conf("connections {\n  a.b {\n  }\n}\n", allowed).is_err());
+        assert!(validate_swanctl_conf("\"connections\" {\n}\n", allowed).is_err());
+        assert!(conn("\"version\" = 2").is_err());
+        // Control characters.
+        assert!(conn("version = 2\u{c}include /etc/shadow").is_err());
+        assert!(conn("version = 2\0").is_err());
+    }
+
+    /// What the typed settings turn into passes the check, whatever was typed in them.
+    #[test]
+    fn swanctl_conf_from_typed_settings_passes_the_check() {
+        use crate::proto::shared::ipsec::{Auth, Spec, UPDOWN, swanctl};
+        let odd = "it's \"a\" #b {c} = d\\e";
+        let p12 = "Q0VSVA==".to_string();
+        let auths = [
+            Auth::Eap {
+                user: odd.into(),
+                password: odd.into(),
+            },
+            Auth::Certificate {
+                id: odd.into(),
+                p12: p12.clone(),
+                password: odd.into(),
+            },
+            Auth::Psk { secret: "0xabc".into() },
+            Auth::CertificateEap {
+                id: odd.into(),
+                p12,
+                p12_password: odd.into(),
+                user: odd.into(),
+                password: odd.into(),
+            },
+            Auth::Xauth {
+                psk: odd.into(),
+                user: odd.into(),
+                password: odd.into(),
+            },
+        ];
+        for auth in auths {
+            let spec = Spec {
+                server: "vpn.example".into(),
+                remote_id: odd.into(),
+                local_id: odd.into(),
+                auth,
+                ike: vec!["aes256-sha256-modp2048".into(), "default".into()],
+                esp: vec!["aes256gcm16".into()],
+                dpd: 10,
+                no_mobike: true,
+                routes: vec!["10.0.0.0/8".into(), "fd00::/8".into()],
+                ca: vec![],
+            };
+            let made = swanctl(&spec, UPDOWN).unwrap();
+            assert_eq!(validate_swanctl_conf(&made.config, UPDOWN), Ok(()), "{}", made.config);
+        }
     }
 
     #[test]

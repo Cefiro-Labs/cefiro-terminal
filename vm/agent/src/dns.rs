@@ -4,12 +4,24 @@
 //! uplink. A gateway must instead ask the DNS servers its VPN provides, through
 //! the tunnel, so names are resolved here with plain UDP queries sent from the
 //! gateway's namespace (with the kill-switch mark, like any user traffic).
+//!
+//! Every wait has an end the server can't move: a query is answered before
+//! its time is up or counts as unanswered, whatever else the server sends
+//! and however slowly, and so does resolving a host as a whole. The servers
+//! are the VPN's, and the caller holds a connection of the control server.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::time::Duration;
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
+use std::time::{Duration, Instant};
 
 const TYPE_A: u16 = 1;
 const TYPE_AAAA: u16 = 28;
+/// How long each try of a query over UDP waits for its answer.
+const UDP_TRIES: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(2)];
+/// How long a query over TCP may take, from connecting to the end of the answer.
+const TCP_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long resolving one host may take in all, with every name and server tried.
+const RESOLVE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Builds a recursive query for `name` (`qtype` A or AAAA).
 pub fn build_query(id: u16, name: &str, qtype: u16) -> Result<Vec<u8>, String> {
@@ -185,6 +197,7 @@ pub fn resolve_routed(
         return Ok(vec![ip]);
     }
     let names = candidates(host, search);
+    let until = Instant::now() + RESOLVE_TIMEOUT;
     let mut last = String::new();
     for name in &names {
         let (servers, mark) = route(name);
@@ -199,7 +212,7 @@ pub fn resolve_routed(
                 if server_dead {
                     break;
                 }
-                match query(name, server, qtype, mark) {
+                match query(name, server, qtype, mark, until) {
                     Ok(Some(addrs)) if !addrs.is_empty() => found.extend(addrs),
                     Ok(Some(_)) => last = msg!("{name} has no addresses"),
                     Ok(None) => {
@@ -232,28 +245,44 @@ pub fn round_trip(server: IpAddr, mark: u32, timeout: Duration) -> Result<Durati
     let sock = Socket::new(Domain::for_address(addr), Type::DGRAM, None).map_err(|e| e.to_string())?;
     sock.set_mark(mark).map_err(|e| e.to_string())?;
     sock.connect(&addr.into()).map_err(|e| format!("DNS {server}: {e}"))?;
-    let sock: std::net::UdpSocket = sock.into();
+    let sock: UdpSocket = sock.into();
     let id = random_txid();
     let mut q = Vec::with_capacity(17);
     q.extend_from_slice(&id.to_be_bytes());
     q.extend_from_slice(&[0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0, 0]); // RD, 1 question, root name
     q.extend_from_slice(&2u16.to_be_bytes()); // NS
     q.extend_from_slice(&1u16.to_be_bytes()); // IN
-    let start = std::time::Instant::now();
+    let start = Instant::now();
     sock.send(&q).map_err(|e| format!("DNS {server}: {e}"))?;
     let mut buf = [0u8; 1500];
+    match recv_reply(&sock, id, &mut buf, start + timeout) {
+        Ok(Some(_)) => Ok(start.elapsed()),
+        Ok(None) => Err(msg!("the DNS server {server} doesn't answer")),
+        Err(e) => Err(format!("DNS {server}: {e}")),
+    }
+}
+
+/// The time left until `until`, if any.
+fn time_left(until: Instant) -> Option<Duration> {
+    until.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())
+}
+
+/// Waits until `until` for the reply to query `id` on `sock` (connected to
+/// its server): its length in `buf`, or `None` when the time is up. What
+/// else arrives is skipped and buys no time.
+fn recv_reply(sock: &UdpSocket, id: u16, buf: &mut [u8], until: Instant) -> std::io::Result<Option<usize>> {
     loop {
-        let Some(left) = timeout.checked_sub(start.elapsed()).filter(|d| !d.is_zero()) else {
-            return Err(msg!("the DNS server {server} doesn't answer"));
+        let Some(left) = time_left(until) else {
+            return Ok(None);
         };
-        sock.set_read_timeout(Some(left)).ok();
-        match sock.recv(&mut buf) {
-            Ok(n) if is_reply_to(id, &buf[..n]) => return Ok(start.elapsed()),
+        sock.set_read_timeout(Some(left))?;
+        match sock.recv(buf) {
+            Ok(n) if is_reply_to(id, &buf[..n]) => return Ok(Some(n)),
             Ok(_) => continue,
             Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
-                return Err(msg!("the DNS server {server} doesn't answer"));
+                return Ok(None);
             }
-            Err(e) => return Err(format!("DNS {server}: {e}")),
+            Err(e) => return Err(e),
         }
     }
 }
@@ -270,57 +299,71 @@ fn random_txid() -> u16 {
     ((nanos ^ (nanos >> 16) ^ pid) & 0xffff) as u16
 }
 
-fn query_tcp(server: IpAddr, q: &[u8], id: u16, mark: u32) -> Result<Vec<IpAddr>, String> {
+/// Sends `message` (a query after its length) on `stream` and reads the
+/// answer, all of it before `until`: one that comes a byte at a time gets
+/// no more time.
+fn tcp_exchange(mut stream: TcpStream, message: &[u8], until: Instant) -> std::io::Result<Vec<u8>> {
+    use std::io::ErrorKind;
+    stream.set_write_timeout(Some(time_left(until).ok_or(ErrorKind::TimedOut)?))?;
+    stream.write_all(message)?;
+    let mut read = |buf: &mut [u8]| -> std::io::Result<()> {
+        let mut done = 0;
+        while done < buf.len() {
+            stream.set_read_timeout(Some(time_left(until).ok_or(ErrorKind::TimedOut)?))?;
+            match stream.read(&mut buf[done..]) {
+                Ok(0) => return Err(ErrorKind::UnexpectedEof.into()),
+                Ok(n) => done += n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == ErrorKind::WouldBlock => return Err(ErrorKind::TimedOut.into()),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    };
+    let mut len = [0u8; 2];
+    read(&mut len)?;
+    let mut answer = vec![0u8; u16::from_be_bytes(len).into()];
+    read(&mut answer)?;
+    Ok(answer)
+}
+
+fn query_tcp(server: IpAddr, q: &[u8], id: u16, mark: u32, until: Instant) -> Result<Vec<IpAddr>, String> {
     use socket2::{Domain, Protocol, Socket, Type};
-    use std::io::{Read, Write};
+    let until = until.min(Instant::now() + TCP_TIMEOUT);
+    let len = u16::try_from(q.len()).map_err(|_| msg!("invalid DNS query"))?;
+    let message = [&len.to_be_bytes()[..], q].concat();
     let addr = SocketAddr::new(server, 53);
     let sock = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP)).map_err(|e| e.to_string())?;
     sock.set_mark(mark).map_err(|e| e.to_string())?;
-    sock.connect_timeout(&addr.into(), Duration::from_secs(3))
+    let left = time_left(until).ok_or_else(|| msg!("the DNS server {server} doesn't answer"))?;
+    sock.connect_timeout(&addr.into(), left)
         .map_err(|e| format!("DNS TCP {server}: {e}"))?;
-    let mut stream: std::net::TcpStream = sock.into();
-    stream.set_read_timeout(Some(Duration::from_secs(3))).ok();
-    stream.set_write_timeout(Some(Duration::from_secs(3))).ok();
-    let len = u16::try_from(q.len()).map_err(|_| msg!("invalid DNS query"))?;
-    stream
-        .write_all(&len.to_be_bytes())
-        .and_then(|()| stream.write_all(q))
-        .map_err(|e| format!("DNS TCP {server}: {e}"))?;
-    let mut hdr = [0u8; 2];
-    stream
-        .read_exact(&mut hdr)
-        .map_err(|e| format!("DNS TCP {server}: {e}"))?;
-    let rlen = u16::from_be_bytes(hdr) as usize;
-    let mut buf = vec![0u8; rlen];
-    stream
-        .read_exact(&mut buf)
-        .map_err(|e| format!("DNS TCP {server}: {e}"))?;
-    parse_reply(id, &buf)
+    let answer = tcp_exchange(sock.into(), &message, until).map_err(|e| format!("DNS TCP {server}: {e}"))?;
+    parse_reply(id, &answer)
 }
 
-/// Asks `server` for `host`: the addresses, `None` when it never answers, or
-/// the error.
-fn query(host: &str, server: IpAddr, qtype: u16, mark: u32) -> Result<Option<Vec<IpAddr>>, String> {
+/// Asks `server` for `host`: the addresses, `None` when it doesn't answer in
+/// time (its own, or what is left until `until`), or the error.
+fn query(host: &str, server: IpAddr, qtype: u16, mark: u32, until: Instant) -> Result<Option<Vec<IpAddr>>, String> {
     use socket2::{Domain, Socket, Type};
     let addr = SocketAddr::new(server, 53);
     let sock = Socket::new(Domain::for_address(addr), Type::DGRAM, None).map_err(|e| e.to_string())?;
     sock.set_mark(mark).map_err(|e| e.to_string())?;
     sock.connect(&addr.into()).map_err(|e| format!("DNS {server}: {e}"))?;
-    let sock: std::net::UdpSocket = sock.into();
+    let sock: UdpSocket = sock.into();
     let id = random_txid();
     let q = build_query(id, host, qtype)?;
     let mut buf = [0u8; 1500];
-    for timeout in [1, 2] {
-        sock.set_read_timeout(Some(Duration::from_secs(timeout))).ok();
+    for wait in UDP_TRIES {
+        if time_left(until).is_none() {
+            break;
+        }
         sock.send(&q).map_err(|e| format!("DNS {server}: {e}"))?;
-        loop {
-            match sock.recv(&mut buf) {
-                Ok(n) if !is_reply_to(id, &buf[..n]) => continue,
-                Ok(_) if buf[2] & 0x02 != 0 => return query_tcp(server, &q, id, mark).map(Some),
-                Ok(n) => return parse_reply(id, &buf[..n]).map(Some),
-                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => break,
-                Err(e) => return Err(format!("DNS {server}: {e}")),
-            }
+        match recv_reply(&sock, id, &mut buf, until.min(Instant::now() + wait)) {
+            Ok(Some(_)) if buf[2] & 0x02 != 0 => return query_tcp(server, &q, id, mark, until).map(Some),
+            Ok(Some(n)) => return parse_reply(id, &buf[..n]).map(Some),
+            Ok(None) => {}
+            Err(e) => return Err(format!("DNS {server}: {e}")),
         }
     }
     Ok(None)
@@ -379,6 +422,96 @@ mod tests {
             vec!["db01.corp.local", "db01"]
         );
         assert_eq!(candidates("db01.corp.", &["x".into()]), vec!["db01.corp"]);
+    }
+
+    /// A server and a client socket on localhost, connected to each other.
+    fn udp_pair() -> (UdpSocket, UdpSocket) {
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        client.connect(server.local_addr().unwrap()).unwrap();
+        server.connect(client.local_addr().unwrap()).unwrap();
+        (server, client)
+    }
+
+    /// A server that keeps sending something else can't hold the wait open.
+    #[test]
+    fn stray_packets_buy_no_time() {
+        let (server, client) = udp_pair();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop2 = stop.clone();
+        let noise = std::thread::spawn(move || {
+            // Answers to another query, far more often than the wait is long.
+            let mut other = build_query(8, "host.example", TYPE_A).unwrap();
+            other[2] |= 0x80;
+            while !stop2.load(std::sync::atomic::Ordering::Relaxed) {
+                let _ = server.send(&other);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            server
+        });
+        let mut buf = [0u8; 512];
+        let start = Instant::now();
+        let got = recv_reply(&client, 7, &mut buf, start + Duration::from_millis(300)).unwrap();
+        let took = start.elapsed();
+        assert_eq!(got, None);
+        assert!(
+            took >= Duration::from_millis(300) && took < Duration::from_secs(2),
+            "{took:?}"
+        );
+        // The answer is still found among them.
+        let mut reply = build_query(7, "host.example", TYPE_A).unwrap();
+        reply[2] |= 0x80;
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let server = noise.join().unwrap();
+        server.send(&reply).unwrap();
+        let n = recv_reply(&client, 7, &mut buf, Instant::now() + Duration::from_secs(5)).unwrap();
+        assert_eq!(n, Some(reply.len()));
+        // With no time left it doesn't wait at all.
+        assert_eq!(recv_reply(&client, 7, &mut buf, Instant::now()).unwrap(), None);
+    }
+
+    /// An answer over TCP is read whole, in pieces too; one that comes a
+    /// byte at a time runs out of time instead of getting more with each.
+    #[test]
+    fn a_slow_answer_over_tcp_runs_out_of_time() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for (i, conn) in listener.incoming().flatten().enumerate() {
+                let mut conn = conn;
+                let mut query = [0u8; 5];
+                conn.read_exact(&mut query).unwrap();
+                assert_eq!(query, [0, 3, 1, 2, 3]);
+                if i == 0 {
+                    // Four bytes, in two pieces.
+                    conn.write_all(&[0, 4, 9]).unwrap();
+                    std::thread::sleep(Duration::from_millis(50));
+                    conn.write_all(&[8, 7, 6]).unwrap();
+                } else {
+                    // 4096 bytes, one every 50 ms: more than three minutes.
+                    let _ = conn.write_all(&[0x10, 0]);
+                    while conn.write_all(&[0]).is_ok() {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                }
+            }
+        });
+        let message = [0, 3, 1, 2, 3];
+        let long = Instant::now() + Duration::from_secs(10);
+        let answer = tcp_exchange(TcpStream::connect(addr).unwrap(), &message, long).unwrap();
+        assert_eq!(answer, [9, 8, 7, 6]);
+        let start = Instant::now();
+        let slow = tcp_exchange(
+            TcpStream::connect(addr).unwrap(),
+            &message,
+            start + Duration::from_millis(400),
+        );
+        let took = start.elapsed();
+        assert_eq!(slow.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+        assert!(
+            took >= Duration::from_millis(400) && took < Duration::from_secs(3),
+            "{took:?}"
+        );
     }
 
     /// Answers with a real UDP server on localhost.

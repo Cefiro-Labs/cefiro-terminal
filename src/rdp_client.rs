@@ -774,9 +774,32 @@ async fn check_key_at(
                 }
             }
             let _guard = RDP_KH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            remember_in(store, &path, &id, &fp)
+            match remember_in(store, &path, &id, &fp) {
+                Ok(()) => Ok(()),
+                Err(NotSaved::Refused(e)) => Err(e),
+                // The user accepted this key: the connection goes on, and
+                // says that the next one will ask again.
+                Err(NotSaved::Unwritable(e)) => {
+                    tty.error(&tr!(
+                        "Couldn't save this server's key in {}: {e}. It is trusted for this connection only; you will be asked again next time.",
+                        path.display(),
+                        e = e
+                    ));
+                    Ok(())
+                }
+            }
         }
     }
+}
+
+/// Why [`remember_in`] didn't save a key.
+#[derive(Debug)]
+enum NotSaved {
+    /// The connection must not go on: what was trusted can't be read, or
+    /// this server already has another key there.
+    Refused(anyhow::Error),
+    /// The file couldn't be written: the key is not remembered.
+    Unwritable(std::io::Error),
 }
 
 /// The fingerprint saved for `id` in the text of `rdp_known_hosts`.
@@ -786,51 +809,62 @@ fn lookup_known(text: &str, id: &str) -> Option<String> {
 }
 
 #[cfg(test)]
-fn remember_key(path: &std::path::Path, id: &str, fp: &str) -> Result<()> {
+fn remember_key(path: &std::path::Path, id: &str, fp: &str) -> Result<(), NotSaved> {
     remember_in(KeyStore::Rdp, path, id, fp)
 }
 
 /// Saves `id fp` in `rdp_known_hosts` (call with `RDP_KH_LOCK` held). The
 /// file is read again first: another connection may have saved this server
-/// meanwhile, and then its key must be the same one.
-fn remember_in(store: KeyStore, path: &std::path::Path, id: &str, fp: &str) -> Result<()> {
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let mut next = read_known(path)?;
+/// meanwhile, and then its key must be the same one. A file that can't be
+/// written is an error too: a key that only looks saved would be asked for
+/// again, and a later change of it would pass for a first visit.
+fn remember_in(store: KeyStore, path: &std::path::Path, id: &str, fp: &str) -> Result<(), NotSaved> {
+    let mut next = read_known(path).map_err(NotSaved::Refused)?;
     match lookup_known(&next, id) {
         Some(known) if known == fp => return Ok(()),
-        Some(_) => match store {
-            KeyStore::Rdp => bail!(
-                "{}",
-                tr!("the key of RDP server {id} changed while connecting", id = id)
-            ),
-            KeyStore::Vnc => bail!(
-                "{}",
-                tr!("the certificate of VNC server {id} changed while connecting", id = id)
-            ),
-        },
+        Some(_) => {
+            return Err(NotSaved::Refused(match store {
+                KeyStore::Rdp => anyhow!(
+                    "{}",
+                    tr!("the key of RDP server {id} changed while connecting", id = id)
+                ),
+                KeyStore::Vnc => anyhow!(
+                    "{}",
+                    tr!("the certificate of VNC server {id} changed while connecting", id = id)
+                ),
+            }));
+        }
         None => {}
     }
     if !next.is_empty() && !next.ends_with('\n') {
         next.push('\n');
     }
     next.push_str(&format!("{id} {fp}\n"));
-    let tmp = path.with_extension(format!("tmp-{}", crate::profiles::new_id("kh")));
-    if let Ok(mut f) = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
-        }
-        use std::io::Write;
-        if f.write_all(next.as_bytes()).is_ok() && f.sync_all().is_ok() {
-            let _ = std::fs::rename(&tmp, path);
-        } else {
-            let _ = std::fs::remove_file(&tmp);
-        }
+    write_known(path, &next).map_err(NotSaved::Unwritable)
+}
+
+/// Replaces the file of trusted keys with `text`, through a private
+/// temporary file so that a failed write leaves the old one whole.
+fn write_known(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
     }
-    Ok(())
+    let tmp = path.with_extension(format!("tmp-{}", crate::profiles::new_id("kh")));
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+    }
+    let written = f
+        .write_all(text.as_bytes())
+        .and_then(|()| f.sync_all())
+        .and_then(|()| std::fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
 }
 
 fn config(
@@ -2661,6 +2695,59 @@ avNSgBvtGfZ8gAyvrdTXg9mhaqbRLc36jHhx9/d/SwgPdRNct8zWY7h9
         }
         assert!(shown.is_empty(), "nothing to ask");
         assert_eq!(std::fs::read(&path).unwrap(), damaged);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A key that can't be saved isn't taken as saved: the user accepted it,
+    /// so the connection goes on, but it says the key was not remembered.
+    #[cfg(unix)]
+    #[test]
+    fn a_key_that_cannot_be_saved_is_not_remembered() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("cefiro-terminal-rokh-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rdp_known_hosts");
+        std::fs::write(&path, "old:3389 aa\n").unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let restore = || std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        // Nothing stops the administrator from writing there.
+        if std::fs::write(dir.join("probe"), b"").is_ok() {
+            let _ = restore();
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        assert!(matches!(
+            remember_in(KeyStore::Rdp, &path, "h:3389", "bb"),
+            Err(NotSaved::Unwritable(_))
+        ));
+        // Another key for a server already there is still a refusal.
+        assert!(matches!(
+            remember_in(KeyStore::Rdp, &path, "old:3389", "bb"),
+            Err(NotSaved::Refused(_))
+        ));
+        let (screen, shown) = flume::unbounded();
+        let (keys_tx, keys) = flume::unbounded();
+        let tty = Tty::new(screen, keys);
+        keys_tx.send(b"yes\r".to_vec()).unwrap();
+        let r = check_key_at(KeyStore::Rdp, path.clone(), &tty, None, ("h", 3389), b"key");
+        runtime()
+            .block_on(async { tokio::time::timeout(Duration::from_secs(2), r).await.unwrap() })
+            .expect("accepted for this connection");
+        let said = String::from_utf8_lossy(&shown.drain().flatten().collect::<Vec<u8>>()).into_owned();
+        assert!(said.contains("rdp_known_hosts"), "{said}");
+        restore().unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "old:3389 aa\n");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temporary file left");
+        // Once the folder can be written, the same answer saves the key.
+        keys_tx.send(b"yes\r".to_vec()).unwrap();
+        let r = check_key_at(KeyStore::Rdp, path.clone(), &tty, None, ("h", 3389), b"key");
+        runtime()
+            .block_on(async { tokio::time::timeout(Duration::from_secs(2), r).await.unwrap() })
+            .unwrap();
+        assert_eq!(
+            lookup_known(&std::fs::read_to_string(&path).unwrap(), "h:3389"),
+            Some(fingerprint(b"key"))
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

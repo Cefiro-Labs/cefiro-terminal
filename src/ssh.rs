@@ -1,6 +1,11 @@
 //! SSH sessions with russh: agent / key / password / keyboard-interactive auth,
 //! known_hosts checking, ProxyJump. Prompts (passwords, host-key confirmation)
 //! are shown inside the terminal itself.
+//!
+//! A tab outlives its profile and its connection outlives the tab's shell:
+//! the saved password is used, saved and forgotten only while the profile
+//! still opens the same destination (`SshTarget::opened_by`), and what lasts
+//! as long as a connection holds the tab's screen weakly (`Tty::weak`).
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -359,6 +364,44 @@ impl SshTarget {
             }
         }
     }
+
+    /// Whether the saved profile `id`, as the catalogue has it now, still
+    /// opens this and keeps its password: the same server, port and user, by
+    /// the same route. A tab outlives changes to its profile, and the
+    /// profile's saved password is only for where the profile points.
+    fn opened_by(&self, id: &str, store: &crate::profiles::Store, cfg: &SshConfig) -> bool {
+        let Some(profile) = store.profiles.iter().find(|p| p.id == id) else {
+            return false;
+        };
+        let Launch::Ssh(now) = store.launch(profile, cfg) else {
+            return false;
+        };
+        // Two networks can use the same address: the way there counts too.
+        let route = |t: &SshTarget| {
+            (
+                t.proxy_jump.clone(),
+                t.gateway.as_ref().map(|g| g.id.clone()),
+                t.proxy.kind,
+                t.proxy.without_password().value,
+            )
+        };
+        now.keychain_id.as_deref() == Some(id)
+            && (now.host.as_str(), now.port, now.user.as_str()) == (self.host.as_str(), self.port, self.user.as_str())
+            && route(&now) == route(self)
+    }
+
+    /// The Keychain account of the saved password, with the check that ties
+    /// it to this destination (see `keychain::try_get_for`). It reads
+    /// `~/.ssh/config`: not for the async threads.
+    fn saved_password(&self) -> Option<(String, impl Fn(&crate::profiles::Store) -> bool + use<>)> {
+        let id = self.keychain_id.clone()?;
+        let (target, cfg) = (self.clone(), SshConfig::load_default());
+        let still = {
+            let id = id.clone();
+            move |store: &crate::profiles::Store| target.opened_by(&id, store, &cfg)
+        };
+        Some((id, still))
+    }
 }
 
 /// The name of this Mac, as `gethostname` gives it.
@@ -432,6 +475,11 @@ pub(crate) struct Tty {
     pub(crate) secret_prompt: Arc<std::sync::atomic::AtomicBool>,
     /// See [`Tty::hold_retries`].
     held: Arc<std::sync::atomic::AtomicBool>,
+    /// An attempt to connect has been made already.
+    attempted: Arc<std::sync::atomic::AtomicBool>,
+    /// The keys in the queue were typed before this attempt started: see
+    /// [`Tty::allow_retries`].
+    stale_keys: Arc<std::sync::atomic::AtomicBool>,
     /// See [`Tty::sharing_tunnels`].
     tunnels: Option<Tunnels>,
 }
@@ -454,6 +502,8 @@ impl Tty {
             keys,
             secret_prompt: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             held: Default::default(),
+            attempted: Default::default(),
+            stale_keys: Default::default(),
             tunnels: None,
         }
     }
@@ -484,8 +534,20 @@ impl Tty {
         self.held.store(true, std::sync::atomic::Ordering::Release);
     }
 
-    /// A new attempt starts.
+    /// A new attempt starts. On any but the first, what the user typed since
+    /// the link went down was meant for the shell that is gone: the first
+    /// question of the attempt (a password, whether to trust a host key)
+    /// doesn't take it as its answer.
     pub(crate) fn allow_retries(&self) {
+        use std::sync::atomic::Ordering::{AcqRel, Release};
+        self.retry_alone();
+        if self.attempted.swap(true, AcqRel) {
+            self.stale_keys.store(true, Release);
+        }
+    }
+
+    /// Trying again without the user is fine after all.
+    fn retry_alone(&self) {
         self.held.store(false, std::sync::atomic::Ordering::Release);
     }
 
@@ -522,7 +584,11 @@ impl Tty {
         }
     }
 
-    fn weak(&self) -> Tty {
+    /// The same terminal, without keeping its tab open: for what lives as
+    /// long as a connection (its handler, whoever prints what a ProxyCommand
+    /// says), which other tabs and the SFTP panel may keep up after this
+    /// tab's shell has ended.
+    pub(crate) fn weak(&self) -> Tty {
         let screen = match &self.screen {
             Screen::Strong(tx) => Screen::Weak(tx.downgrade()),
             Screen::Weak(w) => Screen::Weak(w.clone()),
@@ -532,6 +598,8 @@ impl Tty {
             keys: self.keys.clone(),
             secret_prompt: self.secret_prompt.clone(),
             held: self.held.clone(),
+            attempted: self.attempted.clone(),
+            stale_keys: self.stale_keys.clone(),
             // The gateways' own connections keep one of these.
             tunnels: None,
         }
@@ -557,6 +625,11 @@ impl Tty {
     /// Read a line typed by the user. Ctrl-C / Ctrl-D cancel.
     pub(crate) async fn read_line(&self, prompt: &str, echo: bool) -> Result<String> {
         self.hold_retries();
+        // See `allow_retries`. Later questions of the attempt keep what is
+        // typed ahead of them (a code, right after the password).
+        if self.stale_keys.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            while self.keys.try_recv().is_ok() {}
+        }
         struct SecretGuard(Option<Arc<std::sync::atomic::AtomicBool>>);
         impl Drop for SecretGuard {
             fn drop(&mut self) {
@@ -946,7 +1019,15 @@ impl client::Handler for Client {
                 self.hung_up.store(true, std::sync::atomic::Ordering::Release);
                 Ok(())
             }
-            client::DisconnectReason::Error(e) => Err(e),
+            client::DisconnectReason::Error(e) => {
+                // The tabs only say that the connection was lost.
+                if matches!(e.downcast_ref::<russh::Error>(), Some(russh::Error::WindowOverrun)) {
+                    self.tty.error(tr!(
+                        "The server sent more than SSH flow control allows, so the connection was closed."
+                    ));
+                }
+                Err(e)
+            }
         }
     }
 
@@ -1328,21 +1409,26 @@ fn connect_and_auth<'a>(
             .ok_or_else(late)??
         } else {
             tty.info(&tr!("Using proxy {}…", target.proxy.kind.label()));
+            let failed = |e: crate::proxy::Failure| {
+                if e.lasting {
+                    tty.hold_retries();
+                }
+                anyhow!("{e}")
+            };
+            // The Keychain may ask the user for the proxy's password, and
+            // wait for the answer: not within the time limit for connecting.
+            let who = crate::proxy::sign_in(&target.proxy).await.map_err(failed)?;
             let stream = tokio::time::timeout(
                 timeout,
-                crate::proxy::connect_logged(&target.proxy, &target.host, target.port, &target.user, {
-                    let tty = tty.clone();
+                crate::proxy::connect_as(&target.proxy, &target.host, target.port, &target.user, who, false, {
+                    // The command runs as long as the connection.
+                    let tty = tty.weak();
                     move |line| tty.error(&format!("ProxyCommand: {}", sanitize_server_text(&line)))
                 }),
             )
             .await
             .map_err(|_| late())?
-            .map_err(|e| {
-                if e.lasting {
-                    tty.hold_retries();
-                }
-                anyhow!("{e}")
-            })?;
+            .map_err(failed)?;
             timeout_excluding_prompts(
                 timeout,
                 &user_wait,
@@ -1605,6 +1691,17 @@ enum Factor {
     /// Accepted, and the server wants something else too.
     Partial,
     Refused,
+}
+
+/// Who answered the questions of a keyboard-interactive exchange.
+#[derive(Clone, Copy, PartialEq)]
+enum Answered {
+    /// It asked nothing.
+    Nothing,
+    /// Only the saved password.
+    Saved,
+    /// The user typed something.
+    Typed,
 }
 
 /// Sign in, with as many factors as the server asks for: after each one it
@@ -1991,29 +2088,74 @@ impl Login<'_> {
     }
 
     /// Read the saved password, the first time one is needed. The Keychain can
-    /// block (it may show a dialog), so it is read off the async threads.
+    /// block (it may show a dialog), so it is read off the async threads. A
+    /// profile that is gone, or that now points somewhere else, has none for
+    /// this connection.
     async fn read_saved(&mut self) {
         if !std::mem::replace(&mut self.saved_read, true) {
-            self.saved = crate::keychain::get_async(self.target.keychain_id.clone()).await;
+            let target = self.target.clone();
+            let read = move || {
+                let (id, still) = target.saved_password()?;
+                crate::keychain::try_get_for(&id, still).ok().flatten()
+            };
+            self.saved = tokio::task::spawn_blocking(read).await.ok().flatten();
         }
     }
 
-    /// Save the password the server has just accepted.
+    /// Save the password the server has just accepted, while the profile
+    /// still keeps it for this server and user.
     fn remember(&self, pass: &str) {
-        if let Some(id) = self.target.keychain_id.as_ref().filter(|_| !self.password_accepted) {
-            crate::keychain::set(id, pass);
+        if self.password_accepted {
+            return;
+        }
+        if let Some((id, still)) = self.target.saved_password()
+            && let Err(e) = crate::keychain::try_set_for(&id, pass, still)
+        {
+            eprintln!("cefiro-terminal: {e}");
         }
     }
 
     /// The server didn't take the saved password.
     fn forget_saved(&self) {
-        if let Some(id) = &self.target.keychain_id {
-            crate::keychain::forget(id);
+        if let Some((id, still)) = self.target.saved_password() {
+            crate::keychain::forget_for(&id, still);
         }
         self.tty.error(tr!("The saved password is no longer valid."));
     }
 
+    /// Keyboard-interactive, with as many tries as a password gets: when the
+    /// server refuses what the user typed (a typo in the password or in the
+    /// code) and still offers the method, it is asked again, instead of the
+    /// whole sign-in starting over. Nothing is ever sent twice: each try is
+    /// typed by the user, and the server's own limit ends them by hanging up.
     async fn keyboard(&mut self) -> Result<Factor> {
+        let mut typed = 0;
+        loop {
+            let (factor, answered) = self.keyboard_once().await?;
+            if factor != Factor::Refused {
+                return Ok(factor);
+            }
+            match answered {
+                // Nothing to change in a new try.
+                Answered::Nothing => return Ok(factor),
+                // Refused and forgotten: the user types it now.
+                Answered::Saved => {}
+                Answered::Typed => {
+                    typed += 1;
+                    self.tty.error(tr!("Permission denied, please try again."));
+                    if typed >= 3 {
+                        return Ok(factor);
+                    }
+                }
+            }
+            if !self.allows(russh::MethodKind::KeyboardInteractive) {
+                return Ok(factor);
+            }
+        }
+    }
+
+    /// One keyboard-interactive exchange, and who answered its questions.
+    async fn keyboard_once(&mut self) -> Result<(Factor, Answered)> {
         self.read_saved().await;
         let (user, host) = (&self.target.user, &self.target.host);
         let held = self.tty.retries_held();
@@ -2027,10 +2169,12 @@ impl Login<'_> {
         // The answer to a lone hidden prompt is the password: keep it to save it.
         let mut typed: Option<String> = None;
         let mut used_saved = false;
+        let mut answered = Answered::Nothing;
         // Whether the server has already shown what it thought of the saved
         // password: a later failure (say, a wrong 2FA code) says nothing about it.
         let mut saved_judged = false;
-        let mut password_prompt = String::new();
+        // The prompt the password was sent for, saved or typed.
+        let mut password_prompt: Option<String> = None;
         loop {
             let answer = match resp {
                 Ok(KeyboardInteractiveAuthResponse::InfoRequest {
@@ -2040,7 +2184,7 @@ impl Login<'_> {
                 }) => {
                     info_count += 1;
                     if info_count > 16 {
-                        return Ok(Factor::Refused);
+                        return Ok((Factor::Refused, Answered::Nothing));
                     }
                     if !name.is_empty() {
                         self.tty.print(&format!("{}\n", sanitize_server_text(&name)));
@@ -2052,21 +2196,21 @@ impl Login<'_> {
                     if !prompts.is_empty() {
                         prompt_rounds += 1;
                         if prompt_rounds > 6 {
-                            return Ok(Factor::Refused);
+                            return Ok((Factor::Refused, Answered::Nothing));
                         }
-                        let low = prompts[0].prompt.to_ascii_lowercase();
-                        let is_second_factor = asks_second_factor(&prompts[0].prompt, user, host);
+                        let first = prompts[0].prompt.clone();
+                        let low = first.to_ascii_lowercase();
+                        let is_second_factor = asks_second_factor(&first, user, host);
                         let looks_like_password = prompts.len() == 1
                             && !prompts[0].echo
                             && !is_second_factor
-                            && (prompts[0].prompt.is_empty() || low.contains("password") || low.contains("passphrase"));
-                        let mut retyping = false;
+                            && (first.is_empty() || low.contains("password") || low.contains("passphrase"));
+                        // Asked for the password again: the one sent before was wrong.
+                        let asked_again = looks_like_password && password_prompt.as_deref() == Some(first.as_str());
                         if used_saved && !saved_judged {
                             saved_judged = true;
-                            if looks_like_password && prompts[0].prompt == password_prompt {
-                                // Asked for the password again: the saved one was wrong.
+                            if asked_again {
                                 self.forget_saved();
-                                retyping = true;
                             }
                         }
                         if looks_like_password
@@ -2074,7 +2218,8 @@ impl Login<'_> {
                             && let Some(p) = self.saved.take()
                         {
                             used_saved = true;
-                            password_prompt = prompts[0].prompt.clone();
+                            answered = Answered::Saved;
+                            password_prompt = Some(first.clone());
                             answers.push(p);
                             self.tty.hold_retries();
                         }
@@ -2087,8 +2232,12 @@ impl Login<'_> {
                                 };
                                 answers.push(self.tty.read_line(&label, p.echo).await?);
                             }
-                            if (prompt_rounds == 1 || retyping) && looks_like_password {
+                            answered = Answered::Typed;
+                            // The password to save is the last one typed: the
+                            // one the server took, not one it asked for again.
+                            if (prompt_rounds == 1 || asked_again) && looks_like_password {
                                 typed = Some(answers[0].clone());
+                                password_prompt = Some(first);
                             }
                         }
                     }
@@ -2121,7 +2270,7 @@ impl Login<'_> {
                 self.password_accepted |= typed.is_some() || used_saved;
                 self.release(held || prompt_rounds > usize::from(used_saved));
             }
-            return Ok(f);
+            return Ok((f, answered));
         }
     }
 
@@ -2129,7 +2278,7 @@ impl Login<'_> {
     /// attempt has already asked the user something.
     fn release(&self, held: bool) {
         if !held {
-            self.tty.allow_retries();
+            self.tty.retry_alone();
         }
     }
 
@@ -2342,6 +2491,10 @@ fn start_session(target: SshTarget, snapshot: Option<&[u8]>, group: Arc<Group>) 
             let why = match result {
                 Ok(End::Exited) | Ok(End::TabClosed) => break,
                 Ok(End::Lost) => tr!("The connection was lost.").to_string(),
+                // Said here: the tab would otherwise close as after `exit`.
+                Ok(End::Dropped) => {
+                    tr!("This shell was closed: the server sent more output than could be kept waiting.").to_string()
+                }
                 Err(e) => format!("{e:#}"),
             };
             if tty.is_closed() {
@@ -2657,6 +2810,9 @@ enum End {
     Exited,
     /// The connection dropped.
     Lost,
+    /// The connection is up, but gave this shell's channel up: more of its
+    /// output was waiting to be read than it keeps (see `patches/README.md`).
+    Dropped,
     /// The user closed the tab.
     TabClosed,
 }
@@ -2782,9 +2938,13 @@ async fn shell_on(
                     if !tty.send(data.to_vec()) { break End::TabClosed; }
                 }
                 Some(ChannelMsg::ExitStatus { .. }) | Some(ChannelMsg::ExitSignal { .. }) => exited = true,
-                Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => {
+                Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) => {
                     break if exited || handle_alive(handle) { End::Exited } else { End::Lost };
                 }
+                // Gone without the server closing it.
+                None if exited => break End::Exited,
+                None if handle_alive(handle) => break End::Dropped,
+                None => break End::Lost,
                 _ => {}
             },
             end = &mut typing => break end,
@@ -2975,6 +3135,108 @@ mod options_tests {
             assert!(r.is_err());
             assert!(start.elapsed() < Duration::from_secs(5));
         });
+    }
+
+    /// Keys typed while a connection was down or coming back were for the
+    /// shell, not for what the new attempt asks first.
+    #[test]
+    fn the_first_question_of_a_new_attempt_starts_from_an_empty_queue() {
+        let (screen, _shown) = flume::unbounded();
+        let (keys_tx, keys) = flume::unbounded();
+        let tty = super::Tty::new(screen, keys);
+        super::runtime().block_on(async {
+            // The first attempt: what is typed ahead of a prompt is its answer.
+            tty.allow_retries();
+            keys_tx.send(b"ahead\r".to_vec()).unwrap();
+            assert_eq!(tty.read_line("? ", true).await.unwrap(), "ahead");
+
+            tty.allow_retries();
+            keys_tx.send(b"ls -la\r".to_vec()).unwrap();
+            keys_tx.send(b"yes\r".to_vec()).unwrap();
+            let typing = async {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                keys_tx.send(b"no\r".to_vec()).unwrap();
+            };
+            let (answer, ()) = tokio::join!(tty.read_line("(yes/no)? ", true), typing);
+            assert_eq!(answer.unwrap(), "no");
+            // The questions after it keep what is typed ahead: a code, say.
+            keys_tx.send(b"123456\r".to_vec()).unwrap();
+            assert_eq!(tty.read_line("Code: ", false).await.unwrap(), "123456");
+            // Signing in on the way doesn't make the queue stale again.
+            tty.retry_alone();
+            keys_tx.send(b"more\r".to_vec()).unwrap();
+            assert_eq!(tty.read_line("? ", true).await.unwrap(), "more");
+        });
+    }
+
+    /// A tab's saved password is the one of its profile only while the
+    /// profile still opens the same thing.
+    #[test]
+    fn a_saved_password_follows_the_profile_only_to_the_same_destination() {
+        use crate::profiles::{Launch, Profile, ProfileKind, Store};
+        let cfg = crate::ssh_config::SshConfig::default();
+        let mut profile = Profile::new_ssh(None, "10.0.0.5");
+        profile.id = "pid".into();
+        // Host, port, user, ProxyJump and whether the password is saved.
+        type Change = fn(&mut String, &mut u16, &mut String, &mut String, &mut bool);
+        let edit = |p: &mut Profile, change: Change| {
+            if let ProfileKind::Ssh {
+                host,
+                port,
+                user,
+                proxy_jump,
+                save_password,
+                ..
+            } = &mut p.kind
+            {
+                change(host, port, user, proxy_jump, save_password);
+            }
+        };
+        edit(&mut profile, |_, port, user, _, save| {
+            (*port, *save) = (2200, true);
+            *user = "ana".into();
+        });
+        let mut store = Store::default();
+        store.upsert(profile.clone());
+        let Launch::Ssh(tab) = store.launch(&profile, &cfg) else {
+            panic!()
+        };
+        assert_eq!(tab.keychain_id.as_deref(), Some("pid"));
+        assert!(tab.opened_by("pid", &store, &cfg));
+        // What a tab doesn't sign in with may change.
+        let mut renamed = profile.clone();
+        renamed.name = "Web".into();
+        renamed.color = Some("red".into());
+        store.upsert(renamed);
+        assert!(tab.opened_by("pid", &store, &cfg));
+
+        let changes: [(&str, Change); 5] = [
+            ("host", |host, _, _, _, _| *host = "10.0.0.6".into()),
+            ("port", |_, port, _, _, _| *port = 22),
+            ("user", |_, _, user, _, _| *user = "root".into()),
+            ("route", |_, _, _, jump, _| *jump = "bastion".into()),
+            ("not kept", |_, _, _, _, save| *save = false),
+        ];
+        for (what, change) in changes {
+            let mut other = profile.clone();
+            edit(&mut other, change);
+            store.upsert(other);
+            assert!(!tab.opened_by("pid", &store, &cfg), "{what}");
+        }
+        // Through a gateway it is another network, even at the same address.
+        let gw = crate::gateway::Gateway {
+            id: "gwa".into(),
+            ..crate::gateway::Gateway::new_socks5()
+        };
+        let mut behind = profile.clone();
+        behind.group = Some(gw.id.clone());
+        store.upsert_gateway(gw);
+        store.upsert(behind);
+        assert!(!tab.opened_by("pid", &store, &cfg));
+        store.upsert(profile);
+        assert!(tab.opened_by("pid", &store, &cfg));
+        store.profiles.clear();
+        assert!(!tab.opened_by("pid", &store, &cfg), "deleted");
     }
 
     #[test]

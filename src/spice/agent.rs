@@ -155,6 +155,12 @@ impl Agent {
         self.send_clipboard(msg::GRAB, &[&TEXT.to_le_bytes()]);
     }
 
+    /// Take back what [`Agent::offer_text`] said: the Mac has nothing for the
+    /// guest's clipboard any more, and it stops offering the text it had.
+    pub fn withdraw_text(&mut self) {
+        self.send_clipboard(msg::RELEASE, &[]);
+    }
+
     pub fn ask_text(&mut self) {
         self.send_clipboard(msg::REQUEST, &[&TEXT.to_le_bytes()]);
     }
@@ -309,6 +315,10 @@ mod tests {
         // The selection of X, not the clipboard.
         let m = message(msg::GRAB, &[1, 0, 0, 0, 1, 0, 0, 0]);
         assert_eq!(a.receive(&m).unwrap(), []);
+
+        a.add_tokens(1);
+        a.withdraw_text();
+        assert_eq!(rx.try_recv().unwrap()[6..], message(msg::RELEASE, &[0, 0, 0, 0]));
     }
 
     /// Only as many pieces as tokens; the rest wait for more.

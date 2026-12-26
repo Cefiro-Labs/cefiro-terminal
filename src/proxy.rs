@@ -6,6 +6,11 @@
 //! [`keychain_account`]) and read when connecting. Older versions wrote it
 //! in the address as `user:password@host:port`: that form still connects,
 //! and is moved to the Keychain at startup (`profiles::migrate_proxy_secrets`).
+//!
+//! Reading that password may wait for the user (the Keychain asks), so it is
+//! a step of its own ([`sign_in`]) taken before the one that has a time limit
+//! ([`connect_as`]). What a ProxyCommand prints is shown through a callback
+//! that lives as long as the command: it must not keep a tab open.
 
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -319,7 +324,9 @@ pub async fn connect(proxy: &Proxy, host: &str, port: u16, user: &str) -> Result
 }
 
 /// Like `connect`; `on_stderr` gets what a ProxyCommand writes to stderr, a
-/// line at a time, which is usually the only clue when it fails.
+/// line at a time, which is usually the only clue when it fails. It is kept
+/// for as long as the command runs, which is as long as the stream: it must
+/// not hold what should end before the connection does (a tab's screen).
 pub async fn connect_logged(
     proxy: &Proxy,
     host: &str,
@@ -327,13 +334,55 @@ pub async fn connect_logged(
     user: &str,
     on_stderr: impl Fn(String) + Send + 'static,
 ) -> Result<Box<dyn Stream>, Failure> {
+    let who = sign_in(proxy).await?;
+    connect_as(proxy, host, port, user, who, false, on_stderr).await
+}
+
+/// What a SOCKS5 or HTTP proxy is told about who connects. Read with
+/// [`sign_in`] before the clock of a time limit starts: the Keychain may ask
+/// the user, and wait for the answer as long as it takes.
+pub struct SignIn(Option<(String, String)>);
+
+/// The user and password for `proxy`, if it takes them. Not to be called
+/// within a time limit for connecting (see [`SignIn`]).
+pub async fn sign_in(proxy: &Proxy) -> Result<SignIn, Failure> {
+    match proxy.kind {
+        ProxyKind::Socks5 | ProxyKind::Http => credentials(proxy, crate::keychain::try_get_async)
+            .await
+            .map(SignIn)
+            .map_err(Failure::lasting),
+        ProxyKind::None | ProxyKind::Command => Ok(SignIn(None)),
+    }
+}
+
+/// A TCP connection of ours. `watched` is for what has no keepalives of its
+/// own (a remote desktop, Telnet): a link that dies in silence is noticed,
+/// as on a direct connection of theirs.
+async fn dial(host: &str, port: u16, watched: bool) -> std::io::Result<TcpStream> {
+    let s = TcpStream::connect((host, port)).await?;
+    if watched {
+        crate::remote::tune_socket(&s);
+    } else {
+        let _ = s.set_nodelay(true);
+    }
+    Ok(s)
+}
+
+/// Like `connect_logged`, with the proxy's credentials already read (see
+/// [`sign_in`]), so that a time limit on this only counts the network.
+/// `watched`: see [`dial`].
+pub async fn connect_as(
+    proxy: &Proxy,
+    host: &str,
+    port: u16,
+    user: &str,
+    who: SignIn,
+    watched: bool,
+    on_stderr: impl Fn(String) + Send + 'static,
+) -> Result<Box<dyn Stream>, Failure> {
     let io = |e: std::io::Error| e.to_string();
     match proxy.kind {
-        ProxyKind::None => {
-            let s = TcpStream::connect((host, port)).await.map_err(io)?;
-            let _ = s.set_nodelay(true);
-            Ok(Box::new(s))
-        }
+        ProxyKind::None => Ok(Box::new(dial(host, port, watched).await.map_err(io)?)),
         ProxyKind::Command => {
             validate_host(host).map_err(Failure::lasting)?;
             if proxy.value.contains("%r") {
@@ -376,15 +425,8 @@ pub async fn connect_logged(
         ProxyKind::Socks5 | ProxyKind::Http => {
             validate_host(host).map_err(Failure::lasting)?;
             let (ph, pp, _) = split_addr(&proxy.value).map_err(Failure::lasting)?;
-            // Before connecting: a Keychain prompt must not keep the proxy waiting.
-            let cred = credentials(proxy, crate::keychain::try_get_async)
-                .await
-                .map_err(Failure::lasting)?;
-            let s = TcpStream::connect((ph.as_str(), pp))
-                .await
-                .map_err(|e| format!("proxy: {e}"))?;
-            let _ = s.set_nodelay(true);
-            request(proxy, Box::new(s), host, port, cred).await
+            let s = dial(&ph, pp, watched).await.map_err(|e| format!("proxy: {e}"))?;
+            request(proxy, Box::new(s), host, port, who.0).await
         }
     }
 }
@@ -395,18 +437,15 @@ pub fn proxy_addr(proxy: &Proxy) -> Result<(String, u16), String> {
 }
 
 /// Ask a SOCKS5 or HTTP CONNECT proxy, already reached over `s`, for a
-/// stream to `host:port`.
+/// stream to `host:port`, with its credentials already read (see [`sign_in`]).
 pub async fn connect_over(
     proxy: &Proxy,
     s: Box<dyn Stream>,
     host: &str,
     port: u16,
+    who: SignIn,
 ) -> Result<Box<dyn Stream>, Failure> {
-    validate_host(host).map_err(Failure::lasting)?;
-    let cred = credentials(proxy, crate::keychain::try_get_async)
-        .await
-        .map_err(Failure::lasting)?;
-    request(proxy, s, host, port, cred).await
+    request(proxy, s, host, port, who.0).await
 }
 
 /// The SOCKS5 or HTTP CONNECT exchange over `s`, with these credentials.
@@ -570,6 +609,23 @@ async fn socks5_connect(
     let mut rest = vec![0u8; skip];
     s.read_exact(&mut rest).await.map_err(io)?;
     Ok(())
+}
+
+/// Whether TCP keepalives are on for a socket.
+#[cfg(test)]
+pub(crate) fn keepalive_on(tcp: &impl std::os::fd::AsRawFd) -> bool {
+    let (mut on, mut len): (libc::c_int, _) = (0, size_of::<libc::c_int>() as libc::socklen_t);
+    // SAFETY: reads an int option of an open socket into an int of that size.
+    let r = unsafe {
+        libc::getsockopt(
+            tcp.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_KEEPALIVE,
+            (&raw mut on).cast(),
+            &raw mut len,
+        )
+    };
+    r == 0 && on != 0
 }
 
 /// stdin/stdout of a ProxyCommand as one stream; owns the child process group.
@@ -888,6 +944,69 @@ mod tests {
         });
         crate::keychain::remove_slot(&account);
     }
+
+    /// The Keychain may wait for the user: the password is read first, and
+    /// connecting, which is what a time limit is for, doesn't go back to it.
+    #[test]
+    fn the_password_is_read_before_connecting_not_while() {
+        use crate::keychain::mock;
+        let account = keychain_account(&crate::profiles::new_id("p-signin"));
+        mock::put(&account, "synthetic-saved");
+        crate::ssh::runtime().block_on(async {
+            let http = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let hport = http.local_addr().unwrap().port();
+            let seen = tokio::spawn(async move {
+                let (mut s, _) = http.accept().await.unwrap();
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(s.read_u8().await.unwrap());
+                }
+                s.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+                String::from_utf8(head).unwrap()
+            });
+            let p = Proxy {
+                kind: ProxyKind::Http,
+                value: format!("ana@127.0.0.1:{hport}"),
+                keychain_id: Some(account.clone()),
+            };
+            let who = sign_in(&p).await.unwrap();
+            mock::fail(&account, mock::Op::Get, -128);
+            let limit = std::time::Duration::from_secs(5);
+            let _s = tokio::time::timeout(limit, connect_as(&p, "web", 22, "u", who, false, |_| {}))
+                .await
+                .unwrap()
+                .unwrap();
+            let auth = format!("Proxy-Authorization: Basic {}", base64(b"ana:synthetic-saved"));
+            assert!(seen.await.unwrap().contains(&auth));
+            // A Keychain that says no stops it there, and for good.
+            let refused = sign_in(&p).await.err().unwrap();
+            assert!(refused.lasting, "{refused}");
+            mock::heal(&account);
+            // A command has no password to read.
+            let cmd = Proxy {
+                kind: ProxyKind::Command,
+                value: "nc %h %p".into(),
+                keychain_id: Some(account.clone()),
+            };
+            assert!(sign_in(&cmd).await.unwrap().0.is_none());
+        });
+        crate::keychain::remove_slot(&account);
+    }
+
+    /// What has no keepalives of its own gets a socket that notices a link
+    /// that died in silence, to a proxy too; SSH's is left as it comes.
+    #[test]
+    fn a_watched_socket_notices_a_dead_link() {
+        crate::ssh::runtime().block_on(async {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = l.local_addr().unwrap().port();
+            let plain = dial("127.0.0.1", port, false).await.unwrap();
+            let watched = dial("127.0.0.1", port, true).await.unwrap();
+            assert!(plain.nodelay().unwrap() && !keepalive_on(&plain));
+            assert!(watched.nodelay().unwrap() && keepalive_on(&watched));
+        });
+    }
+
     #[test]
     fn editor_drafts_bind_a_saved_password_only_to_the_original_proxy_and_route() {
         let saved = Proxy {

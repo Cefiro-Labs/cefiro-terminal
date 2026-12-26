@@ -896,11 +896,26 @@ fn learned_nodes<'a>(nodes: &'a [String], from: Option<&ApiEndpoint>, current: O
     }
 }
 
+/// What an API test signs in with, as a digest: the kind of credential, the
+/// user, the secret typed, and the Keychain account a saved one comes from.
+fn api_credentials(auth: &str, user: &str, typed_secret: &str, keychain_id: Option<&str>) -> crate::draft::Baseline {
+    let mut draft = crate::draft::Draft::default();
+    for value in [auth, user, typed_secret] {
+        draft.field(value);
+    }
+    // No saved secret and one under an empty account are not the same.
+    draft.field(if keychain_id.is_some() { "saved" } else { "" });
+    draft.field(keychain_id.unwrap_or_default());
+    draft.finish()
+}
+
 struct ApiTestState {
     request_id: u64,
-    /// What was tested. The result shows, and its certificate can be
-    /// trusted, only while the form still says the same.
+    /// What was tested, and with which credentials. The result shows, and
+    /// its certificate can be trusted, only while the form still says the
+    /// same.
     endpoint: ApiEndpoint,
+    credentials: crate::draft::Baseline,
     testing: bool,
     summary: Option<String>,
     detail: Option<String>,
@@ -943,6 +958,9 @@ pub struct ProfileEditor {
     device: Entity<TextInput>,
     baud: Entity<TextInput>,
     domain: Entity<TextInput>,
+    /// Machine profiles that took their connection from this one, a server,
+    /// when the editor opened: it stays their server (saving checks again).
+    linked_machines: usize,
     proxmox_mode: crate::proxmox::ProxmoxMode,
     proxmox_servers: Vec<Profile>,
     proxmox_server_id: Option<String>,
@@ -1061,13 +1079,22 @@ impl ProfileEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (groups, gateways, proxmox_servers, truenas_servers) = Store::load()
-            .map(|s| {
-                let srvs: Vec<Profile> = s.proxmox_servers().into_iter().filter(|p| p.id != profile.id).collect();
-                let tn: Vec<Profile> = s.truenas_servers().into_iter().filter(|p| p.id != profile.id).collect();
-                (s.groups, s.gateways, srvs, tn)
-            })
-            .unwrap_or_default();
+        let store = Store::load().unwrap_or_default();
+        // What is saved now: the caller's copy may be a little older, and
+        // saving compares with this one (see `save_refused`).
+        let profile = match store.profiles.iter().find(|p| existing && p.id == profile.id) {
+            Some(saved) => saved.clone(),
+            None => profile,
+        };
+        let linked_machines = if existing {
+            linked_machines(&store.profiles, &profile)
+        } else {
+            0
+        };
+        let not_itself = |p: &Profile| p.id != profile.id;
+        let proxmox_servers: Vec<Profile> = store.proxmox_servers().into_iter().filter(not_itself).collect();
+        let truenas_servers: Vec<Profile> = store.truenas_servers().into_iter().filter(not_itself).collect();
+        let (groups, gateways) = (store.groups, store.gateways);
         let mk = |ph: &str, text: String, cx: &mut Context<Self>| {
             cx.new(|cx| TextInput::new(ph.to_string(), cx).with_text(text))
         };
@@ -1324,6 +1351,7 @@ impl ProfileEditor {
             device: mk("/dev/cu.usbserial-…", device, cx),
             baud: mk("115200", baud, cx),
             domain: mk(tr!("COMPANY (optional)"), domain, cx),
+            linked_machines,
             proxmox_mode: pve_mode,
             proxmox_servers,
             proxmox_server_id: pve_server_id,
@@ -1697,10 +1725,20 @@ impl ProfileEditor {
         .detach();
     }
 
+    /// Why this profile has to stay the server it is: machine profiles take
+    /// their host and credentials from it.
+    fn must_stay_server(&self) -> Option<String> {
+        (self.linked_machines > 0).then(|| machines_need_server(self.linked_machines))
+    }
+
     /// Switch protocol. The fields typed for other protocols stay, in case
     /// it switches back.
     fn set_kind(&mut self, k: KindTag, window: &mut Window, cx: &mut Context<Self>) {
-        if self.kind != k {
+        if self.kind != k
+            && let Some(why) = self.must_stay_server()
+        {
+            self.error = Some(why);
+        } else if self.kind != k {
             self.kind = k;
             self.proxmox_req_seq = self.proxmox_req_seq.wrapping_add(1);
             self.truenas_req_seq = self.truenas_req_seq.wrapping_add(1);
@@ -2377,9 +2415,13 @@ impl ProfileEditor {
         let keep_password = profile.kind.keeps_password();
         let saved = profile.clone();
         let opened_in = self.original.group.clone();
+        let opened = self.existing.then(|| self.original.clone());
         let job = move || {
             let mut profile = profile;
             Store::edit_credentials(|s, changes| {
+                if let Some(why) = save_refused(s, opened.as_ref(), &profile) {
+                    return Err(why);
+                }
                 profile.group = s.settle_location(&profile.id, opened_in.as_deref(), profile.group.take())?;
                 let mut target_changed = false;
                 if let Some(prev) = s.profiles.iter().find(|p| p.id == profile.id) {
@@ -2413,8 +2455,10 @@ impl ProfileEditor {
     }
 
     /// «Test connection»: check the draft and the route it inherits,
-    /// without saving (see `conn_test`). Proxmox and TrueNAS use the API
-    /// test of their General section.
+    /// without saving (see `conn_test`). Proxmox and TrueNAS sign in to the
+    /// API instead, one sign-in at a time: a server profile shows the answer
+    /// in its General section and a machine profile above the footer (see
+    /// [`Self::render_api_test`]).
     fn test_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.saving {
             return;
@@ -2422,16 +2466,16 @@ impl ProfileEditor {
         if self.conn_test.as_ref().is_some_and(|r| r.running()) {
             return self.cancel_test_and_notify(cx);
         }
-        match self.kind {
-            KindTag::Proxmox => {
-                self.tab = EditorTab::General;
-                return self.test_proxmox_connection(window, cx);
+        if matches!(self.kind, KindTag::Proxmox | KindTag::TrueNas) {
+            if self.api_test(cx).is_some_and(|st| st.testing) {
+                return;
             }
-            KindTag::TrueNas => {
-                self.tab = EditorTab::General;
-                return self.test_truenas_connection(window, cx);
-            }
-            _ => {}
+            self.tab = EditorTab::General;
+            return if self.kind == KindTag::Proxmox {
+                self.test_proxmox_connection(window, cx)
+            } else {
+                self.test_truenas_connection(window, cx)
+            };
         }
         let profile = match self.build(cx) {
             Ok(p) => p,
@@ -2698,6 +2742,9 @@ impl ProfileEditor {
                 px.keychain_id = None;
             }
             Store::edit_credentials(|s, changes| {
+                if let Some(why) = save_refused(s, None, &copy) {
+                    return Err(why);
+                }
                 copy.group = s.settle_location(&orig_id, opened_in.as_deref(), copy.group.take())?;
                 if let Some(secret) = api {
                     changes.insert(copy.id.clone(), Some(secret));
@@ -4684,10 +4731,7 @@ impl ProfileEditor {
                                     cx.notify();
                                 });
                                 let cur_name = ed.name.read(cx).text().trim().to_string();
-                                let auto_name = cur_name.is_empty()
-                                    || cur_name == tr!("Local terminal")
-                                    || ed.shells.iter().any(|s| shell_short_name(s) == cur_name);
-                                if auto_name {
+                                if is_auto_local_name(&cur_name, &ed.shells) {
                                     ed.name.update(cx, |inp, cx| {
                                         inp.set_text(short.clone());
                                         cx.notify();
@@ -4821,6 +4865,13 @@ impl ProfileEditor {
                                 self.proxmox_mode == m,
                             )
                             .on_click(cx.listener(move |ed, _, _, cx| {
+                                if ed.proxmox_mode != m
+                                    && let Some(why) = ed.must_stay_server()
+                                {
+                                    ed.error = Some(why);
+                                    cx.notify();
+                                    return;
+                                }
                                 ed.proxmox_mode = m;
                                 if m == ProxmoxMode::Machine
                                     && ed.proxmox_server_id.is_none()
@@ -5246,12 +5297,121 @@ impl ProfileEditor {
         }
     }
 
-    /// `test`, unless the form points somewhere else since.
+    /// What the form would sign in to the API with now (see
+    /// [`api_credentials`]): the linked server's, or its own.
+    fn api_credentials(&self, cx: &App) -> crate::draft::Baseline {
+        let linked = self.linked_proxmox_server().or_else(|| self.linked_truenas_server());
+        let (auth, user, save_password) = match linked.map(|srv| &srv.kind) {
+            Some(ProfileKind::Proxmox {
+                auth,
+                user,
+                save_password,
+                ..
+            }) => (format!("{auth:?}"), user, *save_password),
+            Some(ProfileKind::TrueNas {
+                auth,
+                user,
+                save_password,
+                ..
+            }) => (format!("{auth:?}"), user, *save_password),
+            _ => {
+                let auth = if self.kind == KindTag::TrueNas {
+                    format!("{:?}", self.truenas_auth)
+                } else {
+                    format!("{:?}", self.proxmox_auth)
+                };
+                let saved = self.api_has_saved_secret(cx).then_some(self.id.as_str());
+                return api_credentials(
+                    &auth,
+                    &self.text(&self.user, cx),
+                    &self.text(&self.api_secret, cx),
+                    saved,
+                );
+            }
+        };
+        let saved = linked.filter(|_| save_password).map(|srv| srv.id.as_str());
+        api_credentials(&auth, user, "", saved)
+    }
+
+    /// `test`, unless the form points somewhere else, or would sign in with
+    /// something else, since.
     fn current_test<'a>(&self, test: &'a Option<ApiTestState>, cx: &App) -> Option<&'a ApiTestState> {
         let test = test.as_ref()?;
-        self.api_endpoint(cx)
-            .is_some_and(|now| now.same(&test.endpoint))
+        (self.api_endpoint(cx).is_some_and(|now| now.same(&test.endpoint))
+            && self.api_credentials(cx) == test.credentials)
             .then_some(test)
+    }
+
+    /// The API test of a Proxmox or TrueNAS profile, while it stands for the form.
+    fn api_test(&self, cx: &App) -> Option<&ApiTestState> {
+        match self.kind {
+            KindTag::Proxmox => self.current_test(&self.proxmox_test, cx),
+            KindTag::TrueNas => self.current_test(&self.truenas_test, cx),
+            _ => None,
+        }
+    }
+
+    /// What the API test of a machine profile found, pinned above the footer
+    /// like the report of the other protocols. A server profile shows it in
+    /// General, under its own button.
+    fn render_api_test(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        let truenas = self.kind == KindTag::TrueNas;
+        let machine = if truenas {
+            self.truenas_mode == crate::truenas::TrueNasMode::Machine
+        } else {
+            self.proxmox_mode == crate::proxmox::ProxmoxMode::Machine
+        };
+        let st = self.api_test(cx).filter(|_| machine)?;
+        let t = theme();
+        let (body, tone) = if st.testing {
+            let waiting = div()
+                .min_h(px(28.))
+                .flex()
+                .items_center()
+                .child(note(tr!("Testing the connection…")));
+            (waiting, t.muted)
+        } else if let Some(cert) = &st.untrusted_cert {
+            let card = self.cert_card(
+                "api-test-trust",
+                cert,
+                move |ed, window, cx| {
+                    if truenas {
+                        ed.trust_truenas_test_cert_and_retry(window, cx)
+                    } else {
+                        ed.trust_proxmox_test_cert_and_retry(window, cx)
+                    }
+                },
+                cx,
+            );
+            (card, if cert.3 { t.ansi[1] } else { t.ansi[3] })
+        } else {
+            (test_answer(st.summary.as_deref()?, st.detail.clone()), t.ansi[2])
+        };
+        let close = crate::ui::btn("api-test-close", tr!("Close"), crate::ui::ButtonKind::Ghost).on_click(cx.listener(
+            |ed, _, _, cx| {
+                ed.proxmox_test = None;
+                ed.truenas_test = None;
+                cx.notify();
+            },
+        ));
+        Some(
+            div()
+                .id("api-test")
+                .flex_none()
+                .max_h(px(220.))
+                .overflow_y_scroll()
+                .flex()
+                .items_start()
+                .gap(px(12.))
+                .px(px(SHEET_X))
+                .py(px(8.))
+                .border_t_1()
+                .border_color(to_hsla(tone).opacity(0.3))
+                .bg(to_hsla(tone).opacity(0.06))
+                .child(div().flex_1().min_w_0().child(body))
+                // A sign-in on its way is waited for, as in a server profile.
+                .when(!st.testing, |d| d.child(close)),
+        )
     }
 
     /// The failover nodes of a Proxmox cluster, each with a way to forget it.
@@ -5421,6 +5581,7 @@ impl ProfileEditor {
         self.proxmox_test = Some(ApiTestState {
             request_id: req_id,
             endpoint: endpoint.clone(),
+            credentials: self.api_credentials(cx),
             testing: true,
             summary: None,
             detail: None,
@@ -6211,6 +6372,7 @@ impl ProfileEditor {
                 port: params.port,
                 gateway: params.gateway.clone(),
             },
+            credentials: self.api_credentials(cx),
             testing: true,
             summary: None,
             detail: None,
@@ -6488,6 +6650,13 @@ impl ProfileEditor {
                         self.truenas_mode == m,
                     )
                     .on_click(cx.listener(move |ed, _, _, cx| {
+                        if ed.truenas_mode != m
+                            && let Some(why) = ed.must_stay_server()
+                        {
+                            ed.error = Some(why);
+                            cx.notify();
+                            return;
+                        }
                         ed.truenas_mode = m;
                         if m == TrueNasMode::Machine
                             && ed.truenas_server_id.is_none()
@@ -7241,6 +7410,7 @@ impl Render for ProfileEditor {
             }
         }
         let test_bar = self.render_test(cx);
+        let api_test_bar = self.render_api_test(cx);
         // The sections this protocol needs; a counter shows on those with changes.
         let tabs = EditorTab::for_kind(self.kind, self.opens());
         let tab = if tabs.contains(&self.tab) {
@@ -7283,6 +7453,7 @@ impl Render for ProfileEditor {
         let busy = self.saving;
         let wait = |b: Stateful<Div>| b.when(busy, crate::ui::disabled);
         let testing = self.conn_test.as_ref().is_some_and(|r| r.running());
+        let api_testing = self.api_test(cx).is_some_and(|st| st.testing);
         // In a narrow window Cancel / Save / Save and connect wrap to a row of
         // their own (on the right) instead of being cut off by the sheet.
         let footer = crate::ui::sheet_footer()
@@ -7301,21 +7472,28 @@ impl Render for ProfileEditor {
                         )),
                 )
             })
-            .child(wait(
+            .child(
                 crate::ui::btn(
                     "test-connection",
-                    if testing {
+                    if api_testing {
+                        tr!("Testing…")
+                    } else if testing {
                         tr!("Stop test")
                     } else {
                         tr!("Test connection")
                     },
                     crate::ui::ButtonKind::Ghost,
                 )
-                .tooltip(crate::ui::tooltip(tr!(
-                    "Check the route, the connection and what the server answers, without saving or signing in"
-                )))
-                .on_click(cx.listener(|ed, _, window, cx| ed.test_connection(window, cx))),
-            ))
+                .tooltip(crate::ui::tooltip(
+                    if matches!(self.kind, KindTag::Proxmox | KindTag::TrueNas) {
+                        tr!("Check the route, the server's certificate and the sign-in to its API, without saving")
+                    } else {
+                        tr!("Check the route, the connection and what the server answers, without saving or signing in")
+                    },
+                ))
+                .on_click(cx.listener(|ed, _, window, cx| ed.test_connection(window, cx)))
+                .when(busy || api_testing, crate::ui::disabled),
+            )
             .child(div().flex_1())
             .child(
                 group()
@@ -7443,6 +7621,7 @@ impl Render for ProfileEditor {
             ))
             .child(div().flex_1().min_h_0().flex().flex_row().child(nav).child(body))
             .children(test_bar)
+            .children(api_test_bar)
             .when_some(self.error.clone(), |d, e| d.child(crate::ui::error_bar(e)))
             .child(footer);
 
@@ -7734,6 +7913,115 @@ fn own_hops(kind: KindTag, mut config: crate::ssh::SshTarget, jump: &str, proxy:
     config.own_hops()
 }
 
+/// Whether `name` is one a local profile got by itself, so choosing another
+/// shell may rename it: none, the name of a profile saved without one
+/// (in whatever language the interface had then) or a shell's short name.
+fn is_auto_local_name(name: &str, shells: &[String]) -> bool {
+    use crate::i18n::{Lang, tr_in};
+    name.is_empty()
+        || Lang::ALL.into_iter().any(|l| name == tr_in(l, "Local terminal"))
+        || shells.iter().any(|s| shell_short_name(s) == name)
+}
+
+/// The type whose machines a profile is the server of, if it is one.
+fn server_of(kind: &ProfileKind) -> Option<KindTag> {
+    match kind {
+        ProfileKind::Proxmox {
+            mode: crate::proxmox::ProxmoxMode::Server,
+            ..
+        } => Some(KindTag::Proxmox),
+        ProfileKind::TrueNas {
+            mode: crate::truenas::TrueNasMode::Server,
+            ..
+        } => Some(KindTag::TrueNas),
+        _ => None,
+    }
+}
+
+/// The server profile a machine takes its host and credentials from: its
+/// type and its id.
+fn linked_to(kind: &ProfileKind) -> Option<(KindTag, &str)> {
+    match kind {
+        ProfileKind::Proxmox {
+            server_id: Some(id), ..
+        } => Some((KindTag::Proxmox, id.as_str())),
+        ProfileKind::TrueNas {
+            server_id: Some(id), ..
+        } => Some((KindTag::TrueNas, id.as_str())),
+        _ => None,
+    }
+}
+
+/// How many machine profiles take their connection from `server`.
+fn linked_machines(profiles: &[Profile], server: &Profile) -> usize {
+    let Some(tag) = server_of(&server.kind) else { return 0 };
+    profiles
+        .iter()
+        .filter(|p| linked_to(&p.kind) == Some((tag, server.id.as_str())))
+        .count()
+}
+
+/// Why a server that `n` machines are linked to has to stay their server.
+fn machines_need_server(n: usize) -> String {
+    if n == 1 {
+        tr!("A machine is linked to this server: give it another server or a direct connection first.").into()
+    } else {
+        tr!(
+            "{} machines are linked to this server: give them another server or a direct connection first.",
+            n
+        )
+    }
+}
+
+/// Whether what is saved under the id of `opened` is no longer what an
+/// editor opened: it was changed in another window, by an import or by its
+/// dashboard. One that was deleted hasn't changed: saving it brings it back
+/// and writes over nothing. Its place may differ when the folder it was in
+/// is gone, which `Store::settle_location` follows.
+fn changed_since(store: &Store, opened: &Profile) -> bool {
+    let Some(now) = store.profiles.iter().find(|p| p.id == opened.id) else {
+        return false;
+    };
+    let followed = opened.group.as_deref().is_some_and(|g| !store.container_exists(g));
+    let elsewhere = now.group != opened.group && !followed;
+    let unplaced = |p: &Profile| Profile {
+        group: None,
+        ..p.clone()
+    };
+    elsewhere || unplaced(now) != unplaced(opened)
+}
+
+/// What a save says when [`changed_since`] stops it.
+fn changed_elsewhere() -> String {
+    tr!("This connection was changed somewhere else after you opened it here. Close it and open it again to edit it.")
+        .into()
+}
+
+/// Why the catalogue, as it is now, can't take `profile` from an editor that
+/// opened `opened` (`None` for a new profile or a copy): the saved one
+/// changed meanwhile and would be written over, the server it is linked to
+/// is gone (deleting one copies its settings into its machines, which this
+/// would wipe), or machines linked to it would be left without their server.
+fn save_refused(store: &Store, opened: Option<&Profile>, profile: &Profile) -> Option<String> {
+    if opened.is_some_and(|o| changed_since(store, o)) {
+        return Some(changed_elsewhere());
+    }
+    if let Some((tag, id)) = linked_to(&profile.kind)
+        && !store
+            .profiles
+            .iter()
+            .any(|p| p.id == id && server_of(&p.kind) == Some(tag))
+    {
+        return Some(
+            tr!("The server this machine is linked to no longer exists: choose another one or a direct connection.")
+                .into(),
+        );
+    }
+    let saved = store.profiles.iter().find(|p| p.id == profile.id)?;
+    let n = linked_machines(&store.profiles, saved);
+    (n > 0 && server_of(&profile.kind) != server_of(&saved.kind)).then(|| machines_need_server(n))
+}
+
 /// The port typed in the form (`default` when empty): 1 to 65535.
 fn parse_port(s: &str, default: u16) -> Result<u16, String> {
     if s.is_empty() {
@@ -7956,12 +8244,208 @@ mod tests {
     use gpui::AssetSource;
 
     use super::{
-        ApiEndpoint, EditorTab, Opens, THEMES, apply_proxy_change, check_host, check_jump, check_proxy_password,
-        learned_nodes, own_hops, parse_port, picked_theme, quote_word, split_words, theme_rows,
+        ApiEndpoint, EditorTab, Opens, THEMES, api_credentials, apply_proxy_change, changed_since, check_host,
+        check_jump, check_proxy_password, is_auto_local_name, learned_nodes, linked_machines, own_hops, parse_port,
+        picked_theme, quote_word, save_refused, split_words, theme_rows,
     };
     use crate::gateway::Gateway;
     use crate::profiles::{KindTag, Profile, ProfileKind, SecretChanges, Store};
     use crate::proxy::{Proxy, ProxyKind};
+
+    /// A Proxmox cluster with two machines, a TrueNAS server with one, and a
+    /// machine with a host of its own.
+    fn servers() -> Store {
+        toml::from_str(
+            r#"
+[[groups]]
+id = "g1"
+name = "Lab"
+
+[[profiles]]
+id = "pve"
+name = "Cluster"
+type = "proxmox"
+mode = "server"
+host = "pve.lan"
+user = "root@pam"
+
+[[profiles]]
+id = "vm1"
+name = "web"
+group = "g1"
+type = "proxmox"
+mode = "machine"
+server_id = "pve"
+node = "pve"
+vmid = 100
+
+[[profiles]]
+id = "vm2"
+name = "db"
+type = "proxmox"
+mode = "machine"
+server_id = "pve"
+node = "pve"
+vmid = 101
+
+[[profiles]]
+id = "nas"
+name = "NAS"
+type = "truenas"
+mode = "server"
+host = "nas.lan"
+
+[[profiles]]
+id = "app"
+name = "plex"
+type = "truenas"
+mode = "machine"
+server_id = "nas"
+machine = "plex"
+
+[[profiles]]
+id = "own"
+name = "standalone"
+type = "proxmox"
+mode = "machine"
+host = "10.0.0.9"
+user = "root@pam"
+node = "n1"
+vmid = 7
+"#,
+        )
+        .unwrap()
+    }
+
+    fn saved(store: &Store, id: &str) -> Profile {
+        store.profiles.iter().find(|p| p.id == id).unwrap().clone()
+    }
+
+    #[test]
+    fn a_server_with_machines_stays_their_server() {
+        let s = servers();
+        let (pve, nas) = (saved(&s, "pve"), saved(&s, "nas"));
+        assert_eq!(linked_machines(&s.profiles, &pve), 2);
+        assert_eq!(linked_machines(&s.profiles, &nas), 1);
+        assert_eq!(linked_machines(&s.profiles, &saved(&s, "vm1")), 0);
+        // Its name or its host may change.
+        let mut renamed = pve.clone();
+        renamed.name = "Homelab".into();
+        assert_eq!(save_refused(&s, Some(&pve), &renamed), None);
+        // Another protocol, the other kind of server or a machine can't take its place.
+        let ssh = Profile {
+            id: "pve".into(),
+            ..Profile::new_ssh(None, "pve.lan")
+        };
+        assert!(save_refused(&s, Some(&pve), &ssh).is_some());
+        let as_truenas = Profile {
+            id: "pve".into(),
+            ..nas.clone()
+        };
+        assert!(save_refused(&s, Some(&pve), &as_truenas).is_some());
+        let as_machine = Profile {
+            id: "pve".into(),
+            ..saved(&s, "own")
+        };
+        assert!(save_refused(&s, Some(&pve), &as_machine).is_some());
+        // Without machines it can become anything.
+        let mut alone = s.clone();
+        alone.profiles.retain(|p| p.id != "app");
+        let nas_ssh = Profile {
+            id: "nas".into(),
+            ..Profile::new_ssh(None, "nas.lan")
+        };
+        assert_eq!(save_refused(&alone, Some(&nas), &nas_ssh), None);
+        assert!(save_refused(&s, Some(&nas), &nas_ssh).is_some());
+    }
+
+    /// Deleting a server copies its host and user into its machines. An
+    /// editor that had one of them open, still linked, can't save over that.
+    #[test]
+    fn a_machine_is_not_saved_over_what_its_deleted_server_left() {
+        let before = servers();
+        let opened = saved(&before, "vm1");
+        let mut edited = opened.clone();
+        edited.name = "web (new)".into();
+        assert_eq!(save_refused(&before, Some(&opened), &edited), None);
+
+        let mut after = before.clone();
+        after.remove_profile("pve");
+        let left = saved(&after, "vm1");
+        assert!(matches!(&left.kind, ProfileKind::Proxmox { server_id: None, host, .. } if host == "pve.lan"));
+        assert!(changed_since(&after, &opened));
+        assert!(save_refused(&after, Some(&opened), &edited).is_some());
+        // Nor is a new machine, or a copy, saved with a link to nothing.
+        let copy = Profile {
+            id: "new".into(),
+            ..edited.clone()
+        };
+        assert!(save_refused(&after, None, &copy).is_some());
+        assert_eq!(save_refused(&before, None, &copy), None);
+        // The other kind of server is not its server either.
+        let ProfileKind::Proxmox { server_id, .. } = &mut edited.kind else {
+            panic!("a Proxmox machine");
+        };
+        *server_id = Some("nas".into());
+        assert!(save_refused(&before, Some(&opened), &edited).is_some());
+        // Once opened again, as it is now, it saves.
+        assert_eq!(save_refused(&after, Some(&left), &left), None);
+    }
+
+    #[test]
+    fn a_save_never_writes_over_a_change_made_elsewhere() {
+        let store = servers();
+        let opened = saved(&store, "own");
+        assert!(!changed_since(&store, &opened));
+        // Renamed in another window.
+        let mut other = store.clone();
+        other.profiles.iter_mut().find(|p| p.id == "own").unwrap().name = "renamed".into();
+        assert!(changed_since(&other, &opened));
+        assert!(save_refused(&other, Some(&opened), &opened).is_some());
+        // Moved in another window.
+        let mut moved = store.clone();
+        moved.move_profile("own", Some("g1".into())).unwrap();
+        assert!(changed_since(&moved, &opened));
+        // Its folder deleted in another window: it went up with the rest,
+        // and `settle_location` follows it.
+        let in_folder = saved(&store, "vm1");
+        let mut gone = store.clone();
+        gone.remove_group("g1");
+        assert_eq!(saved(&gone, "vm1").group, None);
+        assert!(!changed_since(&gone, &in_folder));
+        // Deleted: saving brings it back.
+        let mut deleted = store.clone();
+        deleted.remove_profile("own");
+        assert!(!changed_since(&deleted, &opened));
+        assert_eq!(save_refused(&deleted, Some(&opened), &opened), None);
+    }
+
+    #[test]
+    fn an_api_test_stands_for_the_credentials_it_used() {
+        let tested = api_credentials("ApiToken", "root@pam!cefiro", "secret", None);
+        assert!(tested == api_credentials("ApiToken", "root@pam!cefiro", "secret", None));
+        assert!(tested != api_credentials("ApiToken", "ana@pam!cefiro", "secret", None));
+        assert!(tested != api_credentials("ApiToken", "root@pam!cefiro", "other", None));
+        assert!(tested != api_credentials("Password", "root@pam!cefiro", "secret", None));
+        // The saved secret of one profile is not another's, nor none at all.
+        let saved = api_credentials("ApiToken", "root@pam!cefiro", "", Some("p1"));
+        assert!(saved != api_credentials("ApiToken", "root@pam!cefiro", "", Some("p2")));
+        assert!(saved != api_credentials("ApiToken", "root@pam!cefiro", "", None));
+        assert!(api_credentials("a", "", "", Some("")) != api_credentials("a", "", "", None));
+    }
+
+    /// The name a profile got by itself is told in any language, not only
+    /// in the one the interface has now.
+    #[test]
+    fn automatic_local_names() {
+        let shells = ["/bin/zsh".to_string(), "/opt/homebrew/bin/fish".to_string()];
+        assert!(is_auto_local_name("", &shells));
+        assert!(is_auto_local_name("Local terminal", &shells));
+        assert!(is_auto_local_name("Terminal local", &shells));
+        assert!(is_auto_local_name("fish", &shells));
+        assert!(!is_auto_local_name("Project", &shells));
+        assert!(!is_auto_local_name("bash", &shells));
+    }
 
     #[test]
     fn host_and_jump_reject_empty_hosts() {

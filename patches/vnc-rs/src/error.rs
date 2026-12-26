@@ -29,6 +29,8 @@ pub enum VncError {
     InvalidImageData,
     #[error("The desktop is too large: {0}×{1} pixels")]
     DesktopTooLarge(u16, u16),
+    #[error("The server has stopped reading what is sent to it")]
+    Stalled,
     #[error("The VNC client isn't started. Or it is already closed")]
     ClientNotRunning,
     #[error(transparent)]

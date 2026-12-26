@@ -4,22 +4,30 @@
 //!
 //! A channel that has linked is read by a single task ([`Incoming::next`])
 //! and written by another one that drains a queue ([`Outgoing`]), so neither
-//! a slow network nor a big picture holds back the rest.
+//! a slow network nor a big picture holds back the rest. The writer ends
+//! with its channel even if the server reads nothing, and a server that
+//! takes nothing for [`STALLED`] ends the channel.
+//!
+//! What the server sends isn't trusted: each kind of channel takes messages
+//! up to what it carries ([`Kind::max_message`]).
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
-use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, ReadHalf};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadHalf};
 
 use crate::web::BoxStream;
 
 const MAGIC: [u8; 4] = *b"REDQ";
 /// The server's public key: a DER `SubjectPublicKeyInfo` of 1024 bits.
 const PUBLIC_KEY: usize = 162;
-/// Of a well-behaved server, a whole 8K desktop without compression.
-const MAX_MESSAGE: usize = 280 * 1024 * 1024;
+/// A server that takes nothing of what is written to it for this long is gone.
+const STALLED: Duration = Duration::from_secs(30);
+/// How often a write that waits looks at whether its channel is still there.
+const WRITE_CHECK: Duration = Duration::from_millis(250);
 
 /// Capabilities every channel announces: choosing the sign-in, the password
 /// one and short message headers.
@@ -34,12 +42,30 @@ pub enum Kind {
     Cursor = 4,
 }
 
+impl Kind {
+    /// The largest message taken from the server on a channel of this kind.
+    fn max_message(self) -> usize {
+        match self {
+            // Of a well-behaved server, a whole 8K desktop without compression.
+            Kind::Display => 280 * 1024 * 1024,
+            // A pointer of the largest size taken (`cursor.rs`), in 32 bits.
+            Kind::Cursor => 2 * 1024 * 1024,
+            // The pings that measure the link carry 250 KB of ballast; the
+            // agent's data comes in pieces of 2 KiB.
+            Kind::Main => 1024 * 1024,
+            // A few bytes each.
+            Kind::Inputs => 64 * 1024,
+        }
+    }
+}
+
 /// Messages every channel has, from the server and to it.
 mod common {
     pub const SET_ACK: u16 = 3;
     pub const PING: u16 = 4;
     pub const DISCONNECTING: u16 = 6;
     pub const NOTIFY: u16 = 7;
+    pub const LIST: u16 = 8;
     /// The first message of each channel's own.
     pub const OWN: u16 = 101;
 
@@ -271,7 +297,7 @@ pub async fn link(
         code => return Err(refusal(code)),
     }
 
-    let (reader, mut writer) = tokio::io::split(stream);
+    let (reader, writer) = tokio::io::split(stream);
     let (tx, rx) = flume::unbounded::<Vec<u8>>();
     let queued = Arc::<Queued>::default();
     let out = Outgoing {
@@ -279,27 +305,66 @@ pub async fn link(
         queued: queued.clone(),
     };
     // Ends by itself when both halves are dropped.
-    crate::ssh::runtime().spawn(async move {
-        while let Ok(mut bytes) = rx.recv_async().await {
-            let mut size = Queued::size(&bytes);
-            while let Ok(more) = rx.try_recv() {
-                size += Queued::size(&more);
-                bytes.extend(more);
-            }
-            if writer.write_all(&bytes).await.is_err() || writer.flush().await.is_err() {
-                return;
-            }
-            queued.bytes.fetch_sub(size, Ordering::Relaxed);
-        }
-        let _ = writer.shutdown().await;
-    });
+    crate::ssh::runtime().spawn(write_queue(writer, rx, queued, STALLED));
     let incoming = Incoming {
         reader: BufReader::with_capacity(64 * 1024, reader),
         out: out.clone(),
         ack: None,
         caps,
+        max_message: kind.max_message(),
+        listed: VecDeque::new(),
     };
     Ok((incoming, out))
+}
+
+/// Writes what `rx` brings until nobody can queue more. A write that waits
+/// for the server ends then too, so a server that stopped reading doesn't
+/// keep the connection of a pane that closed; and one that takes nothing for
+/// `stalled` is given up, which the side that reads is told.
+async fn write_queue(
+    mut writer: impl AsyncWrite + Unpin,
+    rx: flume::Receiver<Vec<u8>>,
+    queued: Arc<Queued>,
+    stalled: Duration,
+) {
+    while let Ok(mut bytes) = rx.recv_async().await {
+        let mut size = Queued::size(&bytes);
+        while let Ok(more) = rx.try_recv() {
+            size += Queued::size(&more);
+            bytes.extend(more);
+        }
+        let mut rest = bytes.as_slice();
+        let mut waited = Duration::ZERO;
+        loop {
+            // Once it is all written, what is left is to flush it.
+            let step = async {
+                match rest.is_empty() {
+                    true => writer.flush().await.map(|()| 0),
+                    false => writer.write(rest).await,
+                }
+            };
+            let done = tokio::time::timeout(WRITE_CHECK, step).await;
+            match done {
+                Ok(Ok(_)) if rest.is_empty() => break,
+                Ok(Ok(n)) if n > 0 => {
+                    rest = &rest[n..];
+                    waited = Duration::ZERO;
+                }
+                Ok(_) => return,
+                Err(_) if rx.is_disconnected() => return,
+                Err(_) => {
+                    waited += WRITE_CHECK;
+                    if waited >= stalled {
+                        queued.stalled.notify_one();
+                        return;
+                    }
+                }
+            }
+        }
+        queued.bytes.fetch_sub(size, Ordering::Relaxed);
+    }
+    // A goodbye the server may not be there to take.
+    let _ = tokio::time::timeout(WRITE_CHECK, writer.shutdown()).await;
 }
 
 /// What waits to be written, at most: a server that asks for more without
@@ -310,6 +375,8 @@ const MAX_QUEUED: usize = 32 * 1024 * 1024;
 struct Queued {
     bytes: AtomicUsize,
     full: AtomicBool,
+    /// The writer gave up on a server that takes nothing ([`STALLED`]).
+    stalled: tokio::sync::Notify,
 }
 
 impl Queued {
@@ -358,23 +425,42 @@ pub struct Incoming {
     ack: Option<(u32, u32)>,
     /// What the server's side of this channel can do.
     pub caps: u32,
+    /// The largest message taken ([`Kind::max_message`]).
+    max_message: usize,
+    /// Messages that came together in one ([`common::LIST`]), still to give.
+    listed: VecDeque<(u16, Vec<u8>)>,
 }
 
 impl Incoming {
     /// Whether more has already arrived.
     pub fn has_more(&self) -> bool {
-        !self.reader.buffer().is_empty()
+        !self.listed.is_empty() || !self.reader.buffer().is_empty()
     }
 
     /// The next message of the channel's own: its type and body.
     pub async fn next(&mut self) -> Result<(u16, Vec<u8>)> {
+        let queued = self.out.queued.clone();
+        tokio::select! {
+            biased;
+            message = self.read() => message,
+            // A server that reads nothing may well send nothing either.
+            _ = queued.stalled.notified() => {
+                bail!("SPICE: {}", tr!("the server has stopped reading what is sent to it"))
+            }
+        }
+    }
+
+    async fn read(&mut self) -> Result<(u16, Vec<u8>)> {
         loop {
+            if let Some(message) = self.listed.pop_front() {
+                return Ok(message);
+            }
             if self.out.queued.full.load(Ordering::Relaxed) {
                 bail!("SPICE: the server doesn't read what it asks for");
             }
             let kind = self.reader.read_u16_le().await?;
             let size = self.reader.read_u32_le().await? as usize;
-            if size > MAX_MESSAGE {
+            if size > self.max_message {
                 bail!("SPICE: message of {size} bytes");
             }
             // The memory grows with what arrives, not with what is announced.
@@ -401,11 +487,37 @@ impl Incoming {
                 common::PING => self.out.send(common::C_PONG, f.take(12)?),
                 common::DISCONNECTING => return Err(Ended::default().into()),
                 common::NOTIFY => {}
+                common::LIST => self.listed = listed(&body)?,
                 k if k >= common::OWN => return Ok((k, body)),
                 _ => {}
             }
         }
     }
+}
+
+/// The channel's own messages inside a [`common::LIST`], in its order: how
+/// many, where each one is, and at each place a type, a size and a body.
+/// Together they are no bigger than the message they came in.
+fn listed(body: &[u8]) -> Result<VecDeque<(u16, Vec<u8>)>> {
+    let mut places = Fields::new(body);
+    let mut all = VecDeque::new();
+    let mut total = 0;
+    for _ in 0..places.u16()? {
+        let at = places.u32()?;
+        let Some(mut m) = places.follow(at)? else {
+            continue;
+        };
+        let (kind, size) = (m.u16()?, m.u32()? as usize);
+        let inner = m.take(size)?;
+        total += size;
+        if total > body.len() {
+            bail!("SPICE: a list of messages that overlap");
+        }
+        if kind >= common::OWN {
+            all.push_back((kind, inner.to_vec()));
+        }
+    }
+    Ok(all)
 }
 
 /// How long linking a channel may take, once its stream is open.
@@ -424,6 +536,21 @@ pub mod testing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn incoming_for_tests(reader: ReadHalf<BoxStream>, out: Outgoing) -> Incoming {
+        Incoming {
+            reader: BufReader::new(reader),
+            out,
+            ack: None,
+            caps: 0,
+            max_message: Kind::Inputs.max_message(),
+            listed: VecDeque::new(),
+        }
+    }
+
+    fn message(kind: u16, body: &[u8]) -> Vec<u8> {
+        [&kind.to_le_bytes()[..], &(body.len() as u32).to_le_bytes(), body].concat()
+    }
 
     #[test]
     fn fields_never_run_past_the_message() {
@@ -448,12 +575,7 @@ mod tests {
         crate::ssh::runtime().block_on(async {
             let (mut server, client) = tokio::io::duplex(64 * 1024);
             let (reader, _writer) = tokio::io::split(Box::new(client) as BoxStream);
-            let mut incoming = Incoming {
-                reader: BufReader::new(reader),
-                out,
-                ack: None,
-                caps: 0,
-            };
+            let mut incoming = incoming_for_tests(reader, out);
             let ping = [&common::PING.to_le_bytes()[..], &12u32.to_le_bytes(), &[0; 12]].concat();
             let pings = ping.repeat(1000);
             let flood = async { while server.write_all(&pings).await.is_ok() {} };
@@ -463,6 +585,144 @@ mod tests {
             }
         });
         assert!(rx.len() * 18 < MAX_QUEUED);
+    }
+
+    /// A server that stopped reading, and a pane that closes: the write
+    /// that was waiting for it ends, and the stream with it.
+    #[test]
+    fn the_writer_ends_with_its_channel() {
+        crate::ssh::runtime().block_on(async {
+            let (mut server, client) = tokio::io::duplex(1024);
+            let (out, rx) = Outgoing::for_tests();
+            let writing = tokio::spawn(write_queue(client, rx, out.queued.clone(), STALLED));
+            out.send(common::OWN, &[7; 64 * 1024]);
+            tokio::time::sleep(WRITE_CHECK / 2).await;
+            assert!(!writing.is_finished());
+            drop(out);
+            tokio::time::timeout(Duration::from_secs(5), writing)
+                .await
+                .expect("the writer outlived its channel")
+                .unwrap();
+            let mut got = Vec::new();
+            server.read_to_end(&mut got).await.unwrap();
+            assert!(got.len() < 64 * 1024, "{}", got.len());
+        });
+    }
+
+    /// One that reads nothing for long enough: the writer gives it up, and
+    /// the side that reads says so, with nothing arriving.
+    #[test]
+    fn a_server_that_takes_nothing_ends_the_channel() {
+        crate::ssh::runtime().block_on(async {
+            let (_server, client) = tokio::io::duplex(1024);
+            let (reader, writer) = tokio::io::split(Box::new(client) as BoxStream);
+            let (out, rx) = Outgoing::for_tests();
+            let mut incoming = incoming_for_tests(reader, out.clone());
+            let writing = tokio::spawn(write_queue(writer, rx, out.queued.clone(), WRITE_CHECK * 2));
+            out.send(common::OWN, &[7; 64 * 1024]);
+            let e = tokio::time::timeout(Duration::from_secs(5), incoming.next())
+                .await
+                .expect("never given up")
+                .unwrap_err();
+            let why = tr!("the server has stopped reading what is sent to it");
+            assert!(e.to_string().contains(why), "{e}");
+            tokio::time::timeout(Duration::from_secs(5), writing)
+                .await
+                .unwrap()
+                .unwrap();
+        });
+    }
+
+    /// One that is only slow is not given up: the time counts from the last
+    /// bytes it took.
+    #[test]
+    fn a_slow_server_is_not_given_up() {
+        crate::ssh::runtime().block_on(async {
+            let (mut server, client) = tokio::io::duplex(1024);
+            let (out, rx) = Outgoing::for_tests();
+            let writing = tokio::spawn(write_queue(client, rx, out.queued.clone(), WRITE_CHECK * 2));
+            out.send(common::OWN, &[7; 8 * 1024]);
+            let mut got = vec![0; 6 + 8 * 1024];
+            for piece in got.chunks_mut(1024) {
+                tokio::time::sleep(WRITE_CHECK * 5 / 4).await;
+                server.read_exact(piece).await.unwrap();
+            }
+            assert_eq!(got[6..], [7; 8 * 1024]);
+            drop(out);
+            tokio::time::timeout(Duration::from_secs(5), writing)
+                .await
+                .unwrap()
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn each_kind_of_channel_takes_messages_of_its_size() {
+        for (small, large) in [
+            (Kind::Inputs, Kind::Main),
+            (Kind::Main, Kind::Cursor),
+            (Kind::Cursor, Kind::Display),
+        ] {
+            assert!(small.max_message() < large.max_message());
+        }
+        crate::ssh::runtime().block_on(async {
+            let (mut server, client) = tokio::io::duplex(256 * 1024);
+            let (reader, _writer) = tokio::io::split(Box::new(client) as BoxStream);
+            let mut incoming = incoming_for_tests(reader, Outgoing::for_tests().0);
+            let most = Kind::Inputs.max_message();
+            server.write_all(&message(common::OWN, &vec![1; most])).await.unwrap();
+            assert_eq!(incoming.next().await.unwrap().1.len(), most);
+            // Only announced: nothing is read or set aside for it.
+            let over = (most as u32 + 1).to_le_bytes();
+            server
+                .write_all(&[&common::OWN.to_le_bytes()[..], &over].concat())
+                .await
+                .unwrap();
+            let e = incoming.next().await.unwrap_err();
+            assert!(e.to_string().contains("message of"), "{e}");
+        });
+    }
+
+    /// Several messages in one, as a server does to free pictures kept by
+    /// more than one display channel.
+    #[test]
+    fn a_list_gives_its_messages_in_order() {
+        let (first, wait, second) = (
+            message(105, &[1, 2, 3]),
+            message(5, &[9; 4]),
+            message(common::OWN, &[4]),
+        );
+        let mut body = 3u16.to_le_bytes().to_vec();
+        let mut at = 2 + 3 * 4;
+        for m in [&first, &wait, &second] {
+            body.extend((at as u32).to_le_bytes());
+            at += m.len();
+        }
+        body.extend([first, wait, second].concat());
+        crate::ssh::runtime().block_on(async {
+            let (mut server, client) = tokio::io::duplex(1024);
+            let (reader, _writer) = tokio::io::split(Box::new(client) as BoxStream);
+            let mut incoming = incoming_for_tests(reader, Outgoing::for_tests().0);
+            server.write_all(&message(common::LIST, &body)).await.unwrap();
+            server.write_all(&message(common::OWN + 1, &[])).await.unwrap();
+            assert_eq!(incoming.next().await.unwrap(), (105, vec![1, 2, 3]));
+            assert!(incoming.has_more());
+            assert_eq!(incoming.next().await.unwrap(), (common::OWN, vec![4]));
+            assert_eq!(incoming.next().await.unwrap(), (common::OWN + 1, vec![]));
+        });
+
+        // The same bytes can't be taken again and again, nor from outside.
+        let one = message(105, &[0; 100]);
+        let mut again = 3u16.to_le_bytes().to_vec();
+        again.extend([14u32.to_le_bytes(); 3].concat());
+        again.extend(&one);
+        assert!(listed(&again).is_err());
+        let mut outside = 1u16.to_le_bytes().to_vec();
+        outside.extend(6u32.to_le_bytes());
+        outside.extend(message(105, &[0; 8])[..10].to_vec());
+        assert!(listed(&outside).is_err());
+        assert!(listed(&[]).is_err());
+        assert!(listed(&[0, 0]).unwrap().is_empty());
     }
 
     #[test]

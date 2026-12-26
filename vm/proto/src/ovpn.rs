@@ -115,6 +115,10 @@ pub enum Violation {
     BadTag(String),
     /// OpenVPN reads at most [`MAX_LINE`] bytes of a line.
     LongLine,
+    /// A backslash before anything but a backslash, a double quote or a space.
+    BadBackslash,
+    /// A NUL byte, where OpenVPN stops reading the line.
+    Nul,
 }
 
 impl Violation {
@@ -130,6 +134,10 @@ impl Violation {
                 msg!("invalid inline tag in OpenVPN: {line}")
             }
             Violation::LongLine => msg!("a line of the OpenVPN configuration is too long"),
+            Violation::BadBackslash => {
+                msg!("a backslash in the OpenVPN configuration isn't followed by a backslash, a quote or a space")
+            }
+            Violation::Nul => msg!("the OpenVPN configuration has a NUL byte"),
         }
     }
 }
@@ -140,59 +148,77 @@ impl std::fmt::Display for Violation {
     }
 }
 
-/// Tokenizes one configuration line as OpenVPN does: single and double
-/// quotes (only at the start of a word, which ends with them: `"up"x` is two
-/// words), backslash escapes, and `#`/`;` comments.
+/// The words of one configuration line, as OpenVPN's `parse_line` makes
+/// them; `line` comes without its line break. A line OpenVPN stops at is
+/// refused here: the checks must never read words that OpenVPN doesn't.
+///
+/// - Single and double quotes only open at the start of a word, which ends
+///   with them: `"up"x` is two words, `a"b` is one.
+/// - A backslash takes the next character as it is, and that one has to be a
+///   backslash, a double quote or a space; inside single quotes it is a
+///   plain character. Between words an escaped space is skipped like any
+///   other, so `\ plugin x` is the directive `plugin`.
+/// - `#` and `;` start a comment between words, escaped or not.
+/// - Only the spaces of [`is_space`] separate words: a no-break space is part
+///   of one.
+///
+/// OpenVPN drops the words after the sixteenth; they are kept here, which
+/// only makes the checks stricter.
 pub fn tokenize(line: &str) -> Result<Vec<String>, Violation> {
+    #[derive(PartialEq)]
+    enum State {
+        Between,
+        Word,
+        Quoted,
+        SingleQuoted,
+    }
     let mut tokens = Vec::new();
     let mut cur = String::new();
-    let mut in_token = false;
-    let mut quote: Option<char> = None;
-    let mut chars = line.chars();
-    while let Some(c) = chars.next() {
-        if let Some(q) = quote {
-            if c == '\\' && q == '"' {
-                if let Some(next) = chars.next() {
-                    cur.push(next);
-                }
-            } else if c == q {
-                quote = None;
-                in_token = false;
-                tokens.push(std::mem::take(&mut cur));
-            } else {
-                cur.push(c);
-            }
+    let mut state = State::Between;
+    let mut backslash = false;
+    for c in line.chars() {
+        if c == '\0' {
+            // OpenVPN would end the line here.
+            return Err(Violation::Nul);
+        }
+        if c == '\\' && !backslash && state != State::SingleQuoted {
+            backslash = true;
             continue;
         }
-        match c {
-            '#' | ';' if !in_token => break,
-            '"' | '\'' if !in_token => {
-                quote = Some(c);
-                in_token = true;
+        let mut kept = None;
+        let mut done = false;
+        match state {
+            State::Between if is_space(c) => {}
+            State::Between if c == '#' || c == ';' => return Ok(tokens),
+            State::Between if c == '"' && !backslash => state = State::Quoted,
+            State::Between if c == '\'' && !backslash => state = State::SingleQuoted,
+            State::Between => {
+                kept = Some(c);
+                state = State::Word;
             }
-            '\\' => {
-                in_token = true;
-                if let Some(next) = chars.next() {
-                    cur.push(next);
-                }
-            }
-            c if c.is_whitespace() => {
-                if in_token {
-                    tokens.push(std::mem::take(&mut cur));
-                    in_token = false;
-                }
-            }
-            _ => {
-                in_token = true;
-                cur.push(c);
-            }
+            State::Word if is_space(c) && !backslash => done = true,
+            State::Quoted if c == '"' && !backslash => done = true,
+            State::SingleQuoted if c == '\'' => done = true,
+            State::Word | State::Quoted | State::SingleQuoted => kept = Some(c),
         }
+        if done {
+            tokens.push(std::mem::take(&mut cur));
+            state = State::Between;
+        }
+        if let Some(c) = kept {
+            if backslash && !(c == '\\' || c == '"' || is_space(c)) {
+                return Err(Violation::BadBackslash);
+            }
+            cur.push(c);
+        }
+        backslash = false;
     }
-    if quote.is_some() {
-        return Err(Violation::UnclosedQuote);
-    }
-    if in_token {
-        tokens.push(cur);
+    match state {
+        State::Between => {}
+        // The backslash would take the line break into the word.
+        State::Word if backslash => return Err(Violation::BadBackslash),
+        State::Word => tokens.push(cur),
+        State::Quoted | State::SingleQuoted => return Err(Violation::UnclosedQuote),
     }
     Ok(tokens)
 }
@@ -211,7 +237,7 @@ pub fn without_bom(config: &str) -> &str {
     config.strip_prefix('\u{feff}').unwrap_or(config)
 }
 
-/// The spaces OpenVPN skips around a line.
+/// The characters OpenVPN takes for a space (C's `isspace`).
 fn is_space(c: char) -> bool {
     c.is_ascii_whitespace() || c == '\u{b}'
 }
@@ -248,6 +274,9 @@ pub fn opens_tag(tokens: &[String]) -> Result<Option<String>, Violation> {
 /// any line, or piece of a long one, that starts with the closing tag: one
 /// that has more, or other upper and lower case, is refused.
 pub fn closes_tag(line: &str, tag: &str) -> Result<bool, Violation> {
+    if line.contains('\0') {
+        return Err(Violation::Nul);
+    }
     let trimmed = line.trim_matches(is_space);
     if trimmed == format!("</{tag}>") {
         return Ok(true);
@@ -387,11 +416,6 @@ pub const CASES: &[(&str, Import, Guest)] = &[
     ("remote vpn 1194\nscript-security 2\n", Import::Stripped, Guest::Refused),
     ("remote vpn 1194\n--up /bin/sh\n", Import::Stripped, Guest::Refused),
     ("remote vpn 1194\n\"up\" /bin/sh\n", Import::Stripped, Guest::Refused),
-    (
-        "remote vpn 1194\n\\script-security 3\n",
-        Import::Stripped,
-        Guest::Refused,
-    ),
     (
         "remote vpn 1194\nsetenv FORWARD_COMPATIBLE 1\n",
         Import::Stripped,
@@ -534,6 +558,40 @@ pub const CASES: &[(&str, Import, Guest)] = &[
     // And reads two words in each of these.
     ("\"plugin\"/x.so\n", Import::Refused, Guest::Refused),
     ("'plugin'\"/x.so\"\n", Import::Refused, Guest::Refused),
+    // It skips an escaped space between words, so each of these is the
+    // directive that follows it.
+    ("remote vpn 1194\n\\ plugin /x.so\n", Import::Refused, Guest::Refused),
+    (
+        "remote vpn 1194\n \\\t\\ tls-verify /bin/sh\n",
+        Import::Refused,
+        Guest::Refused,
+    ),
+    (
+        "remote vpn 1194\n\\ script-security 2\n",
+        Import::Stripped,
+        Guest::Refused,
+    ),
+    (
+        "remote vpn 1194\n\\ <up>\n/bin/sh\n</up>\n",
+        Import::Refused,
+        Guest::Refused,
+    ),
+    // It stops at a backslash before any other character, so the block these
+    // checks would see is not one for it.
+    (
+        "remote vpn 1194\n\\script-security 3\n",
+        Import::Refused,
+        Guest::Refused,
+    ),
+    (
+        "remote vpn 1194\n\\<ca>\nplugin /x.so\n</ca>\n",
+        Import::Refused,
+        Guest::Refused,
+    ),
+    ("remote vpn 1194\nremote b 1 udp\\\n", Import::Refused, Guest::Refused),
+    // And it ends a line at a NUL byte.
+    ("remote vpn 1194\ndaemon\0\n", Import::Refused, Guest::Refused),
+    ("remote vpn 1194\n<ca>\nA\0\n</ca>\n", Import::Refused, Guest::Refused),
 ];
 
 #[cfg(test)]
@@ -632,5 +690,52 @@ mod tests {
         assert_eq!(tokenize("  ; comment").unwrap(), Vec::<String>::new());
         assert_eq!(tokenize("ca 'x").unwrap_err(), Violation::UnclosedQuote);
         assert_eq!(directive(&tokenize("--Remote a").unwrap()).as_deref(), Some("remote"));
+    }
+
+    /// Lines with the words OpenVPN 2.6.19 (the one of the VM's image) makes
+    /// of them, taken from running it; `None` where it stops with an error.
+    #[test]
+    fn words_as_openvpn_makes_them() {
+        let table: &[(&str, Option<&[&str]>)] = &[
+            (r"\ plugin x", Some(&["plugin", "x"])),
+            ("\\\tplugin", Some(&["plugin"])),
+            (r"\ \ plugin", Some(&["plugin"])),
+            (r"plugin\ x y", Some(&["plugin x", "y"])),
+            (r#"\"plugin"#, Some(&["\"plugin"])),
+            (r"\'plugin", None),
+            (r"\plugin", None),
+            (r"\<ca>", None),
+            (r"\#plugin", Some(&[])),
+            (r"\;plugin", Some(&[])),
+            (r#""plugin"x"#, Some(&["plugin", "x"])),
+            (r"plugin \", Some(&["plugin"])),
+            (r"plug\\in", Some(&[r"plug\in"])),
+            (r"'plug\in'", Some(&[r"plug\in"])),
+            (r#""plug\"in""#, Some(&["plug\"in"])),
+            (r#""plug\in""#, None),
+            (r#"echo a"b c"d"#, Some(&["echo", "a\"b", "c\"d"])),
+            (
+                r#"echo "a b"c 'd e'f g\ h"#,
+                Some(&["echo", "a b", "c", "d e", "f", "g h"]),
+            ),
+            (r#""" plugin"#, Some(&["", "plugin"])),
+            ("plugin\u{b}x", Some(&["plugin", "x"])),
+            ("plugin\u{a0}x", Some(&["plugin\u{a0}x"])),
+            ("echo a#b ;c", Some(&["echo", "a#b"])),
+            (r"echo 'a\'", Some(&["echo", r"a\"])),
+            (r#"echo "a\ b" c\"d"#, Some(&["echo", "a b", "c\"d"])),
+        ];
+        for (line, words) in table {
+            let got = tokenize(line).ok();
+            let want = words.map(|w| w.iter().map(|w| w.to_string()).collect::<Vec<_>>());
+            assert_eq!(got, want, "{line:?}");
+        }
+        // OpenVPN takes the line break into the word; no profile needs it.
+        assert_eq!(tokenize(r"plugin\"), Err(Violation::BadBackslash));
+        assert_eq!(tokenize("daemon\0"), Err(Violation::Nul));
+        assert_eq!(
+            check_guest("remote vpn 1194\n\\ plugin /x.so\n"),
+            Err(Violation::Forbidden("plugin".into()))
+        );
     }
 }

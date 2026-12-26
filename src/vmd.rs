@@ -25,7 +25,9 @@
 //! The VM's agent says what it can do in its `ping` answer ([`AgentCaps`]):
 //! a VM started by an older version (protocol 1) gets requests as it knows
 //! them, and what it cannot do (a VPN inside another, routing rules) fails
-//! with a clear error instead of being ignored.
+//! with a clear error instead of being ignored. A list the VM doesn't answer
+//! says nothing about its tunnels ([`vm_gateways`]): a gateway is gone only
+//! when a list that arrived doesn't have it.
 //! - [`run_daemon`]: entry point of `cefiro-terminal --vmd`.
 //! - [`stop_for_update`]: stops the daemon for good once an update has
 //!   swapped in the new app (the new app must not keep talking to the old
@@ -150,10 +152,19 @@ fn request_raw(req: &Value, timeout: Duration) -> Result<Value, String> {
     s.set_write_timeout(Some(timeout)).ok();
     writeln!(s, "{req}").map_err(|e| e.to_string())?;
     let mut line = String::new();
-    BufReader::new(s)
+    let read = BufReader::new(s)
         .take(1 << 20)
         .read_line(&mut line)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| match e.kind() {
+            // What a read that ran out of time gives.
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => {
+                tr!("the gateway VM didn't answer in {} s", timeout.as_secs())
+            }
+            _ => e.to_string(),
+        })?;
+    if read == 0 {
+        return Err(tr!("the gateway VM closed the connection without answering").into());
+    }
     let v: Value = serde_json::from_str(&line).map_err(|_| tr!("invalid answer from the VM").to_string())?;
     if v["ok"] == true {
         Ok(v)
@@ -352,20 +363,61 @@ fn signal_group(pid: libc::pid_t, sig: libc::c_int) {
     }
 }
 
+/// Whether somebody is starting the daemon, and the signal that it stopped
+/// doing so.
+type StartGate = (Mutex<bool>, Condvar);
+
 /// Single-flight guard so multiple tabs starting concurrently spawn at most one
 /// `cefiro-terminal --vmd` daemon.
-fn start_gate() -> &'static (Mutex<bool>, Condvar) {
-    static GATE: OnceLock<(Mutex<bool>, Condvar)> = OnceLock::new();
-    GATE.get_or_init(|| (Mutex::new(false), Condvar::new()))
+fn start_gate() -> &'static StartGate {
+    static GATE: StartGate = (Mutex::new(false), Condvar::new());
+    &GATE
 }
 
-struct StartLeader;
+/// The one that starts the daemon, until it is dropped.
+struct StartLeader(&'static StartGate);
 impl Drop for StartLeader {
     fn drop(&mut self) {
-        let (lock, cv) = start_gate();
+        let (lock, cv) = self.0;
         *lock.lock().unwrap_or_else(|e| e.into_inner()) = false;
         cv.notify_all();
     }
+}
+
+/// Takes the lead of the VM's start, or waits for whoever has it: `Ok(None)`
+/// once the VM runs, `Ok(Some(_))` when this caller is the one to start it.
+/// If the one starting it gives up (its tab closed, the start failed), one of
+/// those waiting takes over and the others wait for that one. `stop` says
+/// why to stop waiting, if so.
+fn lead_start(
+    gate: &'static StartGate,
+    running: &dyn Fn() -> bool,
+    progress: &dyn Fn(&str),
+    stop: &dyn Fn() -> Option<String>,
+) -> Result<Option<StartLeader>, String> {
+    let (lock, cv) = gate;
+    let wait_start = Instant::now();
+    let mut starting = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if *starting {
+        progress(tr!("Waiting for the gateway VM to start…"));
+    }
+    while *starting {
+        if let Some(why) = stop() {
+            return Err(why);
+        }
+        if running() {
+            return Ok(None);
+        }
+        if wait_start.elapsed() > START_TIMEOUT {
+            return Err(tr!("the gateway VM doesn't start (see {})", log_path().display()));
+        }
+        let (guard, _) = cv
+            .wait_timeout(starting, Duration::from_millis(250))
+            .unwrap_or_else(|e| e.into_inner());
+        starting = guard;
+    }
+    *starting = true;
+    Ok(Some(StartLeader(gate)))
 }
 
 /// Starts the daemon unless it is already running, and waits for it. Never
@@ -377,45 +429,15 @@ fn ensure_running_cancelable(progress: &dyn Fn(&str), cancelled: &dyn Fn() -> bo
     if running() {
         return Ok(());
     }
-    let (lock, cv) = start_gate();
-    let _leader = {
-        let mut starting = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if *starting {
-            progress(tr!("Waiting for the gateway VM to start…"));
-            let wait_start = Instant::now();
-            while *starting {
-                if cancelled() {
-                    return Err(tr!("VM start cancelled").into());
-                }
-                if updating() {
-                    return Err(updating_error());
-                }
-                if running() {
-                    return Ok(());
-                }
-                if wait_start.elapsed() > START_TIMEOUT {
-                    return Err(tr!("the gateway VM doesn't start (see {})", log_path().display()));
-                }
-                let (guard, _) = cv
-                    .wait_timeout(starting, Duration::from_millis(250))
-                    .unwrap_or_else(|e| e.into_inner());
-                starting = guard;
-            }
-            drop(starting);
-            if running() {
-                return Ok(());
-            }
-            // Previous leader failed: take over and retry cleanly.
-            let mut starting = lock.lock().unwrap_or_else(|e| e.into_inner());
-            if *starting {
-                return Err(tr!("the gateway VM is already starting").into());
-            }
-            *starting = true;
-            StartLeader
+    let stop = || {
+        if cancelled() {
+            Some(tr!("VM start cancelled").to_string())
         } else {
-            *starting = true;
-            StartLeader
+            updating().then(updating_error)
         }
+    };
+    let Some(_leader) = lead_start(start_gate(), &running, progress, &stop)? else {
+        return Ok(());
     };
     if running() {
         return Ok(());
@@ -717,12 +739,25 @@ fn vm_id_matches(vm_gid: &str, gw_id: &str) -> bool {
     vm_gid.rsplit_once('.').is_some_and(|(base, _)| base == gw_id)
 }
 
-fn vm_gateways() -> Vec<Value> {
-    request_timeout(&json!({ "op": "gw_list" }), FAST_TIMEOUT)
-        .ok()
-        .and_then(|r| r["gateways"].as_array().cloned())
-        .unwrap_or_default()
+/// The gateways in the VM, as its `gw_list` gives them. `Err` when the VM
+/// didn't tell, which says nothing about the tunnels: a gateway is gone only
+/// when a list that arrived doesn't have it.
+fn vm_gateways() -> Result<Vec<Value>, String> {
+    request_timeout(&json!({ "op": "gw_list" }), FAST_TIMEOUT)?["gateways"]
+        .as_array()
+        .cloned()
+        .ok_or_else(|| tr!("invalid answer from the VM").to_string())
 }
+
+/// [`vm_gateways`], asked once more if the first time fails: for what is
+/// decided from one answer.
+fn vm_gateways_twice() -> Result<Vec<Value>, String> {
+    vm_gateways().or_else(|_| vm_gateways())
+}
+
+/// How many lists in a row may fail while a tunnel comes up before the
+/// connection gives up on the VM.
+const LIST_TRIES: u8 = 3;
 
 /// What the VPN client asks the user while connecting, and the lines it
 /// logged just before (they usually explain it: "Enter your OTP code").
@@ -996,15 +1031,21 @@ fn gateway_up_leader(
     };
     let take_down = || {
         if hotp.borrow().is_some() {
-            vm_gateways()
+            vm_gateways_twice()
+                .unwrap_or_default()
                 .iter()
                 .filter(|g| g["id"] == id.as_str())
                 .for_each(&keep_hotp);
         }
         let _ = request(&json!({ "op": "gw_down", "id": id }));
     };
+    // Without the list nothing says whether it is up already.
+    let listed = match vm_gateways_twice() {
+        Ok(listed) => listed,
+        Err(e) => return (Err(tr!("VPN “{}”: {e}", gw.name, e = e)), false),
+    };
     let mut present = false;
-    for g in vm_gateways() {
+    for g in listed {
         let gid = g["id"].as_str().unwrap_or_default();
         let down = g["state"].as_str().is_some_and(|s| s.starts_with("down"));
         if gid == id {
@@ -1076,6 +1117,7 @@ fn gateway_up_leader(
     let mut last_prompt_id: Option<u64> = None;
     let mut last_answered_legacy: Option<(String, usize, Instant)> = None;
     let mut last_saml_url: Option<String> = None;
+    let mut unlisted = 0u8;
     loop {
         if cancelled() {
             if try_handoff(flight, we_started) {
@@ -1086,7 +1128,24 @@ fn gateway_up_leader(
             }
             return (Err(tr!("connection to the VPN “{}” cancelled", gw.name)), false);
         }
-        let g = vm_gateways().into_iter().find(|g| g["id"] == id.as_str());
+        let listed = match vm_gateways() {
+            Ok(listed) => listed,
+            // One list that fails or is late doesn't mean the tunnel is gone.
+            Err(_) if unlisted + 1 < LIST_TRIES => {
+                unlisted += 1;
+                std::thread::sleep(Duration::from_millis(500));
+                continue;
+            }
+            Err(e) => {
+                // Nobody waits for it any longer: it must not come up and stay.
+                if we_started {
+                    let _ = request_timeout(&json!({ "op": "gw_down", "id": id }), FAST_TIMEOUT);
+                }
+                return (Err(tr!("VPN “{}”: {e}", gw.name, e = e)), false);
+            }
+        };
+        unlisted = 0;
+        let g = listed.into_iter().find(|g| g["id"] == id.as_str());
         if let Some(g) = &g {
             keep_hotp(g);
         }
@@ -1199,7 +1258,7 @@ pub fn disconnect(gw: &Gateway) {
 }
 
 fn forget_vm_copy(id: &str) {
-    for g in vm_gateways() {
+    for g in vm_gateways_twice().unwrap_or_default() {
         if let Some(gid) = g["id"].as_str().filter(|g| vm_id_matches(g, id)) {
             let _ = request(&json!({ "op": "gw_down", "id": gid }));
         }
@@ -1409,23 +1468,36 @@ pub fn refresh_states() {
     cv.notify_all();
 }
 
-fn poll_once() -> HashMap<String, TunnelState> {
+/// The state of every tunnel in the VM, empty when the VM is off; `None`
+/// when it is there and didn't tell.
+fn poll_once() -> Option<HashMap<String, TunnelState>> {
     if !control().exists() {
-        return HashMap::new();
+        return Some(HashMap::new());
     }
-    vm_gateways()
-        .into_iter()
-        .filter_map(|g| {
-            let id = g["id"].as_str()?.rsplit_once('.')?.0.to_string();
-            let state = g["state"].as_str().unwrap_or_default();
-            let st = match human_state(state) {
-                "connected" => TunnelState::Up,
-                "connecting" => TunnelState::Connecting,
-                _ => TunnelState::Down(crate::vm_text::down_reason(&sanitize_server_text(state))),
-            };
-            Some((id, st))
-        })
-        .collect()
+    let states = vm_gateways().ok()?.into_iter().filter_map(|g| {
+        let id = g["id"].as_str()?.rsplit_once('.')?.0.to_string();
+        let state = g["state"].as_str().unwrap_or_default();
+        let st = match human_state(state) {
+            "connected" => TunnelState::Up,
+            "connecting" => TunnelState::Connecting,
+            _ => TunnelState::Down(crate::vm_text::down_reason(&sanitize_server_text(state))),
+        };
+        Some((id, st))
+    });
+    Some(states.collect())
+}
+
+/// What the sidebar goes on to show after a poll: what the VM told, what it
+/// showed before (`None`) after one poll without an answer (`*failed`), and
+/// nothing after two in a row, when the VM is taken for gone.
+fn polled_states(
+    polled: Option<HashMap<String, TunnelState>>,
+    failed: &mut bool,
+) -> Option<HashMap<String, TunnelState>> {
+    let known = polled.is_some();
+    let next = polled.or_else(|| failed.then(HashMap::new));
+    *failed = !known;
+    next
 }
 
 /// Tunnel state of each VM gateway (by gateway id), refreshed every few
@@ -1434,14 +1506,15 @@ pub fn state(id: &str) -> TunnelState {
     POLLER.call_once(|| {
         std::thread::spawn(|| {
             let (lock, cv) = poll_wake();
+            let mut failed = false;
             loop {
-                let next = poll_once();
-                let mut cur = STATES.lock().unwrap_or_else(|e| e.into_inner());
-                if cur.as_ref() != Some(&next) {
-                    *cur = Some(next);
-                    GENERATION.fetch_add(1, Ordering::Relaxed);
+                if let Some(next) = polled_states(poll_once(), &mut failed) {
+                    let mut cur = STATES.lock().unwrap_or_else(|e| e.into_inner());
+                    if cur.as_ref() != Some(&next) {
+                        *cur = Some(next);
+                        GENERATION.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
-                drop(cur);
                 let mut woken = lock.lock().unwrap_or_else(|e| e.into_inner());
                 if !*woken {
                     let (guard, _) = cv
@@ -1519,7 +1592,8 @@ pub fn active_tunnels() -> Vec<(String, String)> {
     if !control().exists() {
         return Vec::new();
     }
-    vm_gateways()
+    vm_gateways_twice()
+        .unwrap_or_default()
         .into_iter()
         .filter_map(|g| {
             let full = g["id"].as_str()?;
@@ -1704,7 +1778,8 @@ pub fn tunnel_log(gw_id: &str) -> Option<Vec<String>> {
     if !control().exists() {
         return None;
     }
-    let gateway = vm_gateways()
+    let gateway = vm_gateways_twice()
+        .ok()?
         .into_iter()
         .find(|g| g["id"].as_str().is_some_and(|id| vm_id_matches(id, gw_id)))?;
     let id = gateway["id"].as_str()?;
@@ -1967,6 +2042,47 @@ mod tests {
         assert!(!updating());
     }
 
+    #[test]
+    fn those_waiting_for_the_vm_wait_for_whoever_takes_over() {
+        static GATE: StartGate = (Mutex::new(false), Condvar::new());
+        static RUNNING: AtomicBool = AtomicBool::new(false);
+        let lead = || lead_start(&GATE, &|| RUNNING.load(Ordering::Relaxed), &|_| {}, &|| None);
+        let first = lead().unwrap().expect("nobody was starting it");
+        let (tx, rx) = std::sync::mpsc::channel();
+        for _ in 0..3 {
+            let tx = tx.clone();
+            std::thread::spawn(move || tx.send(lead()));
+        }
+        let wait = Duration::from_millis(600);
+        assert!(rx.recv_timeout(wait).is_err(), "all three wait for the start");
+        // The one starting it gives up: one takes over, and the other two wait for it.
+        drop(first);
+        let second = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let second = second.unwrap().expect("one of those waiting starts it");
+        assert!(rx.recv_timeout(wait).is_err(), "nobody fails because it is starting");
+        RUNNING.store(true, Ordering::Relaxed);
+        drop(second);
+        for _ in 0..2 {
+            assert!(rx.recv_timeout(Duration::from_secs(10)).unwrap().is_ok());
+        }
+        // Whoever waits may stop for a reason of its own.
+        let held = lead_start(&GATE, &|| false, &|_| {}, &|| None).unwrap();
+        let stopped = lead_start(&GATE, &|| false, &|_| {}, &|| Some("closed".into()));
+        assert_eq!(stopped.err().as_deref(), Some("closed"));
+        drop(held);
+    }
+
+    #[test]
+    fn one_poll_without_an_answer_keeps_the_states() {
+        let up: HashMap<String, TunnelState> = [("gwa".to_string(), TunnelState::Up)].into();
+        let mut failed = false;
+        assert_eq!(polled_states(Some(up.clone()), &mut failed), Some(up.clone()));
+        assert_eq!(polled_states(None, &mut failed), None, "shown as it was");
+        assert_eq!(polled_states(None, &mut failed), Some(HashMap::new()), "the VM is gone");
+        assert_eq!(polled_states(Some(up.clone()), &mut failed), Some(up));
+        assert_eq!(polled_states(None, &mut failed), None);
+    }
+
     fn vpn_gw(id: &str, via: Option<Gateway>) -> Gateway {
         Gateway {
             id: id.into(),
@@ -2096,6 +2212,8 @@ mod tests {
     struct FakeVm {
         _dir: TempDir,
         asked: Arc<Mutex<Vec<Value>>>,
+        /// How many of the next `gw_list` get no answer.
+        unanswered_lists: Arc<AtomicU64>,
     }
 
     impl FakeVm {
@@ -2105,6 +2223,8 @@ mod tests {
             let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
             let asked = Arc::new(Mutex::new(Vec::<Value>::new()));
             let log = asked.clone();
+            let unanswered_lists = Arc::new(AtomicU64::new(0));
+            let unanswered = unanswered_lists.clone();
             std::thread::spawn(move || {
                 let mut up: Vec<Value> = Vec::new();
                 for conn in listener.incoming() {
@@ -2117,6 +2237,10 @@ mod tests {
                     let mut answer = json!({ "ok": true });
                     match req["op"].as_str().unwrap_or_default() {
                         "ping" => answer = ping.clone(),
+                        "gw_list" if unanswered.load(Ordering::Relaxed) > 0 => {
+                            unanswered.fetch_sub(1, Ordering::Relaxed);
+                            continue;
+                        }
                         "gw_list" => answer["gateways"] = up.clone().into(),
                         "gw_up" => {
                             let state = states
@@ -2140,7 +2264,11 @@ mod tests {
                 }
             });
             FAKE_VM.set(Some(path));
-            FakeVm { _dir: dir, asked }
+            FakeVm {
+                _dir: dir,
+                asked,
+                unanswered_lists,
+            }
         }
 
         /// The gateways brought up and down, as `up gwi in gwo` or `down gwi`.
@@ -2206,6 +2334,32 @@ mod tests {
         let e = connect_inside(&vm, "gwi3", "gwo3", "up gwo3").unwrap_err();
         assert!(e.contains("GWO3") && e.contains("cancelled"), "{e}");
         assert_eq!(vm.changes(), ["up gwo3", "down gwo3"]);
+    }
+
+    #[test]
+    fn a_list_that_fails_is_not_a_tunnel_that_is_gone() {
+        let vm = FakeVm::start("lists", new_agent(), &[]);
+        // Connects `id`; once it is asked for, the next `lists` lists get no answer.
+        let connect = |id: &str, lists: u64| {
+            let (gw, armed) = (vpn_gw(id, None), std::cell::Cell::new(false));
+            chain_up(&[&gw], &|_| {}, &|_| None, &|| {
+                if !armed.get() && vm.changes().contains(&format!("up {id}")) {
+                    armed.set(true);
+                    vm.unanswered_lists.store(lists, Ordering::Relaxed);
+                }
+                false
+            })
+        };
+        // The first list of all, and then two in a row while the tunnel comes up.
+        vm.unanswered_lists.store(1, Ordering::Relaxed);
+        let id = connect("gwl1", 2).unwrap();
+        assert!(vm_id_matches(&id, "gwl1"));
+        assert_eq!(vm.changes(), ["up gwl1"], "it was there all along");
+        // A VM that stops answering is what fails, and the tunnel doesn't stay behind.
+        let e = connect("gwl2", 100).unwrap_err();
+        assert!(e.contains("GWL2") && e.contains("without answering"), "{e}");
+        assert!(!e.contains("no longer in the VM"), "{e}");
+        assert_eq!(vm.changes(), ["up gwl1", "up gwl2", "down gwl2"]);
     }
 
     #[test]

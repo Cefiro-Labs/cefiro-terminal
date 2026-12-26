@@ -3,9 +3,11 @@
 //! the daemon that runs the VM, the VM's console and its network helper.
 //! Refreshed every two seconds while open. The VM's own messages show in the
 //! interface language (`vm_text`), so they follow a change of language; the
-//! VPN clients' and gvproxy's lines show as they wrote them.
+//! VPN clients' and gvproxy's lines show as they wrote them. Of a log, only
+//! the lines in sight are built on each frame, however long it is.
 
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::prelude::FluentBuilder;
@@ -100,14 +102,36 @@ fn tunnel_dot(state: &TunnelState, t: &Theme) -> (Option<Hsla>, String) {
     }
 }
 
+/// Whether the log `read` now is the one `shown` (`None`: nothing was read
+/// yet; `Some(None)`: there was no log).
+fn same_log(shown: Option<&Option<Rc<[SharedString]>>>, read: Option<&[String]>) -> bool {
+    match (shown, read) {
+        (Some(None), None) => true,
+        (Some(Some(shown)), Some(read)) => {
+            shown.len() == read.len() && shown.iter().zip(read).all(|(a, b)| a.as_ref() == b.as_str())
+        }
+        _ => false,
+    }
+}
+
+/// The line of `lines` with most characters, the widest one in a fixed-width
+/// font: the list takes its width from it, so that the end of the longest
+/// line can be scrolled to.
+fn widest_line(lines: &[String]) -> usize {
+    let lengths = lines.iter().map(|l| l.chars().count()).enumerate();
+    lengths.max_by_key(|&(_, n)| n).map_or(0, |(i, _)| i)
+}
+
 pub struct LogsDialog {
     /// The gateway the logs were opened for, if any: the title names it.
     gateway: Option<String>,
     sources: Vec<Source>,
     current: usize,
     /// `None` until the first read, then `Some(None)` when there is no log.
-    lines: Option<Option<Vec<String>>>,
-    scroll: ScrollHandle,
+    lines: Option<Option<Rc<[SharedString]>>>,
+    /// Which of `lines` is the widest ([`widest_line`]).
+    widest: usize,
+    scroll: UniformListScrollHandle,
     /// Follow new lines while the view is at the bottom.
     follow: bool,
     /// The log was just copied: the button says so for a moment.
@@ -163,7 +187,8 @@ pub fn open(gateway: Option<(String, String)>, window: &mut Window, cx: &mut App
             sources,
             current: 0,
             lines: None,
-            scroll: ScrollHandle::new(),
+            widest: 0,
+            scroll: UniformListScrollHandle::new(),
             follow: true,
             copied: false,
             generation: crate::vmd::generation(),
@@ -177,13 +202,15 @@ pub fn open(gateway: Option<(String, String)>, window: &mut Window, cx: &mut App
 impl LogsDialog {
     fn show(&mut self, lines: Option<Vec<String>>, cx: &mut Context<Self>) {
         // Still at the bottom (or never scrolled): keep following.
-        let offset = self.scroll.offset().y;
-        let max = self.scroll.max_offset().height;
+        let scroll = self.scroll.0.borrow().base_handle.clone();
+        let offset = scroll.offset().y;
+        let max = scroll.max_offset().height;
         self.follow = self.lines.is_none() || -offset >= max - px(4.);
-        if self.lines.as_ref() != Some(&lines) {
-            self.lines = Some(lines);
+        if !same_log(self.lines.as_ref(), lines.as_deref()) {
+            self.widest = lines.as_deref().map_or(0, widest_line);
+            self.lines = Some(lines.map(|l| l.into_iter().map(SharedString::from).collect()));
             if self.follow {
-                self.scroll.scroll_to_bottom();
+                scroll.scroll_to_bottom();
             }
             cx.notify();
         }
@@ -247,7 +274,10 @@ impl LogsDialog {
         cx.notify();
     }
 
-    fn copy(&mut self, text: String, cx: &mut Context<Self>) {
+    /// Copy the whole log shown.
+    fn copy(&mut self, cx: &mut Context<Self>) {
+        let Some(Some(lines)) = &self.lines else { return };
+        let text = lines.iter().map(|l| l.as_ref()).collect::<Vec<&str>>().join("\n");
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         self.copied = true;
         cx.notify();
@@ -300,22 +330,27 @@ impl Render for LogsDialog {
             chips = chips.child(chip.on_click(cx.listener(move |d, _, _, cx| d.select(i, cx))));
         }
 
+        let note = |text: &'static str| div().text_color(to_hsla(t.muted)).child(text).into_any_element();
         let body = match &self.lines {
-            None => div().text_color(to_hsla(t.muted)).child(tr!("Loading…")),
-            Some(None) => div()
-                .text_color(to_hsla(t.muted))
-                .child(self.sources[self.current].empty()),
-            Some(Some(lines)) if lines.is_empty() => {
-                div().text_color(to_hsla(t.muted)).child(tr!("Nothing logged yet"))
+            None => note(tr!("Loading…")),
+            Some(None) => note(self.sources[self.current].empty()),
+            Some(Some(lines)) if lines.is_empty() => note(tr!("Nothing logged yet")),
+            Some(Some(lines)) => {
+                let lines = lines.clone();
+                uniform_list("log-list", lines.len(), move |range, _, _| {
+                    range
+                        .filter_map(|i| Some(div().whitespace_nowrap().child(lines.get(i)?.clone())))
+                        .collect()
+                })
+                .track_scroll(self.scroll.clone())
+                // Long lines are not wrapped: the list scrolls sideways too.
+                .with_width_from_item(Some(self.widest))
+                .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
+                .size_full()
+                .into_any_element()
             }
-            Some(Some(lines)) => lines.iter().fold(div().flex().flex_col(), |d, l| {
-                d.child(div().whitespace_nowrap().child(SharedString::from(l.clone())))
-            }),
         };
-        let text = match &self.lines {
-            Some(Some(lines)) if !lines.is_empty() => Some(lines.join("\n")),
-            _ => None,
-        };
+        let has_text = matches!(&self.lines, Some(Some(lines)) if !lines.is_empty());
 
         let copied = self.copied;
         crate::ui::sheet_frame(760.)
@@ -338,9 +373,7 @@ impl Render for LogsDialog {
             .child(chips)
             .child(
                 div()
-                    .id("log-lines")
-                    .track_scroll(&self.scroll)
-                    .overflow_scroll()
+                    .overflow_hidden()
                     .mx(px(crate::ui::SHEET_X))
                     .mb(px(12.))
                     // Shrinks in a small window, so the buttons below stay in view.
@@ -358,7 +391,7 @@ impl Render for LogsDialog {
             )
             .child(
                 crate::ui::sheet_footer()
-                    .when_some(text, |d, text| {
+                    .when(has_text, |d| {
                         let (icon, label) = if copied {
                             ("check", tr!("Copied"))
                         } else {
@@ -366,7 +399,7 @@ impl Render for LogsDialog {
                         };
                         d.child(
                             crate::ui::btn_icon("log-copy", icon, label, ButtonKind::Ghost)
-                                .on_click(cx.listener(move |d, _, _, cx| d.copy(text.clone(), cx))),
+                                .on_click(cx.listener(|d, _, _, cx| d.copy(cx))),
                         )
                     })
                     .child(div().flex_1())
@@ -375,5 +408,45 @@ impl Render for LogsDialog {
                             .on_click(|_, window, cx| crate::ui::close_active_modal(window, cx)),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{same_log, widest_line};
+    use gpui::SharedString;
+    use std::rc::Rc;
+
+    fn log(lines: &[&str]) -> Vec<String> {
+        lines.iter().map(|l| l.to_string()).collect()
+    }
+
+    fn shown(lines: &[&str]) -> Option<Rc<[SharedString]>> {
+        Some(lines.iter().map(|l| SharedString::from(l.to_string())).collect())
+    }
+
+    #[test]
+    fn the_list_is_as_wide_as_the_longest_line() {
+        assert_eq!(widest_line(&log(&["a", "abcd", "ab"])), 1);
+        // Characters, not bytes: three accented letters are shorter than four plain ones.
+        assert_eq!(widest_line(&log(&["ááá", "abcd"])), 1);
+        assert_eq!(widest_line(&log(&["", ""])), 1);
+        assert_eq!(widest_line(&[]), 0);
+    }
+
+    #[test]
+    fn a_log_is_shown_again_only_when_it_changed() {
+        let lines = log(&["one", "two"]);
+        let read = Some(lines.as_slice());
+        // Nothing read yet, even if there is no log.
+        assert!(!same_log(None, read));
+        assert!(!same_log(None, None));
+        assert!(same_log(Some(&shown(&["one", "two"])), read));
+        assert!(!same_log(Some(&shown(&["one"])), read));
+        assert!(!same_log(Some(&shown(&["one", "tow"])), read));
+        // A log that went away, or came.
+        assert!(!same_log(Some(&shown(&["one", "two"])), None));
+        assert!(!same_log(Some(&None), read));
+        assert!(same_log(Some(&None), None));
     }
 }

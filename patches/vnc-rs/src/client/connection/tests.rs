@@ -214,7 +214,7 @@ async fn full_bridge_resumes_without_unrelated_input_and_cancels_promptly() {
         }
         let (stop, stopped) = oneshot::channel();
         server.write_all(&[7]).await.unwrap();
-        let task = async_connection_process_loop(client, input, bridge, stopped);
+        let task = async_connection_process_loop(client, input, bridge, stopped, STALLED);
         tokio::pin!(task);
         assert!(futures::poll!(task.as_mut()).is_pending());
         // The network byte was consumed while every bridge slot remains occupied.
@@ -246,7 +246,7 @@ async fn shutdown_interrupts_a_blocked_socket_write() {
         .send(ClientMsg::ClientCutText("test".into()))
         .await
         .unwrap();
-    let task = async_connection_process_loop(client, input_rx, bridge, stopped);
+    let task = async_connection_process_loop(client, input_rx, bridge, stopped, STALLED);
     tokio::pin!(task);
     assert!(futures::poll!(task.as_mut()).is_pending());
     assert_eq!(input.capacity(), INPUT_CHANNEL_SIZE);
@@ -259,13 +259,59 @@ async fn shutdown_interrupts_a_blocked_socket_write() {
     assert_eq!(server.read(&mut [0]).await.unwrap(), 0);
 }
 
+/// A server that reads nothing: the write is given up, and the decoder is
+/// left the reason behind what it still has to read.
+#[tokio::test]
+async fn a_write_that_gets_nowhere_ends_the_connection() {
+    let (client, mut server) = duplex(1);
+    let (input, input_rx) = channel(INPUT_CHANNEL_SIZE);
+    let (bridge, mut packets) = channel(NETWORK_CHANNEL_SIZE);
+    let (_stop, stopped) = oneshot::channel();
+    input
+        .send(ClientMsg::ClientCutText("test".into()))
+        .await
+        .unwrap();
+    let stalled = Duration::from_millis(100);
+    let task = async_connection_process_loop(client, input_rx, bridge, stopped, stalled);
+    let result = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap();
+    assert!(matches!(result, Err(VncError::Stalled)));
+    let why = packets.recv().await.unwrap().unwrap_err();
+    assert_eq!(why.kind(), std::io::ErrorKind::TimedOut);
+    assert!(packets.recv().await.is_none());
+    // The byte that fit, and then the end of the stream.
+    assert_eq!(server.read_u8().await.unwrap(), 6);
+    assert_eq!(server.read(&mut [0]).await.unwrap(), 0);
+}
+
+/// A slow server is not a stalled one: the time counts from the last byte it took.
+#[tokio::test]
+async fn a_slow_reader_is_not_stalled() {
+    let (mut client, mut server) = duplex(1);
+    let text = "x".repeat(40);
+    let reading = tokio::spawn(async move {
+        let mut message = vec![0; 8 + 40];
+        for byte in message.iter_mut() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            *byte = server.read_u8().await.unwrap();
+        }
+        message
+    });
+    let stalled = Duration::from_millis(400);
+    write_message(&mut client, ClientMsg::ClientCutText(text.clone()), stalled)
+        .await
+        .unwrap();
+    assert!(reading.await.unwrap().ends_with(text.as_bytes()));
+}
+
 #[tokio::test]
 async fn decoder_exit_releases_an_idle_socket() {
     let (client, mut server) = duplex(1);
     let (_input, input) = channel(INPUT_CHANNEL_SIZE);
     let (bridge, packets) = channel(NETWORK_CHANNEL_SIZE);
     let (_stop, stopped) = oneshot::channel();
-    let task = async_connection_process_loop(client, input, bridge, stopped);
+    let task = async_connection_process_loop(client, input, bridge, stopped, STALLED);
     tokio::pin!(task);
     assert!(futures::poll!(task.as_mut()).is_pending());
     drop(packets);

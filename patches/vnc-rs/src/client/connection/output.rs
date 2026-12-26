@@ -10,6 +10,9 @@ pub(super) async fn report_error(
         // The network bridge closes with EOF on normal disconnection.
         VncError::IoError(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return,
         VncError::DesktopTooLarge(width, height) => VncEvent::DesktopTooLarge((*width, *height).into()),
+        // What the network worker leaves in the bridge when a write to the
+        // server gets nowhere; nothing it reads from the server ends this way.
+        VncError::IoError(error) if error.kind() == std::io::ErrorKind::TimedOut => VncEvent::Stalled,
         error => VncEvent::Error(error.to_string()),
     };
     tracing::error!("Error occurs during the decoding {:?}", error);
@@ -67,6 +70,15 @@ mod tests {
             }
             assert!(events.try_recv().is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn a_write_that_got_nowhere_is_reported_as_stalled() {
+        let (output, mut events) = channel(1);
+        let (_stop, mut stopped) = oneshot::channel();
+        let error = VncError::IoError(std::io::ErrorKind::TimedOut.into());
+        report_error(error, &output, &mut stopped).await;
+        assert!(matches!(events.try_recv(), Ok(VncEvent::Stalled)));
     }
 
     #[tokio::test]

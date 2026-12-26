@@ -24,12 +24,13 @@
 //! through each tunnel (a DNS query to a server on the other side).
 
 use crate::nsrun::{DNS_FILE, UP_MARKER};
-use crate::proto::shared::routing::Routing;
+use crate::proto::shared::routing::{Net, Routing};
 use crate::proto::shared::{MAX_NESTING, ovpn};
 use crate::proto::{GatewayInfo, Latency, Vpn};
 use crate::util::{self, run};
 use crate::{clients, dns, wg};
 use std::collections::{HashMap, VecDeque};
+use std::fs::File;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -339,6 +340,8 @@ fn parent_dns_route(name: &str, routing: &Routing, tunnel: &[IpAddr]) -> (Vec<Ip
 /// (e.g. openconnect's local SAML callback listener) or belongs to the
 /// tunnel, [`DIRECT_MARK`] if it may go direct, `None` if it may not leave.
 fn connect_mark(ip: IpAddr, routing: &Routing) -> Option<u32> {
+    // `::ffff:10.1.2.3` is 10.1.2.3 on the wire, and `::ffff:127.0.0.1` loopback.
+    let ip = ip.to_canonical();
     if ip.is_loopback() || routing.in_tunnel(ip) {
         Some(MARK)
     } else if routing.direct {
@@ -348,8 +351,12 @@ fn connect_mark(ip: IpAddr, routing: &Routing) -> Option<u32> {
     }
 }
 
-/// WireGuard has no connection: the tunnel counts as up while the last
-/// handshake with every peer is recent (they renew every 2 minutes).
+/// How old a peer's last handshake may be for its tunnel to count as up:
+/// WireGuard renews it every 2 minutes while there is traffic or a keepalive.
+const HANDSHAKE_MAX_AGE: u64 = 180;
+
+/// The state of a WireGuard gateway, and the age of its oldest handshake
+/// ([`handshake_state`]).
 fn wireguard_state(index: u32) -> (String, Option<u64>) {
     let Ok(out) = run_in(index, &["wg", "show", "wg0", "latest-handshakes"], None) else {
         return (format!("down ({})", msg!("no wg0")), None);
@@ -358,21 +365,34 @@ fn wireguard_state(index: u32) -> (String, Option<u64>) {
     handshake_state(&out, now)
 }
 
+/// WireGuard has no connection: the state comes from the time of each
+/// peer's last handshake, as `wg show wg0 latest-handshakes` lists them (0
+/// for a peer that never had one).
+///
+/// The tunnel is up while the handshake with one peer is recent: a peer
+/// that is off, or that only connects inwards, doesn't take the others with
+/// it, and what is routed to it fails by itself. It is `connecting` until
+/// the first handshake with any peer, and `down` once the last one with
+/// every peer is old.
+///
+/// The age is that of the oldest handshake, once every peer has had one
+/// (`handshake_age_secs`): it tells a stale peer in a tunnel that is up.
 fn handshake_state(latest_handshakes: &str, now: u64) -> (String, Option<u64>) {
-    let oldest = latest_handshakes
+    let times: Vec<u64> = latest_handshakes
         .lines()
-        .filter_map(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok())
-        .min();
-    let Some(t) = oldest.filter(|t| *t != 0) else {
+        .filter_map(|l| l.split_whitespace().nth(1)?.parse().ok())
+        .collect();
+    let Some(newest) = times.iter().copied().filter(|t| *t != 0).max() else {
         return (format!("connecting ({})", msg!("no handshake")), None);
     };
-    let age = now.saturating_sub(t);
-    let state = if age > 180 {
+    let age = now.saturating_sub(newest);
+    let state = if age > HANDSHAKE_MAX_AGE {
         format!("down ({})", msg!("last handshake {} s ago", age))
     } else {
         "up".into()
     };
-    (state, Some(age))
+    let oldest = times.iter().copied().min().filter(|t| *t != 0);
+    (state, oldest.map(|t| now.saturating_sub(t)))
 }
 
 /// Address `host` (1 = root side, 2 = gateway side) of gateway `index`'s /30.
@@ -443,13 +463,26 @@ table ip6 cefiro_terminal6 {{
     util::run_input(&["nft", "-f", "-"], Some(&rules)).map(drop)
 }
 
-/// Runs `argv` with the network namespace of gateway `index`.
+/// Opens the namespace of gateway `index`. Under the gateways' lock, with
+/// that gateway in the map and up, the descriptor is its namespace whatever
+/// happens next. The name is not: once the gateway is removed, `rgw<index>`
+/// is the namespace of the next one that takes its index, so what runs after
+/// the lock is released enters by descriptor and never by name.
+fn open_ns(index: u32) -> Result<File, String> {
+    util::open_netns(&ns_path(index))
+}
+
+/// Runs `argv` with the network namespace of gateway `index`, found by name:
+/// for a gateway that is in the map, or whose index is reserved.
 fn run_in(index: u32, argv: &[&str], stdin: Option<&str>) -> Result<String, String> {
-    // Open the netns fd in the parent before fork so `pre_exec` only calls
+    run_in_ns(&open_ns(index)?, argv, stdin)
+}
+
+/// Runs `argv` with the network namespace `ns`.
+fn run_in_ns(ns: &File, argv: &[&str], stdin: Option<&str>) -> Result<String, String> {
+    // The descriptor is open before the fork, so `pre_exec` only calls
     // async-signal-safe `setns(2)` without any heap allocations.
-    let path = ns_path(index);
-    let ns_file = std::fs::File::open(&path).map_err(|e| format!("{path}: {e}"))?;
-    let ns_fd = ns_file.as_raw_fd();
+    let ns_fd = ns.as_raw_fd();
     let mut cmd = Command::new(argv[0]);
     cmd.args(&argv[1..]).stdout(Stdio::piped()).stderr(Stdio::piped());
     cmd.stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() });
@@ -462,7 +495,6 @@ fn run_in(index: u32, argv: &[&str], stdin: Option<&str>) -> Result<String, Stri
         });
     }
     let mut child = cmd.spawn().map_err(|e| format!("{}: {e}", argv[0]))?;
-    drop(ns_file);
     let write_err = if let Some(input) = stdin {
         let mut pipe = child.stdin.take().unwrap();
         pipe.write_all(input.as_bytes()).err()
@@ -765,6 +797,28 @@ struct UpOutcome {
     client: Option<Arc<ClientHandle>>,
 }
 
+/// The routes through `wg0` of a WireGuard tunnel's `AllowedIPs`: the
+/// family and the destination of each `ip route replace`, without the host
+/// bits a configuration may carry (`AllowedIPs = 10.8.0.1/24`), which the
+/// kernel refuses in a route. The IPv6 ones only when the tunnel has an IPv6
+/// address (`v6`): nothing would use them without.
+fn wireguard_routes(allowed: &[Net], v6: bool) -> Vec<(&'static str, String)> {
+    allowed
+        .iter()
+        .filter(|net| v6 || net.addr.is_ipv4())
+        .map(|net| {
+            let net = net.masked();
+            let family = if net.addr.is_ipv4() { "-4" } else { "-6" };
+            let dest = if net.len == 0 {
+                "default".to_string()
+            } else {
+                net.to_string()
+            };
+            (family, dest)
+        })
+        .collect()
+}
+
 fn wireguard_up(
     index: u32,
     config: &str,
@@ -793,17 +847,8 @@ fn wireguard_up(
             IpAddr::V6(_) => return Err(msg!("IPv6 endpoint {ep}: the VM has no IPv6 uplink yet")),
         };
     }
-    for net in &cfg.allowed {
-        let is_v6 = net.contains(':');
-        if is_v6 && !v6 {
-            continue; // no IPv6 address on the tunnel: nothing would use the route
-        }
-        let dest = match net.as_str() {
-            "0.0.0.0/0" | "::/0" => "default",
-            other => other,
-        };
-        let fam = if is_v6 { "-6" } else { "-4" };
-        ip(&[fam, "route", "replace", dest, "dev", "wg0"])?;
+    for (family, dest) in wireguard_routes(&cfg.allowed, v6) {
+        ip(&[family, "route", "replace", &dest, "dev", "wg0"])?;
     }
     let endpoints: Vec<String> = cfg.endpoints.iter().map(IpAddr::to_string).collect();
     push_log(
@@ -1069,11 +1114,11 @@ fn openvpn_command(dir: &str, exe: &str) -> Vec<String> {
     argv
 }
 
-/// Resolves a VPN server's `host:port` inside the gateway `parent` goes out
-/// through, honoring `routing`'s conditional DNS rules and always through its
-/// tunnel ([`MARK`]).
+/// Resolves a VPN server's `host:port` inside the gateway it goes out
+/// through (`parent`, its namespace), honoring `routing`'s conditional DNS
+/// rules and always through its tunnel ([`MARK`]).
 fn resolve_through(
-    parent: u32,
+    parent: &File,
     dns: &dns::DnsConfig,
     routing: &Arc<Routing>,
     hostport: &str,
@@ -1082,14 +1127,15 @@ fn resolve_through(
     let (host, port) = hostport.rsplit_once(':').ok_or_else(bad)?;
     let port: u16 = port.parse().map_err(|_| bad())?;
     let host = host.trim_start_matches('[').trim_end_matches(']').to_string();
-    let (path, servers, search, routing) = (
-        ns_path(parent),
+    let (ns, servers, search, routing) = (
+        parent.try_clone().map_err(|e| e.to_string())?,
         dns.servers.clone(),
         dns.search.clone(),
         routing.clone(),
     );
     let ips = std::thread::spawn(move || -> Result<Vec<IpAddr>, String> {
-        util::enter_netns(&path)?;
+        util::enter_netns(&ns)?;
+        drop(ns);
         let route = |name: &str| parent_dns_route(name, &routing, &servers);
         dns::resolve_routed(&host, &search, &route)
     })
@@ -1290,8 +1336,9 @@ pub fn up_with(id: &str, vpn: Vpn, parent: Option<&str>, routing: Routing) -> Re
         match &vpn {
             Vpn::Wireguard { config } => {
                 let wg = match &parent {
+                    // By name: the parent's index stays reserved while this runs.
                     Some(p) => wireguard_up(index, config, &log, &|hp| {
-                        resolve_through(p.index, &p.dns, &p.routing, hp)
+                        resolve_through(&open_ns(p.index)?, &p.dns, &p.routing, hp)
                     })?,
                     None => wireguard_up(index, config, &log, &wg::resolve_endpoint)?,
                 };
@@ -1512,9 +1559,9 @@ fn gateway_traffic(net_dev: &str, index: u32) -> Option<(u64, u64)> {
 /// Counters of `eth0` inside a gateway's namespace (for one that goes out
 /// through another gateway, whose outer end is not in the root namespace).
 fn inner_traffic(index: u32) -> Option<(u64, u64)> {
-    let path = ns_path(index);
+    let ns = open_ns(index).ok()?;
     let dev = std::thread::spawn(move || -> Option<String> {
-        util::enter_netns(&path).ok()?;
+        util::enter_netns(&ns).ok()?;
         std::fs::read_to_string("/proc/thread-self/net/dev").ok()
     })
     .join()
@@ -1650,7 +1697,8 @@ pub fn list() -> Vec<GatewayInfo> {
 
 /// Snapshot of a gateway for one latency probe (no `/proc` reads under the lock).
 struct ProbeTarget {
-    index: u32,
+    /// Its namespace ([`open_ns`]).
+    ns: File,
     client_pid: Option<u32>,
     static_dns: Vec<IpAddr>,
     inherited_dns: Vec<IpAddr>,
@@ -1670,13 +1718,15 @@ fn start_prober() {
                     .map
                     .values()
                     .filter(|g| g.up && g.vpn != "none")
-                    .map(|g| ProbeTarget {
-                        index: g.index,
-                        client_pid: g.client.as_ref().map(|c| c.pid),
-                        static_dns: g.dns.clone(),
-                        inherited_dns: g.inherited_dns.clone(),
-                        routing: g.routing.clone(),
-                        probe: g.latency.clone(),
+                    .filter_map(|g| {
+                        Some(ProbeTarget {
+                            ns: open_ns(g.index).ok()?,
+                            client_pid: g.client.as_ref().map(|c| c.pid),
+                            static_dns: g.dns.clone(),
+                            inherited_dns: g.inherited_dns.clone(),
+                            routing: g.routing.clone(),
+                            probe: g.latency.clone(),
+                        })
                     })
                     .collect();
                 for target in targets {
@@ -1700,7 +1750,7 @@ fn measure(t: ProbeTarget) {
         p.error = Some(msg!("no DNS server in the tunnel to measure"));
         return;
     };
-    let rtt = util::enter_netns(&ns_path(t.index)).and_then(|()| dns::round_trip(server, MARK, LATENCY_TIMEOUT));
+    let rtt = util::enter_netns(&t.ns).and_then(|()| dns::round_trip(server, MARK, LATENCY_TIMEOUT));
     let mut p = t.probe.lock().unwrap();
     if p.target != Some(server) {
         // Another server: an older sample would name the wrong one.
@@ -1734,30 +1784,48 @@ pub fn kick() -> Vec<String> {
     struct KickTarget {
         id: String,
         index: u32,
+        /// Its namespace ([`open_ns`]).
+        ns: File,
         depth: usize,
         vpn: &'static str,
         client: Option<Arc<ClientHandle>>,
         wg_eps: Vec<(String, String)>,
-        /// The gateway it goes through, its DNS and routing rules, to resolve endpoints there.
-        through: Option<(u32, dns::DnsConfig, Arc<Routing>)>,
+        /// Where its endpoints are resolved.
+        through: Through,
+    }
+    /// Who resolves the endpoints of a WireGuard gateway.
+    enum Through {
+        /// The VM's resolver, through the uplink.
+        Uplink,
+        /// The gateway it goes through: its namespace, DNS and routing rules.
+        Gateway(File, dns::DnsConfig, Arc<Routing>),
+        /// Nobody: the gateway it goes through is gone, and the uplink is not its way out.
+        Gone,
     }
     let mut gws: Vec<KickTarget> = {
         let st = gateways();
         st.map
             .iter()
             .filter(|(_, g)| g.up)
-            .map(|(id, g)| KickTarget {
-                id: id.clone(),
-                index: g.index,
-                depth: g.depth,
-                vpn: g.vpn,
-                client: g.client.clone(),
-                wg_eps: g.wg_endpoints.clone(),
-                through: g
-                    .parent
-                    .as_ref()
-                    .and_then(|p| st.map.get(p))
-                    .map(|p| (p.index, p.dns_config(), p.routing.clone())),
+            .filter_map(|(id, g)| {
+                let through = match g.parent.as_ref().map(|p| st.map.get(p).filter(|p| p.up)) {
+                    None => Through::Uplink,
+                    Some(Some(p)) => match open_ns(p.index) {
+                        Ok(ns) => Through::Gateway(ns, p.dns_config(), p.routing.clone()),
+                        Err(_) => Through::Gone,
+                    },
+                    Some(None) => Through::Gone,
+                };
+                Some(KickTarget {
+                    id: id.clone(),
+                    index: g.index,
+                    ns: open_ns(g.index).ok()?,
+                    depth: g.depth,
+                    vpn: g.vpn,
+                    client: g.client.clone(),
+                    wg_eps: g.wg_endpoints.clone(),
+                    through,
+                })
             })
             .collect()
     };
@@ -1768,6 +1836,7 @@ pub fn kick() -> Vec<String> {
         let KickTarget {
             id,
             index,
+            ns,
             depth: _,
             vpn,
             client,
@@ -1776,36 +1845,26 @@ pub fn kick() -> Vec<String> {
         } = t;
         let ok = match (vpn, client) {
             ("wireguard", _) => {
-                let ns = ns_name(index);
                 let a1 = link_addr(index, 1).to_string();
                 for (pk, hostport) in &wg_eps {
                     let resolved = match &through {
-                        Some((p, dns, routing)) => resolve_through(*p, dns, routing, hostport),
-                        None => wg::resolve_endpoint(hostport),
+                        Through::Uplink => wg::resolve_endpoint(hostport),
+                        Through::Gateway(parent, dns, routing) => resolve_through(parent, dns, routing, hostport),
+                        Through::Gone => continue,
                     };
                     if let Ok(addr) = resolved
                         && let IpAddr::V4(v4) = addr.ip()
                     {
-                        let _ = run(&[
-                            "ip",
-                            "-n",
+                        let dest = format!("{v4}/32");
+                        let _ = run_in_ns(&ns, &["ip", "route", "replace", &dest, "via", &a1, "dev", "eth0"], None);
+                        let _ = run_in_ns(
                             &ns,
-                            "route",
-                            "replace",
-                            &format!("{v4}/32"),
-                            "via",
-                            &a1,
-                            "dev",
-                            "eth0",
-                        ]);
-                        let _ = run_in(
-                            index,
                             &["wg", "set", "wg0", "peer", pk, "endpoint", &addr.to_string()],
                             None,
                         );
                     }
                 }
-                run_in(index, &["wg", "set", "wg0", "listen-port", "0"], None).is_ok()
+                run_in_ns(&ns, &["wg", "set", "wg0", "listen-port", "0"], None).is_ok()
             }
             ("openconnect", Some(c)) => c.signal(libc::SIGUSR2),
             ("openvpn", Some(c)) => c.signal(libc::SIGUSR1),
@@ -1854,14 +1913,14 @@ pub fn input(id: &str, text: &str) -> Result<(), String> {
 
 /// Opens a TCP connection to `host:port` from inside gateway `id`.
 pub fn connect(id: &str, host: &str, port: u16) -> Result<TcpStream, String> {
-    let (index, dns_cfg, log, routing, outside) = {
+    let (ns, dns_cfg, log, routing, outside) = {
         let st = gateways();
         let gw = st.map.get(id).ok_or_else(|| msg!("the gateway {id} doesn't exist"))?;
         if !gw.up {
             return Err(msg!("the gateway {id} is still being created"));
         }
         (
-            gw.index,
+            open_ns(gw.index)?,
             gw.dns_config(),
             gw.log.clone(),
             gw.routing.clone(),
@@ -1869,17 +1928,20 @@ pub fn connect(id: &str, host: &str, port: u16) -> Result<TcpStream, String> {
         )
     };
     let host = host.to_string();
-    let path = ns_path(index);
     // setns only affects the calling thread: do the work on a fresh one.
     let result = std::thread::spawn(move || -> Result<TcpStream, String> {
-        util::enter_netns(&path)?;
+        util::enter_netns(&ns)?;
+        drop(ns);
         let route = |name: &str| dns_route(name, &routing, &dns_cfg.servers, &outside);
         let addrs = dns::resolve_routed(&host, &dns_cfg.search, &route)?;
         let mut last = String::new();
         let until = std::time::Instant::now() + CONNECT_TIMEOUT;
         // Only what may leave: the tunnel's networks, or anything with `direct`.
+        // An IPv4-mapped address is dialed as the IPv4 one it is, so the mark
+        // it gets is the one of where it really goes.
         let mut addrs: Vec<(IpAddr, u32)> = addrs
             .into_iter()
+            .map(|ip| ip.to_canonical())
             .filter_map(|ip| match connect_mark(ip, &routing) {
                 Some(mark) => Some((ip, mark)),
                 None => {
@@ -1939,13 +2001,64 @@ mod tests {
 
     #[test]
     fn handshake_states() {
+        let state = |handshakes: &str| handshake_state(handshakes, 1000);
+        let connecting = ("connecting (no handshake)".to_string(), None);
+        assert_eq!(state("pk1\t0\n"), connecting);
+        assert_eq!(state("pk1\t0\npk2\t0\n"), connecting);
+        assert_eq!(state(""), connecting);
+        assert_eq!(state("pk1\t990\npk2\t950\n"), ("up".into(), Some(50)));
+        assert_eq!(state("pk1\t820\n"), ("up".into(), Some(180)));
         assert_eq!(
-            handshake_state("pk1\t0\n", 1000),
-            ("connecting (no handshake)".into(), None)
+            state("pk1\t819\n"),
+            ("down (last handshake 181 s ago)".into(), Some(181))
         );
-        assert_eq!(handshake_state("pk1\t990\npk2\t950\n", 1000), ("up".into(), Some(50)));
-        assert!(handshake_state("pk1\t500\n", 1000).0.starts_with("down"));
-        assert_eq!(handshake_state("", 1000), ("connecting (no handshake)".into(), None));
+        // A clock that is behind the handshake.
+        assert_eq!(state("pk1\t1005\n"), ("up".into(), Some(0)));
+    }
+
+    /// One peer that answers is enough; the others may be off, only connect
+    /// inwards, or have gone quiet.
+    #[test]
+    fn a_tunnel_is_up_with_one_recent_handshake() {
+        let state = |handshakes: &str| handshake_state(handshakes, 1000);
+        assert_eq!(state("pk1\t990\npk2\t0\n"), ("up".into(), None));
+        assert_eq!(state("pk1\t0\npk2\t990\npk3\t0\n"), ("up".into(), None));
+        // The age is the oldest one's: it tells the peer that went quiet.
+        assert_eq!(state("pk1\t990\npk2\t100\n"), ("up".into(), Some(900)));
+        // Down when every peer that ever answered has gone quiet, since the last one did.
+        assert_eq!(
+            state("pk1\t500\npk2\t100\n"),
+            ("down (last handshake 500 s ago)".into(), Some(900))
+        );
+        assert_eq!(
+            state("pk1\t0\npk2\t500\n"),
+            ("down (last handshake 500 s ago)".into(), None)
+        );
+    }
+
+    #[test]
+    fn wireguard_routes_have_no_host_bits() {
+        let nets: Vec<Net> = ["10.8.0.1/24", "192.168.50.7", "0.0.0.0/0", "fd00::1/64", "::/0"]
+            .iter()
+            .map(|n| Net::parse(n).unwrap())
+            .collect();
+        let routes = |v6| -> Vec<String> {
+            wireguard_routes(&nets, v6)
+                .iter()
+                .map(|(family, dest)| format!("{family} {dest}"))
+                .collect()
+        };
+        assert_eq!(routes(false), ["-4 10.8.0.0/24", "-4 192.168.50.7/32", "-4 default"]);
+        assert_eq!(
+            routes(true),
+            [
+                "-4 10.8.0.0/24",
+                "-4 192.168.50.7/32",
+                "-4 default",
+                "-6 fd00::/64",
+                "-6 default"
+            ]
+        );
     }
 
     #[test]
@@ -2050,6 +2163,12 @@ mod tests {
         assert_eq!(connect_mark(ip("127.0.0.1"), &closed), Some(MARK));
         assert_eq!(connect_mark(ip("::1"), &closed), Some(MARK));
         assert_eq!(connect_mark(ip("127.0.0.1"), &r), Some(MARK));
+        // An IPv4-mapped address goes where its IPv4 address goes.
+        assert_eq!(connect_mark(ip("::ffff:10.20.3.4"), &r), Some(MARK));
+        assert_eq!(connect_mark(ip("::ffff:93.184.216.34"), &r), Some(DIRECT_MARK));
+        assert_eq!(connect_mark(ip("::ffff:10.20.3.4"), &closed), Some(MARK));
+        assert_eq!(connect_mark(ip("::ffff:93.184.216.34"), &closed), None);
+        assert_eq!(connect_mark(ip("::ffff:127.0.0.1"), &closed), Some(MARK));
         assert_eq!(
             dns_route("example.com", &closed, &tunnel, &outside),
             (tunnel.clone(), MARK)

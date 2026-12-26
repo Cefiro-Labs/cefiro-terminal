@@ -53,7 +53,8 @@ const PADDING_Y: f32 = 12.0;
 const MIN_FONT_SIZE: f32 = 8.0;
 const MAX_FONT_SIZE: f32 = 36.0;
 const ZOOM_STEP: f32 = 1.0;
-/// Time the find bar may spend searching per frame (see `Search::refresh`).
+/// Time the find bar may spend searching per frame, and at once when the
+/// query changes (see `Search::refresh`).
 const SEARCH_FRAME_BUDGET: std::time::Duration = std::time::Duration::from_millis(4);
 /// Rows a soft-wrapped address is followed for, up and down from the pointer.
 const MAX_LINK_ROWS: i64 = 64;
@@ -279,6 +280,41 @@ impl FocusReport {
     }
 }
 
+/// The mouse buttons a program that tracks the mouse was told are down, in
+/// the order they were pressed: each one gets its own release, whichever
+/// goes up first.
+#[derive(Debug, Default)]
+struct ReportedButtons(Vec<MouseButton>);
+
+impl ReportedButtons {
+    fn press(&mut self, button: MouseButton) {
+        if !self.0.contains(&button) {
+            self.0.push(button);
+        }
+    }
+
+    /// Whether `button` was down for the program, which is then told.
+    fn release(&mut self, button: MouseButton) -> bool {
+        let held = self.0.len();
+        self.0.retain(|b| *b != button);
+        self.0.len() != held
+    }
+
+    /// The button a move is reported with: the first one still down.
+    fn first(&self) -> Option<MouseButton> {
+        self.0.first().copied()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// All of them, to release those whose release never came.
+    fn take(&mut self) -> Vec<MouseButton> {
+        std::mem::take(&mut self.0)
+    }
+}
+
 /// The part of [`PaneStatus`] that can change without new output, to emit
 /// [`TerminalEvent::StatusChanged`] once per change.
 #[derive(Clone, Debug, PartialEq)]
@@ -310,8 +346,8 @@ pub struct TerminalView {
     grid_origin: Point<Pixels>,
     grid_size_px: Size<Pixels>,
     metrics: Option<Metrics>,
-    /// Mouse button held down while reporting to the app (vim, htop...).
-    reporting_button: Option<MouseButton>,
+    /// Mouse buttons held down while reporting to the app (vim, htop...).
+    reporting_buttons: ReportedButtons,
     selecting: bool,
     /// When the selection being dragged last scrolled the pane.
     drag_scrolled: Option<std::time::Instant>,
@@ -342,6 +378,8 @@ pub struct TerminalView {
     search: Option<Search>,
     /// URL under the mouse while ⌘ is held.
     hover_link: Option<Link>,
+    /// Viewport cell (`row`, `col`) the pointer was on when it was looked up.
+    hover_cell: (usize, usize),
     /// Context menu position, while open.
     menu: Option<Point<Pixels>>,
     /// Remote desktop: last uploaded frame and where it was drawn.
@@ -1246,7 +1284,7 @@ impl TerminalView {
             Some(Launch::Proxmox(t)) if t.mode == crate::proxmox::ProxmoxMode::Server => {
                 let target = t.clone();
                 let link = session.link.clone();
-                let view = cx.new(|cx| crate::proxmox_view::ProxmoxView::new(target, link, window, cx));
+                let view = cx.new(|cx| crate::proxmox_view::ProxmoxView::new(target, link, focus.clone(), window, cx));
                 let sub = cx.subscribe(&view, |_, _, ev: &crate::proxmox_view::ProxmoxViewEvent, cx| match ev {
                     crate::proxmox_view::ProxmoxViewEvent::OpenMachine { target, in_split } => {
                         let title = Some(target.label());
@@ -1269,7 +1307,7 @@ impl TerminalView {
             Some(Launch::TrueNas(t)) if t.mode == crate::truenas::TrueNasMode::Server => {
                 let target = t.clone();
                 let link = session.link.clone();
-                let view = cx.new(|cx| crate::truenas_view::TrueNasView::new(target, link, window, cx));
+                let view = cx.new(|cx| crate::truenas_view::TrueNasView::new(target, link, focus.clone(), window, cx));
                 let sub = cx.subscribe(&view, |_, _, ev: &crate::truenas_view::TrueNasViewEvent, cx| match ev {
                     crate::truenas_view::TrueNasViewEvent::OpenMachine { target, in_split } => {
                         let title = Some(target.label());
@@ -1308,7 +1346,7 @@ impl TerminalView {
             grid_origin: Point::default(),
             grid_size_px: Size::default(),
             metrics: None,
-            reporting_button: None,
+            reporting_buttons: ReportedButtons::default(),
             selecting: false,
             drag_scrolled: None,
             sel_anchor: None,
@@ -1324,6 +1362,7 @@ impl TerminalView {
             sel_click: None,
             search: None,
             hover_link: None,
+            hover_cell: (0, 0),
             menu: None,
             video: None,
             picture: None,
@@ -1838,9 +1877,11 @@ impl TerminalView {
     /// Paste the clipboard through the confirmation card, whatever it holds
     /// (a plain ⌘V only asks for multi-line or unsafe text). Does nothing on
     /// a remote desktop, nor (saying why) in read-only mode or while the
-    /// link is down.
+    /// link is down. A card that is already open stays as it is: it is the
+    /// one being answered, and with it open this pane is no destination for
+    /// its broadcast group, which asking for the others would stop.
     pub fn paste_with_preview(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.active_remote().is_some() || self.paste_blocked(cx) {
+        if self.active_remote().is_some() || self.pending_paste.is_some() || self.paste_blocked(cx) {
             return;
         }
         let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) else {
@@ -2202,6 +2243,7 @@ impl TerminalView {
             self.show_clipboard_notice(ClipboardNotice::TooLong, cx);
             return;
         }
+        self.release_remote_alt(r);
         Self::send_remote(r, RemoteInput::TypeText(t));
         cx.notify();
     }
@@ -2380,30 +2422,12 @@ impl TerminalView {
                 cx.stop_propagation();
                 return;
             }
-            Self::send_remote(
-                r,
-                RemoteInput::Modifier {
-                    which: Mod::Control,
-                    down: true,
-                },
-            );
-            for down in [true, false] {
-                Self::send_remote(
-                    r,
-                    RemoteInput::Key {
-                        key: keyboard::key_with_shift(&k.key, m.shift),
-                        code,
-                        down,
-                    },
-                );
+            // With the real ⌃ held too, the desktop's Ctrl is already down
+            // and stays down afterwards.
+            let key = keyboard::key_with_shift(&k.key, m.shift);
+            for input in self.remote_held.chord(&[Mod::Control], &key, code) {
+                Self::send_remote(r, input);
             }
-            Self::send_remote(
-                r,
-                RemoteInput::Modifier {
-                    which: Mod::Control,
-                    down: false,
-                },
-            );
             cx.stop_propagation();
             return;
         }
@@ -2415,30 +2439,9 @@ impl TerminalView {
                 if let Some(t) = cx.read_from_clipboard().and_then(|c| c.text()) {
                     if r.clipboard_sync.load(std::sync::atomic::Ordering::Relaxed) {
                         Self::send_remote(r, RemoteInput::Clipboard(t.to_string()));
-                        Self::send_remote(
-                            r,
-                            RemoteInput::Modifier {
-                                which: Mod::Control,
-                                down: true,
-                            },
-                        );
-                        for down in [true, false] {
-                            Self::send_remote(
-                                r,
-                                RemoteInput::Key {
-                                    key: "v".into(),
-                                    code,
-                                    down,
-                                },
-                            );
+                        for input in self.remote_held.chord(&[Mod::Control], "v", code) {
+                            Self::send_remote(r, input);
                         }
-                        Self::send_remote(
-                            r,
-                            RemoteInput::Modifier {
-                                which: Mod::Control,
-                                down: false,
-                            },
-                        );
                     } else {
                         self.type_clipboard_to_remote(r, cx);
                     }
@@ -2458,6 +2461,9 @@ impl TerminalView {
                 Self::send_remote(r, input);
             }
         }
+        if !m.alt {
+            self.release_remote_alt(r);
+        }
         if with_latched {
             self.chord_held = true;
             self.send_chord(r, &k.key, code, m.alt, window, cx);
@@ -2465,18 +2471,25 @@ impl TerminalView {
             return;
         }
         let key = keyboard::key_with_shift(&k.key, m.shift);
-        if m.alt {
-            let alt = |down| Self::send_remote(r, RemoteInput::Modifier { which: Mod::Alt, down });
-            alt(true);
-            for down in [true, false] {
-                let key = key.clone();
-                Self::send_remote(r, RemoteInput::Key { key, code, down });
-            }
-            alt(false);
-        } else {
-            Self::send_remote(r, self.remote_held.press(key, code));
+        // Alt goes down with the first key ⌥ is held for and stays down
+        // until ⌥ is let go (`remote_modifiers`): let go after each key,
+        // Alt+Tab could not walk the window switcher.
+        if m.alt
+            && let Some(alt) = self.remote_held.set_alt(true)
+        {
+            Self::send_remote(r, alt);
         }
+        Self::send_remote(r, self.remote_held.press(key, code));
         cx.stop_propagation();
+    }
+
+    /// Let go of the desktop's Alt, held since a key pressed with ⌥: ⌥ went
+    /// up, or what comes next is text, which is never typed with Alt down
+    /// (⌥ on its own writes symbols such as @).
+    fn release_remote_alt(&mut self, r: &Remote) {
+        if let Some(up) = self.remote_held.set_alt(false) {
+            Self::send_remote(r, up);
+        }
     }
 
     /// Forget a composition (an accent waiting for its letter, an input
@@ -2738,14 +2751,18 @@ impl TerminalView {
         }
     }
 
-    /// Shift and Ctrl follow the local keys (Alt only around special keys,
-    /// so ⌥-typed symbols like @ arrive as text); not while only watching.
+    /// Shift and Ctrl follow the local keys; not while only watching. Alt
+    /// only goes down with a key that takes it (`remote_key`), so ⌥-typed
+    /// symbols like @ arrive as text, and comes up here, when ⌥ does.
     fn remote_modifiers(&mut self, m: Modifiers, r: &Remote) {
         if r.view_only.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
         for input in self.remote_held.set_modifiers(m.shift, m.control) {
             Self::send_remote(r, input);
+        }
+        if !m.alt {
+            self.release_remote_alt(r);
         }
         // macOS doesn't say which keys are released while ⌘ is down.
         if m.platform {
@@ -2849,6 +2866,14 @@ impl TerminalView {
         s.has_needle = !text.is_empty();
         s.engine.set_needle(text);
         if s.has_needle {
+            // A first look now, before the bar is laid out: a short history
+            // is searched whole in it, and a long one is known to be still
+            // going. Without it nothing has been searched yet, which the bar
+            // would show as "No results" until the next frame.
+            {
+                let term = self.session.term.lock().unwrap_or_else(|e| e.into_inner());
+                s.searching = s.engine.refresh(&term, SEARCH_FRAME_BUDGET).searching;
+            }
             self.search_step(true);
             if let Some(s) = self.search.as_mut() {
                 s.pending_jump = Some(0);
@@ -3881,7 +3906,7 @@ impl TerminalView {
         let raw_x = f32::from(pos.x - self.grid_origin.x).max(0.0);
         let raw_y = f32::from(pos.y - self.grid_origin.y).max(0.0);
         let grid = self.session.size();
-        let any_pressed = self.reporting_button.is_some();
+        let any_pressed = !self.reporting_buttons.is_empty();
         let encoded = {
             let t = self.session.term.lock().unwrap_or_else(|e| e.into_inner());
             let sgr_pixels = t.mode(sys::ghostty_mode_new(1016, false));
@@ -3982,7 +4007,7 @@ impl TerminalView {
         }
         if self.wants_mouse(&ev.modifiers) {
             if let Some(btn) = Self::ghostty_button(ev.button) {
-                self.reporting_button = Some(ev.button);
+                self.reporting_buttons.press(ev.button);
                 self.mouse_encoder.reset();
                 self.report_mouse_event(sys::GHOSTTY_MOUSE_ACTION_PRESS, Some(btn), ev.position, &ev.modifiers);
             }
@@ -4052,6 +4077,7 @@ impl TerminalView {
             return;
         };
         let link = if ev.modifiers.platform && ev.pressed_button.is_none() {
+            self.hover_cell = (row, col);
             self.link_at(row, col)
         } else {
             None
@@ -4060,7 +4086,14 @@ impl TerminalView {
             self.hover_link = link;
             cx.notify();
         }
-        if let Some(button) = self.reporting_button {
+        if ev.pressed_button.is_none() {
+            // Released where nobody said so: the program still gets it.
+            for button in self.reporting_buttons.take() {
+                let btn = Self::ghostty_button(button);
+                self.report_mouse_event(sys::GHOSTTY_MOUSE_ACTION_RELEASE, btn, ev.position, &ev.modifiers);
+            }
+        }
+        if let Some(button) = self.reporting_buttons.first() {
             let btn = Self::ghostty_button(button);
             self.report_mouse_event(sys::GHOSTTY_MOUSE_ACTION_MOTION, btn, ev.position, &ev.modifiers);
             return;
@@ -4174,8 +4207,12 @@ impl TerminalView {
                     Self::offer_clipboard(&r, cx);
                     if let Some((x, y)) = self.remote_point_opt(&r, ev.position, true) {
                         self.remote_held.pointer = Some((x, y));
+                        // An Alt already down there (⌥ held since a key) stays down.
+                        let alt_held = self.remote_held.holds(Mod::Alt);
                         for input in crate::remote::alt_click(x, y, self.remote_held.buttons) {
-                            Self::send_remote(&r, input);
+                            if !(alt_held && matches!(input, RemoteInput::Modifier { .. })) {
+                                Self::send_remote(&r, input);
+                            }
                         }
                     }
                 }
@@ -4207,10 +4244,8 @@ impl TerminalView {
             }
             return;
         }
-        if self.reporting_button == Some(ev.button)
-            && let Some(button) = self.reporting_button.take()
-        {
-            if let Some(btn) = Self::ghostty_button(button) {
+        if self.reporting_buttons.release(ev.button) {
+            if let Some(btn) = Self::ghostty_button(ev.button) {
                 self.report_mouse_event(sys::GHOSTTY_MOUSE_ACTION_RELEASE, Some(btn), ev.position, &ev.modifiers);
             }
             return;
@@ -4378,7 +4413,10 @@ impl EntityInputHandler for TerminalView {
         self.marked = None;
         if !text.is_empty() {
             match self.active_remote() {
-                Some(r) => Self::send_remote(&r, RemoteInput::Text(text.to_string())),
+                Some(r) => {
+                    self.release_remote_alt(&r);
+                    Self::send_remote(&r, RemoteInput::Text(text.to_string()));
+                }
                 None if !self.read_only && self.pending_paste.is_none() => {
                     self.hide_mouse_while_typing(cx);
                     for peer in self.broadcast_peers(cx) {
@@ -4552,16 +4590,20 @@ fn format_paste_preview(text: &str) -> String {
                 out.push('\n');
                 chars += 1;
             }
-            '\x1b' => {
-                out.push_str("^[");
-                chars += 2;
-            }
-            c if c.is_control() && c != '\t' => {
+            // Caret notation: ^@ to ^_ (ESC is ^[), and ^? for DEL. A tab is
+            // shown as it is.
+            '\0'..='\x08' | '\x0b'..='\x1f' => {
                 out.push('^');
-                out.push((b'@' + (c as u8 & 0x1f)) as char);
+                out.push((b'@' + ch as u8) as char);
                 chars += 2;
             }
-            c if hidden => {
+            '\x7f' => {
+                out.push_str("^?");
+                chars += 2;
+            }
+            // The C1 controls (U+0080 to U+009F) have no caret name: by
+            // their code, like what is hidden.
+            c if hidden || (c.is_control() && c != '\t') => {
                 let code = format!("\\u{{{:04X}}}", c as u32);
                 chars += code.len();
                 out.push_str(&code);
@@ -4879,7 +4921,10 @@ impl TerminalView {
         if revision != self.hover_revision {
             self.hover_revision = revision;
             if let Some(old) = self.hover_link.take() {
-                self.hover_link = old.spans.first().and_then(|s| self.link_at(s.row, s.start));
+                // What is under the pointer now: the screen may have moved
+                // the link it was on elsewhere, and put another in its place.
+                let (row, col) = self.hover_cell;
+                self.hover_link = self.link_at(row, col);
                 if self.hover_link.as_ref() != Some(&old) {
                     self.redraw_in(std::time::Duration::ZERO, cx);
                 }
@@ -5559,10 +5604,12 @@ impl Render for TerminalView {
         {
             self.remote_hovered = false;
             self.remote_toolbar_hovered = false;
-            self.remote_over_video = false;
             self.ocr_mode = false;
             self.ocr_drag = None;
-            crate::remote::restore_local_cursor();
+            // Only the pointer this pane hid: another desktop may be hiding it now.
+            if std::mem::take(&mut self.remote_over_video) {
+                crate::remote::restore_local_cursor();
+            }
         }
         let th = self.session.terminal.theme();
         let own_theme = !self.session.terminal.theme.is_empty();
@@ -6081,12 +6128,14 @@ impl TerminalView {
         let ocr_active = self.ocr_active();
         let mouse = window.mouse_position();
         let over_video = self.wants_hidden_remote_cursor(&r, mouse, window.is_window_active());
-        self.remote_over_video = over_video;
+        // The Mac's pointer is one for all the panes: this one shows it again
+        // only if it was the one that hid it, not when it is over another desktop.
         if over_video {
             crate::remote::hide_local_cursor();
-        } else {
+        } else if self.remote_over_video {
             crate::remote::restore_local_cursor();
         }
+        self.remote_over_video = over_video;
         let accent = to_hsla(th.accent);
         let muted = to_hsla(th.muted);
         // Pane width of the last frame: narrow panes leave out the shortcut
@@ -6752,6 +6801,19 @@ mod tests {
         assert!(link.contains(0, 7) && !link.contains(0, 8) && !link.contains(1, 0));
     }
 
+    /// The screen moves under a still pointer: the link to show is the one at
+    /// the pointer's cell now, not whatever is where the old one started.
+    #[test]
+    fn a_still_pointer_gets_the_link_now_under_it() {
+        let (a, b) = ("https://a.example/one/long/path/x", "https://b.example/");
+        let s = screen(40, 3, &format!("see {a}\r\ngo  {b} and more\r\n"));
+        // The pointer stays on row 0, column 30.
+        assert_eq!(link_on(&s, 0, 30), Some((a.into(), vec![(0, 4, 37)])));
+        s.write_to_screen("\r\n");
+        assert_eq!(link_on(&s, 0, 30), None);
+        assert_eq!(link_on(&s, 0, 4), Some((b.into(), vec![(0, 4, 22)])));
+    }
+
     /// Text that never ends is neither read whole nor opened cut short.
     #[test]
     fn endless_links_are_refused() {
@@ -6833,6 +6895,28 @@ mod tests {
         assert!(f.due(true, 2, true));
         assert!(!f.due(false, 2, true));
         assert!(f.due(true, 2, true));
+    }
+
+    /// Left, then right, and left goes up first: each button is released by
+    /// itself, and moves are reported with the first one still down.
+    #[test]
+    fn each_reported_button_is_released() {
+        use gpui::MouseButton::{Left, Middle, Right};
+        let mut held = super::ReportedButtons::default();
+        assert!(held.is_empty() && held.first().is_none());
+        held.press(Left);
+        held.press(Right);
+        held.press(Left);
+        assert_eq!(held.first(), Some(Left));
+        assert!(held.release(Left));
+        assert!(!held.release(Left) && !held.release(Middle));
+        assert_eq!(held.first(), Some(Right));
+        assert!(held.release(Right) && held.is_empty());
+        // Those whose release never came.
+        held.press(Middle);
+        held.press(Left);
+        assert_eq!(held.take(), [Middle, Left]);
+        assert!(held.is_empty());
     }
 
     #[test]
@@ -7066,6 +7150,25 @@ mod tests {
         assert_eq!(cur3[0].row, 2);
     }
 
+    /// A new query is looked at once before the bar is drawn (`set_query`).
+    /// Setting it only searches the last lines: with its matches far up the
+    /// history nothing is found until then, which is not the same as no
+    /// results, and after it the newest match is there to select.
+    #[test]
+    fn a_new_search_is_looked_at_before_it_is_shown() {
+        let s = screen(80, 3, "");
+        s.term.lock().unwrap().set_scrollback_lines(10_000);
+        s.write_to_screen(format!("uno error\r\n{}", "x\r\n".repeat(4000)));
+        let mut search = VtSearch::new(s.term.clone());
+        search.set_needle("error");
+        search.select_next();
+        assert_eq!((search.total_matches(), search.selected_index()), (0, None));
+        let first = search.refresh(&s.term.lock().unwrap(), std::time::Duration::from_secs(5));
+        assert!(!first.searching);
+        assert!(search.select_next());
+        assert_eq!((search.total_matches(), search.selected_index()), (1, Some(0)));
+    }
+
     #[test]
     fn home_is_abbreviated() {
         let home = std::path::Path::new("/Users/ana");
@@ -7149,5 +7252,22 @@ mod tests {
         let preview = format_paste_preview(many);
         assert!(preview.ends_with('…'));
         assert_eq!(preview.lines().count(), 6);
+    }
+
+    /// Control characters by the name each one has: DEL is ^?, not the ^_ of
+    /// another, and a C1 control is its code, not the name of a C0 one.
+    #[test]
+    fn paste_preview_names_control_characters() {
+        for (text, shown) in [
+            ("a\x7fb", "a^?b"),
+            ("\0\x03\x1f", "^@^C^_"),
+            ("\x1b[2J", "^[[2J"),
+            ("\u{9b}201~", "\\u{009B}201~"),
+            ("\u{80}\u{85}\u{9f}", "\\u{0080}\\u{0085}\\u{009F}"),
+            ("a\tb", "a\tb"),
+            ("a\rb\r\nc", "a^M\nb\nc"),
+        ] {
+            assert_eq!(format_paste_preview(text), shown, "{text:?}");
+        }
     }
 }

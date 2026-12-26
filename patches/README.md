@@ -43,8 +43,14 @@ integration test and dev-dependencies) changes:
   limits of their own.
 - `src/codec/raw.rs`, `src/codec/tight.rs`: rectangles are decoded and handed over in bands of up to 1 Mpx
   (4 MiB), so a full-screen update of a large desktop doesn't need a buffer of its size.
+- `src/client/connection.rs` (`write_message`): a write to a server that takes nothing for 30 seconds ends the
+  connection, as `VncError::Stalled` in the network task and `VncEvent::Stalled` for the application
+  (`src/error.rs`, `src/event.rs`, `src/client/connection/output.rs`). Before, it waited for good.
+- `src/codec/trle.rs` (removed) and `VncEncoding::Trle`: the TRLE decoder read ZRLE's framing (a length
+  first, tiles of 64 pixels), which TRLE doesn't have (RFC 6143 §7.7.5: tiles of 16 pixels, no length). The
+  app never asked for TRLE; now it can't be asked for, and a rectangle in it is refused like any unknown one.
 
-The crate's own unit tests (63, including those of `clipboard.rs`) pass with
+The crate's own unit tests (66, including those of `clipboard.rs`) pass with
 `cargo test --offline --lib` run inside `patches/vnc-rs` (with a copy of the root
 `Cargo.lock`, removed afterwards). Remove the patch once a release reads and writes
 Latin-1, has the Extended Clipboard and takes desktops of that size.
@@ -67,9 +73,24 @@ in OpenSSH:
   reader that is dropped counts as having taken everything.
 - `src/client/mod.rs`, `src/client/encrypted.rs`, `src/session.rs`: the window is granted
   for what has been read (`grant_read_window`), and the loop never waits for a queue
-  (`deliver`): a server that respects the window can't fill it, and one that doesn't only
-  loses that channel. The default `channel_buffer_size` is larger, since it no longer bounds memory.
+  (`deliver`). The default `channel_buffer_size` is larger (65536 messages), since it no
+  longer bounds memory: the window does.
+- `src/lib_inner.rs`: `Error::WindowOverrun`, for the second case below.
 - `src/server/`: only the new argument of `Channel::new`; servers work as before.
+
+What a server that doesn't keep to this gets:
+
+- One that fills the queue of a channel nobody reads while staying inside the window (65536
+  messages in 2 MiB: under 32 bytes each) loses that channel. `deliver` closes it, and its
+  reader gets what was queued and then `None` instead of a `Close`. For a shell the app
+  tells this from the shell ending (`End::Dropped` in `src/ssh.rs`) and says so in the tab,
+  which offers to reconnect instead of closing; a forward or an SFTP transfer on such a
+  channel sees its stream end.
+- One that ignores the window loses the whole connection, not only the channel. A little
+  over is kept (`use_read_window`), but once a channel has received a full window more than
+  it was granted the loop ends with `Error::WindowOverrun`, because nothing else bounds what
+  such a server can make the app hold. Every tab on that connection shows that it was lost
+  and offers to reconnect; the one that opened it also says why.
 
 What it costs: up to a window (2 MiB) waits in memory for each channel that isn't read.
 The test is `a_stalled_forward_does_not_freeze_the_connection` in `src/ssh_tests.rs`.

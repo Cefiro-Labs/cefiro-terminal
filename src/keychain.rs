@@ -13,6 +13,11 @@
 //! never writes into a slot that a concurrent save is retiring. A read that
 //! misses resolves the slot again, in case a save moved it meanwhile.
 //!
+//! A tab outlives changes to the profile it was opened from, so a backend
+//! that signs in for a tab uses the `_for` functions ([`try_get_for`]): they
+//! touch the profile's secret only while the catalogue still keeps it for
+//! what the tab connects to.
+//!
 //! Tests never touch the user's Keychain: under `cfg(test)` the item
 //! operations go to an in-memory store ([`mock`]) that can also simulate a
 //! locked Keychain, a denied prompt or a failed write.
@@ -273,6 +278,63 @@ pub fn forget(id: &str) {
     }
 }
 
+/// The item that holds `id` now, if `still` says that the catalogue, as it is
+/// now, keeps it for what the caller connects to. For a caller that holds
+/// the catalogue lock.
+fn slot_if(id: &str, still: impl FnOnce(&crate::profiles::Store) -> bool) -> Result<Option<String>, String> {
+    let store = crate::profiles::Store::load()?;
+    Ok(still(&store).then(|| slot(id, store.credential_slots.get(id))))
+}
+
+/// The secret `id` of a saved profile, for a tab opened from it. The tab
+/// outlives changes to its profile: by the time it signs in (again), the
+/// profile may be gone, or point at another server or user. `still` is asked,
+/// with the catalogue as it is now and under its lock, whether the profile
+/// still keeps this secret for what the tab connects to; if not there is
+/// none, so the password saved for one server is never sent to another.
+pub fn try_get_for(id: &str, still: impl Fn(&crate::profiles::Store) -> bool) -> Result<Option<String>, String> {
+    let resolve = || {
+        let _guard = crate::profiles::writer_lock();
+        slot_if(id, &still)
+    };
+    // The item is read by the name it had while `still` held: an edit that
+    // changes what the profile points at retires that item.
+    let Some(first) = resolve()? else { return Ok(None) };
+    if let Some(bytes) = items::get(&first).map_err(read_error)? {
+        return decode(bytes).map(Some);
+    }
+    // As in `try_get`: a save may have published a new revision meanwhile.
+    match resolve()? {
+        Some(now) if now != first => items::get(&now).map_err(read_error)?.map(decode).transpose(),
+        _ => Ok(None),
+    }
+}
+
+/// Save a secret typed in a tab as `id`, once the server took it, unless the
+/// profile no longer keeps it for that destination (see [`try_get_for`]): it
+/// would be saved for another server, or for a profile that is gone, whose
+/// item nothing would ever delete. `Ok(false)` when it wasn't saved.
+pub fn try_set_for(
+    id: &str,
+    password: &str,
+    still: impl FnOnce(&crate::profiles::Store) -> bool,
+) -> Result<bool, String> {
+    let _guard = crate::profiles::writer_lock();
+    match slot_if(id, still)? {
+        Some(slot) => write_slot(&slot, password).map(|()| true),
+        None => Ok(false),
+    }
+}
+
+/// Delete the secret `id` that the server of a tab refused, unless it is no
+/// longer the one kept for that destination (see [`try_get_for`]).
+pub fn forget_for(id: &str, still: impl FnOnce(&crate::profiles::Store) -> bool) {
+    let _guard = crate::profiles::writer_lock();
+    if let Ok(Some(slot)) = slot_if(id, still) {
+        remove_slot(&slot);
+    }
+}
+
 /// Delete the item `slot`; a missing item is not an error.
 pub fn try_remove_slot(slot: &str) -> Result<(), String> {
     items::delete(slot).map_err(write_error)
@@ -308,6 +370,80 @@ mod tests {
         );
         forget(&id);
         assert_eq!(try_get(&id), Ok(None));
+    }
+
+    /// What a tab does with its profile's secret depends on the catalogue
+    /// as it is at that moment, and goes to the item the catalogue names.
+    #[test]
+    fn a_tab_uses_a_secret_only_while_the_catalogue_keeps_it_for_it() {
+        use crate::profiles::{Profile, Store};
+        let _dir = crate::profiles::test_dir::fresh("kc-for");
+        let mut profile = Profile::new_ssh(None, "web.example");
+        let id = profile.id.clone();
+        profile.name = "Web".into();
+        Store::edit(|s| {
+            s.upsert(profile);
+            Ok(())
+        })
+        .unwrap();
+        let here = |store: &Store| store.profiles.iter().any(|p| p.id == id && p.name == "Web");
+        let elsewhere = |_: &Store| false;
+
+        // Nothing saved yet; then saved, in the item the catalogue names.
+        assert_eq!(try_get_for(&id, here), Ok(None));
+        assert_eq!(try_set_for(&id, "synthetic-1", here), Ok(true));
+        assert_eq!(mock::items(&id).len(), 1);
+        assert_eq!(try_get_for(&id, here).unwrap().as_deref(), Some("synthetic-1"));
+        Store::edit_credentials(|_, changes| {
+            changes.insert(id.clone(), Some("synthetic-2".into()));
+            Ok(())
+        })
+        .unwrap();
+        let slot = account(&id).unwrap();
+        assert_ne!(slot, id, "a revision of its own");
+        assert_eq!(try_get_for(&id, here).unwrap().as_deref(), Some("synthetic-2"));
+        assert_eq!(try_set_for(&id, "synthetic-3", here), Ok(true));
+        assert_eq!(mock::items(&id), [(slot.clone(), "synthetic-3".to_string())].into());
+
+        // The profile no longer keeps it for that tab: as if there were none,
+        // and what is saved stays as it is.
+        assert_eq!(try_get_for(&id, elsewhere), Ok(None));
+        assert_eq!(try_set_for(&id, "typed-for-another", elsewhere), Ok(false));
+        forget_for(&id, elsewhere);
+        assert_eq!(mock::items(&id), [(slot.clone(), "synthetic-3".to_string())].into());
+        // The check sees the catalogue as it is now.
+        Store::edit(|s| {
+            s.profiles[0].name = "Other".into();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(try_set_for(&id, "typed-for-another", here), Ok(false));
+        assert_eq!(try_get_for(&id, here), Ok(None));
+        // A profile that is gone gets no item nobody would ever delete.
+        Store::edit(|s| {
+            s.profiles.clear();
+            Ok(())
+        })
+        .unwrap();
+        assert!(mock::items(&id).is_empty(), "its secret went with it");
+        assert_eq!(try_set_for(&id, "typed-for-nobody", here), Ok(false));
+        assert!(mock::items(&id).is_empty());
+
+        // A refused password is forgotten while it is still the one kept.
+        let again = Profile::new_ssh(None, "db.example");
+        let id = again.id.clone();
+        Store::edit(|s| {
+            s.upsert(again);
+            Ok(())
+        })
+        .unwrap();
+        let kept = |store: &Store| store.profiles.iter().any(|p| p.id == id);
+        assert_eq!(try_set_for(&id, "synthetic-4", kept), Ok(true));
+        mock::fail(&id, mock::Op::Get, -25308);
+        assert!(try_get_for(&id, kept).unwrap_err().contains("locked"));
+        mock::heal(&id);
+        forget_for(&id, kept);
+        assert!(mock::items(&id).is_empty());
     }
 
     /// Only against the real Keychain, with a synthetic service and account

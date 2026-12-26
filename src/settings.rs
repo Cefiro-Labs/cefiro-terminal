@@ -1,7 +1,18 @@
 //! User settings (~/.config/cefiro-terminal/settings.toml), applied live.
+//!
+//! The file is the user's, and these rules keep it so:
+//!
+//! - A file that can't be used as it is (unreadable, not TOML, or with values
+//!   of the wrong kind) is never written over before it is kept as
+//!   `settings.toml.invalid`. The values that are understood are still used,
+//!   and the Settings window says what happened ([`file_issue`]).
+//! - The file is read at launch, and again before a save when someone else
+//!   has changed it since (another copy of the app, an edit by hand): then
+//!   only the settings changed here are written over what it says.
 
-use std::path::PathBuf;
-use std::sync::{LazyLock, RwLock};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{LazyLock, Mutex, MutexGuard, RwLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -48,9 +59,12 @@ impl FontWeightChoice {
     }
 }
 
-/// True if Apple's system SF Mono font file exists on this Mac.
+/// True if Apple's system SF Mono font file exists on this Mac. Looked up
+/// once: the file comes with macOS, on its read-only system volume, so it
+/// can't appear or go away while the app runs.
 pub fn has_sf_mono() -> bool {
-    std::path::Path::new("/System/Library/Fonts/SFNSMono.ttf").exists()
+    static FOUND: LazyLock<bool> = LazyLock::new(|| Path::new("/System/Library/Fonts/SFNSMono.ttf").exists());
+    *FOUND
 }
 
 /// Map friendly display font names (like `"SF Mono"`) to their CoreText family name.
@@ -319,50 +333,276 @@ pub fn get() -> Settings {
     SETTINGS.read().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
-static SETTINGS_LOCK: LazyLock<std::sync::Mutex<()>> = LazyLock::new(|| std::sync::Mutex::new(()));
-static READ_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SETTINGS_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+/// The file on disk was neither read nor copied: it is moved aside before
+/// anything is written in its place ([`way_is_clear`]).
+static UNREAD: AtomicBool = AtomicBool::new(false);
+/// Moving that file aside failed, so the changes are not being saved.
+static REFUSED: AtomicBool = AtomicBool::new(false);
+static FILE_ISSUE: Mutex<Option<FileIssue>> = Mutex::new(None);
+
+/// A `settings.toml` that could not be used as it was at launch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileIssue {
+    /// The settings whose value was not understood: they use their defaults.
+    /// Empty when nothing of the file could be used.
+    pub ignored: Vec<String>,
+    /// The file could be neither copied nor moved aside, so it is not written
+    /// over: the changes made in this run are not saved.
+    pub unsaved: bool,
+}
+
+/// What was wrong with `settings.toml` at launch, if anything, for the
+/// Settings window to say.
+pub fn file_issue() -> Option<FileIssue> {
+    let mut issue = FILE_ISSUE.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
+    issue.unsaved = UNREAD.load(Ordering::Relaxed) && REFUSED.load(Ordering::Relaxed);
+    Some(issue)
+}
+
+/// What a settings file gave.
+#[derive(Debug, PartialEq)]
+struct FileRead {
+    /// Its settings, as far as they were understood. `None` when there is no
+    /// file, or nothing of it could be used.
+    settings: Option<Settings>,
+    /// Why the file can't be used as it is, when it can't.
+    problem: Option<String>,
+    /// The settings left out because their value was not understood.
+    ignored: Vec<String>,
+}
+
+fn read_file(file: &Path) -> FileRead {
+    let read = |settings, problem| FileRead {
+        settings,
+        problem,
+        ignored: Vec::new(),
+    };
+    let bytes = match std::fs::read(file) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return read(None, None),
+        Err(e) => return read(None, Some(e.to_string())),
+    };
+    let Ok(text) = String::from_utf8(bytes) else {
+        return read(None, Some("it is not UTF-8 text".into()));
+    };
+    let why = match toml::from_str(&text) {
+        Ok(settings) => return read(Some(settings), None),
+        Err(e) => e.to_string(),
+    };
+    match toml::from_str(&text).ok().and_then(salvage) {
+        Some((settings, ignored)) if ignored.is_empty() => read(Some(settings), None),
+        Some((settings, ignored)) => FileRead {
+            settings: Some(settings),
+            problem: Some(why),
+            ignored,
+        },
+        None => read(None, Some(why)),
+    }
+}
+
+/// The settings of a file in which some values are not of the kind expected
+/// (an edit by hand, a value written by a newer version): each of those is
+/// left at its default and named, so that it doesn't cost all the others.
+fn salvage(mut table: toml::Table) -> Option<(Settings, Vec<String>)> {
+    let mut ignored = Vec::new();
+    table.retain(|key, value| {
+        let alone: toml::Table = [(key.to_string(), value.clone())].into_iter().collect();
+        let understood = alone.try_into::<Settings>().is_ok();
+        if !understood {
+            ignored.push(key.to_string());
+        }
+        understood
+    });
+    ignored.sort();
+    Some((table.try_into().ok()?, ignored))
+}
+
+/// Where a settings file that could not be used as it was is kept.
+fn invalid_path(file: &Path) -> PathBuf {
+    let mut p = file.as_os_str().to_owned();
+    p.push(".invalid");
+    p.into()
+}
+
+/// Copy a file to `<file>.invalid`, as it is.
+fn copy_aside(file: &Path) -> bool {
+    std::fs::copy(file, invalid_path(file)).is_ok()
+}
+
+/// Keep a file that can't be used as it is (`why`) before the next change
+/// writes it again, so that an edit by hand is not lost: a copy now or, if
+/// that can't be made, the file itself moved aside before the first save.
+fn keep_invalid(file: &Path, ignored: &[String], why: &str) {
+    let keep = invalid_path(file);
+    let kept = copy_aside(file);
+    UNREAD.store(!kept, Ordering::Relaxed);
+    if ignored.is_empty() {
+        eprintln!("cefiro-terminal: could not read {} ({why})", file.display());
+    } else {
+        eprintln!(
+            "cefiro-terminal: {}: values not understood, their defaults are used: {} ({why})",
+            file.display(),
+            ignored.join(", ")
+        );
+    }
+    if kept {
+        eprintln!("cefiro-terminal: kept at {}", keep.display());
+    } else {
+        eprintln!(
+            "cefiro-terminal: it moves to {} before settings are saved",
+            keep.display()
+        );
+    }
+}
+
+/// Move a file that could not be read to `<file>.invalid`. `true` when it is
+/// no longer in the way of a save.
+fn move_aside(file: &Path) -> bool {
+    match std::fs::rename(file, invalid_path(file)) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(e) => {
+            eprintln!(
+                "cefiro-terminal: could not move {} aside ({e}); settings are not saved",
+                file.display()
+            );
+            false
+        }
+    }
+}
+
+/// Whether the file may be written now. One that was neither read nor copied
+/// is moved aside first, and while that fails nothing is written in its place.
+fn way_is_clear() -> bool {
+    if !UNREAD.load(Ordering::Relaxed) {
+        return true;
+    }
+    let clear = path().is_some_and(|p| move_aside(&p));
+    UNREAD.store(!clear, Ordering::Relaxed);
+    REFUSED.store(!clear, Ordering::Relaxed);
+    clear
+}
+
+/// What tells one version of a file from another: a save replaces the inode,
+/// and an edit in place changes the size or the times. `None` with no file.
+type FileStamp = Option<(u64, u64, u64, i64, i64, i64, i64)>;
+
+fn stamp(file: &Path) -> FileStamp {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(file).ok()?;
+    Some((
+        m.dev(),
+        m.ino(),
+        m.len(),
+        m.mtime(),
+        m.mtime_nsec(),
+        m.ctime(),
+        m.ctime_nsec(),
+    ))
+}
+
+/// The settings file as this process last read or wrote it.
+struct Seen {
+    file: PathBuf,
+    stamp: FileStamp,
+    /// What it says.
+    settings: Settings,
+}
+
+/// What this process knows of the file on disk, to notice a change made by
+/// someone else.
+struct Disk {
+    seen: Option<Seen>,
+    /// Saves handed to the writer and not on disk yet: until they are, the
+    /// file is about to change by our own hand.
+    pending: usize,
+}
+
+static DISK: Mutex<Disk> = Mutex::new(Disk { seen: None, pending: 0 });
+
+fn disk() -> MutexGuard<'static, Disk> {
+    DISK.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 pub fn load() {
-    let s: Settings = path()
-        .and_then(|p| {
-            let text = match std::fs::read_to_string(&p) {
-                Ok(text) => text,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    READ_FAILED.store(false, std::sync::atomic::Ordering::Relaxed);
-                    return None;
-                }
-                Err(e) => {
-                    READ_FAILED.store(true, std::sync::atomic::Ordering::Relaxed);
-                    eprintln!(
-                        "cefiro-terminal: could not read {} ({e}); using defaults without overwriting.",
-                        p.display()
-                    );
-                    return None;
-                }
-            };
-            match toml::from_str(&text) {
-                Ok(s) => {
-                    READ_FAILED.store(false, std::sync::atomic::Ordering::Relaxed);
-                    Some(s)
-                }
-                Err(e) => {
-                    READ_FAILED.store(false, std::sync::atomic::Ordering::Relaxed);
-                    // Defaults are used, and the next change rewrites the file:
-                    // keep the unreadable one so hand edits are not lost.
-                    let mut keep = p.clone().into_os_string();
-                    keep.push(".invalid");
-                    let _ = std::fs::copy(&p, &keep);
-                    eprintln!(
-                        "cefiro-terminal: could not read {} ({e}); using the defaults. Copy kept at {}",
-                        p.display(),
-                        std::path::Path::new(&keep).display()
-                    );
-                    None
-                }
-            }
-        })
-        .unwrap_or_default();
-    apply(s);
+    let Some(file) = path() else {
+        return apply(Settings::default());
+    };
+    // Stamped first: a change made while it is read is then seen as one.
+    let stamp = stamp(&file);
+    let read = read_file(&file);
+    if let Some(why) = &read.problem {
+        keep_invalid(&file, &read.ignored, why);
+        *FILE_ISSUE.lock().unwrap_or_else(|e| e.into_inner()) = Some(FileIssue {
+            ignored: read.ignored,
+            unsaved: false,
+        });
+    }
+    let settings = sanitize(read.settings.unwrap_or_default());
+    disk().seen = Some(Seen {
+        file,
+        stamp,
+        settings: settings.clone(),
+    });
+    apply(settings);
+}
+
+/// If someone else has changed the file since this process last read or wrote
+/// it: what it said then and what it says now.
+fn changed_outside() -> Option<(Settings, Settings)> {
+    let mut disk = disk();
+    if disk.pending > 0 {
+        return None;
+    }
+    let seen = disk.seen.as_mut()?;
+    let now = stamp(&seen.file);
+    if now == seen.stamp {
+        return None;
+    }
+    seen.stamp = now;
+    let read = read_file(&seen.file);
+    if let Some(why) = &read.problem {
+        // Not understood, so nothing is taken from it: this save replaces
+        // it, and it is kept as it was.
+        keep_invalid(&seen.file, &read.ignored, why);
+        return None;
+    }
+    let theirs = sanitize(read.settings?);
+    UNREAD.store(false, Ordering::Relaxed);
+    *FILE_ISSUE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    let before = std::mem::replace(&mut seen.settings, theirs.clone());
+    Some((before, theirs))
+}
+
+/// What to save when the file changed on disk after this process last read or
+/// wrote it (`before`): the settings changed here since then keep their value
+/// (`ours`), and every other one takes what the file says now (`theirs`). So
+/// two copies of the app, or the app and an edit by hand, don't undo each
+/// other's changes.
+fn merge(before: &Settings, ours: &Settings, theirs: &Settings) -> Settings {
+    let (Ok(before), Ok(mine), Ok(theirs)) = (
+        toml::Table::try_from(before),
+        toml::Table::try_from(ours),
+        toml::Table::try_from(theirs),
+    ) else {
+        return ours.clone();
+    };
+    // A setting at its default may not be in a table at all.
+    let keys: std::collections::BTreeSet<&String> = before.keys().chain(mine.keys()).chain(theirs.keys()).collect();
+    let mut merged = toml::Table::new();
+    for key in keys {
+        let value = if mine.get(key) != before.get(key) {
+            mine.get(key)
+        } else {
+            theirs.get(key)
+        };
+        if let Some(value) = value {
+            merged.insert(key.clone(), value.clone());
+        }
+    }
+    merged.try_into().unwrap_or_else(|_| ours.clone())
 }
 
 fn sanitize(mut s: Settings) -> Settings {
@@ -432,14 +672,20 @@ fn apply(s: Settings) {
     GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Change settings, persist them atomically under a write lock, and return the new value.
+/// Change settings, persist them atomically under a write lock, and return
+/// the new value. It also takes in what someone else has changed in the file
+/// meanwhile ([`merge`]).
 pub fn update(f: impl FnOnce(&mut Settings)) -> Settings {
     let _file_lock = SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let outside = changed_outside();
     let snapshot = {
         let mut guard = SETTINGS.write().unwrap_or_else(|e| e.into_inner());
         let mut next = guard.clone();
         f(&mut next);
-        let next = sanitize(next);
+        let mut next = sanitize(next);
+        if let Some((before, theirs)) = &outside {
+            next = sanitize(merge(before, &next, theirs));
+        }
         crate::theme::set_theme(effective_theme_name(&next));
         crate::i18n::set(crate::i18n::Lang::from_code(&next.language));
         crate::vt::set_background_clipboard_writes(next.clipboard_write_background);
@@ -447,8 +693,9 @@ pub fn update(f: impl FnOnce(&mut Settings)) -> Settings {
         GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         next
     };
-    if !READ_FAILED.load(std::sync::atomic::Ordering::Relaxed) {
+    if way_is_clear() {
         // Sent under the lock, so the writer sees the changes in order.
+        disk().pending += 1;
         let _ = PERSIST.send(Persist::Save(Box::new(snapshot.clone())));
     }
     snapshot
@@ -472,18 +719,32 @@ static PERSIST: LazyLock<flume::Sender<Persist>> = LazyLock::new(|| {
         .spawn(move || {
             while let Ok(first) = rx.recv() {
                 let mut latest = None;
+                let mut saves = 0;
                 let mut acks = Vec::new();
                 for msg in std::iter::once(first).chain(rx.try_iter()) {
                     match msg {
-                        Persist::Save(s) => latest = Some(s),
+                        Persist::Save(s) => {
+                            latest = Some(s);
+                            saves += 1;
+                        }
                         Persist::Flush(ack) => acks.push(ack),
                     }
                 }
-                if let (Some(s), Some(p)) = (latest, path())
-                    && let Ok(text) = toml::to_string_pretty(&s)
-                    && crate::profiles::atomic_write_private(&p, &text).is_err()
-                {
-                    eprintln!("cefiro-terminal: could not save settings to {}", p.display());
+                if let (Some(s), Some(p)) = (latest, path()) {
+                    let written = toml::to_string_pretty(&s)
+                        .is_ok_and(|text| crate::profiles::atomic_write_private(&p, &text).is_ok());
+                    if !written {
+                        eprintln!("cefiro-terminal: could not save settings to {}", p.display());
+                    }
+                    let mut disk = disk();
+                    disk.pending = disk.pending.saturating_sub(saves);
+                    if written {
+                        disk.seen = Some(Seen {
+                            stamp: stamp(&p),
+                            file: p,
+                            settings: *s,
+                        });
+                    }
                 }
                 for ack in acks {
                     let _ = ack.send(());
@@ -590,8 +851,212 @@ mod tests {
         assert_eq!(toml::from_str::<Settings>(&text).unwrap(), changed);
     }
 
+    /// A folder of its own for the settings file of a test.
+    fn temp_file(name: &str) -> (crate::profiles::test_dir::Guard, PathBuf) {
+        let dir = crate::profiles::test_dir::fresh(name);
+        let file = dir.0.join("settings.toml");
+        (dir, file)
+    }
+
+    /// A file that is fine reads as it always did, and nothing is kept aside.
+    #[test]
+    fn a_valid_file_reads_as_it_parses() {
+        let (_dir, file) = temp_file("settings-valid");
+        let none = FileRead {
+            settings: None,
+            problem: None,
+            ignored: Vec::new(),
+        };
+        assert_eq!(read_file(&file), none, "no file");
+
+        let text = "theme = \"Paper\"\nfont_size = 15\ncursor = \"beam\"\nright_click = \"paste\"\n\
+                    collapsed_folders = [\"a\", \"b\"]\nfrom_a_newer_version = { x = 1 }\n";
+        std::fs::write(&file, text).unwrap();
+        let read = read_file(&file);
+        assert_eq!(read.settings, Some(toml::from_str(text).unwrap()));
+        assert_eq!((read.problem, read.ignored), (None, Vec::new()));
+
+        let written = Settings {
+            auto_theme: true,
+            language: "es".into(),
+            vm_cpus: 4,
+            gradient_direction: crate::gradients::Direction::Diagonal,
+            ..Settings::default()
+        };
+        std::fs::write(&file, toml::to_string_pretty(&written).unwrap()).unwrap();
+        let read = read_file(&file);
+        assert_eq!((read.settings, read.problem), (Some(written), None));
+        assert!(!invalid_path(&file).exists());
+    }
+
+    /// A value of the wrong kind costs its own setting and no other.
+    #[test]
+    fn a_wrong_value_costs_only_its_setting() {
+        let (_dir, file) = temp_file("settings-salvage");
+        let text = "theme = \"Paper\"\nfont_size = \"big\"\ncursor = \"wedge\"\nscrollback = 5000\n";
+        std::fs::write(&file, text).unwrap();
+        let read = read_file(&file);
+        assert!(read.problem.is_some());
+        assert_eq!(read.ignored, ["cursor", "font_size"]);
+        let expected = Settings {
+            theme: "Paper".into(),
+            scrollback: 5000,
+            ..Settings::default()
+        };
+        assert_eq!(read.settings, Some(expected));
+    }
+
+    /// A file nothing can be taken from is kept as it was, byte for byte, and
+    /// one that can't even be read is moved out of the way of a save.
+    #[test]
+    fn an_unusable_file_is_kept_as_it_was() {
+        let (_dir, file) = temp_file("settings-unusable");
+        let keep = invalid_path(&file);
+        assert_eq!(keep.file_name().unwrap(), "settings.toml.invalid");
+        for bytes in [
+            &b"theme = \"\xff\xfe\"\n"[..],
+            b"font_size = = 15\n",
+            b"font_size = 15\nfont_size = 16\n",
+        ] {
+            std::fs::write(&file, bytes).unwrap();
+            let read = read_file(&file);
+            assert!(read.problem.is_some(), "{read:?}");
+            assert_eq!((read.settings, read.ignored), (None, Vec::new()));
+            assert!(copy_aside(&file));
+            assert_eq!(std::fs::read(&keep).unwrap(), bytes);
+            assert_eq!(std::fs::read(&file).unwrap(), bytes);
+        }
+
+        // A folder where the file goes can be neither read nor copied.
+        std::fs::remove_file(&file).unwrap();
+        std::fs::remove_file(&keep).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        let read = read_file(&file);
+        assert!(read.problem.is_some() && read.settings.is_none(), "{read:?}");
+        assert!(!copy_aside(&file));
+        assert!(move_aside(&file));
+        assert!(!file.exists() && keep.is_dir());
+        // With nothing in the way there is nothing to move.
+        assert!(move_aside(&file));
+    }
+
+    #[test]
+    fn merge_keeps_the_changes_of_both_sides() {
+        let before = Settings {
+            fit_serial: false,
+            language: "es".into(),
+            ..Settings::default()
+        };
+        let ours = Settings {
+            font_size: 15.0,
+            // Back at its default, so it leaves the saved table.
+            fit_serial: true,
+            sidebar_width: 300.0,
+            ..before.clone()
+        };
+        let theirs = Settings {
+            theme: "Paper".into(),
+            scrollback: 5000,
+            language: String::new(),
+            check_updates: false,
+            sidebar_width: 200.0,
+            ..before.clone()
+        };
+        let both = Settings {
+            font_size: 15.0,
+            fit_serial: true,
+            // Changed on both sides: the change made here is the later one.
+            sidebar_width: 300.0,
+            theme: "Paper".into(),
+            scrollback: 5000,
+            language: String::new(),
+            check_updates: false,
+            ..before.clone()
+        };
+        assert_eq!(merge(&before, &ours, &theirs), both);
+        assert_eq!(merge(&before, &ours, &before), ours);
+        assert_eq!(merge(&before, &before, &theirs), theirs);
+    }
+
     /// Serialize tests that mutate the global `SETTINGS` state.
     static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// At launch, a file with a value this version refuses keeps its other
+    /// settings and stays as it was, with a copy, and the Settings window is
+    /// told.
+    #[test]
+    fn load_keeps_what_it_understands_and_the_file_as_it_was() {
+        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = get();
+        let (_dir, file) = temp_file("settings-load");
+        let text = "sftp_width = 400.0\ncursor = \"wedge\"\n";
+        std::fs::write(&file, text).unwrap();
+        load();
+        assert_eq!((get().sftp_width, get().cursor), (400.0, CursorKind::Block));
+        let issue = FileIssue {
+            ignored: vec!["cursor".into()],
+            unsaved: false,
+        };
+        assert_eq!(file_issue(), Some(issue));
+        assert_eq!(std::fs::read_to_string(invalid_path(&file)).unwrap(), text);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+        assert!(!UNREAD.load(Ordering::Relaxed));
+
+        *FILE_ISSUE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        disk().seen = None;
+        apply(prev);
+    }
+
+    /// A file that was neither read nor copied is moved aside before the
+    /// first save; while it can't be, nothing is saved over it and the
+    /// Settings window says so.
+    #[test]
+    fn an_unread_file_is_never_written_over() {
+        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_dir, file) = temp_file("settings-unread");
+        let keep = invalid_path(&file);
+        std::fs::write(&file, b"\xff").unwrap();
+        // Its place aside is taken by a folder that a file can't replace.
+        std::fs::create_dir_all(keep.join("taken")).unwrap();
+        *FILE_ISSUE.lock().unwrap_or_else(|e| e.into_inner()) = Some(FileIssue {
+            ignored: Vec::new(),
+            unsaved: false,
+        });
+        UNREAD.store(true, Ordering::Relaxed);
+        assert!(!way_is_clear());
+        assert!(file_issue().unwrap().unsaved);
+        assert_eq!(std::fs::read(&file).unwrap(), b"\xff");
+
+        std::fs::remove_dir_all(&keep).unwrap();
+        assert!(way_is_clear());
+        assert!(!file_issue().unwrap().unsaved);
+        assert_eq!(std::fs::read(&keep).unwrap(), b"\xff");
+        assert!(!file.exists());
+        *FILE_ISSUE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// What another copy of the app saved meanwhile is not undone by the
+    /// next change made here.
+    #[test]
+    fn a_change_made_outside_survives_the_next_save() {
+        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let p = path().unwrap();
+        let width = get().sftp_width;
+        update(|s| s.font_size = 12.0);
+        flush();
+        let mut theirs: Settings = toml::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        theirs.sftp_width = 400.0;
+        crate::profiles::atomic_write_private(&p, &toml::to_string_pretty(&theirs).unwrap()).unwrap();
+
+        let ours = update(|s| s.font_size = 14.0);
+        assert_eq!((ours.font_size, ours.sftp_width), (14.0, 400.0));
+        flush();
+        let saved: Settings = toml::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        assert_eq!((saved.font_size, saved.sftp_width), (14.0, 400.0));
+
+        update(|s| s.sftp_width = width);
+        flush();
+    }
 
     /// E16: settings reach the disk from the writer thread, in order, and
     /// `flush` waits for them.

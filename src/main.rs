@@ -412,10 +412,11 @@ fn main() {
                 ws.request_gateway(&id, window, cx);
             });
         });
+        // These two, like the ones below, reach here with no window to
+        // handle them (none open, or all minimized), and keep the rule of the
+        // window's own handler: never in place of an open editor.
         cx.on_action(|_: &OpenVmSettings, cx| {
-            workspace::with_active_or_new_window(cx, |ws, window, cx| {
-                ws.open_settings_tab(settings_dialog::Tab::Gateways, window, cx);
-            });
+            workspace::with_active_or_new_window(cx, |ws, window, cx| ws.vm_settings_from_menu(window, cx));
         });
         // Settings › Updates with its Check now pressed: the page shows what
         // the check finds (right away, or once an open editor closes). The
@@ -425,9 +426,7 @@ fn main() {
             workspace::with_active_or_new_window(cx, |ws, window, cx| ws.open_updates_page(window, cx));
         });
         cx.on_action(|_: &OpenSettings, cx| {
-            workspace::with_active_or_new_window(cx, |ws, window, cx| {
-                ws.open_settings(window, cx);
-            });
+            workspace::with_active_or_new_window(cx, |ws, window, cx| ws.settings_from_menu(window, cx));
         });
         // With no window to handle it, it opens one first.
         cx.on_action(|_: &OpenSnippets, cx| {

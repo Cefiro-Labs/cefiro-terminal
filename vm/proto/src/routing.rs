@@ -64,18 +64,49 @@ impl Net {
         Some(Net { addr, len })
     }
 
+    /// Whether `ip` is in the network. An IPv4-mapped address
+    /// (`::ffff:10.1.2.3`) is the IPv4 one, which is what a connection to it
+    /// sends, and so is an IPv4-mapped network (`::ffff:10.0.0.0/104`).
     pub fn contains(&self, ip: IpAddr) -> bool {
-        match (self.addr, ip) {
-            (IpAddr::V4(n), IpAddr::V4(a)) => {
-                let mask = u32::MAX.checked_shl(32 - u32::from(self.len)).unwrap_or(0);
-                u32::from(n) & mask == u32::from(a) & mask
+        let (net, ip) = (self.canonical().masked(), ip.to_canonical());
+        net.addr.is_ipv4() == ip.is_ipv4() && Net { addr: ip, len: net.len }.masked().addr == net.addr
+    }
+
+    /// The network without its host bits: `10.8.0.1/24` is `10.8.0.0/24`.
+    /// A route needs it this way: the kernel refuses an IPv4 one with them.
+    pub fn masked(&self) -> Net {
+        let addr = match self.addr {
+            IpAddr::V4(a) => {
+                let host_bits = 32u32.saturating_sub(self.len.into());
+                IpAddr::V4((u32::from(a) & u32::MAX.checked_shl(host_bits).unwrap_or(0)).into())
             }
-            (IpAddr::V6(n), IpAddr::V6(a)) => {
-                let mask = u128::MAX.checked_shl(128 - u32::from(self.len)).unwrap_or(0);
-                u128::from(n) & mask == u128::from(a) & mask
+            IpAddr::V6(a) => {
+                let host_bits = 128u32.saturating_sub(self.len.into());
+                IpAddr::V6((u128::from(a) & u128::MAX.checked_shl(host_bits).unwrap_or(0)).into())
             }
-            _ => false,
+        };
+        Net { addr, len: self.len }
+    }
+
+    /// An IPv4-mapped network as the IPv4 one it stands for.
+    fn canonical(&self) -> Net {
+        match self.addr {
+            IpAddr::V6(a) if self.len >= 96 => match a.to_ipv4_mapped() {
+                Some(v4) => Net {
+                    addr: IpAddr::V4(v4),
+                    len: self.len - 96,
+                },
+                None => *self,
+            },
+            _ => *self,
         }
+    }
+}
+
+/// `10.8.0.0/24`, with the prefix length always.
+impl std::fmt::Display for Net {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.addr, self.len)
     }
 }
 
@@ -248,6 +279,42 @@ mod tests {
         assert!(Net::parse("10.0.0.0/33").is_none());
         assert!(Net::parse("10.0.0.0/").is_none());
         assert!(Net::parse("corp").is_none());
+        // Host bits don't change what a network holds.
+        let with_host_bits = Net::parse("10.20.9.9/16").unwrap();
+        assert!(with_host_bits.contains("10.20.3.4".parse().unwrap()));
+    }
+
+    /// A connection to `::ffff:10.20.3.4` goes to 10.20.3.4: it is in the
+    /// networks that address is in, and in no other.
+    #[test]
+    fn ipv4_mapped_addresses_are_ipv4() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let n = Net::parse("10.20.0.0/16").unwrap();
+        assert!(n.contains(ip("::ffff:10.20.3.4")));
+        assert!(!n.contains(ip("::ffff:10.21.0.1")));
+        let mapped = Net::parse("::ffff:10.20.0.0/112").unwrap();
+        assert!(mapped.contains(ip("10.20.3.4")) && mapped.contains(ip("::ffff:10.20.3.4")));
+        assert!(!mapped.contains(ip("10.21.0.1")) && !mapped.contains(ip("fd00::1")));
+        // All of IPv6 is not IPv4.
+        let all6 = Net::parse("::/0").unwrap();
+        assert!(all6.contains(ip("2001:db8::1")));
+        assert!(!all6.contains(ip("::ffff:8.8.8.8")) && !all6.contains(ip("8.8.8.8")));
+        let r = Routing::parse("10.0.0.0/8", true, "", "").unwrap();
+        assert!(r.in_tunnel(ip("::ffff:10.1.2.3")));
+        assert!(!r.in_tunnel(ip("::ffff:8.8.8.8")));
+    }
+
+    #[test]
+    fn networks_without_host_bits() {
+        let masked = |s: &str| Net::parse(s).unwrap().masked().to_string();
+        assert_eq!(masked("10.8.0.1/24"), "10.8.0.0/24");
+        assert_eq!(masked("10.8.0.0/24"), "10.8.0.0/24");
+        assert_eq!(masked("192.168.50.7"), "192.168.50.7/32");
+        assert_eq!(masked("203.0.113.9/0"), "0.0.0.0/0");
+        assert_eq!(masked("10.255.255.255/31"), "10.255.255.254/31");
+        assert_eq!(masked("fd00::1/64"), "fd00::/64");
+        assert_eq!(masked("fd00::1"), "fd00::1/128");
+        assert_eq!(masked("2001:db8::1/0"), "::/0");
     }
 
     #[test]

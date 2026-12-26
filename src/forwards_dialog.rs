@@ -1,6 +1,9 @@
 //! Port forwards of an open SSH tab, editable while connected: each one with
 //! its live state (and its error right under it), and whether it came with
-//! the connection or was added in this tab only.
+//! the connection or was added here. The forwards are the connection's, not
+//! the tab's: the tabs that share it ("Duplicate over this connection") show
+//! and change the same list, and one added here lasts until the last of them
+//! closes.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -139,8 +142,10 @@ impl Render for ForwardsDialog {
                 (tr!("Saved"), tr!("Part of the connection: every tab of it starts it."))
             } else {
                 (
-                    tr!("This tab only"),
-                    tr!("Added in this tab: it goes away when the tab closes."),
+                    tr!("Not saved"),
+                    tr!(
+                        "Added here: every tab that shares this connection has it, and it goes away when the last of them closes."
+                    ),
                 )
             };
             let id = e.id;
@@ -169,7 +174,7 @@ impl Render for ForwardsDialog {
                             )
                             .child(
                                 // Wraps rather than truncates: for a forward added
-                                // only in this tab, this is the one place it shows.
+                                // here, this is the one place it shows.
                                 div()
                                     .flex_1()
                                     .min_w_0()
@@ -206,7 +211,9 @@ impl Render for ForwardsDialog {
                                 crate::ui::icon_btn(("fw-del", id as usize), "trash", 26., false)
                                     // Its icon, not its hover, ends on the sheet's margin.
                                     .mr(px(-6.))
-                                    .tooltip(crate::ui::tooltip(tr!("Remove from this tab")))
+                                    .tooltip(crate::ui::tooltip(tr!(
+                                        "Remove from this tab and those that share its connection"
+                                    )))
                                     .on_click(cx.listener(move |d, _, window, cx| {
                                         let handle = d.slot.lock().unwrap_or_else(|e| e.into_inner()).clone();
                                         d.forwards.remove(id, handle);
@@ -264,7 +271,9 @@ impl Render for ForwardsDialog {
                     .py(px(12.))
                     .text_size(px(12.))
                     .text_color(muted)
-                    .child(tr!("Only for this tab; to keep them, add them to the connection.")),
+                    .child(tr!(
+                        "For this tab and those that share its connection; to keep them, add them to the connection."
+                    )),
             )
             .child(div().pb(px(12.)).child(list))
             .child(

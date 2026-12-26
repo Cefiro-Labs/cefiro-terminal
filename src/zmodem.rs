@@ -19,17 +19,36 @@ pub const CANCEL: [u8; 20] = [
     0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8,
 ];
 
-const PEER_ABORTED: &str = "the other side cancelled the transfer";
+/// Why a transfer ended before its end.
+enum Stopped {
+    /// The other side cancelled it: there is nobody left to tell.
+    ByPeer,
+    /// Something failed here, or the user cancelled.
+    Here(String),
+}
+
+impl From<String> for Stopped {
+    fn from(e: String) -> Self {
+        Stopped::Here(e)
+    }
+}
+
+impl From<&str> for Stopped {
+    fn from(e: &str) -> Self {
+        Stopped::Here(e.into())
+    }
+}
 
 /// A local failure (disk full, unreadable file…) must also stop the peer,
 /// or it keeps pushing protocol bytes into the terminal.
-fn cancel_peer_on_error<T>(res: Result<T, String>, io: &mut Io) -> Result<T, String> {
-    if let Err(e) = &res
-        && e != crate::i18n::tr(PEER_ABORTED)
-    {
-        (io.write)(&CANCEL);
-    }
-    res
+fn cancel_peer_on_error<T>(res: Result<T, Stopped>, io: &mut Io) -> Result<T, String> {
+    res.map_err(|stopped| match stopped {
+        Stopped::ByPeer => tr!("the other side cancelled the transfer").into(),
+        Stopped::Here(e) => {
+            (io.write)(&CANCEL);
+            e
+        }
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -359,7 +378,7 @@ pub fn receive(initial: &[u8], io: &mut Io, dir: &Path) -> Result<(Vec<PathBuf>,
     cancel_peer_on_error(res, io)
 }
 
-fn receive_inner(initial: &[u8], io: &mut Io, dir: &Path) -> Result<(Vec<PathBuf>, Vec<u8>), String> {
+fn receive_inner(initial: &[u8], io: &mut Io, dir: &Path) -> Result<(Vec<PathBuf>, Vec<u8>), Stopped> {
     let mut rx = zmodem2::Receiver::with_flow_control(0, true).map_err(|e| format!("{e:?}"))?;
     let mut pending = initial.to_vec();
     let mut saved = Vec::new();
@@ -402,7 +421,7 @@ fn receive_inner(initial: &[u8], io: &mut Io, dir: &Path) -> Result<(Vec<PathBuf
                 if let Some((f, _, name, total, done)) = file.as_mut() {
                     if let Err(e) = f.write_all(b) {
                         cleanup(&mut file);
-                        return Err(e.to_string());
+                        return Err(e.to_string().into());
                     }
                     *done += n as u64;
                     if let Some(l) = progress.line("↓", name, *done, *total, false) {
@@ -411,7 +430,7 @@ fn receive_inner(initial: &[u8], io: &mut Io, dir: &Path) -> Result<(Vec<PathBuf
                 }
                 if let Err(e) = rx.file_written(n) {
                     cleanup(&mut file);
-                    return Err(format!("{e:?}"));
+                    return Err(format!("{e:?}").into());
                 }
             }
             Action::Event(Event::FileStarted(info)) => {
@@ -453,12 +472,12 @@ fn receive_inner(initial: &[u8], io: &mut Io, dir: &Path) -> Result<(Vec<PathBuf
             }
             Action::Event(Event::Aborted) => {
                 cleanup(&mut file);
-                return Err(crate::i18n::tr(PEER_ABORTED).into());
+                return Err(Stopped::ByPeer);
             }
             Action::Idle => {
                 if let Err(e) = refill(&mut pending, &mut |b| rx.submit_wire(b), io) {
                     cleanup(&mut file);
-                    return Err(e);
+                    return Err(e.into());
                 }
             }
             _ => {}
@@ -497,7 +516,7 @@ fn next_window(window: usize, sent: u64, took: Duration) -> usize {
     }
 }
 
-fn send_inner(initial: &[u8], io: &mut Io, files: &[PathBuf]) -> Result<Vec<u8>, String> {
+fn send_inner(initial: &[u8], io: &mut Io, files: &[PathBuf]) -> Result<Vec<u8>, Stopped> {
     let mut tx = zmodem2::Sender::new().map_err(|e| format!("{e:?}"))?;
     // The sender applies this only to peers advertising full streaming.
     let mut window = WINDOW;
@@ -548,7 +567,7 @@ fn send_inner(initial: &[u8], io: &mut Io, files: &[PathBuf]) -> Result<Vec<u8>,
                             want_next = false;
                         }
                         Err(zmodem2::Error::Backpressure) => backpressured = true,
-                        Err(e) => return Err(format!("{e:?}")),
+                        Err(e) => return Err(format!("{e:?}").into()),
                     }
                 }
                 None if !finishing => match tx.finish() {
@@ -557,7 +576,7 @@ fn send_inner(initial: &[u8], io: &mut Io, files: &[PathBuf]) -> Result<Vec<u8>,
                         want_next = false;
                     }
                     Err(zmodem2::Error::Backpressure) => backpressured = true,
-                    Err(e) => return Err(format!("{e:?}")),
+                    Err(e) => return Err(format!("{e:?}").into()),
                 },
                 None => want_next = false,
             }
@@ -609,7 +628,7 @@ fn send_inner(initial: &[u8], io: &mut Io, files: &[PathBuf]) -> Result<Vec<u8>,
                 }
                 return Ok(after_session(pending, io, false));
             }
-            Action::Event(Event::Aborted) => return Err(crate::i18n::tr(PEER_ABORTED).into()),
+            Action::Event(Event::Aborted) => return Err(Stopped::ByPeer),
             Action::Idle if !want_next || backpressured => {
                 waited = true;
                 refill(&mut pending, &mut |b| tx.submit_wire(b), io)?;
@@ -629,6 +648,24 @@ pub fn download_dir() -> PathBuf {
             let _ = std::fs::create_dir_all(&d);
             d
         })
+}
+
+/// A hex header of type `kind` with its four bytes at zero, as a peer sends
+/// it.
+#[cfg(test)]
+pub(crate) fn hex_header(kind: u8, line_end: &[u8]) -> Vec<u8> {
+    let mut crc = 0u16;
+    for b in [kind, 0, 0, 0, 0] {
+        crc ^= u16::from(b) << 8;
+        for _ in 0..8 {
+            crc = if crc & 0x8000 != 0 {
+                (crc << 1) ^ 0x1021
+            } else {
+                crc << 1
+            };
+        }
+    }
+    [format!("**\x18B{kind:02x}00000000{crc:04x}").as_bytes(), line_end].concat()
 }
 
 #[cfg(test)]
@@ -668,21 +705,6 @@ mod tests {
         assert_eq!(safe_name(b".."), "file");
         assert_eq!(safe_name(b".zshenv"), "zshenv");
         assert_eq!(safe_name(b"..\\..\\evil\x1b[31m.txt"), "evil[31m.txt");
-    }
-
-    fn hex_header(kind: u8, line_end: &[u8]) -> Vec<u8> {
-        let mut crc = 0u16;
-        for b in [kind, 0, 0, 0, 0] {
-            crc ^= u16::from(b) << 8;
-            for _ in 0..8 {
-                crc = if crc & 0x8000 != 0 {
-                    (crc << 1) ^ 0x1021
-                } else {
-                    crc << 1
-                };
-            }
-        }
-        [format!("**\x18B{kind:02x}00000000{crc:04x}").as_bytes(), line_end].concat()
     }
 
     /// The header and metadata of a file, as `sz` sends them.
@@ -812,6 +834,35 @@ mod tests {
         let (res, files) = received(chunks);
         assert!(res.unwrap_err().contains("too many files"));
         assert!(files.is_empty(), "{files:?}");
+    }
+
+    /// Only what fails on this side is answered with the abort: the shell of
+    /// a peer that has cancelled is back already, and would get it as text.
+    #[test]
+    fn only_a_failure_here_cancels_the_other_side() {
+        /// Why a download ended, and whether the abort was sent.
+        fn stopped(read: &mut dyn FnMut(&mut [u8]) -> std::io::Result<usize>, dir: &Path) -> (String, bool) {
+            let mut sent = Vec::new();
+            let mut io = Io {
+                read,
+                write: &mut |b: &[u8]| sent.extend_from_slice(b),
+                status: &mut |_| {},
+                cancelled: &|| false,
+            };
+            let why = receive(&hex_header(0, b"\r\x8a\x11"), &mut io, dir).unwrap_err();
+            (why, sent.ends_with(&CANCEL))
+        }
+        let dir = std::env::temp_dir().join(crate::profiles::new_id("zmodem-stop"));
+        std::fs::create_dir(&dir).unwrap();
+        // ZABORT from the other side.
+        let (why, cancelled) = stopped(&mut reads(vec![hex_header(7, b"\r\x8a\x11")]), &dir);
+        assert_eq!(why, "the other side cancelled the transfer");
+        assert!(!cancelled);
+        // The connection closes.
+        let (why, cancelled) = stopped(&mut |_| Ok(0), &dir);
+        assert_eq!(why, "the connection closed during the transfer");
+        assert!(cancelled);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

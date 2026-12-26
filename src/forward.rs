@@ -201,7 +201,8 @@ pub struct Entry {
     pub forward: Forward,
     pub status: Status,
     /// Came with the connection (its profile or `~/.ssh/config`), so every
-    /// tab of it has it; `false` when it was added in this tab only.
+    /// tab of it has it; `false` when it was added while connected, for the
+    /// tabs that share that connection and until the last of them closes.
     pub saved: bool,
 }
 
