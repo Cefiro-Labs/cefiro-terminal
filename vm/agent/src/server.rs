@@ -1,5 +1,11 @@
 //! Control server: accepts connections on vsock (or TCP, for tests) and
 //! answers the requests of `proto`, one thread per connection.
+//!
+//! A connection that asks for a stream (`connect`) stays for as long as the
+//! stream, and there are at most [`MAX_STREAMS`] of those. The requests that
+//! are answered and done have [`CONTROL_RESERVE`] connections more that no
+//! stream can take: a VM with every stream in use still tells its host the
+//! state of its gateways, and takes them down.
 
 use crate::gateway;
 use crate::proto::{self, Request};
@@ -8,10 +14,16 @@ use std::net::{Shutdown, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 const MAX_REQUEST_BYTES: u64 = 1 << 20; // 1 MiB
-const MAX_CONNS: usize = 256;
+/// Streams at once: connections that asked to `connect`, while they resolve
+/// and connect and for as long as the stream is open.
+const MAX_STREAMS: usize = 256;
+/// Connections on top of those, for the other requests.
+const CONTROL_RESERVE: usize = 32;
 
 static ALLOW_EXEC: AtomicBool = AtomicBool::new(false);
-static ACTIVE_CONNS: AtomicUsize = AtomicUsize::new(0);
+/// Every connection, whatever it asks for.
+static CONNS: Slots = Slots::new(MAX_STREAMS + CONTROL_RESERVE);
+static STREAMS: Slots = Slots::new(MAX_STREAMS);
 
 pub fn set_allow_exec(allow: bool) {
     ALLOW_EXEC.store(allow, Ordering::Relaxed);
@@ -21,21 +33,37 @@ pub fn allow_exec() -> bool {
     ALLOW_EXEC.load(Ordering::Relaxed)
 }
 
-struct ConnGuard;
-impl ConnGuard {
-    fn acquire() -> Option<Self> {
-        let prev = ACTIVE_CONNS.fetch_add(1, Ordering::Relaxed);
-        if prev >= MAX_CONNS {
-            ACTIVE_CONNS.fetch_sub(1, Ordering::Relaxed);
+/// How many of something there may be at once.
+struct Slots {
+    used: AtomicUsize,
+    max: usize,
+}
+
+impl Slots {
+    const fn new(max: usize) -> Self {
+        Slots {
+            used: AtomicUsize::new(0),
+            max,
+        }
+    }
+
+    /// Takes one until the guard is dropped, if there is one left.
+    fn acquire(&self) -> Option<SlotGuard<'_>> {
+        let prev = self.used.fetch_add(1, Ordering::Relaxed);
+        if prev >= self.max {
+            self.used.fetch_sub(1, Ordering::Relaxed);
             None
         } else {
-            Some(Self)
+            Some(SlotGuard(self))
         }
     }
 }
-impl Drop for ConnGuard {
+
+struct SlotGuard<'a>(&'a Slots);
+
+impl Drop for SlotGuard<'_> {
     fn drop(&mut self) {
-        ACTIVE_CONNS.fetch_sub(1, Ordering::Relaxed);
+        self.0.used.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -64,7 +92,7 @@ impl Conn for vsock::VsockStream {
 }
 
 fn spawn_conn(conn: Box<dyn Conn>) {
-    let Some(guard) = ConnGuard::acquire() else {
+    let Some(guard) = CONNS.acquire() else {
         let mut conn = conn;
         let _ = writeln!(conn, "{}", proto::err(msg!("too many simultaneous connections")));
         return;
@@ -72,7 +100,7 @@ fn spawn_conn(conn: Box<dyn Conn>) {
     if std::thread::Builder::new()
         .spawn(move || {
             let _guard = guard;
-            handle(conn);
+            handle(conn, &STREAMS);
         })
         .is_err()
     {
@@ -105,7 +133,9 @@ pub fn serve(listen: &str) -> Result<(), String> {
     Err(msg!("the control server exited"))
 }
 
-fn handle(conn: Box<dyn Conn>) {
+/// Answers the requests of one connection; a `connect` takes one of
+/// `streams` and turns the connection into its stream.
+fn handle(conn: Box<dyn Conn>, streams: &Slots) {
     let Ok(writer) = conn.try_clone_conn() else { return };
     let mut writer = writer;
     let mut reader = BufReader::new(conn);
@@ -125,14 +155,18 @@ fn handle(conn: Box<dyn Conn>) {
         }
         let reply = match serde_json::from_str::<Request>(&line) {
             Err(e) => proto::err(msg!("invalid request: {e}")),
-            Ok(Request::Connect { gw, host, port }) => match gateway::connect(&gw, &host, port) {
-                Ok(target) => {
-                    if writeln!(writer, "{}", proto::ok(serde_json::json!({}))).is_ok() {
-                        pipe(reader, writer, target);
+            Ok(Request::Connect { gw, host, port }) => match streams.acquire() {
+                None => proto::err(msg!("too many simultaneous connections")),
+                // Held while it resolves and connects, and until the stream ends.
+                Some(_stream) => match gateway::connect(&gw, &host, port) {
+                    Ok(target) => {
+                        if writeln!(writer, "{}", proto::ok(serde_json::json!({}))).is_ok() {
+                            pipe(reader, writer, target);
+                        }
+                        return;
                     }
-                    return;
-                }
-                Err(e) => proto::err(e),
+                    Err(e) => proto::err(e),
+                },
             },
             Ok(req) => dispatch(req),
         };
@@ -240,12 +274,12 @@ mod tests {
     use super::*;
     use std::net::TcpListener;
 
-    fn start() -> u16 {
+    fn start(streams: &'static Slots) -> u16 {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
         std::thread::spawn(move || {
             for c in l.incoming().flatten() {
-                std::thread::spawn(move || handle(Box::new(c)));
+                std::thread::spawn(move || handle(Box::new(c), streams));
             }
         });
         port
@@ -260,7 +294,7 @@ mod tests {
 
     #[test]
     fn answers_requests() {
-        let port = start();
+        let port = start(&STREAMS);
         let mut s = BufReader::new(TcpStream::connect(("127.0.0.1", port)).unwrap());
         let pong = request(&mut s, r#"{"op":"ping"}"#);
         assert_eq!(pong["ok"], true);
@@ -279,5 +313,44 @@ mod tests {
             request(&mut s, r#"{"op":"gw_list"}"#)["gateways"],
             serde_json::json!([])
         );
+    }
+
+    #[test]
+    fn slots_are_given_back() {
+        let slots = Slots::new(2);
+        let (a, b) = (slots.acquire(), slots.acquire());
+        assert!(a.is_some() && b.is_some());
+        assert!(slots.acquire().is_none());
+        assert!(slots.acquire().is_none(), "a refusal takes nothing");
+        drop(a);
+        assert!(slots.acquire().is_some());
+        assert!(slots.acquire().is_some(), "and the guard above is gone already");
+        assert!(Slots::new(0).acquire().is_none());
+    }
+
+    /// With every stream taken the host still gets its answers, and a stream
+    /// that ends leaves its place to the next.
+    #[test]
+    fn requests_are_answered_with_every_stream_taken() {
+        static ONE: Slots = Slots::new(1);
+        let port = start(&ONE);
+        let mut s = BufReader::new(TcpStream::connect(("127.0.0.1", port)).unwrap());
+        let connect = r#"{"op":"connect","gw":"nada","host":"x","port":1}"#;
+        let taken = ONE.acquire().unwrap();
+        let r = request(&mut s, connect);
+        assert_eq!(r["ok"], false);
+        assert!(r["error"].as_str().unwrap().contains("too many"), "{r}");
+        assert_eq!(request(&mut s, r#"{"op":"ping"}"#)["ok"], true);
+        assert_eq!(
+            request(&mut s, r#"{"op":"gw_list"}"#)["gateways"],
+            serde_json::json!([])
+        );
+        drop(taken);
+        // A `connect` that fails gives its place back too.
+        for _ in 0..2 {
+            let r = request(&mut s, connect);
+            assert!(r["error"].as_str().unwrap().contains("doesn't exist"), "{r}");
+        }
+        assert!(ONE.acquire().is_some());
     }
 }

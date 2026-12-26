@@ -71,9 +71,11 @@ vm/
   to its own server's address, so an inner VPN whose server has the same one doesn't connect.
 - **Latency**: every 10 s the agent sends a DNS query for the root through each tunnel to its first
   DNS server and keeps the round trip (`latency` in `gw_list`).
-- **WireGuard** is configured by the agent itself (wg-quick-style config). The
+- **WireGuard** is configured by the agent itself (wg-quick-style config): `AllowedIPs` may have
+  host bits, and with several peers the tunnel is up while one of them has a recent handshake. The
   other clients run with `cefiro-terminal-vm-agent nsrun`, in their own network,
-  mount and PID namespaces, with private `/etc` and `/run`:
+  mount and PID namespaces, with private `/etc` and `/run`, four capabilities and a `/proc/sys`
+  they can only write under `net` (the settings of their own network namespace):
   - **OpenVPN**, with the hooks `cefiro-terminal-vm-agent ovpn-up` (DNS), `ovpn-route-up` (the
     tunnel is up only with its routes in place) and `ovpn-down`.
   - **openconnect** (AnyConnect, GlobalProtect, Ivanti/Pulse, Fortinet, F5,

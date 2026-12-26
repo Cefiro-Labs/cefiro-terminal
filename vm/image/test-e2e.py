@@ -24,7 +24,11 @@ a WireGuard server and two web servers, then checks:
   it, and with the outer tunnel down nothing of the inner one leaves another
   way, even when its server is reachable from the internet;
 - split tunnelling and DNS rules in two tunnels that share the same subnet
-  and DNS suffix, and what is assigned to a failed tunnel stays blocked;
+  and DNS suffix, an IPv4 address written as IPv6 (`::ffff:…`) follows the
+  same rules, and what is assigned to a failed tunnel stays blocked;
+- a WireGuard gateway with two peers, one of them off, and `AllowedIPs`
+  written with host bits;
+- a VPN client can't write the kernel's settings of the VM from its sandbox;
 - the round trip of a tunnel, up to date and with no DNS server to measure;
 - IPsec from typed settings (protocol 2) as well as from a swanctl.conf.
 
@@ -350,7 +354,7 @@ def start_dns(agent, netns):
     return True
 
 
-def wg_config(server_pub, key, address, endpoint, dns="10.66.0.1"):
+def wg_config(server_pub, key, address, endpoint, dns="10.66.0.1", allowed="0.0.0.0/0"):
     return f"""[Interface]
 PrivateKey = {key}
 Address = {address}
@@ -358,7 +362,7 @@ Address = {address}
 
 [Peer]
 PublicKey = {server_pub}
-AllowedIPs = 0.0.0.0/0
+AllowedIPs = {allowed}
 Endpoint = {endpoint}
 PersistentKeepalive = 5
 """
@@ -406,9 +410,11 @@ def nested_and_split(agent, check, spub, ckey, has_dns):
     check("anidado: nada sale por fuera del túnel exterior", leaked(agent) == (0, 0), leaked(agent))
     ok, body = http_get("wg", "10.66.0.1")
     check("anidado: el exterior sigue sirviendo a lo suyo", ok and "por-el-tunel" in body, body)
-    g = states()["dentro"]
-    lat = g.get("latency", {})
-    check("latencia: sin DNS en el túnel no hay medida", "rtt_us" not in lat, lat)
+    # Once the prober has looked at it: before that there is nothing either way.
+    g = wait_gateway(agent, "dentro", lambda g: g.get("latency", {}).get("error"), 30)
+    lat = (g or {}).get("latency", {})
+    check("latencia: sin DNS en el túnel no hay medida",
+          "no DNS server" in lat.get("error", "") and "rtt_us" not in lat and "target" not in lat, lat)
 
     # Parent failure, and back.
     idx = states()["wg"]["index"]
@@ -449,16 +455,43 @@ def nested_and_split(agent, check, spub, ckey, has_dns):
             check(f"túnel dividido: web.corp es la de {gw}", ok and text in body, body)
     ok, body = http_get("corp-a", "203.0.113.2")
     check("túnel dividido: lo demás sale directo", ok and "internet-directo" in body, body)
+    before = leaked(agent)
+    ok, body = http_get("corp-a", "::ffff:10.66.0.1")
+    check("túnel dividido: una dirección IPv4 escrita como IPv6 va por su túnel",
+          ok and "por-el-tunel" in body and leaked(agent)[0] == before[0], f"{body} {leaked(agent)}")
     agent.ok("gw_up", id="solo", routing={"routes": ["10.66.0.0/24"]}, vpn={"type": "wireguard", "config": wg_config(
         s3, c3, "10.99.0.2/32", "203.0.113.3:51822", dns=None)})
     ok, err = http_get("solo", "203.0.113.2")
     check("túnel dividido: sin «directo», lo demás se rechaza", not ok and "outside the networks" in err, err)
     agent.ok("gw_down", id="solo")
+
+    # -- two peers, one of them off, and networks written with host bits
+    off = agent.sh("wg genkey | wg pubkey").strip()
+    two = wg_config(s3, c3, "10.99.0.2/32", "203.0.113.3:51822", dns=None, allowed="10.99.0.1/24") + f"""
+[Peer]
+PublicKey = {off}
+AllowedIPs = 10.98.0.1/24
+Endpoint = 192.0.2.1:51820
+"""
+    r = agent.call("gw_up", id="dos", vpn={"type": "wireguard", "config": two})
+    check("WireGuard: AllowedIPs con bits de host", r.get("ok"), r)
+    if r.get("ok"):
+        g = wait_gateway(agent, "dos", lambda g: g["state"] == "up", 20)
+        check("WireGuard: activo con un par que no responde", bool(g) and g["state"] == "up", g)
+        ok, body = http_get("dos", "10.99.0.1")
+        check("WireGuard: web por el par que responde", ok and "por-el-tercero" in body, body)
+        routes = agent.sh(f"ip -n rgw{states()['dos']['index']} route show dev wg0")
+        check("WireGuard: rutas sin bits de host", "10.99.0.0/24" in routes and "10.98.0.0/24" in routes, routes)
+        agent.ok("gw_down", id="dos")
+
+    # 10.66.0.1 answers nowhere but in the tunnels, so a refusal alone says
+    # nothing: what tells a leak is the count of its packets on the way out.
     before = leaked(agent)
     idx = states()["corp-a"]["index"]
     agent.sh(f"ip -n rgw{idx} link del wg0")
     ok, err = http_get("corp-a", "10.66.0.1")
-    check("túnel dividido: caído, su red queda bloqueada", not ok, err)
+    check("túnel dividido: caído, su red queda bloqueada", not ok and leaked(agent)[0] == before[0],
+          f"{err} {leaked(agent)}")
     ok, err = http_get("corp-a", "web.corp")
     check("túnel dividido: caído, sus nombres también", not ok, err)
     check("túnel dividido: nada de su red sale directo", leaked(agent)[0] == before[0], leaked(agent))
@@ -673,15 +706,25 @@ PersistentKeepalive = 5
         check("estado del túnel: down sin wg0", state.startswith("down"), state)
         ok, err = http_get("wg", "203.0.113.2")
         check("kill switch: túnel caído, nada sale por el enlace", not ok, err)
+        before = leaked(agent)  # as above: only its packets on the way out tell a leak
         ok, err = http_get("wg", "10.66.0.1")
-        check("kill switch: túnel caído, la red privada tampoco", not ok, err)
+        check("kill switch: túnel caído, la red privada tampoco", not ok and leaked(agent)[0] == before[0],
+              f"{err} {leaked(agent)}")
 
+        # A client is root in its sandbox: of the kernel's settings it may only
+        # write those of its own network (the value written is the one there).
         agent.ok("gw_up", id="cmd", vpn={"type": "command", "argv": [
-            "sh", "-c", "echo nameserver 10.66.0.1 > /etc/resolv.conf; exec sleep 600"]})
+            "sh", "-c", "echo nameserver 10.66.0.1 > /etc/resolv.conf; "
+            "read v < /proc/sys/kernel/panic; echo $v > /proc/sys/kernel/panic && echo vm-settings-open; "
+            "read v < /proc/sys/net/ipv4/ip_default_ttl; echo $v > /proc/sys/net/ipv4/ip_default_ttl "
+            "&& echo net-settings-open; exec sleep 600"]})
         time.sleep(1)
         gws = {g["id"]: g for g in agent.ok("gw_list")["gateways"]}
         check("varios gateways a la vez", set(gws) == {"wg", "directo", "cmd"}, gws)
         check("VPN por orden: resolv.conf privado", gws["cmd"]["dns"] == ["10.66.0.1"], gws["cmd"])
+        log = gw_log(agent, "cmd")
+        check("VPN por orden: no escribe los ajustes del kernel de la VM, sí los de su red",
+              "net-settings-open" in log and "vm-settings-open" not in log, log)
         root_resolv = agent.sh("cat /etc/resolv.conf")
         check("el resolv.conf de la VM no cambia", "10.66.0.1" not in root_resolv, root_resolv)
 
