@@ -57,14 +57,20 @@ DOCKER
   docker run -d --name "$BASTION" --hostname bastion --network "$NET" -p 127.0.0.1::22 "$IMAGE" sh -c \
     'cp /etc/ssh/bastion_host /etc/ssh/host_key; exec /usr/sbin/sshd -D -e' >/dev/null
   port() { docker port "$1" "$2" | head -1 | sed 's/.*://'; }
+  # A path as one word for the shell that reads the file: <dir> may have
+  # spaces or other characters that mean something to it.
+  quoted() {
+    local quote="'" escaped="'\\''"
+    printf "'%s'" "${1//$quote/$escaped}"
+  }
   cat > "$LAB/env" <<ENV
 CEFIRO_TERMINAL_SSHD_PORT=$(port "$TARGET" 22)
 CEFIRO_TERMINAL_SSHD_STRICT_PORT=$(port "$TARGET" 2200)
 CEFIRO_TERMINAL_SSHD_JUMP_PORT=$(port "$BASTION" 22)
-CEFIRO_TERMINAL_SSHD_KEY=$LAB/user
-CEFIRO_TERMINAL_SSHD_CA=$LAB/host_ca.pub
-CEFIRO_TERMINAL_SSHD_LAB=$LAB
-TMPDIR=$LAB/tmp
+CEFIRO_TERMINAL_SSHD_KEY=$(quoted "$LAB/user")
+CEFIRO_TERMINAL_SSHD_CA=$(quoted "$LAB/host_ca.pub")
+CEFIRO_TERMINAL_SSHD_LAB=$(quoted "$LAB")
+TMPDIR=$(quoted "$LAB/tmp")
 ENV
   cat "$LAB/env"
   ;;

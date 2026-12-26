@@ -25,7 +25,10 @@
 //!    and, when the running app is signed with a Team ID, satisfy a code
 //!    requirement anchored at Apple's CA with that team (an ad hoc signature
 //!    can claim any Team ID). A version for a newer macOS than this Mac's is
-//!    not staged: it stays on offer with [`Blocker::NeedsMacOs`].
+//!    not staged: it stays on offer with [`Blocker::NeedsMacOs`], and
+//!    `~/.config/cefiro-terminal/update-blocked` remembers it, so later
+//!    launches don't download it again until macOS is new enough
+//!    ([`recall_blocked`]).
 //! 4. **Install** ([`install_blocking`], right before restarting): checks that
 //!    the bundle to replace is still the running version and the update is
 //!    newer, moves the staged copy next to it (a real folder, never a
@@ -46,6 +49,13 @@
 //! One operation runs at a time. A request while another runs is not lost:
 //! the latest one waits and runs next ([`busy`] says whether one runs).
 //! Quitting Cefiro Terminal stops a download at once ([`start`] registers it).
+//!
+//! Every Cefiro Terminal of the user shares the update folder, so a download
+//! with its staging, and an install, take it first ([`lock_dir`]). A second
+//! copy running at once stands back: its update stays `Available` and
+//! [`State::error`] says why. The system tools (`hdiutil`, `ditto`,
+//! `codesign`, `plutil`) get a time limit each ([`run_tool`]): one that hangs
+//! is killed and the operation fails like any other.
 //!
 //! The UI reads [`state`] and polls [`generation`], which changes with every
 //! change of the state and of [`busy`]. What each [`Phase`] offers:
@@ -103,6 +113,17 @@ const HDIUTIL: &str = "/usr/bin/hdiutil";
 const CODESIGN: &str = "/usr/bin/codesign";
 const DITTO: &str = "/usr/bin/ditto";
 const PLUTIL: &str = "/usr/bin/plutil";
+
+/// How long each of those tools may take ([`run_tool`]). Generous: a busy Mac
+/// is slow, not stuck.
+const ATTACH_LIMIT: Duration = Duration::from_secs(5 * 60);
+const DETACH_LIMIT: Duration = Duration::from_secs(30);
+const DITTO_LIMIT: Duration = Duration::from_secs(10 * 60);
+const CODESIGN_LIMIT: Duration = Duration::from_secs(5 * 60);
+const PLUTIL_LIMIT: Duration = Duration::from_secs(30);
+/// How long an install waits for another copy of Cefiro Terminal that has
+/// the update folder ([`lock_dir`]): staging takes seconds.
+const INSTALL_LOCK_WAIT: Duration = Duration::from_secs(30);
 
 /// The running version (`Cargo.toml`).
 pub fn current_version() -> &'static str {
@@ -739,6 +760,75 @@ fn verify_download(path: &Path, size: u64, sha256: &str) -> Result<(), String> {
 // Disk image and bundle checks
 // ---------------------------------------------------------------------------
 
+/// Runs a system tool to its end and returns what it wrote to the pipes it
+/// was given, like [`Command::output`], but for `limit` at most: one that is
+/// still running then (a disk image that never mounts) is killed, and the
+/// error says so.
+fn run_tool(cmd: &mut Command, limit: Duration) -> std::io::Result<std::process::Output> {
+    feed_tool(cmd, Vec::new(), limit)
+}
+
+/// [`run_tool`], writing `input` to the tool's standard input if it is a pipe.
+fn feed_tool(cmd: &mut Command, input: Vec<u8>, limit: Duration) -> std::io::Result<std::process::Output> {
+    use std::io::Write as _;
+    let mut child = cmd.spawn()?;
+    // Each pipe on a thread of its own: a full one would stop the tool, and
+    // a tool that hangs may never read or close its end.
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = std::thread::Builder::new().name("updater-pipe".into()).spawn(move || {
+            let _ = stdin.write_all(&input);
+        });
+    }
+    let (out, err) = (drain(child.stdout.take()), drain(child.stderr.take()));
+    let start = std::time::Instant::now();
+    let mut nap = Duration::from_millis(1);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if start.elapsed() < limit => {
+                std::thread::sleep(nap);
+                nap = (nap * 2).min(POLL);
+            }
+            waited => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(waited.err().unwrap_or_else(|| {
+                    let tool = Path::new(cmd.get_program())
+                        .file_name()
+                        .unwrap_or(cmd.get_program())
+                        .to_string_lossy()
+                        .into_owned();
+                    std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        tr!("{tool} took too long and was stopped", tool = tool),
+                    )
+                }));
+            }
+        }
+    };
+    // The tool ended, so its pipes are at their end, unless something it
+    // started keeps one open: no waiting for that.
+    let rest = |pipe: flume::Receiver<Vec<u8>>| pipe.recv_timeout(Duration::from_secs(2)).unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout: rest(out),
+        stderr: rest(err),
+    })
+}
+
+/// Reads `pipe` to its end on a thread of its own.
+fn drain(pipe: Option<impl std::io::Read + Send + 'static>) -> flume::Receiver<Vec<u8>> {
+    let (tx, rx) = flume::bounded(1);
+    if let Some(mut pipe) = pipe {
+        let _ = std::thread::Builder::new().name("updater-pipe".into()).spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            let _ = tx.send(buf);
+        });
+    }
+    rx
+}
+
 /// A disk image mounted read-only on a private folder, detached on drop.
 struct Mounted {
     point: PathBuf,
@@ -753,15 +843,17 @@ impl Mounted {
             .mode(0o700)
             .create(&point)
             .map_err(|e| tr!("Can't open the update's disk image: {e}", e = e))?;
-        let out = Command::new(HDIUTIL)
-            // Not `-quiet`: it hides why attaching failed.
-            .args(["attach", "-nobrowse", "-noautoopen", "-readonly", "-mountpoint"])
-            .arg(&point)
-            .arg(dmg)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .output();
+        let out = run_tool(
+            Command::new(HDIUTIL)
+                // Not `-quiet`: it hides why attaching failed.
+                .args(["attach", "-nobrowse", "-noautoopen", "-readonly", "-mountpoint"])
+                .arg(&point)
+                .arg(dmg)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped()),
+            ATTACH_LIMIT,
+        );
         match out {
             Ok(o) if o.status.success() => Ok(Mounted { point }),
             Ok(o) => {
@@ -770,6 +862,10 @@ impl Mounted {
                 Err(tr!("Can't open the update's disk image: {e}", e = e))
             }
             Err(e) => {
+                // Stopped halfway, it may have mounted the image all the
+                // same. One that mounts later goes with the next attach,
+                // on quitting or at the next launch.
+                detach(&point);
                 let _ = std::fs::remove_dir(&point);
                 Err(tr!("Can't open the update's disk image: {e}", e = e))
             }
@@ -819,12 +915,13 @@ fn detach(point: &Path) {
         if force {
             cmd.arg("-force");
         }
-        let _ = cmd
-            .arg(point)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        let _ = run_tool(
+            cmd.arg(point)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null()),
+            DETACH_LIMIT,
+        );
     }
 }
 
@@ -859,13 +956,15 @@ fn stage(dmg: &Path, dir: &Path, staged: &Path) -> Result<(), String> {
 
 /// `ditto`: keeps signatures, extended attributes and permissions intact.
 fn ditto(from: &Path, to: &Path) -> Result<(), String> {
-    let out = Command::new(DITTO)
-        .arg(from)
-        .arg(to)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output();
+    let out = run_tool(
+        Command::new(DITTO)
+            .arg(from)
+            .arg(to)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped()),
+        DITTO_LIMIT,
+    );
     let error = match out {
         Ok(o) if o.status.success() => return Ok(()),
         Ok(o) => String::from_utf8_lossy(&o.stderr).trim().to_string(),
@@ -883,13 +982,16 @@ fn codesign_verify(app: &Path, requirement: Option<&str>) -> Result<(), String> 
         // `=`: the requirement itself, not a file with it.
         cmd.arg(format!("-R={req}"));
     }
-    let status = cmd
-        .arg(app)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    match status.ok().and_then(|s| s.code()) {
+    let out = run_tool(
+        cmd.arg(app)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+        CODESIGN_LIMIT,
+    )
+    // Not checked is not the same as not valid: say which.
+    .map_err(|e| tr!("Can't check the update's signature: {e}", e = e))?;
+    match out.status.code() {
         Some(0) => Ok(()),
         // The signature is fine, but not from whom the requirement says.
         Some(3) if requirement.is_some() => Err(other_developer()),
@@ -916,13 +1018,16 @@ fn team_requirement(team: &str) -> String {
 
 /// A string value of an `Info.plist`.
 fn plist_string(plist: &Path, key: &str) -> Option<String> {
-    let out = Command::new(PLUTIL)
-        .args(["-extract", key, "raw", "-o", "-"])
-        .arg(plist)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+    let out = run_tool(
+        Command::new(PLUTIL)
+            .args(["-extract", key, "raw", "-o", "-"])
+            .arg(plist)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null()),
+        PLUTIL_LIMIT,
+    )
+    .ok()?;
     out.status
         .success()
         .then(|| String::from_utf8_lossy(&out.stdout).trim_end_matches('\n').to_string())
@@ -933,13 +1038,16 @@ fn plist_string(plist: &Path, key: &str) -> Option<String> {
 /// when it has a certificate but no Team ID can be read from it.
 fn running_team(app: &Path) -> Result<Option<String>, String> {
     let unreadable = || tr!("Can't read the signature of the installed Cefiro Terminal.").to_string();
-    let out = Command::new(CODESIGN)
-        .args(["-dv", "--verbose=2"])
-        .arg(app)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .output()
-        .map_err(|_| unreadable())?;
+    let out = run_tool(
+        Command::new(CODESIGN)
+            .args(["-dv", "--verbose=2"])
+            .arg(app)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped()),
+        CODESIGN_LIMIT,
+    )
+    .map_err(|_| unreadable())?;
     team_pin(&String::from_utf8_lossy(&out.stderr)).ok_or_else(unreadable)
 }
 
@@ -960,35 +1068,30 @@ fn team_pin(text: &str) -> Option<Option<String>> {
 }
 
 fn has_entitlement(app: &Path, key: &str) -> bool {
-    Command::new(CODESIGN)
-        .args(["-d", "--entitlements", "-", "--xml"])
-        .arg(app)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .is_ok_and(|o| o.status.success() && entitlement_enabled(&String::from_utf8_lossy(&o.stdout), key))
+    run_tool(
+        Command::new(CODESIGN)
+            .args(["-d", "--entitlements", "-", "--xml"])
+            .arg(app)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null()),
+        CODESIGN_LIMIT,
+    )
+    .is_ok_and(|o| o.status.success() && entitlement_enabled(&String::from_utf8_lossy(&o.stdout), key))
 }
 
 /// Whether an entitlements plist (XML) sets `key` to true, parsed structurally
 /// via `plutil -convert json` (avoiding XML comment/nesting spoofing and dotted key paths).
 fn entitlement_enabled(xml: &str, key: &str) -> bool {
-    use std::io::Write;
-    let Ok(mut child) = Command::new(PLUTIL)
-        .args(["-convert", "json", "-o", "-", "--", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
-        return false;
-    };
-    if let Some(mut stdin) = child.stdin.take()
-        && stdin.write_all(xml.as_bytes()).is_err()
-    {
-        let _ = child.wait();
-        return false;
-    }
-    let Ok(out) = child.wait_with_output() else {
+    let Ok(out) = feed_tool(
+        Command::new(PLUTIL)
+            .args(["-convert", "json", "-o", "-", "--", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null()),
+        xml.as_bytes().to_vec(),
+        PLUTIL_LIMIT,
+    ) else {
         return false;
     };
     out.status.success()
@@ -1037,6 +1140,8 @@ enum Refused {
     Failed(String),
     /// It is fine, but not for this Mac as it is now.
     Blocked(Blocker),
+    /// Another copy of Cefiro Terminal has the update folder ([`lock_dir`]).
+    InUse,
 }
 
 impl From<String> for Refused {
@@ -1050,8 +1155,16 @@ impl Refused {
         match self {
             Refused::Failed(e) => e.clone(),
             Refused::Blocked(b) => b.message(),
+            Refused::InUse => in_use_message(),
         }
     }
+}
+
+fn in_use_message() -> String {
+    tr!(
+        "Another copy of Cefiro Terminal that is running is downloading or installing an update. Try again when it has finished."
+    )
+    .into()
 }
 
 /// Everything a staged update must be before it replaces the app; `team`
@@ -1109,6 +1222,47 @@ pub fn update_dir() -> PathBuf {
 
 fn staged_path(dir: &Path, version: &str) -> PathBuf {
     dir.join(format!("Cefiro-Terminal-{version}.app"))
+}
+
+/// The update folder taken by this process, until dropped. Every Cefiro
+/// Terminal of the user shares that folder, so whoever downloads, stages or
+/// installs takes it first: two copies running at once never write the same
+/// `.part`, nor stage over the copy the other is installing. It is an
+/// advisory lock on the folder itself: it leaves no file behind, and the
+/// system lets go of it if the process dies.
+#[derive(Debug)]
+struct DirLock(std::fs::File);
+
+/// Takes the folder `dir` for this process, waiting up to `wait` for whoever
+/// has it. `None`: another copy of Cefiro Terminal still has it.
+fn lock_dir(dir: &Path, wait: Duration) -> std::io::Result<Option<DirLock>> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let folder = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(dir)?;
+    let fd = std::os::fd::AsRawFd::as_raw_fd(&folder);
+    let start = std::time::Instant::now();
+    loop {
+        if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(Some(DirLock(folder)));
+        }
+        let e = std::io::Error::last_os_error();
+        match e.raw_os_error() {
+            Some(libc::EWOULDBLOCK) if start.elapsed() >= wait => return Ok(None),
+            Some(libc::EWOULDBLOCK) => std::thread::sleep(POLL),
+            Some(libc::EINTR) => {}
+            _ => return Err(e),
+        }
+    }
+}
+
+impl Drop for DirLock {
+    fn drop(&mut self) {
+        // Not left to closing the descriptor: a tool another thread starts
+        // right now holds a copy of it for an instant, and with it the lock.
+        unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&self.0), libc::LOCK_UN) };
+    }
 }
 
 /// The version an entry of the update folder is for: `Cefiro-Terminal-<v>.app`,
@@ -1231,6 +1385,43 @@ fn startup_cleanup() {
     }
 }
 
+/// Where the version that needs a newer macOS than this Mac's is kept from
+/// one launch to the next, next to the session's `restore-once`: one line,
+/// `<version> <the macOS it needs>`.
+fn blocked_path() -> PathBuf {
+    crate::profiles::config_dir().join("update-blocked")
+}
+
+/// Remembers at `path` that `version` needs macOS `needed`, so the next
+/// launches don't download and stage it only to refuse it again.
+fn remember_blocked(path: &Path, version: &str, needed: &str) {
+    let line = format!("{version} {}\n", needed.trim());
+    if let Err(e) = crate::profiles::atomic_write_private(path, &line) {
+        eprintln!("cefiro-terminal: {}: {e}", path.display());
+    }
+}
+
+/// Why `version` can't be installed on macOS `running`, if an earlier launch
+/// found out ([`remember_blocked`]). It ends by itself: what is remembered
+/// is for one version, so a newer one is tried, and so is that one as soon
+/// as macOS is new enough for it.
+fn recall_blocked(path: &Path, version: &str, running: &str) -> Option<Blocker> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut words = text.split_whitespace();
+    let (Some(blocked), Some(needed), None) = (words.next(), words.next(), words.next()) else {
+        return None;
+    };
+    (blocked == version && !macos_is_enough(needed, running)).then(|| Blocker::NeedsMacOs {
+        needed: needed.into(),
+        running: running.into(),
+    })
+}
+
+/// Forgets what [`remember_blocked`] wrote at `path`, if anything.
+fn forget_blocked(path: &Path) {
+    let _ = std::fs::remove_file(path);
+}
+
 /// A real folder: not a symlink, nor a file.
 fn is_real_dir(p: &Path) -> bool {
     std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_dir())
@@ -1259,6 +1450,13 @@ fn prepare(
             e = crate::vm_text::translate(&e)
         )
     })?;
+    // Held to the end: no other copy of Cefiro Terminal downloads or stages
+    // there meanwhile. What it left is checked like anything found there.
+    let _folder = match lock_dir(dir, Duration::ZERO) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => return Err(Refused::InUse),
+        Err(e) => return Err(tr!("Can't prepare the update folder: {e}", e = e).into()),
+    };
     let asset = &release.asset;
     let staged = staged_path(dir, &release.version);
     let dmg = dir.join(&asset.name);
@@ -1700,7 +1898,8 @@ pub struct State {
     pub checked_at: Option<SystemTime>,
     /// Why the last operation failed (translated). Mostly with `Failed`, but
     /// also with the phase kept when a manual check fails while an update is
-    /// on offer, or an install can't start while another operation runs.
+    /// on offer, an install can't start while another operation runs, or a
+    /// download stands back for another copy of Cefiro Terminal (`Available`).
     pub error: Option<String>,
     /// A newer version without a build for this Mac.
     pub no_build: Option<String>,
@@ -1746,7 +1945,8 @@ static LAST_CHECK: Mutex<Option<(SystemTime, bool)>> = Mutex::new(None);
 /// don't download it again on their own.
 static CANCELLED_VERSION: Mutex<Option<String>> = Mutex::new(None);
 /// A version this Mac can't run, and why: later checks in this run still
-/// offer it, but don't download it again.
+/// offer it, but don't download it again. Nor do the next launches
+/// ([`remember_blocked`]).
 static BLOCKED_VERSION: Mutex<Option<(String, Blocker)>> = Mutex::new(None);
 
 /// A copy of the current state.
@@ -2091,6 +2291,9 @@ fn check_now(manual: bool) {
         if let Some(dir) = installable.then(own_update_dir).flatten() {
             retain_version(&dir, None);
         }
+        if installable {
+            forget_blocked(&blocked_path());
+        }
         return;
     };
     let same = st.release.as_ref().is_some_and(|r| r.version == release.version);
@@ -2115,6 +2318,16 @@ fn check_now(manual: bool) {
             .as_ref()
             .filter(|(v, _)| *v == release.version)
             .map(|(_, b)| b.clone())
+    });
+    // What an earlier launch found out, while it still holds. Only a copy
+    // that can install gets here, and only it writes or forgets it.
+    let blocker = blocker.or_else(|| {
+        let path = blocked_path();
+        let remembered = running_macos().and_then(|running| recall_blocked(&path, &release.version, &running));
+        if remembered.is_none() {
+            forget_blocked(&path);
+        }
+        remembered
     });
     let cancelled_before = CANCELLED_VERSION
         .lock()
@@ -2211,6 +2424,12 @@ fn run_download() {
             s.dmg = Some(p.dmg);
             s.error = None;
         }),
+        // Still on offer: once the other copy is done, what it downloaded
+        // is checked and used.
+        Err(Refused::InUse) => set(|s| {
+            s.phase = Phase::Available;
+            s.error = Some(in_use_message());
+        }),
         Err(_) if CANCEL.load(Ordering::Relaxed) => {
             *CANCELLED_VERSION.lock().unwrap_or_else(|e| e.into_inner()) = Some(release.version.clone());
             set(|s| {
@@ -2219,6 +2438,9 @@ fn run_download() {
             })
         }
         Err(Refused::Blocked(b)) => {
+            if let Blocker::NeedsMacOs { needed, .. } = &b {
+                remember_blocked(&blocked_path(), &release.version, needed);
+            }
             let blocked = Some((release.version.clone(), b.clone()));
             *BLOCKED_VERSION.lock().unwrap_or_else(|e| e.into_inner()) = blocked;
             set(|s| {
@@ -2258,6 +2480,14 @@ pub fn install_blocking() -> Result<(), String> {
     });
     let result = install_target().map_err(|b| b.message()).and_then(|target| {
         let team = running_team(&target)?;
+        // Until it is in place: another copy of Cefiro Terminal would stage
+        // over the copy being installed, or delete it to stage it again.
+        let _folder = match staged.parent().map(|dir| lock_dir(dir, INSTALL_LOCK_WAIT)) {
+            Some(Ok(None)) => return Err(in_use_message()),
+            // A folder that can't be opened: `install_into` says what is
+            // wrong with the staged copy.
+            other => other.and_then(Result::ok).flatten(),
+        };
         crate::state::mark_restore_once()?;
         install_into(
             &staged,
@@ -3271,6 +3501,107 @@ mod tests {
         assert!(!unwanted_prerelease(&offering(None), false));
     }
 
+    #[test]
+    fn tools_that_hang_are_stopped() {
+        use std::io::ErrorKind::TimedOut;
+        let soon = Duration::from_millis(300);
+        let start = std::time::Instant::now();
+        let err = run_tool(Command::new("/bin/sleep").arg("30").stdin(Stdio::null()), soon).unwrap_err();
+        assert_eq!(err.kind(), TimedOut);
+        assert!(err.to_string().contains("sleep"), "{err}");
+        // More input than a pipe holds, for a tool that reads none of it.
+        let unread = feed_tool(
+            Command::new("/bin/sleep").arg("30").stdin(Stdio::piped()),
+            vec![b'x'; 1 << 20],
+            soon,
+        );
+        assert_eq!(unread.unwrap_err().kind(), TimedOut);
+        assert!(start.elapsed() < Duration::from_secs(15), "killed, not waited for");
+
+        // One that ends in time gives its status and what it wrote.
+        let plenty = Duration::from_secs(30);
+        let out = run_tool(
+            Command::new("/bin/sh")
+                .args(["-c", "echo out; echo err >&2; exit 3"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+            plenty,
+        )
+        .unwrap();
+        assert_eq!(out.status.code(), Some(3));
+        assert_eq!(
+            (out.stdout.as_slice(), out.stderr.as_slice()),
+            (&b"out\n"[..], &b"err\n"[..])
+        );
+        let echoed = feed_tool(
+            Command::new("/bin/cat").stdin(Stdio::piped()).stdout(Stdio::piped()),
+            b"hello".to_vec(),
+            plenty,
+        )
+        .unwrap();
+        assert_eq!(echoed.stdout, b"hello");
+        assert!(run_tool(&mut Command::new("/nonexistent/tool"), plenty).is_err());
+    }
+
+    #[test]
+    fn one_copy_at_a_time_has_the_update_folder() {
+        let dir = TempDir::new("lock");
+        let first = lock_dir(&dir, Duration::ZERO).unwrap().expect("the folder is free");
+        // Another copy (here, the folder opened again) stands back, at once
+        // or after waiting.
+        assert!(lock_dir(&dir, Duration::ZERO).unwrap().is_none());
+        let start = std::time::Instant::now();
+        assert!(lock_dir(&dir, Duration::from_millis(300)).unwrap().is_none());
+        assert!(start.elapsed() >= Duration::from_millis(300));
+        // It gets the folder as soon as the first one lets go.
+        let helper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(250));
+            drop(first);
+        });
+        let second = lock_dir(&dir, Duration::from_secs(10)).unwrap();
+        helper.join().unwrap();
+        assert!(second.is_some());
+        drop(second);
+        assert!(lock_dir(&dir, Duration::ZERO).unwrap().is_some());
+        // Only a real folder is taken.
+        assert!(lock_dir(&dir.join("missing"), Duration::ZERO).is_err());
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&*dir, &link).unwrap();
+        assert!(lock_dir(&link, Duration::ZERO).is_err());
+    }
+
+    #[test]
+    fn remembers_a_version_for_a_newer_macos() {
+        let tmp = TempDir::new("blocked");
+        let path = tmp.join("config/update-blocked");
+        assert_eq!(recall_blocked(&path, "0.9.0", "15.2"), None);
+        remember_blocked(&path, "0.9.0", " 26.0\n");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "0.9.0 26.0\n");
+        let blocked = Blocker::NeedsMacOs {
+            needed: "26.0".into(),
+            running: "15.2".into(),
+        };
+        assert_eq!(recall_blocked(&path, "0.9.0", "15.2"), Some(blocked));
+        // It ends by itself: a newer version is tried, and so is that one
+        // once macOS is new enough.
+        assert_eq!(recall_blocked(&path, "0.9.1", "15.2"), None);
+        assert_eq!(recall_blocked(&path, "0.9.0", "26.0"), None);
+        assert_eq!(recall_blocked(&path, "0.9.0", "26.1"), None);
+        // The latest one counts.
+        remember_blocked(&path, "0.9.1", "27.0");
+        assert_eq!(recall_blocked(&path, "0.9.0", "15.2"), None);
+        assert!(recall_blocked(&path, "0.9.1", "26.4").is_some());
+        // Anything else in the file blocks nothing.
+        for other in ["", "0.9.1", "0.9.1 later", "0.9.1 27.0 more", "0.9.1\u{0}27.0"] {
+            std::fs::write(&path, other).unwrap();
+            assert_eq!(recall_blocked(&path, "0.9.1", "15.2"), None, "{other:?}");
+        }
+        forget_blocked(&path);
+        assert!(!path.exists());
+        forget_blocked(&path);
+    }
+
     /// Fake bundles with a marker file, to see which one ends up where.
     fn bundle_with(dir: &Path, marker: &str) {
         std::fs::create_dir_all(dir.join("Contents")).unwrap();
@@ -3594,8 +3925,19 @@ mod tests {
         both.asset.sha256 = Some("0".repeat(64));
         assert!(prepare(&ep, &both, &dir, None, &never, &no_phase).is_err());
 
-        // Download, verify, stage.
+        // While another copy of Cefiro Terminal has the folder, this one
+        // downloads nothing; once it is free, it goes on as usual.
         let dir = tmp.join("cefiro-terminal-update");
+        std::fs::create_dir_all(&dir).unwrap();
+        let other = lock_dir(&dir, Duration::ZERO).unwrap().expect("nobody has it");
+        assert_eq!(
+            prepare(&ep, &release, &dir, None, &never, &no_phase).unwrap_err(),
+            Refused::InUse
+        );
+        assert!(names(&dir).is_empty(), "{:?}", names(&dir));
+        drop(other);
+
+        // Download, verify, stage.
         let phases = Mutex::new(Vec::new());
         let prepared = prepare(&ep, &release, &dir, None, &never, &|p| phases.lock().unwrap().push(p)).unwrap();
         let phases = phases.into_inner().unwrap();

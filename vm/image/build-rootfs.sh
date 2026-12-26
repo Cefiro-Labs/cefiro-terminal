@@ -6,8 +6,9 @@
 #
 # Packages come from Ubuntu's arm64 archive (ports.ubuntu.com) and are only
 # unpacked, never configured, so no arm64 code runs on the build host. Needs
-# apt, dpkg-deb, the Ubuntu archive keyring and erofs-utils (mkfs.erofs):
-# any Ubuntu host or GitHub's ubuntu runners.
+# apt, dpkg-deb, the Ubuntu archive keyring and erofs-utils (mkfs.erofs), and
+# python3 and cargo for the agent's license notices: any Ubuntu host with
+# Rust or GitHub's ubuntu runners.
 #
 #   AGENT    cefiro-terminal-vm-agent built for aarch64-unknown-linux-musl (required)
 #   OUT      output directory (default: vm/out)
@@ -22,7 +23,8 @@
 # Next to the image it writes <name>-packages.txt (the .deb files unpacked),
 # <name>-sources.txt (their source packages, `name=version`) and
 # licenses/<name>/ (each package's copyright file, also kept in the image
-# under /usr/share/doc/<package>/copyright).
+# under /usr/share/doc/<package>/copyright; the agent counts as one more, with
+# the notices of the crates and the C library linked into it).
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -39,6 +41,7 @@ name=${NAME:-rootfs.erofs}
 [ -n "${AGENT:-}" ] && [ -f "$AGENT" ] || { echo "Define AGENT con la ruta de cefiro-terminal-vm-agent (aarch64 musl)" >&2; exit 1; }
 [ -f "$keyring" ] || { echo "Falta $keyring (paquete ubuntu-keyring)" >&2; exit 1; }
 command -v mkfs.erofs >/dev/null || { echo "Falta mkfs.erofs (paquete erofs-utils)" >&2; exit 1; }
+command -v python3 >/dev/null && command -v cargo >/dev/null || { echo "python3 and cargo are needed (the agent's license notices)" >&2; exit 1; }
 agent=$(realpath "$AGENT")
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
@@ -105,6 +108,16 @@ mkdir -p "$licenses"
 for f in usr/share/doc/*/copyright; do
     [ -f "$f" ] && cp "$f" "$licenses/$(basename "$(dirname "$f")")"
 done
+# The agent is not a package. Its notices: the crates linked into it (from
+# vm/Cargo.lock) and musl, which its Rust target links statically.
+# musl-COPYRIGHT is the file of musl 1.2.5, the one in Rust 1.100 (`strings`
+# on the toolchain's self-contained/libc.a says which version it has).
+{
+    python3 "$here/../../scripts/third-party-licenses.py" --manifest-path "$here/../Cargo.toml" \
+        --package cefiro-terminal-vm-agent --target aarch64-unknown-linux-musl
+    printf '%s\nmusl libc — MIT\nhttps://musl.libc.org\n\n' "$(printf '=%.0s' {1..80})"
+    cat "$here/musl-COPYRIGHT"
+} > "$licenses/cefiro-terminal-vm-agent"
 rm -rf usr/share/{doc,man,info,locale,lintian,bug,bash-completion} etc/init.d etc/systemd usr/lib/systemd var
 for f in "$licenses"/*; do
     install -D -m 0644 "$f" "usr/share/doc/$(basename "$f")/copyright"
