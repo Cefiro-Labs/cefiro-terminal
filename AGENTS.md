@@ -44,12 +44,21 @@ CEFIRO_TERMINAL_SPICE="15900 15901 15910" cargo test against_qemu_spice -- --ign
 
 - Run the tests for what you changed, once. Run what CI runs once at the end.
 - Don't benchmark, compare old and new, or re-run passing tests unless you are asked to.
-- Do what was asked. If you notice other work worth doing, list it at the end and leave it alone.
+- For performance work, measure first, fix the biggest bottleneck, keep a change only if it is
+  clearly faster with all tests passing, and report before/after numbers.
+- Do what was asked. When requirements change midway, keep untouched parts and existing pass
+  criteria intact unless explicitly changed. If you notice other work worth doing, list it at the
+  end and leave it alone.
 - For a bug that's hard to reproduce, or a risky change, check as much as you need to. Risky here
   means: the format of the user's files, the Keychain, sign-in and host-key or certificate checks,
   the updater, and the protocol between the app and the VM.
 - Think for yourself about what other agents and reviewers say. Read the code or reproduce a
-  finding before fixing it, and don't stop because of an objection that doesn't hold.
+  finding before fixing it, and don't stop because of an objection that doesn't hold. Keep key
+  rules in this file rather than relying on another agent to relay them.
+- Before starting a non-trivial task, state in a sentence or two what you plan to do. Give a short
+  update when starting a major part of the work, changing plan, or running something slow (release
+  builds, e2e suites, VM image builds). At the end, call out what is still weak or what you could
+  not check (for example, live servers or the Linux VM).
 
 ## Finding your way
 
@@ -123,7 +132,10 @@ It also says why the link drops, because the pane's incident band and its button
 
 Passing tests don't show whether a dialog looks and behaves right. For any change to what the user
 sees, read and follow `.claude/skills/ui-change/SKILL.md`: how to open the app with throwaway data and
-take screenshots of it, and what to check.
+take screenshots of it, and what to check. When working from a screenshot, mockup or spec, compare it
+directly against what you built and call out anything that doesn't match up. For larger UI changes,
+get a rough version working end to end, then have a fresh subagent critique the screenshots (2 rounds
+max unless asked for more) and fix what stands out.
 
 ## Gateway VM (`vm/`)
 
