@@ -570,7 +570,9 @@ pages of each type, with what the official client allows:
 - *WireGuard* (like the official app): **Interface** with private key (**Generate** creates a new
   pair and the public key is shown to copy), addresses, DNS, MTU and port;
   **Peers** with public key, allowed IPs, endpoint, pre-shared key and keepalive,
-  to add or remove. **Import file…** (a `.conf`) or **Paste** fills in the fields;
+  to add or remove. With several peers the tunnel is connected while any of them answers, and
+  allowed IPs can be written as `wg-quick` takes them (`10.8.0.1/24` is the network `10.8.0.0/24`).
+  **Import file…** (a `.conf`) or **Paste** fills in the fields;
   what you see is what gets saved. **Export .conf…** and **QR code…** take what the fields
   show to another device (the WireGuard app reads both). They hold the private key, so Cefiro
   Terminal warns you first; the file is only readable by you, and is best deleted once imported.
@@ -826,12 +828,20 @@ its pane changes size, it types `stty rows … cols …` in the guest's shell an
 the screen.
 
 - It does so only after half a second of quiet at an **empty prompt that it recognises**:
-  `user@host:~$`, `[user@host ~]#`, `user@host ~ %`, `host:~#` and the like. It types nothing
+  `user@host:~$`, `[user@host ~]#`, `user@host ~ %`, `host:~#`, `user@host[~]#` and the like. It types nothing
   at a login or password prompt, in an editor, a bootloader, a database client, after something
-  you have typed, in read-only panes or while a login script runs.
+  you have typed, while something pasted is still being sent, in read-only panes or while a login
+  script runs.
+- The prompt has to be the whole line and end in `$`, `#` or `%`. One that ends in anything else
+  (`>`, `❯`), or that shows a folder with a blank in its name, is not fitted, whatever is on its line.
 - A program that is already open, such as nano, keeps its size. The new one arrives when you leave it.
+  It is told apart by the alternate screen, by the mouse, or by anything drawn below the line of the
+  cursor (the status line of tmux, the help of nano). What a program left below a prompt counts
+  too, until the screen is cleared. GNU screen without a status line, or tmux with its status line
+  off, shows none of them: there the line is typed in the shell inside it.
 - Each size is typed once per host. A new connection or a login prompt starts over. It can appear in the
   history of shells that don't leave out lines starting with a space.
+- If `stty` fails in the guest, the line and its error stay on the screen.
 - Turn it off in Settings › Behavior › **Fit serial consoles to the pane**.
 
 With any other prompt (just `#`, for example), do it by hand:
@@ -855,6 +865,13 @@ reply and presses Return. It accepts `\n \t \e`. Useful for menus, `sudo -i`, `c
 Each read is matched before old data is discarded. When the unmatched text exceeds
 16 KiB, about 8 KiB are retained for matches spanning the next read.
 It is saved as plain text in `profiles.toml`: for passwords, the Keychain is better.
+
+The script runs once on each connection, from its first pair: again after a reconnection, and
+never on the text that Cefiro Terminal prints while the connection is down. A pair whose text
+hasn't appeared stops waiting when the connection drops, and a minute after you first type
+something in the session, so that a reply is not typed later at something else that asks for
+the same text. What you type while it is still connecting (a password, the answer about a
+host key) doesn't start that minute.
 
 ### Remote desktop: RDP and VNC
 
@@ -1035,7 +1052,11 @@ compatible with gateways (VPN, SSH jump host, proxy), in **two modes**:
     connecting"*). If it doesn't start, the console shows the error of the Proxmox task.
   - **Reconnect only if the connection drops** tries again with a growing wait, up to a minute, until
     the console is back. It stops if the sign-in, the certificate or the start of the machine is
-    refused, or with **Esc**. It works the same in TrueNAS machines.
+    refused, or with **Esc**. A try it makes by itself never starts or resumes the machine, not even with
+    *"Start automatically if stopped when connecting"*: a machine you shut down stays off, the pane
+    says it is stopped and waits, and **R** or **Return** starts it as the profile says. It works the
+    same in TrueNAS machines.
+  - Through an SSH jump host, the API and the console share one connection to it: one sign-in, also with a code.
   - A text console whose network goes silent counts as dropped after about two minutes (with
     Proxmox VE 6.2 or later).
 - **Automatic video and console detection (`Auto`)**:
@@ -1106,7 +1127,8 @@ server and gateway. Each connection still checks the TLS certificate.
     password for the display is used by itself; Cefiro Terminal asks for it only if the user may not see it, or if
     a SPICE display refuses it. A password changed in TrueNAS while the VM runs applies when the VM starts again.
   - **SPICE** goes through TrueNAS's **web display** when the VM has it on (it is by default): encrypted, at the API's
-    address and through the profile's gateway. With the web display off it goes straight to the display's port, unencrypted.
+    address and through the profile's gateway. With the web display off it goes straight to the display's port, unencrypted:
+    the pane warns of it, also through a gateway, where the traffic travels in the clear from the gateway to the server.
     With the SPICE agent in the VM (`spice-vdagent` on Linux, the SPICE guest tools on Windows) the
     clipboard goes both ways and **Resize desktop** changes its resolution, as far as its desktop
     environment follows. Sound, USB devices and shared folders aren't supported.
@@ -1118,9 +1140,9 @@ server and gateway. Each connection still checks the TLS certificate.
     none is close. What that keyboard can't write is left out. Windows types a few characters differently from Linux
     (`~` on a Spanish keyboard, for one): Cefiro Terminal knows it is Windows by the SPICE guest tools. Keys
     pressed while pasted text is still being typed wait for it to end; **Esc** stops it.
-  - **VNC** goes to the port TrueNAS provides, at the address the display listens on if it is a
-    single one, or else the server's. If it only listens on `127.0.0.1`, it can't be reached: change that address in
-    TrueNAS, or give the VM a SPICE display.
+  - **VNC** goes to the port TrueNAS provides, at the server's address; if nothing answers there and the
+    display listens on a single address of its own, that one is tried next. If it only listens on `127.0.0.1`, it
+    can't be reached: change that address in TrueNAS, or give the VM a SPICE display.
   - **Containers** (Incus in 25.04/25.10, LXC from 27), **apps** (Docker; a specific
     container with *Container (service)*, or the first one running) and the **system shell**:
     a native terminal over TrueNAS's web shell (`/websocket/shell`), with a single-use
@@ -1135,12 +1157,15 @@ server and gateway. Each connection still checks the TLS certificate.
   user without 2FA. Secrets go to the Keychain and self-signed certificates are pinned per
   gateway in `~/.config/cefiro-terminal/truenas_known_hosts` before sending credentials. If the
   Dashboard asks for the secret, **Save in the macOS Keychain** saves it as soon as you sign
-  in, and the server profile (and linked machines) use it from then on. On
-  TrueNAS 24.10 a session with an API key cannot open shells (use a password).
+  in, and the server profile (and linked machines) use it from then on. If TrueNAS refuses a saved
+  one when opening a console, it is asked for again there; the saved one is replaced only by one that
+  works. On TrueNAS 24.10 a session with an API key cannot open shells (use a password).
 
 ### Zmodem
 
-Run `sz file` on the server and confirm the download to Downloads. With `rz`,
+Run `sz file` on the server and confirm the download to Downloads: Return accepts it, as a
+key of its own and once the question has been on screen for half a second, so that one typed or
+pasted for something else doesn't; Esc or ⌃C refuses. With `rz`,
 choose files to send. Cefiro uses streaming when supported by the peer.
 Progress appears in the terminal. Press ⌃C to cancel, also while you choose the
 files to send: what the open panel answers afterwards is ignored.
@@ -1175,11 +1200,16 @@ as `%E9`.
   click: edit locally, download (folders too), rename/move, permissions, copy
   path and delete (folders included). With several rows selected, the bar and the menu act on
   all of them and say how many: download, copy paths and delete. Rows the filter hides are
-  left out. Deleting asks once, naming the items, and then lists the ones that failed and why.
+  left out. Deleting asks once, naming each item by its whole path, and then lists the ones that
+  failed and why; a folder holding more than 50,000 items is not deleted from here. The menu and
+  its questions act on the rows of the folder they were opened in, also when another folder is
+  listed by the time you answer; listing another folder closes the menu.
 - With the keyboard in the list: ↑ ↓ (⇧ extends the selection), Home, End and Page Up/Down;
   ⌘A selects every listed row, Return opens a folder or downloads, ⌘↑ goes to the parent
   folder, ⌘⌫ deletes (it asks) and Esc clears the selection, then the filter.
-- **Edit locally** opens a private copy and uploads saves in sequence. Unconfirmed edits
+- **Edit locally** opens a private copy with the app the Mac has for it and uploads saves in
+  sequence. A file that Terminal would run when opened (`.command`, `.tool`, `.terminal`) opens in
+  the text editor instead. Unconfirmed edits
   survive closing a tab under `~/Library/Application Support/Cefiro Terminal/edits/`.
   Reopen SFTP on the same connection and route to find them. Recovered edits are paused.
   **Show in Finder** shows the local copy, **Save a copy…** saves it as a file wherever you choose,
@@ -1190,7 +1220,9 @@ as `%E9`.
   replaced until you choose **Overwrite remote…** and confirm it, which replaces the changes made
   on the server. **Cancel** leaves the edit paused, so you can compare the local copy (**Show in
   Finder**) with the server file before deciding. The content is read again for
-  files of up to 16 MiB; larger ones are compared by size and time only.
+  files of up to 16 MiB; larger ones are compared by size and time only. A save that reached the
+  server while its answer was lost is not taken for a change: the server file is then the same as
+  your copy, and the edit counts as sent.
 - Saving again while a version is being sent doesn't stop it: the latest one is sent next. A symbolic
   link to a file can be edited too: the file it points to is replaced and the link stays.
 - If the server doesn't let files be created in the folder, or can't replace a file with another
@@ -1212,12 +1244,17 @@ as `%E9`.
   of it against the copy on the Mac, and samples of it on the server. If anything
   differs, it says what and you start again. The destination is only replaced by a complete
   copy. Folders are not resumed; use **Retry failed files**. The partial copy is
-  deleted when you cancel, discard or clear the transfer, or close the tab. If the
-  connection is down at that moment, a hidden `.cefiro-terminal-part-…` file may stay on
-  the server; for an edit, the next save removes it.
+  deleted when you cancel, discard or clear the transfer, close the tab or quit the app; quitting
+  also removes the temporary file of a download that was still running. If the
+  connection is down at that moment, or the app quits before the server answers, a hidden
+  `.cefiro-terminal-part-…` file may stay on the server; for an edit, the next save removes it.
+  After a crash or a forced quit, a hidden `.cefiro-download-…` file may stay next to where a
+  download was going; it can be deleted.
 - Transfers use temporary files. An upload that cannot safely replace an existing remote
   file says so. Try a new name. Folder uploads and downloads skip symlinks and special
-  files. A file or subfolder that fails doesn't stop the rest: the row lists what failed and
+  files, and a special file by itself (a FIFO, a device) is not downloaded. A folder holding more
+  than 1,000,000 items is not downloaded. A file or subfolder that fails doesn't stop the rest
+  (also a subfolder that can't be created on the server): the row lists what failed and
   **Retry failed files** tries only that again, into the same folder.
 - Names that differ only in case or in how accents are written are different files on most
   servers, but the same one on a Mac. When a folder has both, the first keeps its name, the others

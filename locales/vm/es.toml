@@ -53,6 +53,7 @@
 "invalid login URL" = "URL de inicio de sesión no válida"
 "invalid MTU: {value}" = "MTU no válida: {value}"
 "invalid name: {name}" = "nombre no válido: {name}"
+"invalid network in AllowedIPs: {item}" = "red no válida en AllowedIPs: {item}"
 "invalid operating system: {}" = "sistema operativo no válido: {}"
 "invalid PersistentKeepalive: {value}" = "PersistentKeepalive no válido: {value}"
 "invalid realm: {}" = "realm no válido: {}"
