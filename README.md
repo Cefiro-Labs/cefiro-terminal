@@ -79,6 +79,10 @@ scripts/bundle.sh     # build dist/Cefiro Terminal.app
 The code's architecture and conventions are in [AGENTS.md](AGENTS.md); the gateways'
 micro-VM is described in [vm/README.md](vm/README.md).
 
+## Contributing & Security
+
+Issues and pull requests are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md) for testing and submission requirements, and [CHANGELOG.md](CHANGELOG.md) for release notes. To report a security vulnerability privately, follow [SECURITY.md](SECURITY.md).
+
 ## License
 
 Cefiro Terminal is distributed under the [Apache License 2.0](LICENSE). The micro-VM includes
