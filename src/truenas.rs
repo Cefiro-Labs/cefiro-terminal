@@ -1430,7 +1430,7 @@ async fn login_interactive(target: &TrueNasTarget, api: &mut ApiConn, tty: &Tty)
         TrueNasAuth::Password => secret,
     };
     let mut signed_in = None;
-    if let Some(secret) = saved.filter(|s| !s.is_empty()).map(&sent) {
+    if let Some(secret) = saved.filter(|s| !s.is_empty()).map(sent) {
         match login(api, target.auth, user, &secret).await {
             Ok(step) => signed_in = Some((step, secret, None)),
             // Kept: the server may be the one that is wrong (a directory
