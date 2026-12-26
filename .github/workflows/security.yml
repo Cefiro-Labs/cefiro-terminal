@@ -1,0 +1,32 @@
+name: Security checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  dependencies:
+    name: Vulnerability scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - name: Scan Rust dependencies with Trivy
+        run: |
+          docker run --rm -v "$PWD:/src:ro" aquasec/trivy:latest \
+            fs --scanners vuln --severity HIGH,CRITICAL --exit-code 1 /src
+      - name: Report medium advisories (non-blocking)
+        run: |
+          docker run --rm -v "$PWD:/src:ro" aquasec/trivy:latest \
+            fs --scanners vuln --severity MEDIUM --exit-code 0 /src

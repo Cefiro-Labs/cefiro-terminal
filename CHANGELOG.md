@@ -1,0 +1,52 @@
+# Changelog
+
+All notable changes to **Cefiro Terminal** are documented here. Detailed release notes for every version live in [`docs/releases/`](docs/releases/) and on [GitHub Releases](https://github.com/Cefiro-Labs/cefiro-terminal/releases). Security-relevant fixes are explicitly called out in each release entry.
+
+## [Unreleased] — v0.5.3
+
+- Safer `Ctrl+Alt+Del` confirmation and an on-screen key bar for VNC, RDP, SPICE, and Proxmox VE / TrueNAS consoles. See [`docs/releases/v0.5.3.md`](docs/releases/v0.5.3.md).
+
+## [v0.5.2] — 2026-12-24
+
+- TrueNAS VM displays open directly inside a terminal pane; cleaner interface across dialogs and panels. See [`docs/releases/v0.5.2.md`](docs/releases/v0.5.2.md).
+
+## [v0.5.1] — 2026-12-22
+
+- Full-pane serial consoles, automatic reconnection improvements, and fixes from a full codebase review (including SSH large-paste hangs and stability/safety issues). See [`docs/releases/v0.5.1.md`](docs/releases/v0.5.1.md).
+
+## [v0.5.0] — 2026-12-21
+
+- Command palette, resumable SFTP transfers, encrypted VNC, chained VPN gateways, and encrypted profile export/import across Macs.
+- **Safety / security fixes:** fixed two SFTP bugs that could delete files unintentionally. See [`docs/releases/v0.5.0.md`](docs/releases/v0.5.0.md).
+
+## [v0.4.1] — 2026-12-17
+
+- Dock icon window restoration and crisp vector app icons. See [`docs/releases/v0.4.1.md`](docs/releases/v0.4.1.md).
+
+## [v0.4.0] — 2026-12-17
+
+- Renamed from Rusty to **Cefiro Terminal** with dedicated config (`~/.config/cefiro-terminal/`) and macOS Keychain service (`Cefiro Terminal`). See [`docs/releases/v0.4.0.md`](docs/releases/v0.4.0.md).
+
+## [v0.3.3] — 2026-12-17
+
+- Fixed **Check for Updates…** menu flow and refreshed app icon. See [`docs/releases/v0.3.3.md`](docs/releases/v0.3.3.md).
+
+## [v0.3.2] — 2026-12-17
+
+- Real-time gateway micro-VM CPU/memory monitoring, VM restart without losing VPN connections, and localized VM logs. See [`docs/releases/v0.3.2.md`](docs/releases/v0.3.2.md).
+
+## [v0.3.1] — 2026-12-17
+
+- Added TrueNAS SCALE dashboard integration (VMs, containers, apps, consoles, and system shell). See [`docs/releases/v0.3.1.md`](docs/releases/v0.3.1.md).
+
+## [v0.3.0] — 2026-12-16
+
+- Redesigned top bar and automatic updates over HTTPS with SHA-256, code signature, and version verification. See [`docs/releases/v0.3.0.md`](docs/releases/v0.3.0.md).
+
+## [v0.2.0] — 2026-12-09
+
+- Open-sourced under the [Apache License 2.0](LICENSE) with bundled third-party license notices and GPL source packages for the micro-VM. See [`docs/releases/v0.2.0.md`](docs/releases/v0.2.0.md).
+
+## [v0.1.0] — 2026-12-08
+
+- Initial public release: native macOS Rust terminal (`gpui` + `libghostty-vt`), SSH/SFTP, remote desktop, Proxmox VE, and isolated VPN gateways. See [`docs/releases/v0.1.0.md`](docs/releases/v0.1.0.md).
