@@ -42,7 +42,10 @@ Cefiro Terminal updates itself from the [GitHub releases](https://github.com/Cef
   by itself in the background only with **Check for updates automatically** and **Download updates automatically**
   on and on a copy that can install it, ad-hoc signed ones included; otherwise, with **Download** in the sheet. It can be cancelled, resumes where it left off
   if the connection drops, and stops when you quit Cefiro Terminal. A development build
-  (`cargo run`) announces new versions but never downloads them.
+  (`cargo run`) announces new versions but never downloads them. Every copy of Cefiro Terminal
+  you run shares that folder, so only one at a time downloads or installs: a second one leaves
+  the update on offer, its sheet says that another copy is at it, and **Download** there uses
+  what the first one downloaded once it has finished.
 - **It is verified before installing**: size and SHA-256 of the `.dmg` against the digest GitHub
   publishes and/or the release's `.sha256` file (at least one; if both are present, they must
   match). The `Cefiro Terminal.app` inside the image must pass `codesign --verify --deep
@@ -53,7 +56,11 @@ Cefiro Terminal updates itself from the [GitHub releases](https://github.com/Cef
   copy (the one from `scripts/bundle.sh`, or a release built without the Apple secrets)
   has nothing to verify who made the update: it trusts only the GitHub release
   (both digests come from it). A version that needs a newer macOS than the one on this Mac is not
-  installed: the sheet says which one it needs.
+  installed: the sheet says which one it needs. That is known once it has been downloaded, and
+  `~/.config/cefiro-terminal/update-blocked` remembers it, so that version is not downloaded again
+  until macOS is updated; a newer version is tried as usual. A system tool that never finishes
+  (a disk image that does not mount, for instance) is stopped after a few minutes and counts as
+  a failure.
 - With a new version, the top bar shows the **Update** button (with the percentage
   while downloading, **Verifying…** while it is checked, **Restart to update**
   when it is ready and **Installing…** while installing; after a failure, an alert icon with the
@@ -449,8 +456,17 @@ The sidebar shows your profiles in folders (which can be nested) and, separately
   what wasn't. It never signs in, runs startup scripts or writes to a device: for SSH through a
   ProxyJump it stops at the first hop (counting the ProxyJump that hop has in `~/.ssh/config`), Telnet only connects, a serial port is looked up without
   opening it, and Local checks the shell and the folder. A gateway or proxy on the way does sign
-  in, but with an unknown host key it stops instead of asking. In Proxmox VE and TrueNAS it is the
-  sign-in check in **General**. **Stop test** cancels it, and editing any field discards the result.
+  in, but with an unknown host key it stops instead of asking. **Stop test** cancels it, and editing
+  any field discards the result. In Proxmox VE and TrueNAS the test does sign in: it checks the route,
+  the server's certificate and the sign-in to its API, once per click, and the button waits for the
+  answer. A server profile shows it in **General**; a machine, whose test is that of its linked server
+  (or of its own host), shows it above the buttons, with **Trust certificate** if the server's
+  certificate isn't trusted yet. Changing the user, the password or the key discards that answer too.
+- A Proxmox VE or TrueNAS server that machines are linked to keeps its type and its **Server** mode
+  until those machines have another server or a direct connection. And a save never writes over what
+  it didn't open: if the connection was changed somewhere else meanwhile (another window, an import,
+  its dashboard), or the server a machine is linked to was deleted, the editor says so and saves
+  nothing. Close it and open it again to edit what is there now.
 - The editor warns you if you close with unsaved changes (Cancel, ×, Esc or ⌘W).
 
 | Type | Fields |
@@ -474,15 +490,21 @@ right-click menu has **Export…** for what is inside it.
 
 - **Export**: tick what goes in the file. Folders and gateways above it and the servers its linked
   machines use go with it (marked *needed*). Saved passwords, VPN configurations and keys go only
-  if you tick them one by one under **Saved secrets**. Everything is encrypted with a password of
+  if you tick them one by one under **Saved secrets**. The list shows what each item may have
+  saved (a VPN's password and keys are always listed); a ticked secret that isn't in the Keychain
+  is counted when the export ends. If `profiles.toml` can't be read, the sheet says why instead of
+  showing an empty list. Everything is encrypted with a password of
   at least 8 characters that can't be recovered. If you omit the extension, Cefiro adds
   `.cefiro`. To replace an existing export, select its full name in the save dialog.
 - **Import**: choose the `.cefiro` file and type its password. Before anything changes, the preview
   lists what is new, what is already here and what is missing: a gateway, a linked server, a VPN
   configuration or a proxy password. It also names what would run on your Mac when connecting (a
-  proxy command, a local profile's own command) and what a connection would open or send: a shared
-  folder, the microphone, the printer, your SSH agent, X11, forwards other computers can reach, new
-  host keys accepted without asking or a session log in a folder of its choice. For what is already here, choose **Keep mine**, **Replace
+  proxy command, a local profile's own command), what would run on the server (an SSH profile's
+  shell command), what a login script would type by itself, and what a connection would open or
+  send: a shared folder, the microphone, the printer, your SSH agent, X11, forwards other computers
+  can reach, new host keys accepted without asking, a session log or SFTP downloads in a folder of
+  its choice, or SFTP transfers that replace files without asking. Names from the file are shown
+  shortened and without invisible characters. For what is already here, choose **Keep mine**, **Replace
   them** or **Import copies**. A connection whose gateway is missing doesn't connect directly: it
   waits until you move it. Replacing a server, its port, account or gateway route clears the
   previous saved password unless you import a replacement. This also applies to connections
@@ -493,7 +515,10 @@ right-click menu has **Export…** for what is inside it.
   more Proxmox failover nodes.
 - An imported Proxmox or TrueNAS machine linked to a server already on this Mac is unlinked if it
   goes out through a gateway the server doesn't use: it keeps the address and asks for the password.
-- Folders and gateways can be up to 64 levels deep in a file.
+- What isn't in the file stays as it is: an imported item can go inside a folder or gateway you
+  already have, but no file moves or changes a folder, gateway or connection it doesn't hold.
+- Folders and gateways can be up to 64 levels deep in a file, and a file whose folders end up
+  inside themselves is refused.
 - The import is all or nothing: if the Keychain refuses a secret or the file can't be written, your
   connections stay as they were.
 - Not included: settings, open sessions, `~/.ssh` (keys, `config`, `known_hosts`) and accepted host
@@ -524,7 +549,10 @@ for SFTP), Telnet, VNC, RDP, Proxmox VE and TrueNAS.
   goes out through (This Mac → outer gateways → this gateway, with any that is missing or not finished
   in red), how many connections go out through it (with their
   names) and, if it cannot hang there, why. If the place it was in no longer exists, its location
-  shows as missing and it doesn't connect until you choose another.
+  shows as missing and it doesn't connect until you choose another. Changing the type clears the
+  passwords and the client certificate of the old one. A gateway that was edited, moved or given
+  another configuration somewhere else while its editor was open is not written over: the editor
+  says so, and you open it again.
 - **Nested gateways**: a gateway inside another goes out through it. For example, an SSH jump host
   inside a VPN, or a proxy that can only be reached from a jump machine. A command-type
   gateway cannot go inside another (it runs on the Mac). A VPN can go inside another VPN, up to
@@ -573,7 +601,9 @@ pages of each type, with what the official client allows:
   to add or remove. With several peers the tunnel is connected while any of them answers, and
   allowed IPs can be written as `wg-quick` takes them (`10.8.0.1/24` is the network `10.8.0.0/24`).
   **Import file…** (a `.conf`) or **Paste** fills in the fields;
-  what you see is what gets saved. **Export .conf…** and **QR code…** take what the fields
+  what you see is what gets saved. Lines without a field (`PostUp` and the other `wg-quick`
+  commands, `Table`, `FwMark`…) are left out and named under the import buttons: the gateway
+  never used them, and they are not saved or exported. **Export .conf…** and **QR code…** take what the fields
   show to another device (the WireGuard app reads both). They hold the private key, so Cefiro
   Terminal warns you first; the file is only readable by you, and is best deleted once imported.
 - *OpenVPN* (like OpenVPN Connect): **Profile** with the imported or pasted `.ovpn` (the
@@ -660,13 +690,16 @@ pages of each type, with what the official client allows:
   by itself when you open a profile that uses it.
 - When the Mac wakes up or changes network (another wifi, cable, hotspot), the VM sets its clock
   and renews the tunnels: WireGuard changes port and openconnect and OpenVPN reconnect
-  without waiting for them to expire. A dead tunnel is detected in about 30 seconds.
+  without waiting for them to expire. A dead tunnel is detected in about 30 seconds. A network
+  that is only added (joining a wifi with the cable plugged in) leaves the tunnels as they are
+  while all of them are connected and the Mac still reaches the Internet the same way.
 - **Kill switch**: connections of a VPN gateway can only leave through its tunnel. If the
   tunnel drops, they fail instead of leaving through your normal network. Names are resolved with the DNS
   the VPN provides.
 - The VM starts in under a second, uses about 60 MB of memory with several VPNs and keeps
   running when you quit Cefiro Terminal as long as VPNs are connected; without them it shuts itself down after
-  ten minutes. **Settings › VPN gateways** shows its state, lets you restart it (so it
+  ten minutes. A VPN that failed to connect, or dropped, and stays down for those ten minutes with
+  no connection open doesn't keep it running. **Settings › VPN gateways** shows its state, lets you restart it (so it
   picks up new processors and memory; gateways that were connected reconnect
   by themselves and, if one asks for a code or an approval, Settings closes and its tab
   opens to answer, or waits for an open editor to close) or shut it down, view the logs (one for each
@@ -952,7 +985,8 @@ Tabs, splits and session restore work the same as with a terminal.
   layout on each side; special keys and ⌃+key as keys. RDP sends the position of the key you press, as
   Microsoft's clients do. If Windows uses another layout and a shortcut does something else (⌃Z redoes, ⌃A
   closes), choose the Windows layout in the profile's **Keyboard** section: each shortcut then goes to the key that
-  has that character there. Keys still held are let go when the pane loses the keyboard. ⌘V pastes the clipboard on the remote; **⇧⌘V** always types the
+  has that character there. ⌥ with a special key is Alt with that key, and Alt stays down for as long as you hold ⌥:
+  ⌥⇥, ⇥, ⇥ walks through the remote's window switcher. Keys still held are let go when the pane loses the keyboard. ⌘V pastes the clipboard on the remote; **⇧⌘V** always types the
   clipboard character by character (cancel with **Esc**); **⌥ + drag** or **⇧⌘C**
   copies text from the screen using **native OCR (Apple Vision)**, from one line across the whole desktop
   to a full window (the first time, macOS needs some seconds to prepare it); ⌥ + click, without dragging, is an Alt + click on the remote; the other ⌘ shortcuts
@@ -1284,10 +1318,12 @@ PROMPT_COMMAND='printf "\033]7;file://%s%s\007" "$HOSTNAME" "$PWD"'
 ## Logging and reconnection
 
 Each logged session creates a private file, including tabs with the same title opened in
-the same second. Plain-text logs strip formatting and carriage returns. Backspace removes
-one UTF-8 character from the editable tail of the current line. Completed lines are
-written immediately. Very long lines flush in chunks, and closing the session or quitting
-the app flushes the remaining tail. A write failure stops the log and shows an error.
+the same second. Plain-text logs strip formatting. Text is written as it is shown, also a
+line that has not ended yet, so the file can be followed with `tail -f` and is complete if
+the app stops. A backspace takes one UTF-8 character back out of the current line, and a
+carriage return without a line feed starts that line again: a progress bar that redraws
+itself leaves only its last state. The file loses that text too (it gets shorter), as far
+back as the last 64 KiB of a very long line. A write failure stops the log and shows an error.
 
 When a connection drops, the pane leaves whatever the program running there had turned on
 (full-screen view, mouse, keyboard modes), so the next shell starts clean; the history stays.

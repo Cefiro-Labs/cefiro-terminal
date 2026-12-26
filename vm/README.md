@@ -232,6 +232,13 @@ its version (`kernel-source.txt`) in `out/`; `build-rootfs.sh`, the `copyright` 
 `Cefiro-Terminal-<version>-vm-sources.tar` and `scripts/bundle.sh` copies the notices to
 `Cefiro Terminal.app/Contents/Resources/licenses/vm/`.
 
+The agent is ours, but what is linked into it is not: `build-rootfs.sh` also writes
+`licenses/rootfs/cefiro-terminal-vm-agent`, with the notices of its crates
+(`scripts/third-party-licenses.py` over `vm/Cargo.lock`) and of musl, the C library its Rust
+target links statically (`image/musl-COPYRIGHT`: replace it when the toolchain changes its musl).
+A new crate in the agent needs nothing else; one under a license other than MIT or Apache-2.0
+that ships no license file does.
+
 ## Testing on the Mac (Apple silicon)
 
 ```bash
