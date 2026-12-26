@@ -1,13 +1,27 @@
 <h1 align="center">
-  <img src="assets/icon.svg" alt="Cefiro Terminal icon" width="128" height="128">
+  <img src="assets/icon.svg" alt="Cefiro Terminal icon" width="96" height="96">
   <br>Cefiro Terminal
 </h1>
+
 <p align="center">
-  The macOS terminal for managing all your machines from a single window.
-  <br />
+  The native macOS terminal for managing all your machines from a single window.
+</p>
+
+<p align="center">
+  <a href="https://github.com/Cefiro-Labs/cefiro-terminal/actions/workflows/macos.yml"><img src="https://img.shields.io/github/actions/workflow/status/Cefiro-Labs/cefiro-terminal/macos.yml?branch=main&style=flat&logo=githubactions&logoColor=white&label=CI" alt="CI"></a>
+  <a href="https://github.com/Cefiro-Labs/cefiro-terminal/releases/latest"><img src="https://img.shields.io/github/v/release/Cefiro-Labs/cefiro-terminal?style=flat&logo=github&color=2563EB" alt="Latest release"></a>
+  <a href="https://github.com/Cefiro-Labs/cefiro-terminal/releases"><img src="https://img.shields.io/github/downloads/Cefiro-Labs/cefiro-terminal/total?style=flat&logo=github&color=4F46E5" alt="Downloads"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/Cefiro-Labs/cefiro-terminal?style=flat&color=0F766E" alt="License"></a>
+  <img src="https://img.shields.io/badge/Rust-2024-DEA584?style=flat&logo=rust&logoColor=white" alt="Rust 2024">
+  <img src="https://img.shields.io/badge/macOS-13%2B%20Apple%20Silicon-18181B?style=flat&logo=apple&logoColor=white" alt="macOS 13+ Apple Silicon">
+</p>
+
+<p align="center">
+  <a href="https://terminal.cefiro.io">Website</a>
+  ·
   <a href="#about">About</a>
   ·
-  <a href="https://github.com/Cefiro-Labs/cefiro-terminal/releases/latest">Download</a>
+  <a href="#download">Download</a>
   ·
   <a href="docs/manual.md">Manual</a>
   ·
@@ -45,7 +59,8 @@ Download the `.dmg` from the [latest release](https://github.com/Cefiro-Labs/cef
 and drag **Cefiro Terminal.app** to Applications. Requires macOS 13 or later on Apple silicon.
 The app checks GitHub for updates.
 
-If you tried Rusty, install Cefiro Terminal separately. Your Rusty profiles and passwords stay where they were. [Details of the change](docs/releases/v0.4.0.md).
+> [!NOTE]
+> If you tried Rusty, install Cefiro Terminal separately. Your Rusty profiles and passwords stay where they were. See the [v0.4.0 migration notes](docs/releases/v0.4.0.md).
 
 ## Manual
 
