@@ -133,17 +133,48 @@ pub fn close_logs() {
     }
 }
 
+/// The login script of a session and its run on the connection there is now.
+struct Login {
+    steps: Vec<crate::script::Step>,
+    /// The link whose connections it follows.
+    link: Link,
+    /// The connection the run is for ([`LinkState::connection`]).
+    connection: u64,
+    /// `None` once it is over ([`crate::script::Runner::over`]) or the link
+    /// dropped.
+    run: Option<crate::script::Runner>,
+}
+
+impl Login {
+    /// The run that still goes on, if any. A new connection starts one from
+    /// the first step; a drop of the link ends it, as its last step and its
+    /// time limit do, so that no step is left waiting for a text that
+    /// something else may print later.
+    fn running(&mut self) -> Option<&mut crate::script::Runner> {
+        let connection = self.link.connection();
+        if std::mem::replace(&mut self.connection, connection) != connection {
+            self.run = crate::script::Runner::new(&self.steps).ok();
+        }
+        let down = self.link.load(Ordering::Acquire) == LINK_DOWN;
+        if down || self.run.as_ref().is_some_and(|r| r.over(Instant::now())) {
+            self.run = None;
+        }
+        self.run.as_mut()
+    }
+}
+
 /// State shared between the UI and the reader thread.
 #[derive(Default)]
 struct Shared {
-    script: std::sync::Mutex<Option<crate::script::Runner>>,
+    script: std::sync::Mutex<Option<Login>>,
     /// Recent output, so a script set just after start still sees the prompt.
     recent: std::sync::Mutex<Vec<u8>>,
     setup_done: std::sync::atomic::AtomicBool,
     zmodem_active: std::sync::atomic::AtomicBool,
     zmodem_cancel: std::sync::atomic::AtomicBool,
-    /// Waiting for the user to accept an incoming Zmodem transfer.
-    zmodem_confirm: std::sync::atomic::AtomicBool,
+    /// Since when the user is being asked to accept an incoming Zmodem
+    /// transfer.
+    zmodem_confirm: std::sync::Mutex<Option<Instant>>,
     /// The question of [`ask`] waiting for its answer; 0 if there is none.
     zmodem_asking: std::sync::atomic::AtomicU64,
     /// Session log on disk, when the profile asks for one.
@@ -160,6 +191,12 @@ struct Shared {
 }
 
 impl Shared {
+    /// The login script is still running on this connection.
+    fn script_running(&self) -> bool {
+        let mut script = self.script.lock().unwrap_or_else(|e| e.into_inner());
+        script.as_mut().and_then(Login::running).is_some()
+    }
+
     /// Bytes of a file transfer, to send exactly as they are.
     fn send_binary(&self, to_backend: &flume::Sender<BackendMsg>, bytes: &[u8]) {
         match self.binary_out.get() {
@@ -207,6 +244,11 @@ pub struct LinkState {
     shell_size: Mutex<(ShellSize, Option<GridSize>)>,
     /// The other end is a serial line, which never learns the pane's size.
     serial_line: AtomicBool,
+    /// Connections tried after a drop (see [`LinkState::connection`]).
+    connections: std::sync::atomic::AtomicU64,
+    /// The backend is still writing out what was typed (see
+    /// [`LinkState::set_sending`]).
+    sending: AtomicBool,
     /// Where the backend writes its output (see [`Session::watch_screen`]).
     screen: std::sync::OnceLock<flume::WeakSender<Vec<u8>>>,
 }
@@ -224,6 +266,20 @@ impl LinkState {
     }
     pub fn epoch(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
+    }
+    /// Which connection this is. It changes when a link that was down is
+    /// tried again, and not while one attempt goes from connecting to up.
+    pub fn connection(&self) -> u64 {
+        self.connections.load(Ordering::Acquire)
+    }
+    /// A backend that takes its time to write out what is typed (a serial
+    /// port that paces a paste) says so while it does: anything typed
+    /// meanwhile only reaches the other side after all of it.
+    pub fn set_sending(&self, on: bool) {
+        self.sending.store(on, Ordering::Release);
+    }
+    pub fn is_sending(&self) -> bool {
+        self.sending.load(Ordering::Acquire)
     }
     /// How long this connection has been up (or was, until the link is set
     /// down); `None` if it never was.
@@ -278,6 +334,9 @@ pub fn set_link(link: &Link, state: u8) {
             // Its reader may be waiting for the user (a Zmodem question) with the
             // channel full, and this can be a runtime thread: not for long.
             let _ = screen.send_timeout(PROGRAM_RESET.to_vec(), Duration::from_secs(1));
+        }
+        if before == LINK_DOWN {
+            link.connections.fetch_add(1, Ordering::Release);
         }
         link.generation.fetch_add(1, Ordering::Release);
         if state != LINK_UP {
@@ -390,8 +449,15 @@ impl AutoRetry {
 /// closed). With `trying`, an Esc typed during the attempt that just failed
 /// counts too.
 pub async fn auto_reconnect_wait(keys: &flume::Receiver<Vec<u8>>, wait: Duration, trying: bool) -> bool {
+    auto_reconnect_asked(keys, wait, trying).await.is_some()
+}
+
+/// [`auto_reconnect_wait`], saying who ended the countdown: `Some(true)` the
+/// user, with R or Return; `Some(false)` nobody, it ran out; `None` when it
+/// was cancelled. For a backend that does less on a retry nobody asked for.
+pub async fn auto_reconnect_asked(keys: &flume::Receiver<Vec<u8>>, wait: Duration, trying: bool) -> Option<bool> {
     if typed_ahead(keys, trying) {
-        return false;
+        return None;
     }
     let choice = tokio::time::timeout(wait, async {
         loop {
@@ -406,7 +472,11 @@ pub async fn auto_reconnect_wait(keys: &flume::Receiver<Vec<u8>>, wait: Duration
         }
     })
     .await;
-    choice.unwrap_or(true)
+    match choice {
+        Ok(true) => Some(true),
+        Ok(false) => None,
+        Err(_) => Some(false),
+    }
 }
 
 /// Empty the keys typed before a countdown; whether they cancel it.
@@ -756,12 +826,11 @@ impl Session {
                             {
                                 let mut script = shared_r.script.lock().unwrap_or_else(|e| e.into_inner());
                                 match script.as_mut() {
-                                    Some(r) => {
-                                        for reply in r.feed(raw) {
-                                            let _ = to_backend_r.send(BackendMsg::Data(reply));
-                                        }
-                                        if r.done() {
-                                            *script = None;
+                                    Some(login) => {
+                                        if let Some(run) = login.running() {
+                                            for reply in run.feed(raw) {
+                                                let _ = to_backend_r.send(BackendMsg::Data(reply));
+                                            }
                                         }
                                     }
                                     None if !shared_r.setup_done.load(std::sync::atomic::Ordering::Relaxed) => {
@@ -785,59 +854,53 @@ impl Session {
                                 c.extend_from_slice(raw);
                                 Some(c)
                             };
-                            let chunk: &[u8] = combined.as_deref().unwrap_or(raw);
-                            let keep = chunk.len().min(crate::zmodem::SIGNATURE_LEN - 1);
+                            let mut chunk = combined.map_or(std::borrow::Cow::Borrowed(raw), std::borrow::Cow::Owned);
+                            // How much of `chunk` is on screen already: what the last
+                            // read ended with.
+                            let mut shown = chunk.len() - raw.len();
                             zmodem_tail.clear();
-                            zmodem_tail.extend_from_slice(&chunk[chunk.len() - keep..]);
-                            let d = crate::zmodem::detect(chunk);
-                            match d {
-                                crate::zmodem::Detect::None => {
-                                    // Flush only the bytes that came from `raw`, keeping any
-                                    // already-shown `zmodem_tail` bytes out of the terminal.
-                                    show(raw);
-                                }
+                            // More than once when a transfer starts right behind another
+                            // (`sz a; sz b`): what follows the first is looked at as well.
+                            loop {
+                                let d = crate::zmodem::detect(&chunk);
+                                let (crate::zmodem::Detect::Receive(at) | crate::zmodem::Detect::Send(at)) = d else {
+                                    show(&chunk[shown..]);
+                                    let keep = chunk.len().min(crate::zmodem::SIGNATURE_LEN - 1);
+                                    zmodem_tail.extend_from_slice(&chunk[chunk.len() - keep..]);
+                                    break;
+                                };
                                 // `sz` and `rz` repeat their request while the question
                                 // waits; those still queued after a refusal are not asked
                                 // about again.
-                                crate::zmodem::Detect::Receive(at) | crate::zmodem::Detect::Send(at)
-                                    if refused.is_some_and(|(when, incoming)| {
-                                        when.elapsed() < Duration::from_secs(1) && incoming == d.is_receive()
-                                    }) =>
-                                {
-                                    zmodem_tail.clear();
-                                    let old_len = chunk.len() - raw.len();
-                                    show(&crate::zmodem::without_requests(&chunk[at.min(old_len)..]));
+                                if refused.is_some_and(|(when, incoming)| {
+                                    when.elapsed() < Duration::from_secs(1) && incoming == d.is_receive()
+                                }) {
+                                    show(&crate::zmodem::without_requests(&chunk[at.min(shown)..]));
+                                    break;
                                 }
-                                _ => {
-                                    zmodem_tail.clear();
-                                    let at = match d {
-                                        crate::zmodem::Detect::Receive(a) | crate::zmodem::Detect::Send(a) => a,
-                                        crate::zmodem::Detect::None => 0,
-                                    };
-                                    let old_len = combined.as_ref().map_or(0, |c| c.len() - raw.len());
-                                    if at > old_len {
-                                        show(&raw[..at - old_len]);
-                                    }
-                                    let _ = ui_r.send(SessionEvent::Wakeup);
-                                    let incoming = d.is_receive();
-                                    let (rest, declined) = run_zmodem(
-                                        d,
-                                        &chunk[at..],
-                                        &mut reader,
-                                        &to_backend_r,
-                                        &shared_r,
-                                        &ui_r,
-                                        &pick_rx,
-                                        &mut |text: &str| {
-                                            let mut t = term_r.lock().unwrap_or_else(|e| e.into_inner());
-                                            t.vt_write(text.as_bytes());
-                                            drop(t);
-                                            let _ = ui_r.send(SessionEvent::Wakeup);
-                                        },
-                                    );
-                                    refused = declined.then(|| (Instant::now(), incoming));
-                                    show(&rest);
+                                if at > shown {
+                                    show(&chunk[shown..at]);
                                 }
+                                let _ = ui_r.send(SessionEvent::Wakeup);
+                                let incoming = d.is_receive();
+                                let (rest, declined) = run_zmodem(
+                                    d,
+                                    &chunk[at..],
+                                    &mut reader,
+                                    &to_backend_r,
+                                    &shared_r,
+                                    &ui_r,
+                                    &pick_rx,
+                                    &mut |text: &str| {
+                                        let mut t = term_r.lock().unwrap_or_else(|e| e.into_inner());
+                                        t.vt_write(text.as_bytes());
+                                        drop(t);
+                                        let _ = ui_r.send(SessionEvent::Wakeup);
+                                    },
+                                );
+                                refused = declined.then(|| (Instant::now(), incoming));
+                                chunk = std::borrow::Cow::Owned(rest);
+                                shown = 0;
                             }
                             shared_r.reads.fetch_add(1, Ordering::Release);
                             // Any queued event already causes a repaint. Keep ordered events
@@ -1174,23 +1237,19 @@ impl Session {
     pub fn write(&self, bytes: impl Into<Vec<u8>>) {
         let bytes = bytes.into();
         if self.shared.zmodem_active.load(std::sync::atomic::Ordering::Relaxed) {
-            let confirming = self.shared.zmodem_confirm.load(std::sync::atomic::Ordering::Acquire);
+            let confirming = *self.shared.zmodem_confirm.lock().unwrap_or_else(|e| e.into_inner());
             let asking = self.shared.zmodem_asking.load(std::sync::atomic::Ordering::Acquire);
             let is_ctrl_c = bytes.contains(&0x03)
                 || bytes == b"\x1b[99;5u"
                 || (bytes.starts_with(b"\x1b[99;5:") && bytes.ends_with(b"u") && !bytes.ends_with(b":3u"));
-            let is_enter = bytes.contains(&b'\r')
-                || bytes.contains(&b'\n')
-                || bytes == b"\x1b[13u"
-                || bytes == b"\x1b[13;1u"
-                || bytes == b"\x1b[13;1:1u";
-            let is_esc = bytes == [0x1b] || bytes == b"\x1b[27u" || bytes == b"\x1b[27;1u" || bytes == b"\x1b[27;1:1u";
-            if confirming && !is_ctrl_c {
-                // Intro accepts the incoming transfer; Esc declines it.
-                if is_enter {
-                    self.zmodem_answer(asking, Some(Vec::new()));
-                } else if is_esc {
-                    self.zmodem_answer(asking, None);
+            if let Some(since) = confirming
+                && !is_ctrl_c
+            {
+                // Return accepts the incoming transfer; Esc declines it.
+                match receive_choice(&bytes, since.elapsed(), ACCEPT_AFTER) {
+                    Some(true) => self.zmodem_answer(asking, Some(Vec::new())),
+                    Some(false) => self.zmodem_answer(asking, None),
+                    None => {}
                 }
                 return;
             }
@@ -1207,6 +1266,7 @@ impl Session {
             return;
         }
         self.note_write();
+        self.note_typed();
         let _ = self.to_backend.send(BackendMsg::Data(bytes));
     }
 
@@ -1214,6 +1274,20 @@ impl Session {
         let reads = self.shared.reads.load(Ordering::Acquire);
         self.shared.reads_at_write.store(reads, Ordering::Relaxed);
         self.shared.writes.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The user typed something for the other side: a login script that is
+    /// still waiting has [`crate::script::AFTER_A_KEY`] left from the first
+    /// time. What is typed while the link connects or is down answers this
+    /// app's own questions, and doesn't count.
+    fn note_typed(&self) {
+        if matches!(self.link.load(Ordering::Relaxed), LINK_CONNECTING | LINK_DOWN) {
+            return;
+        }
+        let mut script = self.shared.script.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(run) = script.as_mut().and_then(Login::running) {
+            run.typed(Instant::now());
+        }
     }
 
     /// Changes with every read, write and resize: the same value twice means
@@ -1234,17 +1308,26 @@ impl Session {
         // The last key has to have had its answer: it may not show yet.
         let answered = sh.writes.load(Ordering::Relaxed) == 0
             || sh.reads.load(Ordering::Acquire) > sh.reads_at_write.load(Ordering::Relaxed);
+        // Nothing typed is still on its way (a paste that a serial port paces
+        // out): the command would reach the shell behind it, at whatever is
+        // on its line by then.
+        let passed_on = sh.backlog.get().and_then(|tx| tx.upgrade()).map_or(0, |tx| tx.len());
+        let on_its_way = !self.to_backend.is_empty() || passed_on > 0 || self.link.is_sending();
         if !self.link.is_serial_line()
             || self.link.load(Ordering::Relaxed) != LINK_UP
             || self.cells.is_none()
             || !answered
+            || on_its_way
             || sh.zmodem_active.load(Ordering::Relaxed)
-            || sh.script.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+            || sh.script_running()
             || self.is_password_prompt()
         {
             return false;
         }
-        let line = self.term.lock().unwrap_or_else(|e| e.into_inner()).cursor_line();
+        let line = {
+            let t = self.term.lock().unwrap_or_else(|e| e.into_inner());
+            t.cursor_line().filter(|_| nothing_below_cursor(&t))
+        };
         let Some(line) = line else { return false };
         let Some(command) = self.fitted.next(self.link.epoch(), &line, self.size) else {
             return false;
@@ -1263,7 +1346,9 @@ impl Session {
         }
     }
 
-    /// Run a login script on this session's output from now on.
+    /// Run a login script on this session's output from now on, and from its
+    /// first step again on every connection that follows a drop (see
+    /// [`Login`]). To be called once `link` is the one the backend reports to.
     pub fn set_login_script(&mut self, steps: Vec<crate::script::Step>) {
         // The script mutex also serializes the last pre-setup read.
         let mut script = self.shared.script.lock().unwrap_or_else(|e| e.into_inner());
@@ -1273,11 +1358,18 @@ impl Session {
             return;
         }
         match crate::script::Runner::new(&steps) {
-            Ok(mut r) => {
-                for reply in r.feed(&recent) {
-                    let _ = self.to_backend.send(BackendMsg::Data(reply));
+            Ok(run) => {
+                let login = script.insert(Login {
+                    steps: steps.clone(),
+                    link: self.link.clone(),
+                    connection: self.link.connection(),
+                    run: Some(run),
+                });
+                if let Some(run) = login.running() {
+                    for reply in run.feed(&recent) {
+                        let _ = self.to_backend.send(BackendMsg::Data(reply));
+                    }
                 }
-                *script = Some(r);
             }
             Err(e) => self.write_to_screen(format!("\x1b[31m{}\x1b[0m\r\n", tr!("Login script: {e}", e = e))),
         }
@@ -1564,8 +1656,8 @@ fn ask(
 /// Ask before receiving: any remote output can start a Zmodem download (for
 /// instance `cat` of a crafted file), so files never land on disk unasked.
 fn confirm_receive(shared: &Shared, pick: &flume::Receiver<ZmodemAnswer>, show: &mut dyn FnMut(&str)) -> bool {
+    let asked = |since| *shared.zmodem_confirm.lock().unwrap_or_else(|e| e.into_inner()) = since;
     let answer = ask(shared, pick, Duration::from_secs(60), |_| {
-        shared.zmodem_confirm.store(true, Ordering::Release);
         show(&format!(
             "\r\n\x1b[2m{}\x1b[0m",
             tr!(
@@ -1573,9 +1665,27 @@ fn confirm_receive(shared: &Shared, pick: &flume::Receiver<ZmodemAnswer>, show: 
                 crate::zmodem::download_dir().display()
             )
         ));
+        asked(Some(Instant::now()));
     });
-    shared.zmodem_confirm.store(false, Ordering::Release);
+    asked(None);
     answer.is_some()
+}
+
+/// How long the question of [`confirm_receive`] has to be on screen before
+/// Return accepts: one pressed sooner was typed for something else. Nothing
+/// in the tests, which answer at once.
+const ACCEPT_AFTER: Duration = Duration::from_millis(if cfg!(test) { 0 } else { 500 });
+
+/// What a key means while that question waits: `Some(true)` accept,
+/// `Some(false)` refuse, `None` nothing. Only Return as a key of its own
+/// accepts, not one that comes inside something pasted or typed ahead for
+/// the shell, and not before the question has been there for `accept_after`.
+fn receive_choice(key: &[u8], asked_for: Duration, accept_after: Duration) -> Option<bool> {
+    match key {
+        b"\r" | b"\n" | b"\x1b[13u" | b"\x1b[13;1u" | b"\x1b[13;1:1u" => (asked_for >= accept_after).then_some(true),
+        b"\x1b" | b"\x1b[27u" | b"\x1b[27;1u" | b"\x1b[27;1:1u" => Some(false),
+        _ => None,
+    }
 }
 
 /// Run a Zmodem transfer that started in this chunk; returns the bytes after
@@ -1686,6 +1796,25 @@ fn run_zmodem(
         rest.extend_from_slice(PROGRAM_RESET);
     }
     (rest, failed)
+}
+
+/// Whether every row under the cursor's is empty, as it is under the prompt
+/// of a shell. A program that draws the whole screen without the alternate
+/// one, which is all a `vt100`, `vt220` or `linux` console gives it, nearly
+/// always has something there: tmux its status line, nano its help, vi its
+/// `~`. Wherever the viewport is.
+fn nothing_below_cursor(t: &Terminal) -> bool {
+    let bar = t.scrollbar();
+    // Rows of history from the top of the viewport down to the screen.
+    let above = bar.total.saturating_sub(bar.len).saturating_sub(bar.offset);
+    let Ok(above) = i64::try_from(above) else {
+        return false;
+    };
+    let (_, y) = t.cursor_pos();
+    (i64::from(y) + 1..i64::from(t.rows())).all(|row| {
+        t.wrapped_row(above + row)
+            .is_some_and(|(chars, _)| chars.iter().all(|(_, c)| *c == ' '))
+    })
 }
 
 fn apply_term_settings(term: &mut Terminal, opts: &crate::term_options::TermOptions) {
@@ -2342,5 +2471,187 @@ mod tests {
         assert!(text.contains("cancelled") && !text.contains("junk"), "{text}");
         drop(s);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_return_as_a_key_of_its_own_accepts_a_download() {
+        let (late, after) = (Duration::from_secs(2), Duration::from_millis(500));
+        for key in [&b"\r"[..], b"\n", b"\x1b[13u", b"\x1b[13;1u", b"\x1b[13;1:1u"] {
+            assert_eq!(receive_choice(key, late, after), Some(true), "{key:?}");
+            // Pressed before the question could be read.
+            assert_eq!(receive_choice(key, Duration::from_millis(100), after), None, "{key:?}");
+        }
+        // Pasted or typed ahead for the shell, with its Return.
+        for text in [&b"ls -l\r"[..], b"\r\r", b"make\rmake install\r", b"y", b"\x1b[13;2u"] {
+            assert_eq!(receive_choice(text, late, after), None, "{text:?}");
+        }
+        for key in [&b"\x1b"[..], b"\x1b[27u", b"\x1b[27;1u"] {
+            assert_eq!(receive_choice(key, Duration::ZERO, after), Some(false), "{key:?}");
+        }
+    }
+
+    /// A line pasted while the question about a download waits is not its
+    /// answer, and is not typed either.
+    #[test]
+    fn a_pasted_line_does_not_accept_a_download() {
+        let (s, screen_tx, keys_rx) = channel_session(20);
+        screen_tx.send(b"rz\r**\x18B00000000000000\r\x8a\x11".to_vec()).unwrap();
+        wait(&s, "to refuse.");
+        s.write(b"cat notes.txt\r".to_vec());
+        thread::sleep(Duration::from_millis(200));
+        assert!(s.transferring(), "{}", s.screen_text());
+        assert_eq!(keys_rx.try_iter().flatten().collect::<Vec<u8>>(), b"");
+        s.write(vec![0x1b]);
+        wait(&s, "receive refused");
+        assert_eq!(typed(&keys_rx), crate::zmodem::CANCEL);
+    }
+
+    /// A transfer that starts in the read where another one ends (`rz; sz x`
+    /// on one line) is a transfer too, not text for the screen.
+    #[test]
+    fn a_transfer_right_behind_another_is_seen() {
+        let (s, screen_tx, keys_rx) = channel_session(20);
+        let file = std::env::temp_dir().join(crate::profiles::new_id("zmodem-up"));
+        std::fs::write(&file, b"").unwrap();
+        // `rz` on the other side takes an empty file: from its start, and done.
+        screen_tx.send(RZ.to_vec()).unwrap();
+        s.zmodem_answer(picker(&s), Some(vec![file.clone()]));
+        let from_the_start = crate::zmodem::hex_header(9, b"\r\x8a\x11");
+        screen_tx.send([&from_the_start[..], RZ].concat()).unwrap();
+        // It ends when this side says so, and `sz` starts at once.
+        let mut sent = Vec::new();
+        while !sent.windows(4).any(|w| w == b"\x18B08") {
+            sent.extend(keys_rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        }
+        let end = crate::zmodem::hex_header(8, b"\r\x8a");
+        screen_tx
+            .send([&end[..], b"rz\r**\x18B00000000000000\r\x8a\x11"].concat())
+            .unwrap();
+        wait(&s, "to refuse.");
+        s.write(vec![0x1b]);
+        wait(&s, "receive refused");
+        let text = s.screen_text();
+        assert!(text.contains("Files sent: 1") && !text.contains("B0000"), "{text}");
+        let _ = std::fs::remove_file(file);
+    }
+
+    fn steps(pairs: &[(&str, &str)]) -> Vec<crate::script::Step> {
+        let step = |(expect, send): &(&str, &str)| crate::script::Step {
+            expect: (*expect).into(),
+            send: (*send).into(),
+        };
+        pairs.iter().map(step).collect()
+    }
+
+    /// What reaches the other side next.
+    fn typed(keys: &flume::Receiver<Vec<u8>>) -> Vec<u8> {
+        keys.recv_timeout(Duration::from_secs(5)).unwrap()
+    }
+
+    /// Nothing reaches the other side for a moment.
+    fn nothing_typed(keys: &flume::Receiver<Vec<u8>>, s: &Session) {
+        thread::sleep(Duration::from_millis(200));
+        let sent: Vec<u8> = keys.try_iter().flatten().collect();
+        assert_eq!(sent, b"", "{}", s.screen_text());
+    }
+
+    /// A login script answers on the connection it runs on and no later: a
+    /// step that never matched doesn't wait across a drop of the link, and
+    /// each new connection starts from the first step.
+    #[test]
+    fn login_script_runs_once_on_each_connection() {
+        let (mut s, screen_tx, keys) = channel_session(10);
+        set_link(&s.link, LINK_CONNECTING);
+        set_link(&s.link, LINK_UP);
+        s.set_login_script(steps(&[("login:", "ana"), ("Password:", "s3cr3t")]));
+        screen_tx.send(b"host login: ".to_vec()).unwrap();
+        assert_eq!(typed(&keys), b"ana\r");
+        // The link drops before the second step: nothing answers it later.
+        set_link(&s.link, LINK_DOWN);
+        screen_tx.send(b"\r\nPassword: ".to_vec()).unwrap();
+        nothing_typed(&keys, &s);
+        // The next connection starts from the first step, not from there.
+        set_link(&s.link, LINK_CONNECTING);
+        set_link(&s.link, LINK_UP);
+        screen_tx.send(b"\r\nPassword: ".to_vec()).unwrap();
+        nothing_typed(&keys, &s);
+        screen_tx.send(b"\r\nhost login: ".to_vec()).unwrap();
+        assert_eq!(typed(&keys), b"ana\r");
+        screen_tx.send(b"\r\nPassword: ".to_vec()).unwrap();
+        assert_eq!(typed(&keys), b"s3cr3t\r");
+        // Done: the same texts later are for the user.
+        screen_tx.send(b"\r\n$ sudo -s\r\nPassword: ".to_vec()).unwrap();
+        nothing_typed(&keys, &s);
+        // And all of it again after another drop.
+        set_link(&s.link, LINK_DOWN);
+        set_link(&s.link, LINK_CONNECTING);
+        set_link(&s.link, LINK_UP);
+        screen_tx.send(b"\r\nhost login: ".to_vec()).unwrap();
+        assert_eq!(typed(&keys), b"ana\r");
+    }
+
+    /// Once the user types for the other side, the steps still waiting have
+    /// a limit. What is typed while connecting, which answers this app's own
+    /// questions, doesn't start it.
+    #[test]
+    fn login_script_stops_waiting_some_time_after_a_key() {
+        let long_enough = crate::script::AFTER_A_KEY + Duration::from_millis(100);
+        let (mut s, screen_tx, keys) = channel_session(10);
+        set_link(&s.link, LINK_CONNECTING);
+        s.set_login_script(steps(&[("login:", "ana"), ("Password:", "s3cr3t")]));
+        s.write(b"yes\r".to_vec());
+        assert_eq!(typed(&keys), b"yes\r");
+        set_link(&s.link, LINK_UP);
+        thread::sleep(long_enough);
+        screen_tx.send(b"host login: ".to_vec()).unwrap();
+        assert_eq!(typed(&keys), b"ana\r");
+        // Return, to wake the console up: the step left has until then.
+        s.write(b"\r".to_vec());
+        assert_eq!(typed(&keys), b"\r");
+        thread::sleep(long_enough);
+        screen_tx.send(b"\r\n[sudo] Password: ".to_vec()).unwrap();
+        nothing_typed(&keys, &s);
+    }
+
+    /// A serial console is fitted at a prompt with nothing under it, and not
+    /// while something typed is still on its way to the other side.
+    #[test]
+    fn a_serial_console_is_fitted_only_at_a_bare_prompt() {
+        fn show(s: &Session, screen: &flume::Sender<Vec<u8>>, bytes: &[u8], until: &str) {
+            screen.send(bytes.to_vec()).unwrap();
+            wait(s, until);
+        }
+        let (mut s, screen_tx, keys) = channel_session(10);
+        s.link.set_serial_line(true);
+        set_link(&s.link, LINK_UP);
+        s.resize(GridSize { cols: 100, rows: 10 }, 9, 18);
+        // History above, and the prompt in the middle of the screen.
+        let history: Vec<u8> = (0..30).flat_map(|i| format!("line {i}\r\n").into_bytes()).collect();
+        let prompt = [&history[..], b"\x1b[5;1H\x1b[Jana@vm:~$ "].concat();
+        show(&s, &screen_tx, &prompt, "ana@vm");
+        // tmux draws its status line on the last row, wherever the cursor is.
+        show(&s, &screen_tx, b"\x1b7\x1b[10;1H[0] 0:bash*\x1b8", "0:bash");
+        assert!(!s.fit_serial_guest(), "over a status line");
+        let look_at_history = |s: &Session| {
+            let mut t = s.term.lock().unwrap();
+            t.scroll_viewport(crate::vt::ScrollViewport::Top);
+        };
+        look_at_history(&s);
+        assert!(!s.fit_serial_guest(), "over a status line, looking at the history");
+        let no_status = b"\x1b7\x1b[10;1H\x1b[2K\x1b[1;1Hcleared\x1b8";
+        show(&s, &screen_tx, no_status, "cleared");
+        // A paste that the port is still pacing out, or that waits for it.
+        s.link.set_sending(true);
+        assert!(!s.fit_serial_guest(), "behind a paste under way");
+        s.link.set_sending(false);
+        let (backlog, queued) = flume::unbounded::<Vec<u8>>();
+        s.watch_backlog(backlog.downgrade());
+        backlog.send(b"ls\r".to_vec()).unwrap();
+        assert!(!s.fit_serial_guest(), "behind a paste that waits");
+        queued.recv().unwrap();
+        look_at_history(&s);
+        assert!(s.fit_serial_guest(), "{}", s.screen_text());
+        let command = typed(&keys);
+        assert!(command.starts_with(b" stty rows 10 cols 100"), "{command:?}");
     }
 }

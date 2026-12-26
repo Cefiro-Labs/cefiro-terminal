@@ -6,7 +6,9 @@
 //! when that is safe, from what is on the screen: only at an empty shell
 //! prompt it recognises (`user@host:~$ `, `[user@host ~]# `…), never at a
 //! login or password prompt, in an editor, a bootloader, a database client or
-//! after something typed. When in doubt nothing is typed.
+//! after something typed. When in doubt nothing is typed: a prompt is read
+//! whole, from the start of the line to the cursor, or not at all, so one
+//! this module doesn't know stays as it is, whatever is typed after it.
 //! [`Session::fit_serial_guest`](crate::session::Session::fit_serial_guest)
 //! uses it and `TerminalView` calls that once the pane goes quiet.
 
@@ -24,23 +26,38 @@ pub const QUIET: Duration = Duration::from_millis(500);
 /// Width of a serial terminal nobody has told its size.
 const DEFAULT_COLS: u16 = 80;
 
-/// The prompts recognised, with the host as their first group. Their path
-/// can't have `$`, `#` or `%`, so a prompt followed by something typed that
-/// looks like the end of another (`user@host:~$ echo 5$ `) is not one.
+/// The prompts recognised, with the host as their first group. Each is the
+/// whole line: a user, a host, a folder and the sign, with one blank after
+/// it. The folder is made of names: it has no blank, no `>` and no other
+/// character a shell gives a meaning to. So a prompt followed by something
+/// typed is not one, whether the prompt is known (`user@host:~$ echo 5$ `)
+/// or not (`user@host:~> rm -r build # `); the unknown one alone isn't
+/// either, and a folder with a blank in its name waits for the next one.
 /// Neither are the ones with nothing after the host (`admin@router# `):
 /// network equipment uses them, and has no `stty`.
 static PROMPTS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     // `(venv) ` before the prompt itself.
     const START: &str = r"^(?:\([\w.-]{1,40}\) )?";
+    // A user or a host.
+    let name = r"[\w.-]+";
+    // A character of a folder's name.
+    let seg = r"[\w.+@,=-]";
+    // A folder: `~`, `/`, `~/src`, `/etc/nginx`, `~ana/src`. Not `//host/…`.
+    let dir = format!(r"(?:/|~{seg}*(?:/{seg}+)*|(?:/{seg}+)+)");
+    // The branch that git adds, the blank some put before the sign, the
+    // sign and its blank.
+    let end = r"(?: \([\w./+=-]{1,80}\))? ?[$#%] $";
     [
-        // RHEL, Fedora, Arch: `[user@host ~]$ `
-        r"\[[\w.-]+@([\w.-]+) [^\]$#%]+\][$#%] $",
+        // RHEL, Fedora, Arch: `[user@host ~]$ `, also with the folder's name alone.
+        format!(r"\[{name}@({name}) (?:{dir}|{seg}+)\][$#%] $"),
         // Debian, Ubuntu, OpenWrt, FreeBSD's root: `user@host:~$ `
-        r"[\w.-]+@([\w.-]+):[~/][^$#%]*[$#%] $",
+        format!(r"{name}@({name}):{dir}{end}"),
         // zsh on macOS and others: `user@host ~ % `
-        r"[\w.-]+@([\w.-]+) [~/][^$#%]*[$#%] $",
+        format!(r"{name}@({name}) {dir}{end}"),
         // Alpine, openSUSE: `host:~# `
-        r"([\w.-]+):[~/][^$#%]*[$#%] $",
+        format!(r"({name}):{dir}{end}"),
+        // TrueNAS: `root@truenas[~]# `
+        format!(r"{name}@({name})\[{dir}\][$#%] $"),
     ]
     .iter()
     .map(|p| Regex::new(&format!("{START}{p}")).expect("fixed pattern"))
@@ -90,10 +107,12 @@ impl Fitted {
 
 /// The space keeps it out of the history of shells that ignore such lines,
 /// and the `printf` takes the typed line off the screen: the next prompt is
-/// drawn in its place. Not when the line wraps, where one row is not all.
+/// drawn in its place. Only after a `stty` that worked: the error of one that
+/// didn't is on the row the `printf` would clear, and the command would stay
+/// without it. Not when the line wraps, where one row is not all.
 fn command(size: GridSize, prompt: usize, width: u16) -> Vec<u8> {
     let stty = format!(" {}", size.guest_resize_command());
-    let tidy = format!("{stty};printf '\\033[A\\033[J'");
+    let tidy = format!("{stty}&&printf '\\033[A\\033[J'");
     let fits = prompt + tidy.len() < usize::from(width);
     format!("{}\r", if fits { tidy } else { stty }).into_bytes()
 }
@@ -117,6 +136,18 @@ mod tests {
             ("ana@mac ~ % ", "mac"),
             ("alpine:~# ", "alpine"),
             ("suse:~ # ", "suse"),
+            ("root@truenas[~]# ", "truenas"),
+            ("root@truenas[/mnt/tank/apps]# ", "truenas"),
+            // Folders, as the shells write them.
+            ("[ana@web nginx]$ ", "web"),
+            ("[root@lb /]# ", "lb"),
+            ("ana@web:/# ", "web"),
+            ("ana@web:~/src/my-app_2.0 (feature/x-1)$ ", "web"),
+            ("ana@web:~ana/Música$ ", "web"),
+            ("root@web:/etc/systemd/system/getty@tty1.service.d# ", "web"),
+            ("root@web:/lost+found # ", "web"),
+            ("root@host /etc# ", "host"),
+            ("(venv) alpine:/srv/app# ", "alpine"),
         ] {
             assert_eq!(prompt_host(line), Some(host), "{line:?}");
         }
@@ -157,10 +188,111 @@ mod tests {
             "[root@lb ~]# echo [root@lb ~]# ",
             "ana@web:~$",
             "ana@web:~$  ",
-            // Output that mentions one.
+            "root@truenas[~]# ls # ",
+            "(venv) ana@web:~$ (venv) ana@web:~$ ",
+            // Prompts with another ending: alone, and with something typed
+            // that ends like the ones above.
+            "ana@suse:~> ",
+            "ana@host ~> ",
+            "ana@web:~/src ❯ ",
+            "ana@suse:~> rm -rf build # ",
+            "ana@suse:~> echo 50% ",
+            "ana@suse:~> echo $ ",
+            "ana@host ~> make clean # ",
+            "ana@host ~/src> ls # ",
+            "ana@web:~/src ❯ git commit -m wip # ",
+            "ana@web:~/src (main) ❯ git status # ",
+            "ana@mac ~ ❯ make # ",
+            "ana@web:~λ echo # ",
+            "ana@web:~>x# ",
+            "suse:~> echo # ",
+            "alpine:~ > x # ",
+            "root@truenas[~]> ls # ",
+            "[ana@web ~]> echo [x]# ",
+            "[ana@web ~ > echo x]$ ",
+            // A folder with a blank, or a branch with more than its name:
+            // they could as well be something typed.
+            "ana@web:~/my folder$ ",
+            "[ana@web my folder]$ ",
+            "ana@web:~/src (main *)$ ",
+            "ana@web:~/src (main) (x)$ ",
+            // Characters of a command, not of a folder.
+            "ana@web:~/a;b$ ",
+            "ana@web:~/a|b# ",
+            "ana@web:~/a&b# ",
+            "ana@web:~/$(x)# ",
+            "ana@web:~/`x`# ",
+            "ana@web:~/a\\b$ ",
+            "ana@web:~/a'b$ ",
+            "ana@web:~/a\"b$ ",
+            "ana@web:~/a*$ ",
+            "ana@web:~/a<b$ ",
+            "ana@web:~/{a}$ ",
+            "ana@web:~/a!b$ ",
+            // Output that mentions one, or that only looks like one.
             "Last seen: ana@web:~$ ",
+            "https://example.com/file 45% ",
+            "https://example.com/file% ",
+            "ana@web://srv# ",
+            "ana@web:/srv//www# ",
+            "ana@web:/srv/# ",
+            "sda1:/mnt 45% ",
+            "/dev/sda1:/mnt# ",
         ] {
             assert_eq!(prompt_host(line), None, "{line:?}");
+        }
+    }
+
+    /// Whatever is typed after a prompt, and however it ends, the line is no
+    /// longer one: nothing is appended to a command, and no Return pressed.
+    #[test]
+    fn a_prompt_with_anything_typed_is_not_one() {
+        let prompts = [
+            "[root@lb ~]# ",
+            "root@truenas:~# ",
+            "ana@web:~/src (main)$ ",
+            "(venv) ana@web:~$ ",
+            "root@bsd:~ # ",
+            "ana@mac ~ % ",
+            "alpine:~# ",
+            "suse:~ # ",
+            "root@truenas[~]# ",
+            // And the ones that are not recognised.
+            "ana@suse:~> ",
+            "ana@host ~> ",
+            "ana@web:~/src ❯ ",
+            "> ",
+            "",
+        ];
+        let typed = [
+            "l",
+            "ls",
+            "ls ",
+            "rm -rf build",
+            "rm -rf build # ",
+            "rm -rf build #",
+            "echo 50% ",
+            "echo $ ",
+            "echo 5$ ",
+            "x# ",
+            "(x)# ",
+            "~# ",
+            "/# ",
+            "~/src$ ",
+            "# ",
+            "$ ",
+            "% ",
+            " ",
+            " # ",
+            "ssh root@db # ",
+            "cd /srv # ",
+            "git commit -m wip # ",
+        ];
+        for prompt in prompts {
+            for text in typed {
+                let line = format!("{prompt}{text}");
+                assert_eq!(prompt_host(&line), None, "{line:?}");
+            }
         }
     }
 
@@ -170,7 +302,7 @@ mod tests {
         let lb = "[root@lb ~]# ";
         assert_eq!(
             f.next(1, lb, SIZE).unwrap(),
-            b" stty rows 35 cols 112;printf '\\033[A\\033[J'\r"
+            b" stty rows 35 cols 112&&printf '\\033[A\\033[J'\r"
         );
         assert!(f.next(1, lb, SIZE).is_none());
         assert!(f.next(1, "[root@lb /etc]# ", SIZE).is_none());
@@ -295,6 +427,19 @@ mod tests {
         assert!(s.fit_serial_guest(), "{shell}: program closed");
         quiet(&s);
         assert_eq!(guest_size(&s), "35 112", "{shell}");
+
+        // A `stty` that fails keeps its error on screen, under the command.
+        s.write(&b"stty() { echo no-stty; return 1; }\r"[..]);
+        quiet(&s);
+        s.resize(GridSize { cols: 100, rows: 30 }, 9, 18);
+        quiet(&s);
+        assert!(s.fit_serial_guest(), "{shell}: with a stty that fails");
+        quiet(&s);
+        let screen = s.screen_text();
+        assert!(
+            screen.contains("stty rows 30 cols 100&&printf") && screen.contains("\nno-stty"),
+            "{shell}: {screen}"
+        );
 
         // Any other kind of session is left alone.
         s.link.set_serial_line(false);

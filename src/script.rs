@@ -1,8 +1,21 @@
 //! Login scripts: wait for some output, then type a reply (Tabby's
 //! "expect / send"). Works for every profile kind, since it watches the
 //! screen output and writes like the keyboard does.
+//!
+//! A script is for signing in, and its replies can be passwords: a step that
+//! never matched must not answer the same text later, when something else
+//! asks. So a run ends with its last step, [`AFTER_A_KEY`] after the user
+//! starts typing, and with its connection: the session starts another, from
+//! the first step, on the next one.
+
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+
+/// How long a run still waits for its texts once the user has typed
+/// something: time to wake a console with Return or to sign in by hand
+/// before the steps that follow. Short in the tests.
+pub const AFTER_A_KEY: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 60_000 });
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Step {
@@ -12,7 +25,7 @@ pub struct Step {
     pub send: String,
 }
 
-/// Feeds on output, yields what to type.
+/// One run of a script: feeds on output, yields what to type.
 pub struct Runner {
     steps: Vec<(Matcher, Vec<u8>)>,
     next: usize,
@@ -20,6 +33,8 @@ pub struct Runner {
     ansi: crate::term_options::AnsiStripper,
     /// Bytes of a UTF-8 character still waiting for the rest.
     pending: Vec<u8>,
+    /// When the user typed for the first time during this run.
+    typed: Option<Instant>,
 }
 
 enum Matcher {
@@ -94,11 +109,27 @@ impl Runner {
             buf: String::new(),
             ansi: Default::default(),
             pending: Vec::new(),
+            typed: None,
         })
     }
 
     pub fn done(&self) -> bool {
         self.next >= self.steps.len()
+    }
+
+    /// The user typed something at `at`. Only the first time counts: the
+    /// steps left have [`AFTER_A_KEY`] from then.
+    pub fn typed(&mut self, at: Instant) {
+        self.typed.get_or_insert(at);
+    }
+
+    /// Nothing more is to be typed: every step matched, or the user took the
+    /// keyboard [`AFTER_A_KEY`] ago or more.
+    pub fn over(&self, now: Instant) -> bool {
+        self.done()
+            || self
+                .typed
+                .is_some_and(|at| now.saturating_duration_since(at) >= AFTER_A_KEY)
     }
 
     /// Strip escape sequences so prompts match however they are colored.
@@ -175,6 +206,25 @@ mod tests {
         assert_eq!(r.feed(b""), vec![b"uptime\r".to_vec()]);
         assert!(Runner::new(&[step("/(/", "x")]).is_err());
         assert_eq!(unescape("a\\eb\\\\"), vec![b'a', 0x1b, b'b', b'\\']);
+    }
+
+    /// A step that waits has no end of its own; the user's first key gives
+    /// it one, and later keys don't move it.
+    #[test]
+    fn a_run_ends_some_time_after_the_first_key() {
+        let mut r = Runner::new(&[step("login:", "ana"), step("assword:", "s3cr3t")]).unwrap();
+        let start = Instant::now();
+        let later = |d: Duration| start + d;
+        assert!(!r.over(later(AFTER_A_KEY * 1000)));
+        r.typed(later(Duration::from_secs(5)));
+        r.typed(later(Duration::from_secs(5) + AFTER_A_KEY / 2));
+        assert!(!r.over(start));
+        assert!(!r.over(later(Duration::from_secs(5) + AFTER_A_KEY - Duration::from_millis(1))));
+        assert!(r.over(later(Duration::from_secs(5) + AFTER_A_KEY)));
+        // In time, it goes on as if nobody had typed.
+        assert_eq!(r.feed(b"web login: "), vec![b"ana\r".to_vec()]);
+        assert_eq!(r.feed(b"Password: "), vec![b"s3cr3t\r".to_vec()]);
+        assert!(r.done() && r.over(start));
     }
 
     /// A title or a DCS that never ends does not hide the prompts after it.
