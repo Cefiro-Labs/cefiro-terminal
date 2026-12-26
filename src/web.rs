@@ -27,7 +27,6 @@ use rustls::DigitallySignedStruct;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use sha1::Digest as _;
-use sha2::Digest as _;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::ssh::{Tty, runtime};
@@ -346,7 +345,7 @@ async fn native_verifier() -> Option<Arc<rustls::client::WebPkiServerVerifier>> 
         }
         rustls::client::WebPkiServerVerifier::builder_with_provider(
             Arc::new(roots),
-            Arc::new(rustls::crypto::ring::default_provider()),
+            Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
         )
         .build()
         .ok()
@@ -359,7 +358,7 @@ async fn native_verifier() -> Option<Arc<rustls::client::WebPkiServerVerifier>> 
 }
 
 async fn build_tls_connector() -> (tokio_rustls::TlsConnector, Arc<Mutex<Option<CertObservation>>>) {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let webpki = native_verifier().await;
     // Each dial gets its own observation and TLS session store.
     let observed: Arc<Mutex<Option<CertObservation>>> = Arc::default();

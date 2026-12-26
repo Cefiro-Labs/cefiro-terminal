@@ -6,7 +6,7 @@ license = "Apache-2.0"
 description = "What Cefiro Terminal and its gateway micro-VM agree on: protocol version, typed VPN settings and the checks both sides make"
 
 [dependencies]
-base64 = "0.22"
+base64 = "0.23"
 serde = { version = "1", features = ["derive"] }
 
 [dev-dependencies]

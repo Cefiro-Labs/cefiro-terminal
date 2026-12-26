@@ -440,7 +440,7 @@ m9u3dEwFU8QdrP125CFGLtKkieHhnGcwvX1Tn4yjvC0ZlALebA1z5ib2
         use rustls::pki_types::pem::PemObject;
         use rustls::pki_types::{CertificateDer, PrivateKeyDer};
         let (cert, key) = if other { (CERT_B, KEY_B) } else { (CERT_A, KEY_A) };
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let cfg = rustls::ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .unwrap()

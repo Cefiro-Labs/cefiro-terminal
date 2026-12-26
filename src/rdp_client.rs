@@ -1138,7 +1138,7 @@ where
 {
     use tokio::io::AsyncWriteExt;
 
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let verifier = Arc::new(RdpTofuVerifier::new(provider.signature_verification_algorithms));
     let mut cfg = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
@@ -1221,7 +1221,7 @@ impl ironrdp_rdpeai::client::RdpeaiCaptureHandler for ViewOnlyCaptureHandler {
 fn init_tls() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     });
 }
 
@@ -2229,7 +2229,7 @@ vjTQ2I9gp12nhHRwtQ4tjdkF7xWRRaLyZyz28ZFj8VV/NGAtshKf
                 Some(self.0.clone())
             }
         }
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let private = rustls::pki_types::PrivateKeyDer::from_pem_slice(V1_KEY.as_bytes()).unwrap();
         let mine = provider.key_provider.load_private_key(private).unwrap();
         let other = rustls::pki_types::PrivateKeyDer::from_pem_slice(
@@ -2275,7 +2275,7 @@ avNSgBvtGfZ8gAyvrdTXg9mhaqbRLc36jHhx9/d/SwgPdRNct8zWY7h9
     #[test]
     fn short_rsa_keys_are_refused_saying_so() {
         use rustls::client::danger::ServerCertVerifier;
-        let provider = rustls::crypto::ring::default_provider();
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
         let verifier = RdpTofuVerifier::new(provider.signature_verification_algorithms);
         let check = |pem: &str| {
             verifier.verify_server_cert(
@@ -2298,7 +2298,7 @@ avNSgBvtGfZ8gAyvrdTXg9mhaqbRLc36jHhx9/d/SwgPdRNct8zWY7h9
         use rustls::pki_types::CertificateDer;
         use rustls::{DigitallySignedStruct, SignatureScheme};
 
-        let provider = rustls::crypto::ring::default_provider();
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
         let verifier = RdpTofuVerifier::new(provider.signature_verification_algorithms);
         let bogus_cert = CertificateDer::from(vec![0x30, 0x03, 0x02, 0x01, 0x01]);
         use rustls::internal::msgs::codec::{Codec, Reader};
