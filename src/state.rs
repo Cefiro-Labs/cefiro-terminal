@@ -369,7 +369,8 @@ pub fn flush() {
 }
 
 /// A full save: publish the manifest, then collect the snapshots it leaves
-/// behind (all but `staged`, the ones it names).
+/// behind (all but `staged`, the ones it names, and the ones a session file
+/// kept aside names or, when that file can't be read, may name).
 pub fn save_generation(state: &SavedState, staged: &HashSet<String>) -> Result<(), String> {
     let p = path().ok_or_else(|| tr!("No session folder.").to_string())?;
     let _guard = SESSION_WRITER.lock().unwrap_or_else(|e| e.into_inner());
@@ -380,20 +381,45 @@ pub fn save_generation(state: &SavedState, staged: &HashSet<String>) -> Result<(
     // Older than this one.
     pending().remove(&p);
     // A session file kept because it didn't decode still names its own.
-    let kept = match std::fs::read(invalid_path(&p)) {
-        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(_) => return Ok(()),
+    let kept = invalid_path(&p);
+    let kept = match std::fs::read(&kept) {
+        Ok(bytes) => Kept::Names(String::from_utf8_lossy(&bytes).into_owned()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Kept::Names(String::new()),
+        Err(_) => match std::fs::symlink_metadata(&kept).and_then(|m| m.modified()) {
+            Ok(at) => Kept::Unreadable(at),
+            Err(_) => return Ok(()),
+        },
     };
     if let Some(entries) = snapshots_dir().and_then(|dir| std::fs::read_dir(dir).ok()) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if snapshot_name(&path).is_some_and(|id| !staged.contains(id) && !kept.contains(id)) {
+            let written = || entry.metadata().and_then(|m| m.modified()).ok();
+            if snapshot_name(&path).is_some_and(|id| !staged.contains(id) && !kept.may_name(id, written)) {
                 let _ = std::fs::remove_file(path);
             }
         }
     }
     Ok(())
+}
+
+/// What the session file kept aside says about the snapshots.
+enum Kept {
+    /// Its text (empty with no such file): it names the ones it holds.
+    Names(String),
+    /// It can't be read, and was last written then: it may name any snapshot
+    /// that is not newer than itself.
+    Unreadable(std::time::SystemTime),
+}
+
+impl Kept {
+    /// Whether snapshot `id` may be one of its own. `written`: when that
+    /// snapshot was written, if that can be told.
+    fn may_name(&self, id: &str, written: impl FnOnce() -> Option<std::time::SystemTime>) -> bool {
+        match self {
+            Kept::Names(text) => text.contains(id),
+            Kept::Unreadable(at) => written().is_none_or(|w| w <= *at),
+        }
+    }
 }
 
 /// The saved session, or `None` if there is none. From a damaged file, what
@@ -908,7 +934,19 @@ mod tests {
         std::fs::write(&file, "locked").unwrap();
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
         assert_eq!(load(), None);
+        // Nobody can tell which snapshots it names: the ones it may name
+        // stay, and the ones written after it are still collected.
+        let at = std::fs::symlink_metadata(&kept).unwrap().modified().unwrap();
+        let minute = std::time::Duration::from_secs(60);
+        for (id, when) in [("snap-before", at - minute), ("snap-after", at + minute)] {
+            write_snapshot(id, b"history").unwrap();
+            let snapshot = snapshots_dir().unwrap().join(format!("{id}.bin"));
+            let snapshot = std::fs::File::options().write(true).open(snapshot).unwrap();
+            snapshot.set_modified(when).unwrap();
+        }
         save_generation(&SavedState::default(), &HashSet::new()).unwrap();
+        assert!(read_snapshot("snap-before").is_some(), "the kept file may name it");
+        assert!(read_snapshot("snap-after").is_none(), "written after the kept file");
         std::fs::set_permissions(&kept, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(std::fs::read_to_string(&kept).unwrap(), "locked");
     }

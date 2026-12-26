@@ -343,6 +343,8 @@ pub struct Sidebar {
     rows: RefCell<Vec<(SelectedNode, usize)>>,
     /// Where each search row ↑ ↓ reach landed (hits, then quick connect).
     search_rows: RefCell<Vec<usize>>,
+    /// The highlighted search row is scrolled into view once it is drawn.
+    reveal_search_row: Cell<bool>,
     /// The footer's "New connection" button (window coordinates), where
     /// its menu opens.
     create_anchor: Rc<Cell<Bounds<Pixels>>>,
@@ -381,6 +383,36 @@ fn fuzzy(query: &str, text: &str) -> Option<usize> {
     Some(score)
 }
 
+/// Whether what was typed in the search box is an address to connect to,
+/// `user@host` or `user@host:port`, and not words to search for.
+fn is_address(query: &str) -> bool {
+    let query = query.trim();
+    !query.contains(char::is_whitespace)
+        && query
+            .split_once('@')
+            .is_some_and(|(user, host)| !user.is_empty() && !host.is_empty() && !host.contains('@'))
+}
+
+/// The search row that Return acts on until ↑ ↓ move it, for `hits` (the
+/// results, in order; the row that connects to what was typed comes after
+/// them). The first result, unless an address was typed: then the result
+/// named exactly so or with that very SSH address (a saved profile brings its
+/// settings), else what was typed. The other results only resemble it: a
+/// profile is never opened in place of the address asked for.
+fn default_row(query: &str, hits: &[Item]) -> usize {
+    if !is_address(query) {
+        return 0;
+    }
+    let typed = query.trim();
+    let address = typed.strip_suffix(":22").unwrap_or(typed);
+    hits.iter()
+        .position(|hit| {
+            hit.name.eq_ignore_ascii_case(typed)
+                || (hit.kind == KindTag::Ssh && hit.subtitle.eq_ignore_ascii_case(address))
+        })
+        .unwrap_or(hits.len())
+}
+
 impl Sidebar {
     pub fn new(workspace: WeakEntity<Workspace>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         // The ⌘P hint and the clear button sit over the end of the field.
@@ -393,7 +425,9 @@ impl Sidebar {
             match ev {
                 InputEvent::Changed => {
                     sb.query = input.read(cx).text().to_string();
-                    sb.selected = 0;
+                    sb.selected = default_row(&sb.query, &sb.visible());
+                    // Below the results it may be out of view.
+                    sb.reveal_search_row.set(sb.selected > 0);
                 }
                 InputEvent::Up => {
                     if !sb.query.is_empty() {
@@ -476,6 +510,7 @@ impl Sidebar {
             child_count: Cell::new(0),
             rows: RefCell::new(Vec::new()),
             search_rows: RefCell::new(Vec::new()),
+            reveal_search_row: Cell::new(false),
             create_anchor: Rc::new(Cell::new(Bounds::default())),
             create_menu_was_open: false,
             watch_paths: Vec::new(),
@@ -793,7 +828,8 @@ impl Sidebar {
         v.into_iter().map(|(_, _, h)| h).collect()
     }
 
-    /// Return in the search field: the highlighted hit, else quick connect.
+    /// Return in the search field: the highlighted hit, else quick connect
+    /// (see [`default_row`] for which one is highlighted to begin with).
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let vis = self.visible();
         if let Some(item) = vis.get(self.selected).cloned() {
@@ -1327,7 +1363,7 @@ impl Sidebar {
     }
 
     /// "SSH · query" at the end of the search results: connects to what was
-    /// typed, like Return does when nothing matches.
+    /// typed, like Return does when nothing matches or an address was typed.
     fn quick_row(&self, query: &str, highlighted: bool, cx: &mut Context<Self>) -> Stateful<Div> {
         let row =
             list_row("quick-connect", 0., false).tooltip(crate::ui::tooltip(tr!("Connect over SSH to “{}”", query)));
@@ -2111,6 +2147,9 @@ impl Render for Sidebar {
                 let quick = self.quick_row(&typed, self.selected == vis.len(), cx);
                 list = self.counted(list).child(quick);
             }
+            if self.reveal_search_row.take() {
+                self.scroll_to_search_row();
+            }
             if !matching_gws.is_empty() {
                 list = self
                     .counted(list)
@@ -2370,8 +2409,8 @@ impl Render for Sidebar {
 #[cfg(test)]
 mod tests {
     use super::{
-        ClickArm, INDENT, Item, RowSession, SSH_CONFIG, SelectedNode, TreeNode, UNGROUPED, fits_state_word, fuzzy,
-        item_origins, session_of, tree_rows, watch_signature,
+        ClickArm, INDENT, Item, RowSession, SSH_CONFIG, SelectedNode, TreeNode, UNGROUPED, default_row,
+        fits_state_word, fuzzy, is_address, item_origins, session_of, tree_rows, watch_signature,
     };
     use crate::gateway::Gateway;
     use crate::profiles::{Group, KindTag, Launch, Profile};
@@ -2472,6 +2511,60 @@ mod tests {
         assert!(fuzzy("pdb", "prod-db").is_some());
         assert!(fuzzy("xyz", "prod-db").is_none());
         assert!(fuzzy("prod", "prod-db").unwrap() < fuzzy("pdb", "prod-db").unwrap());
+    }
+
+    #[test]
+    fn an_address_is_told_from_words_to_search() {
+        for address in ["root@db2", " alice@db.example:2222 ", "me@10.0.0.5"] {
+            assert!(is_address(address), "{address}");
+        }
+        for words in [
+            "",
+            "db2",
+            "db.example.com",
+            "10.0.0.5:22",
+            "@db2",
+            "root@",
+            "root@db 2",
+            "a@b@c",
+        ] {
+            assert!(!is_address(words), "{words}");
+        }
+    }
+
+    /// Return connects to the address typed, not to a result that only
+    /// resembles it; a profile that is that address still opens as itself,
+    /// and words keep opening the first result.
+    #[test]
+    fn a_typed_address_wins_over_results_that_resemble_it() {
+        let hit = |name: &str, kind: KindTag, address: &str| Item {
+            subtitle: address.into(),
+            kind,
+            ..item(None, name, UNGROUPED)
+        };
+        let hits = [
+            hit("devbox", KindTag::Ssh, "root@devbox-02"),
+            hit("screen", KindTag::Vnc, "vnc root@db2"),
+            hit("db2", KindTag::Ssh, "root@db2"),
+            hit("ops@bastion", KindTag::Ssh, "ops@10.0.0.9:2222"),
+        ];
+        let typed = hits.len();
+        assert_eq!(default_row("db2", &hits), 0, "words: the first result");
+        assert_eq!(default_row("root@db2", &hits), 2, "the profile with that address");
+        assert_eq!(default_row(" Root@DB2:22 ", &hits), 2);
+        assert_eq!(default_row("ops@bastion", &hits), 3, "the profile named so");
+        assert_eq!(default_row("root@db", &hits), typed, "no result is it: what was typed");
+        assert_eq!(
+            default_row("root@db2:2222", &hits),
+            typed,
+            "another port is another address"
+        );
+        assert_eq!(
+            default_row("root@db2", &hits[..2]),
+            2,
+            "resembled only, and by another protocol"
+        );
+        assert_eq!(default_row("root@db2", &[]), 0, "nothing but the typed row");
     }
 
     #[test]

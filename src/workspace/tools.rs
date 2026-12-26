@@ -76,6 +76,14 @@ fn route(launch: &Launch) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+/// Whether a layout takes a pane for a local terminal: one that starts a
+/// local shell. Not one that only lives while it is open (a VPN console):
+/// it has no launch either, and nothing to open it again from, so the layout
+/// lists it as unavailable instead of opening a shell in its place.
+fn is_local(launch: Option<&Launch>, transient: bool) -> bool {
+    !transient && launch.is_none_or(|l| matches!(l, Launch::Local(_)))
+}
+
 struct Preview {
     index: usize,
     tab: usize,
@@ -88,7 +96,7 @@ impl Node {
             Pane::Leaf(t) => {
                 let s = t.read(cx).session();
                 *index += 1;
-                let local = s.launch.as_ref().is_none_or(|l| matches!(l, Launch::Local(_)));
+                let local = is_local(s.launch.as_ref(), s.transient);
                 Self::Leaf {
                     index: *index,
                     profile: s.profile_id.clone(),
@@ -670,7 +678,28 @@ impl Render for Tools {
 
 #[cfg(test)]
 mod tests {
-    use super::{Gateway, HashSet, Node, Profile, SavedPane, SshConfig, Store, route};
+    use super::{Gateway, HashSet, Launch, Node, Profile, SavedPane, SshConfig, Store, is_local, route};
+
+    /// A VPN console has no launch, like a pane that is just a local shell,
+    /// but a layout must not bring it back as one.
+    #[test]
+    fn a_vpn_console_is_not_a_local_terminal() {
+        let (store, ssh) = (Store::default(), SshConfig::default());
+        assert!(is_local(None, false));
+        assert!(is_local(Some(&Launch::local()), false));
+        assert!(!is_local(
+            Some(&store.launch(&Profile::new_ssh(None, "example.test"), &ssh)),
+            false
+        ));
+        assert!(!is_local(None, true));
+        let console = Node::Leaf {
+            index: 1,
+            profile: None,
+            local: is_local(None, true),
+            route: String::new(),
+        };
+        assert!(console.resolve(&store, &ssh).is_err(), "listed as unavailable");
+    }
     #[test]
     fn offline_layout_refuses_changed_routes_and_keeps_split_ratios() {
         let ssh = SshConfig::default();

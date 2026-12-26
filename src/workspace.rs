@@ -300,10 +300,18 @@ fn current_gateway(store: &Store, id: &str) -> Gateway {
 /// now: one edited since then goes the new way, and a deleted one fails
 /// instead of going direct.
 fn refresh_gateway(launch: &mut Launch) {
+    if launch.gateway().is_some() {
+        refresh_gateway_from(launch, Store::load().ok().as_ref());
+    }
+}
+
+/// [`refresh_gateway`] against a catalogue already read (`None`: it couldn't
+/// be), for many launches at once.
+fn refresh_gateway_from(launch: &mut Launch, store: Option<&Store>) {
     if let Some(id) = launch.gateway().map(|g| g.id.clone()) {
-        launch.set_gateway(Some(match Store::load() {
-            Ok(store) => current_gateway(&store, &id),
-            Err(_) => Gateway::missing(&id),
+        launch.set_gateway(Some(match store {
+            Some(store) => current_gateway(store, &id),
+            None => Gateway::missing(&id),
         }));
     }
 }
@@ -697,11 +705,22 @@ pub fn restart_pending() -> bool {
     RESTARTING.load(std::sync::atomic::Ordering::Acquire)
 }
 
-/// Clears [`RESTARTING`] whichever way the restart ends.
+/// The update is being put in place: from right before the installer starts
+/// until the restart has dealt with its result. Set and read on the UI
+/// thread. Nothing else quits meanwhile ([`quit`]): the swap of the bundle is
+/// never cut in the middle, and the restart ends the app by itself.
+static INSTALLING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn installing_update() -> bool {
+    INSTALLING.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Clears [`RESTARTING`] and [`INSTALLING`] whichever way the restart ends.
 struct RestartPending;
 
 impl Drop for RestartPending {
     fn drop(&mut self) {
+        INSTALLING.store(false, std::sync::atomic::Ordering::Release);
         RESTARTING.store(false, std::sync::atomic::Ordering::Release);
     }
 }
@@ -718,6 +737,7 @@ impl Drop for RestartPending {
 /// installed and Cefiro Terminal must be quit and opened by hand), nothing quits and
 /// the sheet opens again to say why. Never restarts when this copy can't
 /// replace itself ([`crate::updater::install_blocking`] checks it again).
+/// While it installs, quitting any other way is refused ([`INSTALLING`]).
 /// Deferred like quitting: it reads every workspace.
 pub fn restart_to_update(window: &mut Window, cx: &mut App) {
     use std::sync::atomic::Ordering;
@@ -764,6 +784,13 @@ pub fn restart_to_update(window: &mut Window, cx: &mut App) {
         if !cx.update(save_session_with_snapshots).unwrap_or(false) {
             return;
         }
+        // A quit agreed to meanwhile ends the app at any moment: nothing is
+        // installed under it. From here on nothing else quits until this
+        // restart has ended.
+        if quit::decided() {
+            return;
+        }
+        INSTALLING.store(true, Ordering::Release);
         // Seconds (it stops the VM first): on a thread of its own. On
         // failure the updater's state says why.
         let (tx, rx) = flume::bounded(1);
@@ -1364,11 +1391,17 @@ fn panel_handle(edge: PanelEdge, cx: &mut Context<Workspace>) -> Div {
     )
 }
 
+/// Index of the tab that holds pane `id`, given the panes of each tab.
+fn tab_holding<T: PartialEq>(tabs: impl IntoIterator<Item = Vec<T>>, id: &T) -> Option<usize> {
+    tabs.into_iter().position(|panes| panes.contains(id))
+}
+
 /// Payload while dragging a tab.
 #[derive(Clone)]
 struct DraggedTab {
     source: EntityId,
-    index: usize,
+    /// The tab, by its first pane ([`Workspace::tab_key`]).
+    tab: Option<EntityId>,
     title: SharedString,
 }
 
@@ -1397,8 +1430,8 @@ impl Render for DraggedTab {
 /// The menus the workspace draws over its chrome.
 #[derive(Clone, Copy, PartialEq)]
 enum PopupMenu {
-    /// Right click on tab `i`.
-    Tab(usize),
+    /// Right click on a tab, known by its first pane ([`Workspace::tab_key`]).
+    Tab(EntityId),
     /// Right click on "+".
     NewTab,
     /// The header's "⋯": actions on a pane.
@@ -1680,8 +1713,10 @@ impl Workspace {
             Initial::Default => ws.open_tab(Launch::local(), window, cx),
             Initial::Saved(saved) | Initial::Layout(saved) => {
                 ws.show_sidebar = saved.show_sidebar;
+                // Read once for all the panes of the window.
+                let store = Store::load().ok();
                 for tab in saved.tabs {
-                    let root = ws.restore_pane(tab.root, from_layout, window, cx);
+                    let root = ws.restore_pane(tab.root, from_layout, store.as_ref(), window, cx);
                     let first = {
                         let mut v = Vec::new();
                         root.leaves(&mut v);
@@ -1697,8 +1732,8 @@ impl Workspace {
                     });
                 }
                 // Profiles deleted since the session was saved.
-                if let Ok(store) = Store::load() {
-                    ws.sync_pane_gateways(&store, cx);
+                if let Some(store) = &store {
+                    ws.sync_pane_gateways(store, cx);
                 }
                 if ws.tabs.is_empty() {
                     ws.open_tab(Launch::local(), window, cx);
@@ -1730,7 +1765,16 @@ impl Workspace {
         }
     }
 
-    fn restore_pane(&mut self, p: SavedPane, from_layout: bool, window: &mut Window, cx: &mut Context<Self>) -> Pane {
+    /// A saved pane and what hangs from it, as live panes. `store`: the
+    /// catalogue as it is now (`None` if it can't be read).
+    fn restore_pane(
+        &mut self,
+        p: SavedPane,
+        from_layout: bool,
+        store: Option<&Store>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Pane {
         match p {
             SavedPane::Leaf {
                 title,
@@ -1747,15 +1791,12 @@ impl Workspace {
                 // deletions take effect on session restore (fail-closed if deleted), with the
                 // gateways it is reached through.
                 if !from_layout {
-                    refresh_gateway(&mut launch);
+                    refresh_gateway_from(&mut launch, store);
                 }
                 let saved_profile = profile
                     .as_ref()
-                    .and_then(|id| Store::load().ok()?.profiles.into_iter().find(|p| &p.id == id));
-                let color = saved_profile
-                    .as_ref()
-                    .and_then(|p| p.color.as_deref())
-                    .map(color_by_name);
+                    .and_then(|id| store?.profiles.iter().find(|p| &p.id == id));
+                let color = saved_profile.and_then(|p| p.color.as_deref()).map(color_by_name);
                 let excluded = crate::settings::get().disable_history
                     || terminal.exclude_history
                     || saved_profile.is_some_and(|p| p.terminal.exclude_history);
@@ -1797,8 +1838,8 @@ impl Workspace {
                 id: next_split_id(),
                 axis: if row { Axis::Row } else { Axis::Column },
                 ratio: if ratio.is_finite() { ratio.clamp(0.1, 0.9) } else { 0.5 },
-                a: Box::new(self.restore_pane(*a, from_layout, window, cx)),
-                b: Box::new(self.restore_pane(*b, from_layout, window, cx)),
+                a: Box::new(self.restore_pane(*a, from_layout, store, window, cx)),
+                b: Box::new(self.restore_pane(*b, from_layout, store, window, cx)),
             },
         }
     }
@@ -2491,6 +2532,22 @@ impl Workspace {
         self.open_modal(d.into(), cx);
     }
 
+    /// Settings… (⌘,), from this window or from the menu bar with no window
+    /// active (all minimized): never over an open sheet.
+    pub fn settings_from_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal.is_none() {
+            self.open_settings(window, cx);
+        }
+    }
+
+    /// Gateways › VM Settings…, from either place too: in place of a sheet
+    /// that only shows things, never of an editor with changes to lose.
+    pub fn vm_settings_from_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal_replaceable() {
+            self.open_settings_tab(crate::settings_dialog::Tab::Gateways, window, cx);
+        }
+    }
+
     /// No sheet is open, or the open one only shows things (Settings, the
     /// VM's logs, session details, the Software update sheet): another may
     /// take its place. Not an editor, with changes to lose.
@@ -2931,10 +2988,15 @@ impl Workspace {
 
     /// Index of the tab holding pane `id`.
     fn tab_index_of(&self, id: Option<EntityId>) -> Option<usize> {
-        let id = id?;
-        self.tabs
-            .iter()
-            .position(|t| t.leaves().iter().any(|l| l.entity_id() == id))
+        let panes = |t: &Tab| t.leaves().iter().map(Entity::entity_id).collect::<Vec<_>>();
+        tab_holding(self.tabs.iter().map(panes), &id?)
+    }
+
+    /// What tab `i` is known by while something waits on it (its menu, a
+    /// drag): its first pane, found again with [`Self::tab_index_of`]. The
+    /// index changes when another tab closes by itself.
+    fn tab_key(&self, i: usize) -> Option<EntityId> {
+        self.tabs.get(i)?.leaves().first().map(Entity::entity_id)
     }
 
     /// Whether closing `terms` leaves the keyboard with nobody: one of them
@@ -3798,10 +3860,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let entries = match menu {
-            PopupMenu::Tab(i) => {
-                self.tabs.get(i)?;
-                self.tab_menu(i, cx)
-            }
+            PopupMenu::Tab(key) => self.tab_menu(self.tab_index_of(Some(key))?, cx),
             PopupMenu::NewTab => self.new_tab_menu(cx),
             PopupMenu::Session(id) => self.session_menu(&self.find_pane(id)?, cx),
             PopupMenu::Split => self.split_menu(window, cx),
@@ -4298,6 +4357,7 @@ impl Workspace {
             .or_else(|| leaves.iter().find_map(|tv| tv.read(cx).progress()));
         let zoomed = tab.zoomed.is_some() && leaves.len() > 1;
         let drag_title = title.clone();
+        let key = self.tab_key(i);
 
         div()
             .id(("tab", i))
@@ -4500,20 +4560,28 @@ impl Workspace {
             }))
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(move |ws, ev: &MouseDownEvent, _, cx| ws.open_popup(PopupMenu::Tab(i), ev.position, cx)),
+                cx.listener(move |ws, ev: &MouseDownEvent, _, cx| {
+                    if let Some(key) = key {
+                        ws.open_popup(PopupMenu::Tab(key), ev.position, cx);
+                    }
+                }),
             )
             .on_drag(
                 DraggedTab {
                     source: cx.entity_id(),
-                    index: i,
+                    tab: key,
                     title: drag_title,
                 },
                 |d, _, _, cx| cx.new(|_| d.clone()),
             )
             .drag_over::<DraggedTab>(move |s, _, _, _| s.bg(to_hsla(t.accent).opacity(0.18)))
             .on_drop(cx.listener(move |ws, d: &DraggedTab, _, cx| {
-                if d.source == cx.entity_id() {
-                    ws.move_tab(d.index, i, cx);
+                // Where the dragged tab is now: another may have closed
+                // since the drag began.
+                if d.source == cx.entity_id()
+                    && let Some(from) = ws.tab_index_of(d.tab)
+                {
+                    ws.move_tab(from, i, cx);
                 }
             }))
     }
@@ -5541,16 +5609,8 @@ impl Render for Workspace {
                     ws.toggle_sftp(window, cx);
                 }
             }))
-            .on_action(cx.listener(|ws, _: &OpenSettings, window, cx| {
-                if ws.modal.is_none() {
-                    ws.open_settings(window, cx);
-                }
-            }))
-            .on_action(cx.listener(|ws, _: &OpenVmSettings, window, cx| {
-                if ws.modal_replaceable() {
-                    ws.open_settings_tab(crate::settings_dialog::Tab::Gateways, window, cx);
-                }
-            }))
+            .on_action(cx.listener(|ws, _: &OpenSettings, window, cx| ws.settings_from_menu(window, cx)))
+            .on_action(cx.listener(|ws, _: &OpenVmSettings, window, cx| ws.vm_settings_from_menu(window, cx)))
             // Settings › Updates with its Check now pressed (see main.rs for
             // when no window is open).
             .on_action(cx.listener(|ws, _: &CheckForUpdates, window, cx| {
@@ -5725,10 +5785,28 @@ impl Render for Workspace {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: gpui's `test` attribute would shadow the built-in one.
-    use super::{Launch, SessionLink, SessionOrigin, current_gateway, gateway_badge, profile_gone, session_origin};
+    use super::{
+        Launch, SessionLink, SessionOrigin, current_gateway, gateway_badge, profile_gone, session_origin, tab_holding,
+    };
     use crate::gateway::{Gateway, GatewayKind, testing::socks5_gateway};
     use crate::profiles::{Group, Profile, Store};
     use crate::ssh::SshTarget;
+
+    /// A tab's menu and a tab being dragged follow their tab when another
+    /// one closes by itself, and have no tab once theirs is gone: they never
+    /// act on the neighbour that took its place.
+    #[test]
+    fn a_tab_is_found_by_its_pane_not_its_place() {
+        // Three tabs; the menu is open on the third, whose first pane is 4.
+        let tabs = vec![vec![1, 2], vec![3], vec![4, 5]];
+        assert_eq!(tab_holding(tabs, &4), Some(2));
+        // The second closes: the third is now where the second was.
+        assert_eq!(tab_holding(vec![vec![1, 2], vec![4, 5]], &4), Some(1));
+        // The menu's own tab closes: nothing takes its place.
+        assert_eq!(tab_holding(vec![vec![1, 2], vec![3]], &4), None);
+        // A tab moved to the front is still the same tab.
+        assert_eq!(tab_holding(vec![vec![4, 5], vec![1, 2], vec![3]], &4), Some(0));
+    }
 
     /// A restored or re-synced pane gets its gateway with the chain it is
     /// reached through (a jump inside a VPN keeps going through the VPN),

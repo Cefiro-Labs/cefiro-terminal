@@ -5,6 +5,10 @@
 //! without asking: [`hook_terminate`] adds the missing
 //! `applicationShouldTerminate:` to its delegate. macOS then waits for the
 //! answer, so a logout goes on by itself once it is given.
+//!
+//! While an update is being installed ([`restart_to_update`]) none of them
+//! quits: ⌘Q does nothing, an answer to the question counts as no and macOS is
+//! told no. The restart ends the app by itself, or says why it couldn't.
 use super::*;
 use std::ffi::{CStr, c_char, c_void};
 
@@ -31,15 +35,24 @@ struct Flow {
 }
 
 impl Flow {
-    /// Whether to start asking: not twice.
-    fn begin(&mut self) -> bool {
-        !self.decided && !std::mem::replace(&mut self.asking, true)
+    /// Whether to start asking: not twice, and not while an update is being
+    /// installed.
+    fn begin(&mut self, installing: bool) -> bool {
+        !self.decided && !installing && !std::mem::replace(&mut self.asking, true)
     }
 
     /// macOS wants the app to end; `to_lose`: that needs the question. With
-    /// one already on screen, its answer counts for macOS too.
-    fn terminate(&mut self, to_lose: bool) -> Reply {
-        if self.decided || !(self.asking || to_lose) {
+    /// one already on screen, its answer counts for macOS too. While an
+    /// update is being installed only its own restart, which is `decided`,
+    /// ends the app.
+    fn terminate(&mut self, to_lose: bool, installing: bool) -> Reply {
+        if self.decided {
+            return Reply::Now;
+        }
+        if installing {
+            return Reply::Cancel;
+        }
+        if !(self.asking || to_lose) {
             return Reply::Now;
         }
         if std::mem::replace(&mut self.macos_waits, true) {
@@ -80,14 +93,21 @@ fn to_lose(cx: &App) -> Vec<String> {
 /// all.
 pub fn quit(cx: &mut App) {
     let reasons = to_lose(cx);
-    if flow(Flow::begin) {
+    if flow(|f| f.begin(installing_update())) {
         start(reasons, cx);
     }
 }
 
+/// Whether quitting is agreed to: the app ends at any moment.
+pub(super) fn decided() -> bool {
+    flow(|f| f.decided)
+}
+
 fn start(reasons: Vec<String>, cx: &mut App) {
     cx.spawn(async move |cx| {
-        let quit = ask(reasons, cx).await;
+        // An update that started installing with the question on screen
+        // makes its answer a no.
+        let quit = ask(reasons, cx).await && !installing_update();
         if flow(|f| f.finish(quit)) {
             reply_to_macos(quit);
         } else if quit {
@@ -106,7 +126,7 @@ pub(super) fn quit_saved(cx: &mut App) {
 /// The app is about to end. With no question asked nobody saved the session:
 /// do it now, with the panes' history.
 pub fn save_before_exit(cx: &mut App) {
-    if !flow(|f| f.decided)
+    if !decided()
         && let Err(e) = save_session_inner(cx, true)
     {
         eprintln!("Cefiro Terminal: {e}");
@@ -212,8 +232,9 @@ fn terminate_asked() -> Reply {
         return Reply::Now;
     };
     let reasons = app.update(|cx| to_lose(cx)).unwrap_or_default();
-    let reply = flow(|f| f.terminate(!reasons.is_empty()));
-    if reply == Reply::Later && flow(Flow::begin) {
+    let installing = installing_update();
+    let reply = flow(|f| f.terminate(!reasons.is_empty(), installing));
+    if reply == Reply::Later && flow(|f| f.begin(installing)) {
         let _ = app.update(|cx| start(reasons, cx));
     }
     reply
@@ -247,26 +268,50 @@ mod tests {
     #[test]
     fn macos_waits_only_for_a_question() {
         let mut f = Flow::default();
-        assert_eq!(f.terminate(false), Reply::Now);
+        assert_eq!(f.terminate(false, false), Reply::Now);
 
-        assert_eq!(f.terminate(true), Reply::Later);
-        assert!(f.begin());
-        assert_eq!(f.terminate(true), Reply::Cancel, "one wait at a time");
+        assert_eq!(f.terminate(true, false), Reply::Later);
+        assert!(f.begin(false));
+        assert_eq!(f.terminate(true, false), Reply::Cancel, "one wait at a time");
         assert!(f.finish(false), "macOS is told no");
-        assert_eq!(f.terminate(false), Reply::Now, "and can ask again");
+        assert_eq!(f.terminate(false, false), Reply::Now, "and can ask again");
 
         // ⌘Q, then a logout with its question still open.
-        assert!(f.begin());
-        assert!(!f.begin(), "⌘Q twice asks once");
-        assert_eq!(f.terminate(true), Reply::Later);
+        assert!(f.begin(false));
+        assert!(!f.begin(false), "⌘Q twice asks once");
+        assert_eq!(f.terminate(true, false), Reply::Later);
         assert!(f.finish(true));
-        assert_eq!(f.terminate(true), Reply::Now);
-        assert!(!f.begin());
+        assert_eq!(f.terminate(true, false), Reply::Now);
+        assert!(!f.begin(false));
 
         let mut f = Flow::default();
-        assert!(f.begin());
+        assert!(f.begin(false));
         assert!(!f.finish(true), "⌘Q alone: the app quits by itself");
-        assert_eq!(f.terminate(true), Reply::Now);
+        assert_eq!(f.terminate(true, false), Reply::Now);
+    }
+
+    /// While an update is being installed nothing quits but its own restart,
+    /// and what was refused can be asked again afterwards.
+    #[test]
+    fn nothing_quits_while_an_update_installs() {
+        let mut f = Flow::default();
+        assert!(!f.begin(true), "⌘Q does nothing");
+        assert_eq!(
+            f.terminate(false, true),
+            Reply::Cancel,
+            "nor the Dock, with nothing to lose"
+        );
+        assert_eq!(f.terminate(true, true), Reply::Cancel);
+        assert!(!f.finish(false), "macOS waits for nothing");
+
+        // The install failed: quitting works as before.
+        assert_eq!(f.terminate(true, false), Reply::Later);
+        assert!(f.begin(false));
+        assert!(f.finish(false));
+
+        // The restart of the update itself goes through.
+        f.decided = true;
+        assert_eq!(f.terminate(true, true), Reply::Now);
     }
 
     /// gpui's delegate still has the name the hook looks for, and no
