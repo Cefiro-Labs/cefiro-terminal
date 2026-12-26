@@ -16,6 +16,7 @@
 use std::collections::HashMap;
 use std::f32::consts::{FRAC_1_SQRT_2, TAU};
 use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::theme::Rgb;
 use gpui::{
@@ -1990,8 +1991,93 @@ struct GrainTileKey {
     alpha_q: u8,
 }
 
-static GRAIN_TILES: LazyLock<Mutex<HashMap<GrainTileKey, Arc<RenderImage>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+/// The grain tiles made so far. It keeps the `capacity` most recently used
+/// ones and, beyond that, every one that may still be on screen: the ones
+/// handed out in the frame being painted, which draws them, and the ones used
+/// in the last moments, which another window has just drawn. Otherwise two
+/// windows that need more tiles than fit would make each other's again and
+/// again.
+struct TileCache<K, V> {
+    capacity: usize,
+    /// How long a tile stays after its last use, whatever the capacity.
+    keep: Duration,
+    tiles: HashMap<K, Tile<V>>,
+    /// Counts the uses.
+    tick: u64,
+    /// The first tick of the current frame.
+    frame_start: u64,
+    /// Whether the current frame has used the cache, so its end is arranged.
+    in_frame: bool,
+}
+
+struct Tile<V> {
+    value: V,
+    /// Its last use, as a tick and as a time.
+    tick: u64,
+    used: Instant,
+}
+
+impl<K: Copy + Eq + std::hash::Hash, V: Clone> TileCache<K, V> {
+    fn new(capacity: usize, keep: Duration) -> Self {
+        TileCache {
+            capacity,
+            keep,
+            tiles: HashMap::new(),
+            tick: 0,
+            frame_start: 0,
+            in_frame: false,
+        }
+    }
+
+    /// `true` at the first use in a frame: the caller then has
+    /// [`Self::end_frame`] run once that frame is painted.
+    fn begin_frame(&mut self) -> bool {
+        !std::mem::replace(&mut self.in_frame, true)
+    }
+
+    /// The frame is painted: its tiles are no longer held for it.
+    fn end_frame(&mut self) {
+        self.in_frame = false;
+        self.frame_start = self.tick + 1;
+    }
+
+    /// The tile of `key`, made with `make` if it isn't here, and the tiles
+    /// that leave to make room: the least recently used ones beyond
+    /// `capacity`, never one handed out in the current frame or less than
+    /// `keep` ago.
+    fn get_or_insert_with(&mut self, key: K, now: Instant, make: impl FnOnce() -> Option<V>) -> Option<(V, Vec<V>)> {
+        self.tick += 1;
+        let tick = self.tick;
+        if let Some(tile) = self.tiles.get_mut(&key) {
+            (tile.tick, tile.used) = (tick, now);
+            return Some((tile.value.clone(), Vec::new()));
+        }
+        let value = make()?;
+        let tile = Tile {
+            value: value.clone(),
+            tick,
+            used: now,
+        };
+        self.tiles.insert(key, tile);
+        let mut retired = Vec::new();
+        while self.tiles.len() > self.capacity {
+            let oldest = self
+                .tiles
+                .iter()
+                .filter(|(_, tile)| tile.tick < self.frame_start && now.duration_since(tile.used) >= self.keep)
+                .min_by_key(|(_, tile)| tile.tick)
+                .map(|(key, _)| *key);
+            let Some(tile) = oldest.and_then(|key| self.tiles.remove(&key)) else {
+                break;
+            };
+            retired.push(tile.value);
+        }
+        Some((value, retired))
+    }
+}
+
+static GRAIN_TILES: LazyLock<Mutex<TileCache<GrainTileKey, Arc<RenderImage>>>> =
+    LazyLock::new(|| Mutex::new(TileCache::new(16, Duration::from_secs(2))));
 
 fn paint_grain_tile(ctx: &PaintCtx, kind: GrainKind, window: &mut Window, cx: &mut App) {
     let scale_factor = window.scale_factor().clamp(1.0, 3.0);
@@ -2031,6 +2117,7 @@ fn paint_grain_tile(ctx: &PaintCtx, kind: GrainKind, window: &mut Window, cx: &m
     }
 }
 
+/// The tile of `key`, from the cache or made now.
 fn grain_tile_image(
     key: GrainTileKey,
     logical_tile: f32,
@@ -2039,10 +2126,36 @@ fn grain_tile_image(
     alpha: f32,
     cx: &mut App,
 ) -> Option<Arc<RenderImage>> {
-    if let Some(hit) = GRAIN_TILES.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned() {
-        return Some(hit);
+    let mut cache = GRAIN_TILES.lock().unwrap_or_else(|e| e.into_inner());
+    if cache.begin_frame() {
+        // Deferred work runs when the window has painted and presented.
+        cx.defer(|_| GRAIN_TILES.lock().unwrap_or_else(|e| e.into_inner()).end_frame());
     }
+    let (img, retired) = cache.get_or_insert_with(key, Instant::now(), || {
+        render_grain_tile(key, logical_tile, dpi, tex_scale, alpha)
+    })?;
+    drop(cache);
+    if !retired.is_empty() {
+        cx.defer(move |cx| {
+            for img in retired {
+                cx.drop_image(img, None);
+            }
+            // gpui frees an atlas texture with its last tile, and a window
+            // with nothing new to paint presents the scene it kept, which
+            // can still name that texture: have them all paint again first.
+            cx.refresh_windows();
+        });
+    }
+    Some(img)
+}
 
+fn render_grain_tile(
+    key: GrainTileKey,
+    logical_tile: f32,
+    dpi: f32,
+    tex_scale: f32,
+    alpha: f32,
+) -> Option<Arc<RenderImage>> {
     let dim = (logical_tile * dpi).round().clamp(128.0, 768.0) as u32;
     let mut bgra = vec![0u8; (dim as usize) * (dim as usize) * 4];
 
@@ -2105,18 +2218,7 @@ fn grain_tile_image(
     }
 
     let buf = image::RgbaImage::from_raw(dim, dim, bgra)?;
-    let img = Arc::new(RenderImage::new(vec![image::Frame::new(buf)]));
-    let mut cache = GRAIN_TILES.lock().unwrap_or_else(|e| e.into_inner());
-    if cache.len() >= 16 {
-        let retired: Vec<_> = cache.drain().map(|(_, img)| img).collect();
-        cx.defer(move |cx| {
-            for img in retired {
-                cx.drop_image(img, None);
-            }
-        });
-    }
-    cache.insert(key, img.clone());
-    Some(img)
+    Some(Arc::new(RenderImage::new(vec![image::Frame::new(buf)])))
 }
 
 #[cfg(test)]
@@ -2237,5 +2339,86 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Ask a cache of numbered tiles for `key`, `secs` after `start`: the
+    /// tile and the ones that left.
+    fn tile(cache: &mut TileCache<u32, u32>, start: Instant, secs: u64, key: u32) -> (u32, Vec<u32>) {
+        let now = start + Duration::from_secs(secs);
+        cache.get_or_insert_with(key, now, || Some(key * 10)).unwrap()
+    }
+
+    #[test]
+    fn tile_cache_drops_the_least_recently_used() {
+        let start = Instant::now();
+        let mut cache = TileCache::new(3, Duration::ZERO);
+        for key in [1, 2, 3] {
+            assert_eq!(tile(&mut cache, start, 0, key), (key * 10, vec![]));
+            cache.end_frame();
+        }
+        // A tile that is here is not made again, and counts as used.
+        let made = std::cell::Cell::new(false);
+        let hit = cache.get_or_insert_with(1, start, || {
+            made.set(true);
+            Some(0)
+        });
+        assert_eq!(hit, Some((10, vec![])));
+        assert!(!made.get());
+        cache.end_frame();
+
+        // One more than fits: only the one used longest ago leaves.
+        assert_eq!(tile(&mut cache, start, 0, 4), (40, vec![20]));
+        cache.end_frame();
+        assert_eq!(tile(&mut cache, start, 0, 5), (50, vec![30]));
+        assert_eq!(cache.tiles.len(), 3);
+        // A tile that could not be made leaves the cache as it was.
+        assert_eq!(cache.get_or_insert_with(6, start, || None), None);
+        assert_eq!(cache.tiles.len(), 3);
+    }
+
+    #[test]
+    fn tile_cache_keeps_what_the_frame_used() {
+        let start = Instant::now();
+        let mut cache = TileCache::new(2, Duration::ZERO);
+        assert!(cache.begin_frame());
+        assert!(!cache.begin_frame(), "the end of a frame is arranged once");
+        // Three tiles in one frame, where two fit: all three stay.
+        for key in [1, 2, 3] {
+            assert_eq!(tile(&mut cache, start, 0, key), (key * 10, vec![]));
+        }
+        assert_eq!(cache.tiles.len(), 3);
+        cache.end_frame();
+        assert!(cache.begin_frame());
+
+        // The next frame uses an old one again and adds another: the two
+        // it did not touch leave, oldest first, and the ones it drew stay.
+        assert_eq!(tile(&mut cache, start, 0, 2), (20, vec![]));
+        assert_eq!(tile(&mut cache, start, 0, 4), (40, vec![10, 30]));
+        assert_eq!(tile(&mut cache, start, 0, 5), (50, vec![]));
+        let mut left: Vec<u32> = cache.tiles.keys().copied().collect();
+        left.sort_unstable();
+        assert_eq!(left, [2, 4, 5]);
+    }
+
+    /// Two windows that show more tiles than fit, each painting in its own
+    /// frame, keep them all: neither makes the other's leave.
+    #[test]
+    fn tile_cache_keeps_what_was_just_used() {
+        let start = Instant::now();
+        let mut cache = TileCache::new(2, Duration::from_secs(2));
+        for round in 0..3 {
+            for window in [[1, 2], [3, 4]] {
+                for key in window {
+                    assert_eq!(tile(&mut cache, start, round, key), (key * 10, vec![]));
+                }
+                cache.end_frame();
+            }
+        }
+        assert_eq!(cache.tiles.len(), 4);
+        // Once one window stops using its tiles, they leave when room is needed.
+        assert_eq!(tile(&mut cache, start, 5, 3), (30, vec![]));
+        assert_eq!(tile(&mut cache, start, 5, 4), (40, vec![]));
+        cache.end_frame();
+        assert_eq!(tile(&mut cache, start, 5, 5), (50, vec![10, 20]));
     }
 }

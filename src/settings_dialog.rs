@@ -4,7 +4,9 @@
 //! at the top of the page), drawn the way the terminal draws: the theme being
 //! chosen (with its gradient), the font, size, line height, weight, cursor
 //! and minimum contrast. The Updates page shows where updates stand (see
-//! [`crate::updater`]), checks on demand and holds their preferences.
+//! [`crate::updater`]), checks on demand and holds their preferences. A
+//! `settings.toml` that could not be used as it was at launch is said in a
+//! bar above the footer ([`file_notice`]).
 
 use gpui::prelude::FluentBuilder;
 use gpui::*;
@@ -160,6 +162,26 @@ pub struct SettingsDialog {
 fn change(f: impl FnOnce(&mut Settings), cx: &mut App) {
     settings::update(f);
     cx.refresh_windows();
+}
+
+/// What to say about a `settings.toml` that could not be used as it was at
+/// launch, if there was one: what was left out, and what became of the file.
+fn file_notice() -> Option<String> {
+    let issue = settings::file_issue()?;
+    let what = if issue.ignored.is_empty() {
+        tr!("settings.toml could not be read, so the defaults are in use.").to_string()
+    } else {
+        tr!(
+            "Some values in settings.toml were not understood and use their defaults: {names}.",
+            names = issue.ignored.join(", ")
+        )
+    };
+    let file = if issue.unsaved {
+        tr!("The file could not be moved aside, so changes are not saved over it.")
+    } else {
+        tr!("The file as it was is kept as settings.toml.invalid before any change is saved.")
+    };
+    Some(format!("{what} {file}"))
 }
 
 fn confirm_clear_history(window: &mut Window, cx: &mut App) {
@@ -900,7 +922,7 @@ impl SettingsDialog {
                         d.child(
                             ui::chip(
                                 SharedString::from(format!("gdir-{label}")),
-                                label,
+                                crate::i18n::tr(label),
                                 st.gradient_direction == dir,
                             )
                             .on_click(move |_, _, cx| change(|s| s.gradient_direction = dir, cx)),
@@ -2041,6 +2063,7 @@ impl Render for SettingsDialog {
                             ),
                     ),
             )
+            .when_some(file_notice(), |d, notice| d.child(ui::error_bar(notice)))
             .child(
                 ui::sheet_footer()
                     .child(

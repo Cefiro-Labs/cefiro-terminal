@@ -6,7 +6,8 @@
 //! To add a language: add a variant to [`Lang`], its files under `locales/`
 //! and `locales/vm/`, and a line to [`Lang::table`] and [`Lang::vm_table`].
 //! The test `every_text_is_translated` lists the texts of `src/` that a
-//! language file is missing.
+//! language file is missing, and the lines of a language file whose text is
+//! in no source file.
 //!
 //! The gateway VM's own messages (`msg!` in `vm/`) are translated apart, in
 //! `locales/vm/<code>.toml` ([`Lang::vm_table`], see `vm_text.rs`).
@@ -201,6 +202,15 @@ mod tests {
         assert_eq!(tr_literals(src), ["One", "Two {}", "say \"hi\""]);
         let vm = "Err(msg!(\"no {x}\")); emsg!(\"not this\"); log(&msg!(\n  \"VM ready\"))";
         assert_eq!(literals(vm, "msg!("), ["no {x}", "VM ready"]);
+        let all = concat!(
+            "const A: &str = \"plain\"; // not \"this\"\n",
+            "/* nor \"this\" /* nor */ \"this\" */ let q = '\"'; let l: &'static str = r#\"raw \"text\"\"#;\n",
+            "x(b'\\'', '\\u{41}', \"after {}\", br\"bytes\", for_r, tr!(\"a \\\n   text\"))",
+        );
+        assert_eq!(
+            string_literals(all),
+            ["plain", "raw \"text\"", "after {}", "bytes", "a text"]
+        );
     }
 
     #[test]
@@ -218,11 +228,14 @@ mod tests {
     }
 
     /// Every `tr!("…")` text in `src/` has its line in each language file,
-    /// and every placeholder of a text is in its translation.
+    /// and every placeholder of a text is in its translation. Every line of
+    /// a language file is a text of `src/`: one of `tr!`, or one written
+    /// elsewhere (a constant, a table) and translated where it is shown.
     #[test]
     fn every_text_is_translated() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut texts = std::collections::BTreeSet::new();
+        let mut written = std::collections::HashSet::new();
         let mut dirs = vec![dir];
         while let Some(dir) = dirs.pop() {
             for entry in std::fs::read_dir(&dir).unwrap() {
@@ -235,10 +248,15 @@ mod tests {
                 if path.extension().is_some_and(|e| e == "rs") && !path.ends_with("i18n.rs") {
                     let src = std::fs::read_to_string(&path).unwrap();
                     texts.extend(tr_literals(&src));
+                    written.extend(string_literals(&src));
                 }
             }
         }
         assert!(texts.len() > 100, "found only {} texts", texts.len());
+        // Both ways of reading the sources agree, or the lines found unused
+        // below would be a mistake of this test.
+        let unseen: Vec<&String> = texts.iter().filter(|t| !written.contains(*t)).collect();
+        assert!(unseen.is_empty(), "string_literals misses {unseen:#?}");
         for lang in Lang::ALL {
             let Some(table) = lang.table() else { continue };
             let missing: Vec<&String> = texts.iter().filter(|t| !table.contains_key(*t)).collect();
@@ -247,6 +265,14 @@ mod tests {
                 "{} lacks {} texts: {missing:#?}",
                 lang.name(),
                 missing.len()
+            );
+            let mut unused: Vec<&String> = table.keys().filter(|k| !written.contains(*k)).collect();
+            unused.sort();
+            assert!(
+                unused.is_empty(),
+                "{} has {} texts that no source file has: {unused:#?}",
+                lang.name(),
+                unused.len()
             );
             for (en, tr) in table.iter() {
                 assert_eq!(
@@ -344,34 +370,106 @@ mod tests {
             }
             let Some(text) = rest.strip_prefix('"') else { continue };
             rest = text;
-            let mut s = String::new();
-            let mut chars = rest.chars();
-            while let Some(c) = chars.next() {
-                match c {
-                    '"' => break,
-                    '\\' => match chars.next() {
-                        Some('n') => s.push('\n'),
-                        Some('t') => s.push('\t'),
-                        Some('"') => s.push('"'),
-                        Some('\\') => s.push('\\'),
-                        Some('\'') => s.push('\''),
-                        // A line continuation skips the newline and the indentation.
-                        Some('\n') => {
-                            let skipped: String = chars.clone().take_while(|c| c.is_whitespace()).collect();
-                            for _ in 0..skipped.chars().count() {
-                                chars.next();
+            out.push(unescaped(&mut rest.chars()));
+        }
+        out
+    }
+
+    /// The text of a string literal, unescaped: `chars` starts after its
+    /// opening quote and is left after its closing one.
+    fn unescaped(chars: &mut std::str::Chars) -> String {
+        let mut s = String::new();
+        while let Some(c) = chars.next() {
+            match c {
+                '"' => break,
+                '\\' => match chars.next() {
+                    Some('n') => s.push('\n'),
+                    Some('t') => s.push('\t'),
+                    Some('"') => s.push('"'),
+                    Some('\\') => s.push('\\'),
+                    Some('\'') => s.push('\''),
+                    // A line continuation skips the newline and the indentation.
+                    Some('\n') => {
+                        let skipped: String = chars.clone().take_while(|c| c.is_whitespace()).collect();
+                        for _ in 0..skipped.chars().count() {
+                            chars.next();
+                        }
+                    }
+                    Some(o) => {
+                        s.push('\\');
+                        s.push(o);
+                    }
+                    None => {}
+                },
+                c => s.push(c),
+            }
+        }
+        s
+    }
+
+    /// Every string literal of some source, unescaped (raw ones as they
+    /// are): the texts of `tr!` and the ones written in constants and tables.
+    /// Comments, characters and lifetimes are stepped over, since a quote in
+    /// one of them is not the start of a text.
+    fn string_literals(src: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut chars = src.chars();
+        // The two characters before this one.
+        let mut before = [' '; 2];
+        let word = |c: char| c.is_alphanumeric() || c == '_';
+        while let Some(c) = chars.next() {
+            let rest = chars.as_str();
+            // `r"…"` and `r#"…"#`, also after a `b`, but not a word that ends in r.
+            let raw = c == 'r' && (!word(before[1]) || (before[1] == 'b' && !word(before[0])));
+            before = [before[1], c];
+            match c {
+                '/' if rest.starts_with('/') => {
+                    chars = rest[rest.find('\n').unwrap_or(rest.len())..].chars();
+                }
+                '/' if rest.starts_with('*') => {
+                    // Block comments nest.
+                    let (mut depth, mut at) = (1, 1);
+                    while depth > 0 && at < rest.len() {
+                        match &rest.as_bytes()[at..] {
+                            [b'/', b'*', ..] => (depth, at) = (depth + 1, at + 2),
+                            [b'*', b'/', ..] => (depth, at) = (depth - 1, at + 2),
+                            _ => at += 1,
+                        }
+                    }
+                    chars = rest.get(at..).unwrap_or("").chars();
+                }
+                '"' => out.push(unescaped(&mut chars)),
+                'r' if raw => {
+                    let hashes = rest.len() - rest.trim_start_matches('#').len();
+                    let Some(body) = rest[hashes..].strip_prefix('"') else {
+                        continue;
+                    };
+                    let close = format!("\"{}", &rest[..hashes]);
+                    let end = body.find(&close).unwrap_or(body.len());
+                    out.push(body[..end].to_string());
+                    chars = body.get(end + close.len()..).unwrap_or("").chars();
+                }
+                '\'' => {
+                    let mut ahead = rest.chars();
+                    match ahead.next() {
+                        // An escaped character: up to its closing quote.
+                        Some('\\') => {
+                            ahead.next();
+                            let tail = ahead.as_str();
+                            if let Some(end) = tail.find('\'') {
+                                chars = tail[end + 1..].chars();
                             }
                         }
-                        Some(o) => {
-                            s.push('\\');
-                            s.push(o);
+                        Some(_) if ahead.as_str().starts_with('\'') => {
+                            ahead.next();
+                            chars = ahead;
                         }
-                        None => {}
-                    },
-                    c => s.push(c),
+                        // A lifetime or a label.
+                        _ => {}
+                    }
                 }
+                _ => {}
             }
-            out.push(s);
         }
         out
     }
