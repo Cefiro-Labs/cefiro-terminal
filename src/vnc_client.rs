@@ -1659,6 +1659,17 @@ mod tests {
         }
     }
 
+    /// The app sends nothing to a desktop that isn't shown yet: input that
+    /// comes earlier is dropped, or doesn't count as the user working there,
+    /// and then the server's clipboard stays off the Mac.
+    async fn wait_until_shown(remote: &crate::remote::Remote) {
+        let start = Instant::now();
+        while !remote.is_active() {
+            assert!(start.elapsed() < Duration::from_secs(5), "the desktop never came up");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
     #[derive(Debug)]
     enum ClientMsg {
         Encodings(Vec<i32>),
@@ -1766,6 +1777,7 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(10), async {
                 let (mut peer, _) = listener.accept().await.unwrap();
                 let encodings = rfb_handshake(&mut peer, 320, 200).await;
+                wait_until_shown(&remote).await;
                 assert!(encodings.contains(&(0xC0A1_E5CE_u32 as i32)), "{encodings:?}");
                 remote.input.send(Input::Clipboard("año café “€”".into())).unwrap();
                 let sent = loop {
@@ -1818,6 +1830,7 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(10), async {
                 let (mut peer, _) = listener.accept().await.unwrap();
                 rfb_handshake(&mut peer, 320, 200).await;
+                wait_until_shown(&remote).await;
                 let ours = CAPS | REQUEST | NOTIFY | PROVIDE | TEXT;
                 peer.write_all(&server_extended(ours, &(1u32 << 20).to_be_bytes()))
                     .await
@@ -1880,6 +1893,7 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(10), async {
                 let (mut peer, _) = listener.accept().await.unwrap();
                 rfb_handshake(&mut peer, 320, 200).await;
+                wait_until_shown(&remote).await;
                 let ours = CAPS | REQUEST | PEEK | NOTIFY | PROVIDE | TEXT;
                 peer.write_all(&server_extended(ours, &(1u32 << 20).to_be_bytes()))
                     .await
@@ -1920,6 +1934,7 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(10), async {
                 let (mut peer, _) = listener.accept().await.unwrap();
                 rfb_handshake(&mut peer, 320, 200).await;
+                wait_until_shown(&remote).await;
                 remote.input.send(Input::Clipboard("“echoed” – ✓".into())).unwrap();
                 let sent = loop {
                     if let ClientMsg::CutText(b) = next_msg(&mut peer).await {
@@ -1960,6 +1975,7 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(40), async move {
                 let (mut peer, _) = listener.accept().await.unwrap();
                 rfb_handshake(&mut peer, 320, 200).await;
+                wait_until_shown(&remote).await;
                 // More than the socket takes, then more than the client queues.
                 for n in 0..64 {
                     let text = format!("{n:02}{}", "x".repeat(super::MAX_COPY_TEXT / 2));
@@ -2129,6 +2145,7 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(10), async {
                 let (mut peer, _) = listener.accept().await.unwrap();
                 rfb_handshake(&mut peer, 320, 200).await;
+                wait_until_shown(&remote).await;
                 remote
                     .input
                     .send(Input::TypeText("abcdefghijklmnopqrst".into()))
