@@ -935,6 +935,7 @@ impl Profile {
                         format!("unraid {path} · {}", console.short())
                     }
                     Some(path) => format!("unraid {path}"),
+                    None if host.is_empty() => format!("unraid · {}", tr!("shell")),
                     None => format!("unraid {address} · {}", tr!("shell")),
                 }
             }

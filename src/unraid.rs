@@ -42,6 +42,22 @@ struct Client<'a> {
 
 type ApiResult<T> = Result<T, ListError>;
 
+/// Service-level GraphQL/permission failures let `inventory` keep reading the
+/// other service, while transport and auth errors abort immediately.
+enum ReqErr {
+    Service(String),
+    Fatal(ListError),
+}
+
+impl ReqErr {
+    fn into_list(self) -> ListError {
+        match self {
+            Self::Service(e) => ListError::Other(e),
+            Self::Fatal(e) => e,
+        }
+    }
+}
+
 fn invalid() -> ListError {
     ListError::Other(tr!("Invalid inventory response.").into())
 }
@@ -52,6 +68,9 @@ fn denied() -> ListError {
 
 impl<'a> Client<'a> {
     fn new(target: &'a NasTarget, key: &'a str, tty: Option<&'a Tty>) -> ApiResult<Self> {
+        if target.host.trim().is_empty() {
+            return Err(ListError::Other(tr!("Host is required").into()));
+        }
         let key = key.trim();
         if key.is_empty() {
             return Err(ListError::Rejected(tr!("The API key is required.").into()));
@@ -68,42 +87,66 @@ impl<'a> Client<'a> {
         })
     }
 
-    async fn request(&mut self, query: &str, variables: Value) -> ApiResult<Value> {
+    async fn request(&mut self, query: &str, variables: Value) -> Result<Value, ReqErr> {
         let t = self.target;
-        let mut stream = match self.stream.take() {
-            Some(s) => s,
-            None => {
-                self.buf.clear();
-                web::open_checked(&SERVICE, t.gateway.as_ref(), &t.host, t.port, "", self.tty).await?
-            }
-        };
-        let body = json!({"query":query,"variables":variables}).to_string();
-        let response = web::http_request_keepalive(
-            &mut stream,
-            &mut self.buf,
-            "POST",
-            "/graphql",
-            &web::host_header(&t.host, t.port),
-            &[("Content-Type", "application/json"), ("x-api-key", self.key)],
-            &body,
-            true,
-        )
-        .await
-        .map_err(|e| {
-            if query.starts_with("mutation") {
-                ListError::Other(tr!(
-                    "The action was sent to Unraid, but its result couldn't be checked: {why}",
-                    why = e
-                ))
-            } else {
-                e.into()
-            }
-        })?;
-        if response.keep_alive {
-            self.stream = Some(stream);
+        let host = t.host.trim();
+        let is_mutation = query.starts_with("mutation");
+        // Never send a mutation over a cached socket that may have gone idle
+        // while waiting for confirmation or earlier reads.
+        if is_mutation {
+            self.stream = None;
         }
+        let body = json!({"query":query,"variables":variables}).to_string();
+        let mut response = None;
+        for attempt in 0..2 {
+            let reused = self.stream.is_some();
+            let mut stream = match self.stream.take() {
+                Some(s) => s,
+                None => {
+                    self.buf.clear();
+                    web::open_checked(&SERVICE, t.gateway.as_ref(), host, t.port, "", self.tty)
+                        .await
+                        .map_err(ReqErr::Fatal)?
+                }
+            };
+            match web::http_request_keepalive(
+                &mut stream,
+                &mut self.buf,
+                "POST",
+                "/graphql",
+                &web::host_header(host, t.port),
+                &[("Content-Type", "application/json"), ("x-api-key", self.key)],
+                &body,
+                true,
+            )
+            .await
+            {
+                Ok(resp) => {
+                    if resp.keep_alive {
+                        self.stream = Some(stream);
+                    }
+                    response = Some(resp);
+                    break;
+                }
+                Err(_) if !is_mutation && reused && attempt == 0 => {
+                    self.buf.clear();
+                    continue;
+                }
+                Err(e) => {
+                    return Err(ReqErr::Fatal(if is_mutation {
+                        ListError::Other(tr!(
+                            "The action was sent to Unraid, but its result couldn't be checked: {why}",
+                            why = e
+                        ))
+                    } else {
+                        e.into()
+                    }));
+                }
+            }
+        }
+        let response = response.ok_or_else(|| ReqErr::Fatal(invalid()))?;
         if response.status == 401 {
-            return Err(denied());
+            return Err(ReqErr::Fatal(denied()));
         }
         // Never echo raw response bodies or redirect to a new address with the key.
         let doc: Value = serde_json::from_slice(&response.body).unwrap_or_default();
@@ -111,39 +154,60 @@ impl<'a> Client<'a> {
             if errors.iter().any(|e| {
                 e["extensions"]["code"] == "UNAUTHENTICATED" || e["extensions"]["originalError"]["statusCode"] == 401
             }) {
-                return Err(denied());
+                return Err(ReqErr::Fatal(denied()));
             }
             let why = errors[0]["message"]
                 .as_str()
                 .map(|m| web::short_text(&m.replace(self.key, "…")))
                 .unwrap_or_default();
-            return Err(ListError::Other(tr!("Unraid API error: {}", why)));
+            return Err(ReqErr::Service(if why.is_empty() {
+                tr!("Invalid inventory response.").into()
+            } else {
+                tr!("Unraid API error: {}", why)
+            }));
         }
         if response.status == 403 {
-            return Err(ListError::Other(
+            return Err(ReqErr::Service(
                 tr!("Unraid denied access. Check the API key and its permissions.").into(),
             ));
         }
         if response.status != 200 {
-            return Err(ListError::Other(tr!(
+            return Err(ReqErr::Fatal(ListError::Other(tr!(
                 "Unraid returned HTTP {}. Check the HTTPS address and port.",
                 response.status
-            )));
+            ))));
         }
-        doc.get("data").filter(|d| d.is_object()).cloned().ok_or_else(invalid)
+        doc.get("data")
+            .filter(|d| d.is_object())
+            .cloned()
+            .ok_or_else(|| ReqErr::Service(tr!("Invalid inventory response.").into()))
     }
 
-    async fn list(&mut self, kind: ResourceKind) -> ApiResult<Vec<NasResource>> {
+    async fn list_checked(&mut self, kind: ResourceKind) -> Result<Vec<NasResource>, ReqErr> {
         let (query, path) = match kind {
             ResourceKind::Vm => (VMS, "/vms/domains"),
             ResourceKind::Container => (DOCKER, "/docker/containers"),
-            _ => return Err(invalid()),
+            _ => return Err(ReqErr::Fatal(invalid())),
         };
         let data = self.request(query, json!({})).await?;
-        let rows = data.pointer(path).and_then(Value::as_array).ok_or_else(invalid)?;
-        let mut resources: Vec<_> = rows.iter().map(|v| parse_resource(kind, v)).collect::<ApiResult<_>>()?;
+        let rows = data
+            .pointer(path)
+            .and_then(Value::as_array)
+            .ok_or_else(|| ReqErr::Service(tr!("Invalid inventory response.").into()))?;
+        let mut resources: Vec<_> = rows
+            .iter()
+            .map(|v| parse_resource(kind, v))
+            .collect::<ApiResult<_>>()
+            .map_err(|e| match e {
+                ListError::Other(msg) => ReqErr::Service(msg),
+                other => ReqErr::Fatal(other),
+            })?;
         resources.sort_by_cached_key(|r| r.name.to_lowercase());
         Ok(resources)
+    }
+
+    async fn list(&mut self, kind: ResourceKind) -> ApiResult<Vec<NasResource>> {
+        self.list_checked(kind).await.map_err(ReqErr::into_list)
     }
 
     async fn inventory(&mut self) -> ApiResult<ServerSnapshot> {
@@ -151,13 +215,13 @@ impl<'a> Client<'a> {
         let mut unavailable = vec![];
         let mut failure = None;
         for (kind, label) in [(ResourceKind::Vm, tr!("VMs")), (ResourceKind::Container, "Docker")] {
-            match self.list(kind).await {
+            match self.list_checked(kind).await {
                 Ok(list) => resources.extend(list),
-                Err(ListError::Other(e)) => {
+                Err(ReqErr::Service(e)) => {
                     unavailable.push(label.to_owned());
                     failure.get_or_insert(e);
                 }
-                Err(e) => return Err(e),
+                Err(ReqErr::Fatal(e)) => return Err(e),
             }
         }
         let mut info = SystemInfo::default();
@@ -166,7 +230,7 @@ impl<'a> Client<'a> {
                 info.hostname = text(&data["vars"]["name"]).to_string();
                 info.version = text(&data["vars"]["version"]).to_string();
             }
-            Err(e @ (ListError::Rejected(_) | ListError::UntrustedCert { .. })) => return Err(e),
+            Err(ReqErr::Fatal(e)) => return Err(e),
             _ if unavailable.len() == 2 => return Err(ListError::Other(failure.unwrap_or_default())),
             _ => {} // VARS is optional for an inventory-only key.
         }
@@ -200,7 +264,10 @@ impl<'a> Client<'a> {
             ));
         }
         let query = format!("mutation CefiroPower($id: PrefixedID!) {{ {service} {{ {op}(id: $id) {selection} }} }}");
-        let data = self.request(&query, json!({"id":r.id})).await?;
+        let data = self
+            .request(&query, json!({"id":r.id}))
+            .await
+            .map_err(ReqErr::into_list)?;
         let answer = &data[service][op];
         let ok = if r.kind == ResourceKind::Vm {
             answer == true
@@ -242,20 +309,31 @@ fn missing(name: &str) -> ListError {
 fn parse_resource(kind: ResourceKind, v: &Value) -> ApiResult<NasResource> {
     let id = text(&v["id"]);
     let name = match kind {
-        ResourceKind::Vm if v["name"].is_null() => id,
-        ResourceKind::Vm => text(&v["name"]),
-        ResourceKind::Container => text(&v["names"][0]).trim_start_matches('/'),
+        ResourceKind::Vm => {
+            let n = text(&v["name"]);
+            if n.is_empty() { id } else { n }
+        }
+        ResourceKind::Container => {
+            let n = text(&v["names"][0]).trim_start_matches('/').trim();
+            if n.is_empty() {
+                id.split_once(':').map_or(id, |(_, raw)| raw)
+            } else {
+                n
+            }
+        }
         _ => return Err(invalid()),
     };
     if id.is_empty() || name.is_empty() || name.chars().any(char::is_control) {
         return Err(invalid());
     }
-    let status = match (kind, text(&v["state"])) {
+    let state = text(&v["state"]).to_ascii_uppercase();
+    let status = match (kind, state.as_str()) {
         (_, "RUNNING") | (ResourceKind::Vm, "IDLE") => "running",
         (_, "PAUSED") => "suspended",
         (ResourceKind::Vm, "SHUTOFF") | (ResourceKind::Container, "EXITED" | "CREATED") => "stopped",
         (ResourceKind::Vm, "SHUTDOWN") => "stopping",
-        (ResourceKind::Vm, "CRASHED") => "crashed",
+        (ResourceKind::Container, "RESTARTING") => "starting",
+        (ResourceKind::Vm, "CRASHED") | (ResourceKind::Container, "DEAD") => "crashed",
         _ => "unknown",
     };
     Ok(NasResource {
@@ -301,8 +379,16 @@ pub async fn watch(
         if events.send(event).is_err() {
             return;
         }
-        if let Ok(Err(_)) = tokio::time::timeout(Duration::from_secs(30), commands.recv_async()).await {
-            return;
+        match tokio::time::timeout(Duration::from_secs(30), commands.recv_async()).await {
+            Ok(Err(_)) => return,
+            Ok(Ok(_)) => loop {
+                match commands.try_recv() {
+                    Ok(_) => {}
+                    Err(flume::TryRecvError::Empty) => break,
+                    Err(flume::TryRecvError::Disconnected) => return,
+                }
+            },
+            Err(_) => {}
         }
     }
 }
@@ -325,16 +411,45 @@ async fn resolve(t: &NasTarget, tty: &Tty, retry: bool) -> Result<String> {
     if let Some(id) = &t.resource_id {
         return Ok(id.clone());
     }
-    let saved = crate::nas::Nas::Unraid.secret(t, None).await;
-    let key = match saved {
-        Some(key) if !key.is_empty() => key,
-        _ => ask(tty, &tr!("Unraid API key for {}: ", t.host), false).await?,
+    let saved = crate::nas::Nas::Unraid.secret(t, None).await.filter(|k| !k.is_empty());
+    let (key, list) = match saved {
+        Some(saved_key) => {
+            let attempt = async {
+                let mut c = Client::new(t, &saved_key, Some(tty))?;
+                c.list(t.resource).await
+            }
+            .await;
+            match attempt {
+                Ok(list) => (saved_key, list),
+                // Keep the saved key until a working one replaces it, and let
+                // the user enter a working key right in the console.
+                Err(ListError::Rejected(why)) => {
+                    tty.error(&why);
+                    let typed = ask(tty, &tr!("Unraid API key for {}: ", t.host), false).await?;
+                    let mut c = Client::new(t, &typed, Some(tty)).map_err(session_error)?;
+                    let list = c.list(t.resource).await.map_err(session_error)?;
+                    crate::nas::Nas::save_unraid_secret(t, &typed).await;
+                    (typed, list)
+                }
+                Err(e) => return Err(session_error(e)),
+            }
+        }
+        None => {
+            let typed = ask(tty, &tr!("Unraid API key for {}: ", t.host), false).await?;
+            let mut c = Client::new(t, &typed, Some(tty)).map_err(session_error)?;
+            let list = c.list(t.resource).await.map_err(session_error)?;
+            crate::nas::Nas::save_unraid_secret(t, &typed).await;
+            (typed, list)
+        }
     };
-    let mut client = Client::new(t, &key, Some(tty)).map_err(session_error)?;
-    let list = client.list(t.resource).await.map_err(session_error)?;
     let mut found = list.into_iter().filter(|r| r.name == t.machine);
     let Some(r) = found.next().filter(|_| found.next().is_none()) else {
-        return Err(session_error(missing(&t.machine)).context(Refused(tr!("Check the machine name.").into())));
+        return Err(Refused(format!(
+            "{} {}",
+            tr!("Unraid has no unique machine named “{}”.", web::short_text(&t.machine)),
+            tr!("Check the machine name.")
+        ))
+        .into());
     };
     if !r.running() {
         if retry || !matches!(r.status.as_str(), "suspended" | "stopped") {
@@ -360,6 +475,7 @@ async fn resolve(t: &NasTarget, tty: &Tty, retry: bool) -> Result<String> {
             PowerAction::Start
         };
         tty.info(tr!("Waiting for the machine to start…"));
+        let mut client = Client::new(t, &key, Some(tty)).map_err(session_error)?;
         client
             .power(&r, action)
             .await
@@ -387,7 +503,7 @@ fn console_id(kind: ResourceKind, id: &str) -> Result<&str> {
         _ => false,
     };
     if !valid {
-        bail!("{}", tr!("Invalid machine ID from Unraid."))
+        return Err(Refused(tr!("Invalid machine ID from Unraid.").into()).into());
     }
     Ok(value)
 }
@@ -405,7 +521,7 @@ struct Graphics {
 impl Graphics {
     fn parse(line: &str) -> Option<Self> {
         let (scheme, address) = line.trim().split_once("://")?;
-        let (host, number) = address.split('?').next()?.rsplit_once(':')?;
+        let (host, number) = address.split('?').next()?.trim_end_matches('/').rsplit_once(':')?;
         let loopback = match host {
             "localhost" | "0.0.0.0" | "127.0.0.1" | "" => "127.0.0.1",
             "[::]" | "[::1]" => "::1",
@@ -519,13 +635,17 @@ pub async fn run_machine(
         bail!("{}", tr!("The host is missing."))
     }
     let tty = &tty.sharing_tunnels();
-    let user = if t.user.is_empty() { "root" } else { &t.user };
+    let user = if t.user.trim().is_empty() {
+        "root"
+    } else {
+        t.user.trim()
+    };
     let id = if t.resource == ResourceKind::Host {
         String::new()
     } else {
         resolve(t, tty, retry).await?
     };
-    let handle = ssh::console_connection(&t.host, t.ssh_port, user, t.gateway.as_ref(), tty).await?;
+    let handle = ssh::console_connection(t.host.trim(), t.ssh_port, user, t.gateway.as_ref(), tty).await?;
     let logs = t.console == ConsoleKind::Logs;
     let command = match t.resource {
         ResourceKind::Host => None,
@@ -824,5 +944,84 @@ mod tests {
             assert!(e.is::<Refused>());
             assert_eq!(requests.await.unwrap().len(), 1);
         });
+    }
+
+    #[test]
+    fn unraid_reopens_stale_keepalive_and_uses_fresh_socket_for_mutations() {
+        ssh::runtime().block_on(async {
+            // Serve HTTP/1.1 keep-alive without Connection: close, then close
+            // each TCP connection after one reply so the client sees a stale
+            // cached stream on the next read and retries transparently, while
+            // mutations always open a fresh socket instead of writing into a
+            // cached one.
+            let id = format!("tower:{UUID}");
+            let (t, requests) = serve_with_status(
+                "HTTP/1.1 200 OK",
+                vec![
+                    json!({"data":{"vms":{"domains":[{"id":id,"name":"Dev VM","state":"RUNNING"}]}}}),
+                    json!({"data":{"docker":{"containers":[]}}}),
+                    json!({"data":{"vm":{"stop":true}}}),
+                ],
+            )
+            .await;
+            let mut client = Client::new(&t, "test-key", None).unwrap();
+            let vms = client.list(ResourceKind::Vm).await.unwrap();
+            assert!(client.stream.is_some());
+            let cts = client.list(ResourceKind::Container).await.unwrap();
+            assert!(cts.is_empty());
+            assert!(client.stream.is_some());
+            client.power(&vms[0], PowerAction::Stop).await.unwrap();
+            assert_eq!(requests.await.unwrap().len(), 3);
+        });
+    }
+
+    #[test]
+    fn unraid_inventory_fails_fast_on_http_error() {
+        ssh::runtime().block_on(async {
+            let (t, requests) = serve_with_status("HTTP/1.1 404 Not Found\r\nConnection: close", vec![json!({})]).await;
+            let Err(ListError::Other(e)) = discover(&t, "test-key").await else {
+                panic!("expected HTTP 404 error");
+            };
+            assert!(e.contains("404"), "{e}");
+            // Must fail on the first request without retrying Docker and Vars.
+            assert_eq!(requests.await.unwrap().len(), 1);
+        });
+    }
+
+    #[test]
+    fn unraid_parse_resource_handles_empty_names_and_docker_states() {
+        let vm = parse_resource(ResourceKind::Vm, &json!({"id":UUID,"name":"   ","state":"running"})).unwrap();
+        assert_eq!(vm.name, UUID);
+        assert!(vm.running());
+
+        let docker_id = format!("tower:{}", "b".repeat(64));
+        let ct = parse_resource(
+            ResourceKind::Container,
+            &json!({"id":docker_id,"names":["/"],"state":"RESTARTING"}),
+        )
+        .unwrap();
+        assert_eq!(ct.name, "b".repeat(64));
+        assert!(ct.starting());
+
+        let dead = parse_resource(
+            ResourceKind::Container,
+            &json!({"id":docker_id,"names":["/app"],"state":"DEAD"}),
+        )
+        .unwrap();
+        assert_eq!(dead.status, "crashed");
+
+        let linked_shell: Store = toml::from_str(
+            r#"
+            [[profiles]]
+            id = "sh"
+            name = "Shell"
+            type = "unraid"
+            mode = "machine"
+            server_id = "tower"
+            resource = "host"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(linked_shell.profiles[0].subtitle(), "unraid · shell");
     }
 }

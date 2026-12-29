@@ -2952,12 +2952,17 @@ pub(crate) async fn console_pty(
     channel
         .request_pty(false, "xterm-256color", size.cols.into(), size.rows.into(), 0, 0, &[])
         .await?;
+    let check_exit = command.is_some();
     if let Some(cmd) = command {
         channel.exec(true, cmd).await?;
     } else {
         channel.request_shell(true).await?;
     }
-    let mode = PtyMode::Console { link, read_only };
+    let mode = PtyMode::Console {
+        link,
+        read_only,
+        check_exit,
+    };
     match relay_pty(channel, handle, tty, resize_rx, size, |s| (s, 0, 0), mode).await? {
         End::Lost => bail!("{}", tr!("The SSH connection was lost.")),
         _ => Ok(()),
@@ -2969,6 +2974,7 @@ enum PtyMode<'a> {
     Console {
         link: &'a crate::session::Link,
         read_only: bool,
+        check_exit: bool,
     },
 }
 
@@ -2983,6 +2989,7 @@ async fn relay_pty<S: Copy>(
 ) -> Result<End> {
     let read_only = matches!(mode, PtyMode::Console { read_only: true, .. });
     let console = matches!(mode, PtyMode::Console { .. });
+    let check_exit = matches!(mode, PtyMode::Console { check_exit: true, .. });
     let (mut output, input) = channel.split();
     // Apart from reading: a long paste waits for the server to take it, and the
     // server may be waiting for its own output to be read first.
@@ -3007,6 +3014,7 @@ async fn relay_pty<S: Copy>(
     tokio::pin!(typing);
 
     let mut exited = false;
+    let mut exit_code: Option<u32> = None;
     let end = loop {
         // A terminal that is behind only delays reading.
         let next = async {
@@ -3026,12 +3034,15 @@ async fn relay_pty<S: Copy>(
                 Some(ChannelMsg::Failure) if console => {
                     return Err(crate::web::Refused(tr!("The SSH server refused the console.").into()).into());
                 }
-                Some(ChannelMsg::ExitStatus { exit_status }) if console && exit_status != 0 => {
-                    return Err(crate::web::Refused(tr!("The console exited with status {}.", exit_status)).into());
+                // Wait for EOF/Close after ExitStatus so buffered diagnostics
+                // from virsh or docker are written to the terminal first.
+                Some(ChannelMsg::ExitStatus { exit_status }) => {
+                    exited = true;
+                    exit_code = Some(exit_status);
                 }
                 // OpenSSH can send EOF before the command's exit status.
                 Some(ChannelMsg::Eof) if console && !exited => {}
-                Some(ChannelMsg::ExitStatus { .. }) | Some(ChannelMsg::ExitSignal { .. }) => exited = true,
+                Some(ChannelMsg::ExitSignal { .. }) => exited = true,
                 Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) => {
                     break if exited || handle_alive(handle) { End::Exited } else { End::Lost };
                 }
@@ -3057,6 +3068,12 @@ async fn relay_pty<S: Copy>(
         }
     };
     let _ = tokio::time::timeout(GOODBYE, input.close()).await;
+    if check_exit
+        && end == End::Exited
+        && let Some(code) = exit_code.filter(|&c| c != 0)
+    {
+        return Err(crate::web::Refused(tr!("The console exited with status {}.", code)).into());
+    }
     Ok(end)
 }
 

@@ -687,17 +687,22 @@ where
     let reduced = o.quality == VncQuality::Reduced;
     let mut connector = VncConnector::new(stream);
     let waiting = Arc::new(crate::ssh::UserWait::default());
+    let password_sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
     if password.is_some() || prompt {
         let t = tty.clone();
         let wait = waiting.clone();
+        let sent = password_sent.clone();
         connector = connector.set_auth_method(async move {
-            if let Some(pass) = password {
-                return Ok(pass);
-            }
-            let _waiting = crate::ssh::UserWaitGuard::new(&wait);
-            t.read_line(tr!("VNC password: "), false)
-                .await
-                .map_err(|_| vnc::VncError::NoPassword)
+            let pass = if let Some(pass) = password {
+                pass
+            } else {
+                let _waiting = crate::ssh::UserWaitGuard::new(&wait);
+                t.read_line(tr!("VNC password: "), false)
+                    .await
+                    .map_err(|_| vnc::VncError::NoPassword)?
+            };
+            sent.store(true, Ordering::Release);
+            Ok(pass)
         });
     }
     connector = add_encodings(connector, o, reduced);
@@ -712,7 +717,9 @@ where
         }
         _ = crate::remote::until_closed(input) => return Ok(()),
     };
-    let vnc = started.map_err(|e| start_error(e, false))?.finish()?;
+    let vnc = started
+        .map_err(|e| start_error(e, password_sent.load(Ordering::Acquire)))?
+        .finish()?;
     install_clipboard_policy(&vnc, o, remote).await;
     tty.info(tr!("Connected."));
     run_vnc_loop(vnc, o, reduced, remote, input).await

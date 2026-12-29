@@ -264,7 +264,11 @@ impl Render for SessionDetails {
         if text {
             fact_line(tr!("Columns × rows"), format!("{} × {}", size.cols, size.rows));
         }
-        let guest = text && matches!(st.kind, KindTag::Serial | KindTag::TrueNas | KindTag::Proxmox);
+        let guest = text
+            && matches!(
+                st.kind,
+                KindTag::Serial | KindTag::TrueNas | KindTag::Proxmox | KindTag::Unraid
+            );
         if guest {
             use crate::session::ShellSize;
             let response = match session.link.shell() {

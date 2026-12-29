@@ -55,25 +55,40 @@ impl Nas {
             Self::Unraid => {
                 let target = target.clone();
                 tokio::task::spawn_blocking(move || {
-                    let _guard = crate::profiles::writer_lock();
-                    let store = crate::profiles::Store::load().ok()?;
-                    let owner = store.unraid_key_owner(&id, &target)?;
-                    if !matches!(
-                        owner.kind,
-                        crate::profiles::ProfileKind::Unraid {
-                            save_password: true,
-                            ..
-                        }
-                    ) {
-                        return None;
-                    }
-                    crate::keychain::try_get_locked(&id).ok().flatten()
+                    crate::keychain::try_get_for(&id, |store| {
+                        store
+                            .unraid_key_owner(&id, &target)
+                            .is_some_and(|owner| owner.kind.keeps_password())
+                    })
+                    .ok()
+                    .flatten()
                 })
                 .await
                 .ok()
                 .flatten()
             }
         }
+    }
+
+    /// Replace a saved Unraid API key once a newly typed one has worked, if the
+    /// profile on disk still owns that destination and keeps its key.
+    pub(crate) async fn save_unraid_secret(target: &NasTarget, secret: &str) {
+        let Some(id) = target.keychain_id.clone() else {
+            return;
+        };
+        let secret = secret.trim().to_owned();
+        if secret.is_empty() {
+            return;
+        }
+        let target = target.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = crate::keychain::try_set_for(&id, &secret, |store| {
+                store
+                    .unraid_key_owner(&id, &target)
+                    .is_some_and(|owner| owner.kind.keeps_password())
+            });
+        })
+        .await;
     }
 
     pub fn loading(self) -> &'static str {
@@ -603,7 +618,14 @@ impl NasResource {
             detail,
         };
         match self.kind {
-            ResourceKind::Host => shell(tr!("TrueNAS system shell").into()),
+            ResourceKind::Host => shell(
+                if self.api == Api::Unraid {
+                    tr!("System shell")
+                } else {
+                    tr!("TrueNAS system shell")
+                }
+                .into(),
+            ),
             ResourceKind::Container => shell(self.detail.clone()),
             ResourceKind::App => {
                 if self.running() && self.containers.is_empty() {

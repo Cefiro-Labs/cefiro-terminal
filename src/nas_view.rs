@@ -267,13 +267,15 @@ fn machine_meta(res: &NasResource) -> String {
     parts.join(" · ")
 }
 
-/// What a row shows while a power action runs on it. An app is stopped; a
-/// machine is shut down, as in Proxmox.
-fn busy_label(action: PowerAction, kind: ResourceKind) -> &'static str {
+/// What a row shows while a power action runs on it. An app or Unraid Docker
+/// container is stopped; a VM or system container is shut down, as in Proxmox.
+fn busy_label(action: PowerAction, kind: ResourceKind, nas: Nas) -> &'static str {
     match action {
         PowerAction::Start => tr!("Starting…"),
         PowerAction::Resume => tr!("Resuming…"),
-        PowerAction::Stop if kind == ResourceKind::App => tr!("Stopping…"),
+        PowerAction::Stop if kind == ResourceKind::App || (nas == Nas::Unraid && kind == ResourceKind::Container) => {
+            tr!("Stopping…")
+        }
         PowerAction::Stop => tr!("Shutting down…"),
         PowerAction::Restart => tr!("Restarting…"),
     }
@@ -844,7 +846,8 @@ impl NasView {
 
     /// The live log of container `id` of app `res`, in a pane of its own.
     fn open_logs(&mut self, res: &NasResource, id: &str, in_split: bool, cx: &mut Context<Self>) {
-        let mut target = self.target.machine_target(res, ConsoleKind::Logs, Some(id));
+        let service = (res.kind == ResourceKind::App).then_some(id);
+        let mut target = self.target.machine_target(res, ConsoleKind::Logs, service);
         let what = res
             .containers
             .iter()
@@ -930,7 +933,10 @@ impl NasView {
                                     v.show_notice(tr!("Started “{}”", res.name), cx);
                                 }
                             }
-                            PowerAction::Stop if res.kind == ResourceKind::App => {
+                            PowerAction::Stop
+                                if res.kind == ResourceKind::App
+                                    || (v.nas == Nas::Unraid && res.kind == ResourceKind::Container) =>
+                            {
                                 v.show_notice(tr!("Stopped “{}”", res.name), cx);
                             }
                             PowerAction::Stop => v.show_notice(tr!("Shut down “{}”", res.name), cx),
@@ -1161,7 +1167,7 @@ impl NasView {
         let id = |what: &str| SharedString::from(format!("tn-{what}-{slug}"));
 
         let (dot, state): (Option<Hsla>, String) = match busy {
-            Some(action) => (Some(to_hsla(t.ansi[3])), busy_label(action, res.kind).into()),
+            Some(action) => (Some(to_hsla(t.ansi[3])), busy_label(action, res.kind, self.nas).into()),
             None if running => (Some(to_hsla(t.ansi[2])), tr!("Running").into()),
             None if paused => (Some(to_hsla(t.ansi[3])), tr!("Paused").into()),
             None if res.status == "crashed" || res.status == "error" => {
@@ -1884,6 +1890,9 @@ impl Render for NasView {
                     // Use the pane's width, not the window's. Only crossing
                     // the threshold requires an extra frame.
                     let Some(header) = children.first() else { return };
+                    if header.size.width <= px(0.) {
+                        return;
+                    }
                     let narrow = header.size.width < px(580.);
                     if narrow != compact {
                         let view = view.clone();

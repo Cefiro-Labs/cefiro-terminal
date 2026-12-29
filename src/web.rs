@@ -944,7 +944,19 @@ async fn read_http_head_buf<S: AsyncRead + Unpin>(
     let mut headers = HashMap::new();
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
-            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            if key == "connection" {
+                headers
+                    .entry(key)
+                    .and_modify(|prev: &mut String| {
+                        prev.push_str(", ");
+                        prev.push_str(val);
+                    })
+                    .or_insert_with(|| val.to_string());
+            } else {
+                headers.insert(key, val.to_string());
+            }
         }
     }
     Ok((status, reason, headers, persistent_by_default))
@@ -1921,6 +1933,27 @@ pub(crate) mod tests {
                 .unwrap();
             assert!(resp2.keep_alive);
             assert_eq!(resp2.body, b"{\"data\":\"two\"}");
+            srv.await.unwrap();
+        });
+    }
+
+    #[test]
+    fn http_multiple_connection_headers_preserve_close() {
+        runtime().block_on(async {
+            let (mut client, mut server) = tokio::io::duplex(4096);
+            let srv = tokio::spawn(async move {
+                let mut tmp = [0u8; 1024];
+                let _ = server.read(&mut tmp).await.unwrap();
+                let r =
+                    b"HTTP/1.1 200 OK\r\nConnection: close\r\nConnection: keep-alive\r\nContent-Length: 2\r\n\r\nok";
+                server.write_all(r).await.unwrap();
+            });
+            let mut buf = Vec::new();
+            let resp = http_request_keepalive(&mut client, &mut buf, "GET", "/", "h:443", &[], "", true)
+                .await
+                .unwrap();
+            assert!(!resp.keep_alive);
+            assert_eq!(resp.body, b"ok");
             srv.await.unwrap();
         });
     }

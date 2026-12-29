@@ -248,6 +248,11 @@ impl russh::server::Handler for Srv {
                 s.exit_status_request(channel, 0)?;
                 s.eof(channel)?;
                 s.close(channel)?;
+            } else if data.ends_with(b"exit1\r") {
+                s.exit_status_request(channel, 1)?;
+                s.data(channel, b"trailing-diagnostic\r\n".to_vec())?;
+                s.eof(channel)?;
+                s.close(channel)?;
             }
         }
         Ok(())
@@ -633,6 +638,22 @@ fn unraid_consoles_use_separate_ssh_auth_and_the_selected_id() {
     wait_for(&vm, "virsh console 18ff9d02-d1c5-4928-86f3-fd493099c141");
     assert!(!screen(&logs).contains("must-not-be-sent"));
     assert_eq!(crate::keychain::get("unraid").as_deref(), Some("only-for-graphql"));
+
+    // Exiting the host shell after a non-zero command finishes cleanly without
+    // showing a console failure banner, whereas a failing exec keeps its
+    // trailing diagnostic before reporting the exit code.
+    shell.write(b"exit1\r".to_vec());
+    wait_for(&shell, "trailing-diagnostic");
+    let start = Instant::now();
+    while shell.link.load(std::sync::atomic::Ordering::Relaxed) != crate::session::LINK_DOWN {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(shell.down.lock().unwrap().is_none());
+
+    ct.write(b"exit1\r".to_vec());
+    wait_for(&ct, "trailing-diagnostic");
+    wait_for(&ct, "exited with status 1");
 }
 
 #[test]

@@ -1312,9 +1312,17 @@ impl ProfileEditor {
                         .iter()
                         .any(|s| s.id == *sid && s.kind.tag() == KindTag::Unraid)
                 });
-                tn_resource = *resource;
+                tn_resource = if *resource == crate::nas::ResourceKind::App {
+                    crate::nas::ResourceKind::Vm
+                } else {
+                    *resource
+                };
                 tn_machine = machine.clone();
-                tn_console = *console;
+                tn_console = if *console == crate::nas::ConsoleKind::Logs {
+                    crate::nas::ConsoleKind::Auto
+                } else {
+                    *console
+                };
                 tn_auto_start = *auto_start;
                 user = u.clone();
                 save_password = *sp;
@@ -2306,6 +2314,11 @@ impl ProfileEditor {
                         parse_port(&self.text(&self.unraid_ssh_port, cx), crate::nas::default_ssh_port())
                             .map_err(Invalid::at(Tab::General, &self.unraid_ssh_port))?
                     };
+                    let resource = if resource == ResourceKind::App {
+                        ResourceKind::Vm
+                    } else {
+                        resource
+                    };
                     ProfileKind::Unraid {
                         mode: self.nas_mode,
                         host,
@@ -2313,7 +2326,10 @@ impl ProfileEditor {
                         server_id: linked,
                         resource,
                         machine: keep(machine, machine_mode && resource != ResourceKind::Host),
-                        console: if machine_mode && resource == ResourceKind::Vm {
+                        console: if machine_mode
+                            && resource == ResourceKind::Vm
+                            && self.nas_console != crate::nas::ConsoleKind::Logs
+                        {
                             self.nas_console
                         } else {
                             Default::default()
