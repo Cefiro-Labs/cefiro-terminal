@@ -1272,12 +1272,14 @@ Choose **New connection → Unraid → Server**. Enter the host and HTTPS port
   and use an account with access to the relevant commands (default `root`, port `22`).
   Cefiro checks its SSH host key separately. **System shell** opens the host terminal.
   A Docker shell uses `/bin/sh` inside the container. **Logs** shows the last 500 lines
-  and follows new output, read-only, for the selected container.
+  and follows new output, read-only, for the selected container, also when it is stopped.
+  A saved machine checks the Unraid certificate before it sends or asks for the API key.
 - For a VM, **Auto** checks its virtual displays with `virsh domdisplay --all`.
   It opens **VNC** first if present, otherwise **SPICE**. Both appear in a pane with
-  keyboard and mouse control. Cefiro asks for the display password if needed.
+  keyboard and mouse control. Cefiro asks for the display password if needed, up to three times.
   The viewer uses SSH tunnels to the Unraid host's loopback address. The display must
-  listen there on a TCP port and SSH must allow TCP forwarding.
+  listen there on a TCP port and SSH must allow TCP forwarding; if the server refuses it,
+  the pane says so and doesn't reconnect by itself.
   For SPICE and VNC paste with QEMU extended keys, set **Control › Keyboard of the VM**
   to the guest's keyboard layout.
   Clipboard sharing and desktop resizing need the SPICE agent in the guest.

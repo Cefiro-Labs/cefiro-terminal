@@ -863,6 +863,7 @@ pub fn connect_session_with_snapshot(nas: Nas, target: NasTarget, snapshot: Opti
             // Trying again must not repeat a refusal, nor a question.
             // Nor take a display back from whoever opened it.
             let settled = e.is::<Refused>()
+                || e.is::<crate::remote::Final>()
                 || e.is::<crate::spice::WrongPassword>()
                 || e.is::<crate::spice::Unfit>()
                 || e.is::<crate::spice::Ended>();

@@ -395,7 +395,12 @@ impl NasView {
         cx: &mut Context<Self>,
     ) -> Self {
         let search = cx.new(|cx| TextInput::new(tr!("Filter"), cx));
-        let secret_ph = match target.auth {
+        let auth = if nas == Nas::Unraid {
+            TrueNasAuth::ApiKey
+        } else {
+            target.auth
+        };
+        let secret_ph = match auth {
             TrueNasAuth::ApiKey => tr!("API key"),
             TrueNasAuth::Password => tr!("Password"),
         };
@@ -488,14 +493,19 @@ impl NasView {
 
     fn submit_secret(&mut self, cx: &mut Context<Self>) {
         let text = self.secret_input.read(cx).text();
-        let s = match self.target.auth {
+        let auth = if self.nas == Nas::Unraid {
+            TrueNasAuth::ApiKey
+        } else {
+            self.target.auth
+        };
+        let s = match auth {
             TrueNasAuth::ApiKey => text.trim(),
             _ => text,
         }
         .to_owned();
         if s.is_empty() {
             self.dashboard.error = Some(
-                match self.target.auth {
+                match auth {
                     TrueNasAuth::ApiKey => tr!("Enter the API key."),
                     TrueNasAuth::Password => tr!("Enter the password."),
                 }
@@ -1086,7 +1096,11 @@ impl NasView {
                     } else {
                         self.target.host.clone()
                     },
-                    port: self.target.port,
+                    port: if linked.is_some() {
+                        crate::nas::DEFAULT_PORT
+                    } else {
+                        self.target.port
+                    },
                     server_id: linked.clone(),
                     resource: res.kind,
                     machine: res.name.clone(),
@@ -1097,7 +1111,11 @@ impl NasView {
                     } else {
                         self.target.user.clone()
                     },
-                    ssh_port: self.target.ssh_port,
+                    ssh_port: if linked.is_some() {
+                        crate::nas::default_ssh_port()
+                    } else {
+                        self.target.ssh_port
+                    },
                     save_password: false,
                     vnc_options: self.target.vnc_options.clone(),
                 }
@@ -1665,9 +1683,10 @@ impl Render for NasView {
             )
             .into_any_element()
         } else if self.dashboard.needs_secret {
-            let label = match self.target.auth {
-                TrueNasAuth::ApiKey => tr!("API key"),
-                TrueNasAuth::Password => tr!("Password"),
+            let label = if unraid || self.target.auth == TrueNasAuth::ApiKey {
+                tr!("API key")
+            } else {
+                tr!("Password")
             };
             // Saving is offered where there is a profile to keep it for.
             let can_save = self.keychain_target().is_some();

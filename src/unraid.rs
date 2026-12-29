@@ -43,9 +43,13 @@ struct Client<'a> {
 type ApiResult<T> = Result<T, ListError>;
 
 /// Service-level GraphQL/permission failures let `inventory` keep reading the
-/// other service, while transport and auth errors abort immediately.
+/// other service, while auth, TLS certificate and transport errors abort immediately.
 enum ReqErr {
     Service(String),
+    /// Unraid rejected the API key (`401` / `UNAUTHENTICATED`).
+    Auth(String),
+    /// Interactive TLS certificate or connection refusal (never retry credentials).
+    Refused(String),
     Fatal(ListError),
 }
 
@@ -53,7 +57,16 @@ impl ReqErr {
     fn into_list(self) -> ListError {
         match self {
             Self::Service(e) => ListError::Other(e),
+            Self::Auth(e) | Self::Refused(e) => ListError::Rejected(e),
             Self::Fatal(e) => e,
+        }
+    }
+
+    fn into_session(self) -> anyhow::Error {
+        match self {
+            Self::Auth(why) | Self::Refused(why) => Refused(why).into(),
+            Self::Service(why) => anyhow::anyhow!(why),
+            Self::Fatal(e) => session_error(e),
         }
     }
 }
@@ -62,8 +75,23 @@ fn invalid() -> ListError {
     ListError::Other(tr!("Invalid inventory response.").into())
 }
 
+fn denied_msg() -> String {
+    tr!("Unraid refused the API key.").into()
+}
+
 fn denied() -> ListError {
-    ListError::Rejected(tr!("Unraid refused the API key.").into())
+    ListError::Rejected(denied_msg())
+}
+
+fn validate_key(key: &str) -> ApiResult<&str> {
+    let key = key.trim();
+    if key.is_empty() {
+        return Err(ListError::Rejected(tr!("The API key is required.").into()));
+    }
+    if !key.bytes().all(|c| c.is_ascii_graphic()) {
+        return Err(denied());
+    }
+    Ok(key)
 }
 
 impl<'a> Client<'a> {
@@ -71,13 +99,7 @@ impl<'a> Client<'a> {
         if target.host.trim().is_empty() {
             return Err(ListError::Other(tr!("Host is required").into()));
         }
-        let key = key.trim();
-        if key.is_empty() {
-            return Err(ListError::Rejected(tr!("The API key is required.").into()));
-        }
-        if !key.bytes().all(|c| c.is_ascii_graphic()) {
-            return Err(denied());
-        }
+        let key = validate_key(key)?;
         Ok(Self {
             target,
             key,
@@ -85,6 +107,28 @@ impl<'a> Client<'a> {
             stream: None,
             buf: Vec::new(),
         })
+    }
+
+    fn with_stream(mut self, stream: BoxStream) -> Self {
+        self.stream = Some(stream);
+        self
+    }
+
+    async fn open_stream(&mut self) -> Result<BoxStream, ReqErr> {
+        let t = self.target;
+        let host = t.host.trim();
+        self.buf.clear();
+        match self.tty {
+            Some(tty) => web::open_verified(&SERVICE, t.gateway.as_ref(), host, t.port, "", tty)
+                .await
+                .map_err(|e| match e.downcast::<Refused>() {
+                    Ok(Refused(why)) => ReqErr::Refused(why),
+                    Err(e) => ReqErr::Fatal(e.into()),
+                }),
+            None => web::open_checked(&SERVICE, t.gateway.as_ref(), host, t.port, "", None)
+                .await
+                .map_err(ReqErr::Fatal),
+        }
     }
 
     async fn request(&mut self, query: &str, variables: Value) -> Result<Value, ReqErr> {
@@ -102,12 +146,7 @@ impl<'a> Client<'a> {
             let reused = self.stream.is_some();
             let mut stream = match self.stream.take() {
                 Some(s) => s,
-                None => {
-                    self.buf.clear();
-                    web::open_checked(&SERVICE, t.gateway.as_ref(), host, t.port, "", self.tty)
-                        .await
-                        .map_err(ReqErr::Fatal)?
-                }
+                None => self.open_stream().await?,
             };
             match web::http_request_keepalive(
                 &mut stream,
@@ -146,7 +185,7 @@ impl<'a> Client<'a> {
         }
         let response = response.ok_or_else(|| ReqErr::Fatal(invalid()))?;
         if response.status == 401 {
-            return Err(ReqErr::Fatal(denied()));
+            return Err(ReqErr::Auth(denied_msg()));
         }
         // Never echo raw response bodies or redirect to a new address with the key.
         let doc: Value = serde_json::from_slice(&response.body).unwrap_or_default();
@@ -154,7 +193,7 @@ impl<'a> Client<'a> {
             if errors.iter().any(|e| {
                 e["extensions"]["code"] == "UNAUTHENTICATED" || e["extensions"]["originalError"]["statusCode"] == 401
             }) {
-                return Err(ReqErr::Fatal(denied()));
+                return Err(ReqErr::Auth(denied_msg()));
             }
             let why = errors[0]["message"]
                 .as_str()
@@ -221,7 +260,7 @@ impl<'a> Client<'a> {
                     unavailable.push(label.to_owned());
                     failure.get_or_insert(e);
                 }
-                Err(ReqErr::Fatal(e)) => return Err(e),
+                Err(e) => return Err(e.into_list()),
             }
         }
         let mut info = SystemInfo::default();
@@ -230,7 +269,7 @@ impl<'a> Client<'a> {
                 info.hostname = text(&data["vars"]["name"]).to_string();
                 info.version = text(&data["vars"]["version"]).to_string();
             }
-            Err(ReqErr::Fatal(e)) => return Err(e),
+            Err(e @ (ReqErr::Auth(_) | ReqErr::Refused(_) | ReqErr::Fatal(_))) => return Err(e.into_list()),
             _ if unavailable.len() == 2 => return Err(ListError::Other(failure.unwrap_or_default())),
             _ => {} // VARS is optional for an inventory-only key.
         }
@@ -314,7 +353,15 @@ fn parse_resource(kind: ResourceKind, v: &Value) -> ApiResult<NasResource> {
             if n.is_empty() { id } else { n }
         }
         ResourceKind::Container => {
-            let n = text(&v["names"][0]).trim_start_matches('/').trim();
+            let n = v["names"]
+                .as_array()
+                .and_then(|names| {
+                    names.iter().find_map(|entry| {
+                        let s = text(entry).trim_start_matches('/').trim();
+                        (!s.is_empty()).then_some(s)
+                    })
+                })
+                .unwrap_or("");
             if n.is_empty() {
                 id.split_once(':').map_or(id, |(_, raw)| raw)
             } else {
@@ -331,7 +378,7 @@ fn parse_resource(kind: ResourceKind, v: &Value) -> ApiResult<NasResource> {
         (_, "RUNNING") | (ResourceKind::Vm, "IDLE") => "running",
         (_, "PAUSED") => "suspended",
         (ResourceKind::Vm, "SHUTOFF") | (ResourceKind::Container, "EXITED" | "CREATED") => "stopped",
-        (ResourceKind::Vm, "SHUTDOWN") => "stopping",
+        (ResourceKind::Vm, "SHUTDOWN") | (ResourceKind::Container, "REMOVING") => "stopping",
         (ResourceKind::Container, "RESTARTING") => "starting",
         (ResourceKind::Vm, "CRASHED") | (ResourceKind::Container, "DEAD") => "crashed",
         _ => "unknown",
@@ -411,33 +458,52 @@ async fn resolve(t: &NasTarget, tty: &Tty, retry: bool) -> Result<String> {
     if let Some(id) = &t.resource_id {
         return Ok(id.clone());
     }
+    let host = t.host.trim();
+    if host.is_empty() {
+        bail!("{}", tr!("Host is required"));
+    }
+    // Check the server's TLS certificate before sending or asking for an API key.
+    let stream = web::open_verified(&SERVICE, t.gateway.as_ref(), host, t.port, "", tty).await?;
     let saved = crate::nas::Nas::Unraid.secret(t, None).await.filter(|k| !k.is_empty());
     let (key, list) = match saved {
         Some(saved_key) => {
-            let attempt = async {
-                let mut c = Client::new(t, &saved_key, Some(tty))?;
-                c.list(t.resource).await
-            }
-            .await;
+            let mut stream = Some(stream);
+            let attempt = match validate_key(&saved_key) {
+                Ok(valid) => {
+                    let mut c = Client::new(t, valid, Some(tty))
+                        .map_err(session_error)?
+                        .with_stream(stream.take().unwrap());
+                    let res = c.list_checked(t.resource).await;
+                    stream = c.stream.take();
+                    res
+                }
+                Err(ListError::Rejected(why)) => Err(ReqErr::Auth(why)),
+                Err(e) => Err(ReqErr::Fatal(e)),
+            };
             match attempt {
                 Ok(list) => (saved_key, list),
                 // Keep the saved key until a working one replaces it, and let
                 // the user enter a working key right in the console.
-                Err(ListError::Rejected(why)) => {
+                Err(ReqErr::Auth(why)) => {
                     tty.error(&why);
-                    let typed = ask(tty, &tr!("Unraid API key for {}: ", t.host), false).await?;
+                    let typed = ask(tty, &tr!("Unraid API key for {}: ", host), false).await?;
                     let mut c = Client::new(t, &typed, Some(tty)).map_err(session_error)?;
-                    let list = c.list(t.resource).await.map_err(session_error)?;
+                    if let Some(s) = stream {
+                        c = c.with_stream(s);
+                    }
+                    let list = c.list_checked(t.resource).await.map_err(ReqErr::into_session)?;
                     crate::nas::Nas::save_unraid_secret(t, &typed).await;
                     (typed, list)
                 }
-                Err(e) => return Err(session_error(e)),
+                Err(e) => return Err(e.into_session()),
             }
         }
         None => {
-            let typed = ask(tty, &tr!("Unraid API key for {}: ", t.host), false).await?;
-            let mut c = Client::new(t, &typed, Some(tty)).map_err(session_error)?;
-            let list = c.list(t.resource).await.map_err(session_error)?;
+            let typed = ask(tty, &tr!("Unraid API key for {}: ", host), false).await?;
+            let mut c = Client::new(t, &typed, Some(tty))
+                .map_err(session_error)?
+                .with_stream(stream);
+            let list = c.list_checked(t.resource).await.map_err(ReqErr::into_session)?;
             crate::nas::Nas::save_unraid_secret(t, &typed).await;
             (typed, list)
         }
@@ -451,7 +517,8 @@ async fn resolve(t: &NasTarget, tty: &Tty, retry: bool) -> Result<String> {
         ))
         .into());
     };
-    if !r.running() {
+    let reading_logs = t.resource == ResourceKind::Container && t.console == ConsoleKind::Logs;
+    if !reading_logs && !r.running() {
         if retry || !matches!(r.status.as_str(), "suspended" | "stopped") {
             return Err(Refused(tr!("The machine isn't running. Check its state in the dashboard.").into()).into());
         }
@@ -523,12 +590,13 @@ impl Graphics {
         let (scheme, address) = line.trim().split_once("://")?;
         let (host, number) = address.split('?').next()?.trim_end_matches('/').rsplit_once(':')?;
         let loopback = match host {
-            "localhost" | "0.0.0.0" | "127.0.0.1" | "" => "127.0.0.1",
+            "0.0.0.0" | "127.0.0.1" | "" => "127.0.0.1",
+            h if h.eq_ignore_ascii_case("localhost") => "127.0.0.1",
             "[::]" | "[::1]" => "::1",
             _ => return None,
         };
         let number = number.parse::<u16>().ok()?;
-        let (kind, port) = match scheme {
+        let (kind, port) = match scheme.to_ascii_lowercase().as_str() {
             "vnc" => (DisplayKind::Vnc, number.checked_add(5900)?),
             "spice" if number != 0 => (DisplayKind::Spice, number),
             _ => return None,
@@ -541,7 +609,14 @@ impl Graphics {
             Duration::from_secs(20),
             handle.channel_open_direct_tcpip(self.loopback, self.port.into(), "127.0.0.1", 0),
         )
-        .await??;
+        .await
+        .map_err(|_| anyhow::anyhow!("{}", tr!("Timed out opening the display tunnel over SSH.")))?
+        .map_err(|e| match e {
+            russh::Error::ChannelOpenFailure(russh::ChannelOpenFailure::AdministrativelyProhibited) => {
+                Refused(tr!("The SSH server refused TCP forwarding for the display.").into()).into()
+            }
+            other => anyhow::Error::from(other),
+        })?;
         Ok(Box::new(channel.into_stream()))
     }
 
@@ -553,6 +628,7 @@ impl Graphics {
         remote: &Arc<Remote>,
         input: &flume::Receiver<Input>,
     ) -> Result<()> {
+        const PASSWORD_TRIES: usize = 3;
         let kind = self.kind.label();
         tty.info(&tr!("Opening the {kind} display over SSH…", kind = kind));
         *remote.encryption.lock().unwrap_or_else(|e| e.into_inner()) =
@@ -563,21 +639,34 @@ impl Graphics {
         }
         // All four SPICE channels share the authenticated SSH connection.
         let open = || self.tunnel(handle);
-        let opened = match crate::spice::connect(open, "").await {
-            Err(e) if e.is::<crate::spice::WrongPassword>() => {
-                let password = ask(tty, &tr!("{kind} password of “{}”: ", t.machine, kind = kind), false).await?;
-                crate::spice::connect(open, &password).await?
+        let machine = if t.machine.trim().is_empty() {
+            t.label(crate::nas::Nas::Unraid)
+        } else {
+            t.machine.clone()
+        };
+        let mut password = String::new();
+        let mut tries = 0;
+        let opened = loop {
+            match crate::spice::connect(open, &password).await {
+                Err(e) if e.is::<crate::spice::WrongPassword>() && tries < PASSWORD_TRIES => {
+                    if tries > 0 {
+                        tty.info(tr!("Wrong password."));
+                    }
+                    tries += 1;
+                    password = ask(tty, &tr!("{kind} password of “{}”: ", machine, kind = kind), false).await?;
+                }
+                result => break result?,
             }
-            result => result?,
         };
         crate::spice::show(opened, &t.vnc_options, tty, remote, input).await
     }
 }
 
-async fn display(handle: &SshHandle, id: &str, choice: ConsoleKind) -> Result<Option<Graphics>> {
+async fn display(handle: &SshHandle, id: &str, choice: ConsoleKind, tty: &Tty) -> Result<Option<Graphics>> {
     let mut channel = handle.channel_open_session().await?;
     channel.exec(true, format!("virsh domdisplay {id} --all")).await?;
     let mut output = vec![];
+    let mut stderr = vec![];
     let mut success = false;
     while let Some(msg) = channel.wait().await {
         match msg {
@@ -587,13 +676,20 @@ async fn display(handle: &SshHandle, id: &str, choice: ConsoleKind) -> Result<Op
                 }
                 output.extend_from_slice(&data);
             }
+            ChannelMsg::ExtendedData { data, ext: 1 } => {
+                let room = 1024usize.saturating_sub(stderr.len());
+                if room > 0 {
+                    let take = data.len().min(room);
+                    stderr.extend_from_slice(&data[..take]);
+                }
+            }
             ChannelMsg::Failure => return Err(Refused(tr!("The SSH server refused the console.").into()).into()),
             ChannelMsg::ExitStatus { exit_status } => success = exit_status == 0,
             ChannelMsg::Close => break,
             _ => {}
         }
     }
-    let text = std::str::from_utf8(&output)?;
+    let text = String::from_utf8_lossy(&output);
     let mut displays = text.lines().filter_map(Graphics::parse);
     let kind =
         match choice {
@@ -614,6 +710,12 @@ async fn display(handle: &SshHandle, id: &str, choice: ConsoleKind) -> Result<Op
         };
     if success && let Some(d) = displays.find(|d| d.kind == kind) {
         return Ok(Some(d));
+    }
+    if !success {
+        let diag = web::short_text(&String::from_utf8_lossy(&stderr));
+        if !diag.is_empty() {
+            tty.error(&diag);
+        }
     }
     Err(Refused(tr!(
         "No {kind} display is available over SSH for this VM.",
@@ -646,7 +748,7 @@ pub async fn run_machine(
         resolve(t, tty, retry).await?
     };
     let handle = ssh::console_connection(t.host.trim(), t.ssh_port, user, t.gateway.as_ref(), tty).await?;
-    let logs = t.console == ConsoleKind::Logs;
+    let logs = t.resource == ResourceKind::Container && t.console == ConsoleKind::Logs;
     let command = match t.resource {
         ResourceKind::Host => None,
         ResourceKind::Container => {
@@ -660,7 +762,9 @@ pub async fn run_machine(
         ResourceKind::Vm => {
             let id = console_id(t.resource, &id)?;
             if t.console != ConsoleKind::Serial {
-                let display = tokio::time::timeout(Duration::from_secs(20), display(&handle, id, t.console)).await??;
+                let display = tokio::time::timeout(Duration::from_secs(20), display(&handle, id, t.console, tty))
+                    .await
+                    .map_err(|_| anyhow::anyhow!("{}", tr!("Timed out checking VM displays on Unraid.")))??;
                 if let Some(d) = display {
                     return d.show(&handle, t, tty, remote, input).await;
                 }
@@ -780,8 +884,18 @@ mod tests {
         ] {
             assert!(Graphics::parse(uri).is_none());
         }
+        // Case-insensitive schemes and hosts still stay on loopback.
+        assert_eq!(Graphics::parse("VNC://LocalHost:1").unwrap().port, 5901);
+        assert!(Graphics::parse("vnc://localhost.evil:1").is_none());
         let t = NasTarget::default();
         assert!(Client::new(&t, "bad\r\nheader: x", None).is_err());
+        // The first non-empty Docker name wins.
+        let ct = parse_resource(
+            ResourceKind::Container,
+            &json!({"id":"a".repeat(64),"names":["", "/web"],"state":"REMOVING"}),
+        )
+        .unwrap();
+        assert_eq!((ct.name.as_str(), ct.status.as_str()), ("web", "stopping"));
         let r = parse_resource(ResourceKind::Vm, &json!({"id":UUID,"name":"VM","state":"NOSTATE"})).unwrap();
         assert_eq!(r.status, "unknown");
     }
@@ -924,6 +1038,26 @@ mod tests {
             assert!(snap.resources.is_empty());
             assert!(matches!(discover(&t,"test-key").await,Err(ListError::Rejected(e)) if !e.contains("test-key")));
             assert_eq!(requests.await.unwrap().len(), 4);
+        });
+    }
+
+    #[test]
+    fn unraid_logs_of_a_stopped_container_need_no_power_action() {
+        ssh::runtime().block_on(async {
+            let id = format!("tower:{}", "c".repeat(64));
+            let (mut t, requests) = serve(vec![
+                json!({"data":{"docker":{"containers":[{"id":id,"names":["/db"],"state":"EXITED"}]}}}),
+            ])
+            .await;
+            t.resource = ResourceKind::Container;
+            t.console = ConsoleKind::Logs;
+            t.machine = "db".into();
+            let (tx, _) = flume::unbounded();
+            let (keys, rx) = flume::unbounded();
+            keys.send(b"test-key\r".to_vec()).unwrap();
+            let tty = Tty::new(tx, rx);
+            assert_eq!(resolve(&t, &tty, false).await.unwrap(), id);
+            assert_eq!(requests.await.unwrap().len(), 1);
         });
     }
 

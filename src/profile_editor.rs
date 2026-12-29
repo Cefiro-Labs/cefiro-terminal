@@ -1570,6 +1570,7 @@ impl ProfileEditor {
                     ed.confirm_theme_picker(window, cx);
                 } else if let Some(p) = ed.folder_picker.take() {
                     ed.group = p.selected;
+                    ed.update_port_placeholder(cx);
                     cx.notify();
                 } else {
                     ed.save(false, window, cx);
@@ -2415,7 +2416,8 @@ impl ProfileEditor {
                     ..
                 } => match (mode, resource) {
                     (crate::nas::NasMode::Server, _) => host.clone(),
-                    (_, crate::nas::ResourceKind::Host) => tr!("System shell").to_owned(),
+                    (_, crate::nas::ResourceKind::Host) if host.is_empty() => tr!("System shell").to_owned(),
+                    (_, crate::nas::ResourceKind::Host) => host.clone(),
                     _ => machine.clone(),
                 },
                 ProfileKind::TrueNas {
@@ -2528,10 +2530,12 @@ impl ProfileEditor {
             KindTag::TrueNas | KindTag::Unraid => self.linked_nas_server().is_none(),
             _ => false,
         };
-        let api_secret = if own_api {
-            self.api_secret.read(cx).text().to_string()
-        } else {
+        let api_secret = if !own_api {
             String::new()
+        } else if self.kind == KindTag::Unraid {
+            self.text(&self.api_secret, cx)
+        } else {
+            self.api_secret.read(cx).text().to_string()
         };
         let keep_password = profile.kind.keeps_password();
         let saved = profile.clone();
@@ -2819,10 +2823,12 @@ impl ProfileEditor {
             KindTag::TrueNas | KindTag::Unraid => self.linked_nas_server().is_none(),
             _ => false,
         };
-        let typed_secret = if own_api {
-            self.api_secret.read(cx).text().to_string()
-        } else {
+        let typed_secret = if !own_api {
             String::new()
+        } else if self.kind == KindTag::Unraid {
+            self.text(&self.api_secret, cx)
+        } else {
+            self.api_secret.read(cx).text().to_string()
         };
         let keeps = p.kind.keeps_password() && own_api;
         let read_saved = keeps
@@ -4519,6 +4525,7 @@ impl ProfileEditor {
             },
             |ed, cx| {
                 ed.group = None;
+                ed.update_port_placeholder(cx);
                 cx.notify();
             },
             cx,
@@ -7463,16 +7470,16 @@ impl ProfileEditor {
             .selected
             .filter(|s| visible.contains(s) && picker.resources.get(*s).is_some_and(|r| r.probe().compatible))
             .or_else(|| picker.first_compatible(&visible));
+        let address = crate::web::host_header(&picker.host, picker.port);
         let subtitle = match &picker.info {
-            Some(i) if !i.hostname.is_empty() => format!(
-                "{}:{} · {} · {} {}",
-                picker.host,
-                picker.port,
-                i.hostname,
-                self.kind.label(),
-                i.version
-            ),
-            _ => format!("{}:{}", picker.host, picker.port),
+            Some(i) if !i.hostname.is_empty() => {
+                if i.version.is_empty() {
+                    format!("{address} · {} · {}", i.hostname, self.kind.label())
+                } else {
+                    format!("{address} · {} · {} {}", i.hostname, self.kind.label(), i.version)
+                }
+            }
+            _ => address,
         };
         let can_select = !picker.loading && picker.untrusted_cert.is_none() && selected_idx.is_some();
 
@@ -7870,6 +7877,7 @@ impl Render for ProfileEditor {
                     } else if ev.keystroke.key == "enter" {
                         if let Some(p) = ed.folder_picker.take() {
                             ed.group = p.selected;
+                            ed.update_port_placeholder(cx);
                         }
                         cx.stop_propagation();
                         cx.notify();

@@ -2948,7 +2948,9 @@ pub(crate) async fn console_pty(
     while let Ok(s) = resize_rx.try_recv() {
         *size = s;
     }
-    let channel = tokio::time::timeout(Duration::from_secs(20), handle.channel_open_session()).await??;
+    let channel = tokio::time::timeout(Duration::from_secs(20), handle.channel_open_session())
+        .await
+        .map_err(|_| anyhow!("{}", tr!("Timed out opening the SSH console.")))??;
     channel
         .request_pty(false, "xterm-256color", size.cols.into(), size.rows.into(), 0, 0, &[])
         .await?;
@@ -2965,6 +2967,10 @@ pub(crate) async fn console_pty(
     };
     match relay_pty(channel, handle, tty, resize_rx, size, |s| (s, 0, 0), mode).await? {
         End::Lost => bail!("{}", tr!("The SSH connection was lost.")),
+        End::Dropped => bail!(
+            "{}",
+            tr!("This shell was closed: the server sent more output than could be kept waiting.")
+        ),
         _ => Ok(()),
     }
 }

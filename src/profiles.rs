@@ -1990,7 +1990,7 @@ impl Store {
             return None;
         };
         let route = self.gateway_chain(p.group.as_deref());
-        (host.eq_ignore_ascii_case(&target.host)
+        (host.trim().eq_ignore_ascii_case(target.host.trim())
             && *port == target.port
             && (target.server_id.is_none() || *mode == crate::nas::NasMode::Server)
             && crate::transfer::same_gateway_chain(route.as_ref(), target.gateway.as_ref(), &Default::default()))
