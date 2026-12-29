@@ -34,22 +34,27 @@
 //! that works replaces it.
 
 use std::sync::Arc;
+#[cfg(test)]
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite};
 
-use crate::profiles::Launch;
+use crate::nas::{NasResource as TrueNasResource, NasTarget as TrueNasTarget, *};
 use crate::remote::{Input, Remote};
-use crate::session::{GridSize, Resizer, Session};
-use crate::ssh::{ChanReader, ChanWriter, Tty, runtime};
+use crate::session::GridSize;
+use crate::ssh::Tty;
 pub use crate::web::ListError;
 use crate::web::{
     Attempt, BoxStream, Refused, Service, UpgradeRefused, Wake, WsConn, WsMsg, WsNext, ask, host_header, next_typed,
-    open_checked, retry_countdown, short_text,
+    open_checked, short_text,
+};
+#[cfg(test)]
+use crate::{
+    session::Session,
+    ssh::{ChanReader, ChanWriter, runtime},
 };
 
 /// Certificates of TrueNAS servers are pinned in `~/.config/cefiro-terminal/truenas_known_hosts`.
@@ -59,756 +64,12 @@ pub const SERVICE: Service = Service {
     fallback_sni: "truenas.local",
 };
 
-/// Default TrueNAS web/API port (HTTPS).
-pub const DEFAULT_PORT: u16 = 443;
-
-pub fn default_port() -> u16 {
-    DEFAULT_PORT
-}
-
 /// How long one API call may take before giving up.
 const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long to wait for a started machine to run.
 const START_TIMEOUT: Duration = Duration::from_secs(90);
 /// Command of a shell opened in a container.
 const CONTAINER_SHELL: &str = "/bin/sh";
-
-// ---- Profile model ------------------------------------------------------------
-
-/// Whether a TrueNAS profile opens the server dashboard or connects directly
-/// to one VM, container, app or the system shell.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum TrueNasMode {
-    /// Opens the dashboard of the server.
-    Server,
-    /// Connects directly to one VM, container, app or the system shell.
-    #[default]
-    Machine,
-}
-
-impl TrueNasMode {
-    pub const ALL: [TrueNasMode; 2] = [TrueNasMode::Server, TrueNasMode::Machine];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            TrueNasMode::Server => tr!("Server"),
-            TrueNasMode::Machine => tr!("Machine"),
-        }
-    }
-}
-
-/// What a TrueNAS machine profile connects to.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ResourceKind {
-    /// A virtual machine (`vm.*`, or an Incus VM in 25.04).
-    #[default]
-    Vm,
-    /// An Incus / LXC container.
-    Container,
-    /// An app (Docker Compose project): a shell in one of its containers.
-    App,
-    /// The system shell of TrueNAS itself.
-    Host,
-}
-
-impl ResourceKind {
-    pub const ALL: [ResourceKind; 4] = [
-        ResourceKind::Vm,
-        ResourceKind::Container,
-        ResourceKind::App,
-        ResourceKind::Host,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            ResourceKind::Vm => "VM",
-            ResourceKind::Container => tr!("Container"),
-            ResourceKind::App => "App",
-            ResourceKind::Host => tr!("System shell"),
-        }
-    }
-
-    /// First segment of the machine's path (`vm/web`, `ct/db`, `app/plex`).
-    fn segment(self) -> &'static str {
-        match self {
-            ResourceKind::Vm => "vm",
-            ResourceKind::Container => "ct",
-            ResourceKind::App => "app",
-            ResourceKind::Host => "",
-        }
-    }
-}
-
-/// Console of a VM (containers, apps and the host always open a shell).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ConsoleKind {
-    /// The VM's VNC or SPICE display, else its serial console.
-    #[default]
-    Auto,
-    /// The VNC display.
-    Vnc,
-    /// The SPICE display.
-    Spice,
-    /// The serial console (text).
-    Serial,
-    /// The live log of an app container (`service`: its id), read-only.
-    /// Opened from the dashboard; not offered for profiles.
-    Logs,
-}
-
-impl ConsoleKind {
-    pub const ALL: [ConsoleKind; 4] = [
-        ConsoleKind::Auto,
-        ConsoleKind::Spice,
-        ConsoleKind::Vnc,
-        ConsoleKind::Serial,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            ConsoleKind::Auto => tr!("Auto (adaptive)"),
-            ConsoleKind::Vnc => "VNC",
-            ConsoleKind::Spice => "SPICE",
-            ConsoleKind::Serial => tr!("Serial console"),
-            ConsoleKind::Logs => tr!("Container logs"),
-        }
-    }
-
-    pub fn short(self) -> &'static str {
-        match self {
-            ConsoleKind::Auto => "auto",
-            ConsoleKind::Vnc => "vnc",
-            ConsoleKind::Spice => "spice",
-            ConsoleKind::Serial => "serial",
-            ConsoleKind::Logs => "logs",
-        }
-    }
-}
-
-/// How to sign in to the TrueNAS API.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TrueNasAuth {
-    /// API key (`auth.login_ex` `API_KEY_PLAIN`, or `auth.login_with_api_key`).
-    #[default]
-    ApiKey,
-    /// User and password, with a one-time code when the account has 2FA.
-    Password,
-}
-
-impl TrueNasAuth {
-    pub const ALL: [TrueNasAuth; 2] = [TrueNasAuth::ApiKey, TrueNasAuth::Password];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            TrueNasAuth::ApiKey => tr!("API key"),
-            TrueNasAuth::Password => tr!("Password"),
-        }
-    }
-}
-
-/// `vm/name`, `ct/name`, `app/name[/service]`; `None` for the system shell
-/// (or a machine without a name).
-pub fn machine_path(resource: ResourceKind, machine: &str, service: &str) -> Option<String> {
-    let m = machine.trim();
-    let s = service.trim();
-    match resource {
-        ResourceKind::Host => None,
-        _ if m.is_empty() => None,
-        ResourceKind::App if !s.is_empty() => Some(format!("app/{m}/{s}")),
-        r => Some(format!("{}/{m}", r.segment())),
-    }
-}
-
-/// Where and how a TrueNAS session connects.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct TrueNasTarget {
-    pub mode: TrueNasMode,
-    pub host: String,
-    #[serde(default = "default_port")]
-    pub port: u16,
-    /// Saved TrueNAS Server profile id this target belongs to (or represents).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub server_id: Option<String>,
-    pub resource: ResourceKind,
-    /// Name of the VM, container or app.
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub machine: String,
-    /// App container (Compose service); empty = the app's first one.
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub service: String,
-    pub console: ConsoleKind,
-    /// Start a stopped machine without asking.
-    pub auto_start: bool,
-    pub auth: TrueNasAuth,
-    /// TrueNAS user (also the owner of an API key).
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub user: String,
-    /// Profile id whose password or API key is stored in the Keychain.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub keychain_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    /// Display & input options for VNC and SPICE sessions.
-    pub vnc_options: crate::vnc_client::VncOptions,
-    /// API family (`vm`, `virt`, `container`, `app`) disambiguating resources with the same name.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub api: Option<Api>,
-    /// Where the connection leaves from (see `gateway.rs`); `None` = from the Mac.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub gateway: Option<crate::gateway::Gateway>,
-}
-
-impl Default for TrueNasTarget {
-    fn default() -> Self {
-        Self {
-            mode: TrueNasMode::Machine,
-            host: String::new(),
-            port: DEFAULT_PORT,
-            server_id: None,
-            resource: ResourceKind::Vm,
-            machine: String::new(),
-            service: String::new(),
-            console: ConsoleKind::Auto,
-            auto_start: false,
-            auth: TrueNasAuth::ApiKey,
-            user: String::new(),
-            keychain_id: None,
-            name: None,
-            vnc_options: crate::vnc_client::VncOptions::default(),
-            api: None,
-            gateway: None,
-        }
-    }
-}
-
-impl TrueNasTarget {
-    pub fn label(&self) -> String {
-        if let Some(n) = &self.name
-            && !n.trim().is_empty()
-        {
-            return n.clone();
-        }
-        match (self.mode, self.machine_path()) {
-            (TrueNasMode::Machine, Some(path)) => format!("truenas {path}"),
-            _ => format!("truenas {}", self.host),
-        }
-    }
-
-    /// See [`machine_path`].
-    pub fn machine_path(&self) -> Option<String> {
-        if self.mode == TrueNasMode::Server {
-            return None;
-        }
-        machine_path(self.resource, &self.machine, &self.service)
-    }
-
-    /// A console target for `res` (an app's `service`, or its first
-    /// container) on this server.
-    pub fn machine_target(&self, res: &TrueNasResource, console: ConsoleKind, service: Option<&str>) -> TrueNasTarget {
-        let short_service = service
-            .filter(|s| !s.is_empty() && res.containers.len() > 1)
-            .map(|s| {
-                res.containers
-                    .iter()
-                    .find(|c| c.id == s && !c.service.is_empty())
-                    .map(|c| c.service.as_str())
-                    .unwrap_or(s)
-            })
-            .map(|s| {
-                if s.len() > 20 && s.chars().all(|ch| ch.is_ascii_hexdigit()) {
-                    &s[..12]
-                } else {
-                    s
-                }
-            });
-        TrueNasTarget {
-            mode: TrueNasMode::Machine,
-            resource: res.kind,
-            machine: if res.kind == ResourceKind::Host {
-                String::new()
-            } else {
-                res.name.clone()
-            },
-            service: service.unwrap_or_default().to_string(),
-            console,
-            auto_start: false,
-            name: Some(match short_service {
-                Some(s) => format!("{} · {s}", res.name),
-                None => res.name.clone(),
-            }),
-            api: Some(res.api),
-            ..self.clone()
-        }
-    }
-
-    /// The system shell of this server.
-    pub fn host_shell_target(&self, hostname: &str) -> TrueNasTarget {
-        TrueNasTarget {
-            mode: TrueNasMode::Machine,
-            resource: ResourceKind::Host,
-            machine: String::new(),
-            service: String::new(),
-            console: ConsoleKind::Auto,
-            auto_start: false,
-            name: Some(if hostname.is_empty() {
-                format!("truenas {}", self.host)
-            } else {
-                hostname.to_string()
-            }),
-            api: None,
-            ..self.clone()
-        }
-    }
-}
-
-// ---- What the server runs -------------------------------------------------------
-
-/// A display of a VM.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Display {
-    pub kind: DisplayKind,
-    pub port: u16,
-    /// The one address it listens on; `None` = all of them.
-    pub bind: Option<String>,
-    /// Known only to admins (others get it masked).
-    pub password: Option<String>,
-    /// It has a password (perhaps masked).
-    pub password_set: bool,
-    /// TrueNAS's web display is on: its WebSocket proxy on the API's address
-    /// reaches a display that only listens on loopback.
-    pub web: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DisplayKind {
-    Vnc,
-    Spice,
-}
-
-impl DisplayKind {
-    pub fn label(self) -> &'static str {
-        match self {
-            DisplayKind::Vnc => "VNC",
-            DisplayKind::Spice => "SPICE",
-        }
-    }
-}
-
-impl Display {
-    /// The address, if only the server itself reaches it.
-    fn loopback(&self) -> Option<&str> {
-        self.bind.as_deref().filter(|b| is_loopback(b))
-    }
-
-    /// Whether Cefiro Terminal can get to it.
-    fn reachable(&self) -> bool {
-        self.web || self.loopback().is_none()
-    }
-
-    /// It is opened through the web display before trying its own port.
-    fn web_first(&self) -> bool {
-        self.web && (self.kind == DisplayKind::Spice || self.loopback().is_some())
-    }
-
-    /// Where it is, in a few words.
-    fn place(&self) -> String {
-        let kind = self.kind.label();
-        match self.loopback() {
-            Some(b) if !self.web => tr!("{kind} only on {bind}", kind = kind, bind = b),
-            _ if self.web_first() => tr!("{kind} through the web display", kind = kind),
-            _ => format!("{kind} :{}", self.port),
-        }
-    }
-}
-
-/// One container of an app.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AppContainer {
-    /// Docker container id.
-    pub id: String,
-    /// Compose service name.
-    pub service: String,
-    pub image: String,
-    /// Lower-case: running, exited, starting…
-    pub state: String,
-}
-
-/// A console Cefiro Terminal opens itself.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ResolvedConsole {
-    /// A VM's display.
-    Display(DisplayKind),
-    /// A text console: a VM's serial console, or a shell.
-    Text,
-}
-
-impl ResolvedConsole {
-    pub fn as_kind(self) -> ConsoleKind {
-        match self {
-            ResolvedConsole::Display(DisplayKind::Vnc) => ConsoleKind::Vnc,
-            ResolvedConsole::Display(DisplayKind::Spice) => ConsoleKind::Spice,
-            ResolvedConsole::Text => ConsoleKind::Serial,
-        }
-    }
-}
-
-/// What can be opened on a VM, container, app or the host.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConsoleProbe {
-    pub compatible: bool,
-    /// All of them, the one `Auto` opens first.
-    pub consoles: Vec<ResolvedConsole>,
-    /// Short badge (`VNC · Serial`, `Shell`…).
-    pub badge: &'static str,
-    /// Why it can't be opened, or what was found.
-    pub detail: String,
-}
-
-/// Which API lists and runs a VM, container or app.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum Api {
-    /// `vm.*`: libvirt VMs (all versions but 25.04.0 and 25.04.1).
-    Vm,
-    /// `virt.instance.*`: Incus containers and VMs (25.04 and 25.10).
-    Virt,
-    /// `container.*`: LXC containers (27 and later).
-    Container,
-    /// `app.*`: Docker apps.
-    App,
-}
-
-/// A VM, container or app on the server.
-#[derive(Debug, Clone, PartialEq)]
-pub struct TrueNasResource {
-    pub kind: ResourceKind,
-    /// What the API calls it by: the VM's number, the container's or app's name.
-    pub id: String,
-    pub name: String,
-    /// Lower-case state: running, stopped, suspended, deploying, crashed…
-    pub status: String,
-    /// vCPUs (VMs and containers).
-    pub cpus: Option<u32>,
-    /// Memory in bytes.
-    pub memory: Option<u64>,
-    /// OS image (containers), app version, VM description.
-    pub detail: String,
-    /// VNC before SPICE.
-    pub displays: Vec<Display>,
-    /// App containers (Compose services) while the app runs.
-    pub containers: Vec<AppContainer>,
-    pub api: Api,
-}
-
-impl TrueNasResource {
-    pub fn running(&self) -> bool {
-        self.status == "running"
-    }
-
-    /// A VM TrueNAS calls suspended, shown as paused: resumed rather than started.
-    pub fn paused(&self) -> bool {
-        self.api == Api::Vm && self.status == "suspended"
-    }
-
-    /// Busy with a change of state the server is making on its own
-    /// (deploying an app, stopping…): no power action meanwhile.
-    pub fn transitioning(&self) -> bool {
-        self.starting() || self.stopping()
-    }
-
-    /// On its way up.
-    pub fn starting(&self) -> bool {
-        matches!(self.status.as_str(), "deploying" | "starting")
-    }
-
-    /// On its way down (or to a pause).
-    pub fn stopping(&self) -> bool {
-        matches!(self.status.as_str(), "stopping" | "freezing" | "aborting")
-    }
-
-    /// What it is doing while it changes state, in the interface language.
-    pub fn transition_label(&self) -> Option<&'static str> {
-        Some(match self.status.as_str() {
-            "starting" => tr!("Starting…"),
-            "deploying" => tr!("Deploying…"),
-            "stopping" | "aborting" if self.kind == ResourceKind::App => tr!("Stopping…"),
-            "stopping" | "aborting" => tr!("Shutting down…"),
-            "freezing" => tr!("Pausing…"),
-            _ => return None,
-        })
-    }
-
-    /// The container a shell in this app opens in: matching `id` first,
-    /// then `service` (preferring running ones), else the first running one.
-    pub fn app_container(&self, service: &str) -> Option<&AppContainer> {
-        let s = service.trim();
-        if !s.is_empty() {
-            return self
-                .containers
-                .iter()
-                .find(|c| c.id == s)
-                .or_else(|| self.containers.iter().find(|c| c.service == s && c.state == "running"))
-                .or_else(|| self.containers.iter().find(|c| c.service == s));
-        }
-        self.containers
-            .iter()
-            .find(|c| c.state == "running")
-            .or_else(|| self.containers.first())
-    }
-
-    pub fn display(&self, kind: DisplayKind) -> Option<&Display> {
-        self.displays.iter().find(|d| d.kind == kind)
-    }
-
-    /// What Cefiro Terminal can open on it.
-    pub fn probe(&self) -> ConsoleProbe {
-        let shell = |detail: String| ConsoleProbe {
-            compatible: true,
-            consoles: vec![ResolvedConsole::Text],
-            badge: "Shell",
-            detail,
-        };
-        match self.kind {
-            ResourceKind::Host => shell(tr!("TrueNAS system shell").into()),
-            ResourceKind::Container => shell(self.detail.clone()),
-            ResourceKind::App => {
-                if self.running() && self.containers.is_empty() {
-                    ConsoleProbe {
-                        compatible: false,
-                        consoles: Vec::new(),
-                        badge: tr!("No containers"),
-                        detail: tr!("The app has no running containers.").into(),
-                    }
-                } else {
-                    let n = self.containers.len();
-                    shell(if n > 1 {
-                        tr!("{n} containers", n = n)
-                    } else {
-                        self.detail.clone()
-                    })
-                }
-            }
-            ResourceKind::Vm => {
-                let shown = |kind| self.display(kind).is_some_and(Display::reachable);
-                let (vnc, spice) = (shown(DisplayKind::Vnc), shown(DisplayKind::Spice));
-                let consoles = [(vnc, DisplayKind::Vnc), (spice, DisplayKind::Spice)]
-                    .into_iter()
-                    .filter_map(|(shown, kind)| shown.then_some(ResolvedConsole::Display(kind)))
-                    .chain([ResolvedConsole::Text])
-                    .collect();
-                let places: Vec<String> = self.displays.iter().map(Display::place).collect();
-                ConsoleProbe {
-                    compatible: true,
-                    consoles,
-                    badge: match (vnc, spice) {
-                        (true, true) => "VNC · SPICE · Serial",
-                        (true, false) => "VNC · Serial",
-                        (false, true) => "SPICE · Serial",
-                        (false, false) => "Serial",
-                    },
-                    detail: if places.is_empty() {
-                        tr!("No display").into()
-                    } else {
-                        places.join(", ")
-                    },
-                }
-            }
-        }
-    }
-}
-
-/// The server itself.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct SystemInfo {
-    pub hostname: String,
-    pub version: String,
-    pub uptime_secs: Option<u64>,
-    pub cores: Option<u32>,
-    pub physmem: Option<u64>,
-    /// Spoke the older `/websocket` protocol (SCALE before 25.04, CORE).
-    pub legacy_api: bool,
-}
-
-/// What [`discover`] found.
-#[derive(Debug, Clone)]
-pub struct ServerSnapshot {
-    pub info: SystemInfo,
-    pub resources: Vec<TrueNasResource>,
-    pub unavailable: Vec<String>,
-}
-
-/// Power operation on a VM, container or app.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PowerAction {
-    Start,
-    Resume,
-    Stop,
-    Restart,
-}
-
-// ---- Session entry points ---------------------------------------------------------
-
-struct TermResizer(flume::Sender<GridSize>);
-impl Resizer for TermResizer {
-    fn resize(&self, size: GridSize, _: u16, _: u16) {
-        let _ = self.0.send(size);
-    }
-}
-
-/// Open a TrueNAS session: the dashboard of a server (drawn by
-/// `truenas_view.rs`), or the console of one machine, optionally restoring
-/// a saved terminal snapshot first.
-///
-/// A machine session carries both a terminal resizer and an inactive
-/// `Remote`, so `ConsoleKind::Auto` can look at the VM after signing in and
-/// enter either one of its displays or a text console.
-pub fn connect_session_with_snapshot(target: TrueNasTarget, snapshot: Option<&[u8]>) -> Session {
-    if target.mode == TrueNasMode::Server {
-        let (screen_tx, screen_rx) = flume::bounded::<Vec<u8>>(1);
-        let (keys_tx, keys_rx) = flume::unbounded::<Vec<u8>>();
-        struct IdleResize;
-        impl Resizer for IdleResize {
-            fn resize(&self, _: GridSize, _: u16, _: u16) {}
-        }
-        let mut session = Session::from_streams(
-            GridSize { cols: 80, rows: 24 },
-            Box::new(ChanReader {
-                rx: screen_rx,
-                pending: Vec::new(),
-            }),
-            Box::new(ChanWriter(keys_tx)),
-            Box::new(IdleResize),
-        );
-        session.launch = Some(Launch::TrueNas(target));
-        // Keep the stream open until the dashboard pane is closed.
-        runtime().spawn(async move {
-            let _hold = screen_tx;
-            while keys_rx.recv_async().await.is_ok() {}
-        });
-        return session;
-    }
-    let (screen_tx, screen_rx) = flume::bounded::<Vec<u8>>(256);
-    let (keys_tx, keys_rx) = flume::unbounded::<Vec<u8>>();
-    let backlog = keys_tx.downgrade();
-    let (resize_tx, resize_rx) = flume::unbounded::<GridSize>();
-    // A display has no text to restore; logs are read again from their tail.
-    let snap = (!matches!(
-        target.console,
-        ConsoleKind::Vnc | ConsoleKind::Spice | ConsoleKind::Logs
-    ))
-    .then_some(snapshot)
-    .flatten();
-    let mut session = Session::from_streams_with_snapshot(
-        GridSize { cols: 80, rows: 24 },
-        Box::new(ChanReader {
-            rx: screen_rx,
-            pending: Vec::new(),
-        }),
-        Box::new(ChanWriter(keys_tx)),
-        Box::new(TermResizer(resize_tx)),
-        snap,
-    );
-    session.watch_backlog(backlog);
-    session.launch = Some(Launch::TrueNas(target.clone()));
-    let (remote, input) = Remote::new(session.waker());
-    {
-        let o = &target.vnc_options;
-        // Only while not watching only: the view checks `view_only` live.
-        remote.offer_clipboard.store(o.clipboard.to_remote(), Ordering::Relaxed);
-        remote.cmd_as_ctrl.store(o.cmd_as_ctrl, Ordering::Relaxed);
-        remote.actual_size.store(o.actual_size, Ordering::Relaxed);
-        remote.view_only.store(o.view_only, Ordering::Relaxed);
-    }
-    session.remote = Some(remote.clone());
-    session.link = remote.link.clone();
-    session.watch_screen(screen_tx.downgrade());
-    let down = session.down.clone();
-    let tty = Tty::new(screen_tx.clone(), keys_rx.clone());
-    session.secret_prompt = tty.secret_prompt.clone();
-
-    runtime().spawn(async move {
-        use crate::session::{DownInfo, DownWait, set_down, set_down_wait};
-        let mut last_size = GridSize { cols: 80, rows: 24 };
-        let mut auto = crate::session::AutoRetry::new(target.vnc_options.auto_reconnect);
-        // Who is behind each attempt: the user, until a countdown runs out.
-        let mut attempt = Attempt::Asked;
-        loop {
-            crate::session::set_link(&remote.link, crate::session::LINK_CONNECTING);
-            set_down(&down, None);
-            while let Ok(sz) = resize_rx.try_recv() {
-                last_size = sz;
-            }
-            let (t, y, rm, i, stx, krx, rrx) = (
-                target.clone(),
-                tty.clone(),
-                remote.clone(),
-                input.clone(),
-                screen_tx.clone(),
-                keys_rx.clone(),
-                resize_rx.clone(),
-            );
-            tty.allow_retries();
-            let sz_init = last_size;
-            let r = match runtime()
-                .spawn(async move {
-                    let mut sz = sz_init;
-                    // Closing the pane stops it wherever it is.
-                    let res = tokio::select! {
-                        r = run_machine(&t, attempt, &y, &rm, &i, &stx, &krx, &rrx, &mut sz) => r,
-                        _ = crate::remote::until_pane_gone(&krx) => Ok(()),
-                    };
-                    (res, sz)
-                })
-                .await
-            {
-                Ok((res, sz)) => {
-                    last_size = sz;
-                    res
-                }
-                Err(e) => Err(anyhow!("{}", tr!("internal TrueNAS connection error: {e}", e = e))),
-            };
-            remote.set_active(false);
-            let up_for = remote.link.up_for();
-            let e = match r {
-                Ok(()) => {
-                    crate::session::set_link(&remote.link, crate::session::LINK_DOWN);
-                    break;
-                }
-                Err(e) => e,
-            };
-            let why = format!("{e:#}");
-            crate::session::set_link(&remote.link, crate::session::LINK_DOWN);
-            let info = DownInfo::new(&why, up_for.is_some() || auto.is_retrying(), DownWait::Choice);
-            tty.error(&format!("\n{why}"));
-            // Trying again must not repeat a refusal, nor a question.
-            // Nor take a display back from whoever opened it.
-            let settled = e.is::<Refused>() || e.is::<crate::spice::Unfit>() || e.is::<crate::spice::Ended>();
-            let may_retry = !settled && (up_for.is_some() || !tty.retries_held());
-            if let Some(wait) = auto.after(up_for, may_retry) {
-                set_down(&down, Some(info.retry_in(wait)));
-                tty.info(&crate::session::auto_reconnect_hint(wait));
-                if let Some(next) = retry_countdown(&tty.keys, wait, up_for.is_none()).await {
-                    attempt = next;
-                    continue;
-                }
-                set_down_wait(&down, DownWait::Choice);
-                auto.stop();
-            } else {
-                set_down(&down, Some(info));
-            }
-            tty.info(crate::i18n::tr(crate::session::RECONNECT_HINT));
-            if !crate::session::wait_reconnect_choice_async(&tty.keys).await {
-                break;
-            }
-            attempt = Attempt::Asked;
-        }
-    });
-    session
-}
 
 // ---- Middleware API client ------------------------------------------------------------
 
@@ -1899,6 +1160,7 @@ async fn poll_resource<S: AsyncRead + AsyncWrite + Unpin>(
     res: &TrueNasResource,
 ) -> Result<Option<TrueNasResource>> {
     let (method, parse): (&str, Parse) = match res.api {
+        Api::Unraid => bail!("{}", tr!("Invalid inventory response.")),
         Api::Vm => ("vm.query", parse_vm),
         Api::Virt => ("virt.instance.query", parse_instance),
         Api::Container => ("container.query", parse_container),
@@ -1914,6 +1176,7 @@ async fn poll_resource<S: AsyncRead + AsyncWrite + Unpin>(
     // Only this one; the whole list for a version that doesn't take the
     // filter, or that finds nothing with it.
     let id = match res.api {
+        Api::Unraid => bail!("{}", tr!("Invalid inventory response.")),
         Api::Vm | Api::Container => res.id.parse::<u64>().map_or_else(|_| json!(res.id), |n| json!(n)),
         Api::Virt | Api::App => json!(res.id),
     };
@@ -1938,6 +1201,7 @@ async fn power<S: AsyncRead + AsyncWrite + Unpin>(
     let wait = Duration::from_secs(180);
     let num_id = || res.id.parse::<u64>().map_err(|_| anyhow!("id {}", res.id));
     match res.api {
+        Api::Unraid => bail!("{}", tr!("Invalid inventory response.")),
         Api::Vm => {
             let id = num_id()?;
             match action {
@@ -2068,6 +1332,7 @@ fn shell_options(res: Option<&TrueNasResource>, service: &str, major: Option<u32
     };
     let num_id = || res.id.parse::<u64>().map_err(|_| anyhow!("id {}", res.id));
     Ok(match res.api {
+        Api::Unraid => bail!("{}", tr!("Invalid inventory response.")),
         Api::Vm => json!({"vm_id": num_id()?}),
         // Incus picks the container's own shell (bash, zsh, sh…).
         Api::Virt => json!({"virt_instance_id": res.id, "use_console": res.kind == ResourceKind::Vm}),
@@ -2110,12 +1375,6 @@ fn resolve_consoles(target: &TrueNasTarget, res: Option<&TrueNasResource>) -> Re
         bail!("{}", tr!("“{}” has no {kind} display.", res.name, kind = kind.label()));
     }
     Ok(vec![ResolvedConsole::Display(kind)])
-}
-
-/// A loopback address (TrueNAS's default for a display's `bind`).
-fn is_loopback(addr: &str) -> bool {
-    let a = addr.trim().trim_start_matches('[').trim_end_matches(']');
-    a.eq_ignore_ascii_case("localhost") || a.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 /// Where to look for a display: the server's address, the one the profile
@@ -2395,7 +1654,7 @@ async fn open_display(
 /// container). `attempt`: who is behind it; one nobody asked for doesn't
 /// start or resume the machine.
 #[allow(clippy::too_many_arguments)]
-async fn run_machine(
+pub(crate) async fn run_machine(
     target: &TrueNasTarget,
     attempt: Attempt,
     tty: &Tty,
@@ -2412,7 +1671,7 @@ async fn run_machine(
         "Connecting to {}:{} (TrueNAS — {})…",
         target.host,
         target.port,
-        target.label()
+        target.label(Nas::TrueNas)
     ));
     let gw = target.gateway.as_ref();
     let mut api = tokio::select! {
@@ -3635,17 +2894,6 @@ fn display_uri_port(uri: &str, default_port: u16) -> u16 {
     }
 }
 
-/// Trust and save a TrueNAS server's SHA-256 certificate fingerprint (after
-/// the user confirmed it in the dashboard or the profile editor).
-pub fn trust_host_fingerprint(
-    gateway: Option<&crate::gateway::Gateway>,
-    host: &str,
-    port: u16,
-    fingerprint: &str,
-) -> Result<()> {
-    crate::web::trust_host_fingerprint(&SERVICE, gateway, host, port, fingerprint)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3667,12 +2915,12 @@ mod tests {
             machine: "plex".into(),
             ..Default::default()
         };
-        assert_eq!(t.label(), "truenas app/plex");
+        assert_eq!(t.label(crate::nas::Nas::TrueNas), "truenas app/plex");
         let server = TrueNasTarget {
-            mode: TrueNasMode::Server,
+            mode: NasMode::Server,
             ..t.clone()
         };
-        assert_eq!(server.label(), "truenas nas.lan");
+        assert_eq!(server.label(crate::nas::Nas::TrueNas), "truenas nas.lan");
         assert_eq!(server.machine_path(), None);
     }
 
@@ -4822,7 +4070,7 @@ mod tests {
 
     fn nas_target(host: &str, port: u16) -> TrueNasTarget {
         TrueNasTarget {
-            mode: TrueNasMode::Server,
+            mode: NasMode::Server,
             host: host.into(),
             port,
             user: "admin".into(),
@@ -5060,7 +4308,7 @@ mod tests {
         runtime().block_on(async {
             let app = parse_app(&nas.lock().unwrap().apps[0]).unwrap();
             let target = |service: &str| TrueNasTarget {
-                mode: TrueNasMode::Machine,
+                mode: NasMode::Machine,
                 resource: ResourceKind::App,
                 machine: "plex".into(),
                 service: service.into(),
@@ -5212,7 +4460,7 @@ mod tests {
             "devices": [{"attributes": {"dtype": "DISPLAY", "type": "VNC", "port": 5900, "bind": "127.0.0.1", "web": false, "password_configured": true}}]})];
         runtime().block_on(async {
             let target = TrueNasTarget {
-                mode: TrueNasMode::Machine,
+                mode: NasMode::Machine,
                 resource: ResourceKind::Vm,
                 machine: "lab".into(),
                 console: ConsoleKind::Vnc,
@@ -5272,7 +4520,7 @@ mod tests {
             "devices": [{"attributes": {"dtype": "DISPLAY", "type": "VNC", "port": closed_port}}]})];
         runtime().block_on(async {
             let target = TrueNasTarget {
-                mode: TrueNasMode::Machine,
+                mode: NasMode::Machine,
                 resource: ResourceKind::Vm,
                 machine: "lab".into(),
                 ..nas_target(host, port)
@@ -5363,7 +4611,7 @@ mod tests {
         });
         runtime().block_on(async {
             let target = TrueNasTarget {
-                mode: TrueNasMode::Machine,
+                mode: NasMode::Machine,
                 machine: "lab".into(),
                 ..nas_target(host, port)
             };
@@ -5463,7 +4711,7 @@ mod tests {
         off.vms[1]["status"]["state"] = json!("SUSPENDED");
         let (port, nas) = fake_nas(host, off);
         let console = |machine: &str| TrueNasTarget {
-            mode: TrueNasMode::Machine,
+            mode: NasMode::Machine,
             machine: machine.into(),
             auto_start: true,
             ..nas_target(host, port)
@@ -5527,7 +4775,7 @@ mod tests {
         strict.secret = Some("new");
         let (port, _nas) = fake_nas(host, strict);
         let target = TrueNasTarget {
-            mode: TrueNasMode::Machine,
+            mode: NasMode::Machine,
             resource: ResourceKind::Host,
             keychain_id: Some(id.clone()),
             ..nas_target(host, port)

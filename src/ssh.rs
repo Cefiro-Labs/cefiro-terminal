@@ -1,6 +1,7 @@
 //! SSH sessions with russh: agent / key / password / keyboard-interactive auth,
 //! known_hosts checking, ProxyJump. Prompts (passwords, host-key confirmation)
-//! are shown inside the terminal itself.
+//! are shown inside the terminal itself. Unraid consoles share the same
+//! host checks, authentication, SSH channels and terminal relay.
 //!
 //! A tab outlives its profile and its connection outlives the tab's shell:
 //! the saved password is used, saved and forgotten only while the profile
@@ -2905,11 +2906,91 @@ async fn shell_on(
         }
     }
 
+    relay_pty(channel, handle, tty, resize_rx, size, |s| s, PtyMode::Shell).await
+}
+
+/// A single SSH connection to the API host, without a profile password,
+/// agent forwarding, local proxy commands or implicit changes of destination.
+pub(crate) async fn console_connection(
+    host: &str,
+    port: u16,
+    user: &str,
+    gateway: Option<&crate::gateway::Gateway>,
+    tty: &Tty,
+) -> Result<SshHandle> {
+    let target = SshTarget {
+        host: host.to_owned(),
+        port,
+        user: user.to_owned(),
+        gateway: gateway.cloned(),
+        ..Default::default()
+    };
+    tty.info(&tr!("Connecting to {}@{}:{}…", target.user, target.host, target.port));
+    let (handle, _) = connect_and_auth(&target, tty, 0, None).await.inspect_err(|e| {
+        if refused_for_good(e) {
+            tty.hold_retries();
+        }
+    })?;
+    Ok(Arc::new(handle))
+}
+
+/// Relay a NAS console, including changes to the pane's size. An exec that
+/// fails (e.g. no serial device) leaves its diagnostic in the pane.
+pub(crate) async fn console_pty(
+    handle: &SshHandle,
+    tty: &Tty,
+    resize_rx: &flume::Receiver<GridSize>,
+    size: &mut GridSize,
+    link: &crate::session::Link,
+    command: Option<String>,
+    read_only: bool,
+) -> Result<()> {
+    while let Ok(s) = resize_rx.try_recv() {
+        *size = s;
+    }
+    let channel = tokio::time::timeout(Duration::from_secs(20), handle.channel_open_session()).await??;
+    channel
+        .request_pty(false, "xterm-256color", size.cols.into(), size.rows.into(), 0, 0, &[])
+        .await?;
+    if let Some(cmd) = command {
+        channel.exec(true, cmd).await?;
+    } else {
+        channel.request_shell(true).await?;
+    }
+    let mode = PtyMode::Console { link, read_only };
+    match relay_pty(channel, handle, tty, resize_rx, size, |s| (s, 0, 0), mode).await? {
+        End::Lost => bail!("{}", tr!("The SSH connection was lost.")),
+        _ => Ok(()),
+    }
+}
+
+enum PtyMode<'a> {
+    Shell,
+    Console {
+        link: &'a crate::session::Link,
+        read_only: bool,
+    },
+}
+
+async fn relay_pty<S: Copy>(
+    channel: russh::Channel<client::Msg>,
+    handle: &SshHandle,
+    tty: &Tty,
+    resize_rx: &flume::Receiver<S>,
+    size: &mut S,
+    dimensions: impl Fn(S) -> (GridSize, u16, u16),
+    mode: PtyMode<'_>,
+) -> Result<End> {
+    let read_only = matches!(mode, PtyMode::Console { read_only: true, .. });
+    let console = matches!(mode, PtyMode::Console { .. });
     let (mut output, input) = channel.split();
     // Apart from reading: a long paste waits for the server to take it, and the
     // server may be waiting for its own output to be read first.
     let typing = async {
         while let Ok(bytes) = tty.keys.recv_async().await {
+            if read_only {
+                continue;
+            }
             let sent = input.data_bytes(bytes);
             tokio::pin!(sent);
             loop {
@@ -2937,6 +3018,19 @@ async fn shell_on(
                 Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
                     if !tty.send(data.to_vec()) { break End::TabClosed; }
                 }
+                Some(ChannelMsg::Success) => {
+                    if let PtyMode::Console { link, .. } = mode {
+                        crate::session::set_link(link, crate::session::LINK_UP);
+                    }
+                }
+                Some(ChannelMsg::Failure) if console => {
+                    return Err(crate::web::Refused(tr!("The SSH server refused the console.").into()).into());
+                }
+                Some(ChannelMsg::ExitStatus { exit_status }) if console && exit_status != 0 => {
+                    return Err(crate::web::Refused(tr!("The console exited with status {}.", exit_status)).into());
+                }
+                // OpenSSH can send EOF before the command's exit status.
+                Some(ChannelMsg::Eof) if console && !exited => {}
                 Some(ChannelMsg::ExitStatus { .. }) | Some(ChannelMsg::ExitSignal { .. }) => exited = true,
                 Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) => {
                     break if exited || handle_alive(handle) { End::Exited } else { End::Lost };
@@ -2948,8 +3042,9 @@ async fn shell_on(
                 _ => {}
             },
             end = &mut typing => break end,
-            Ok((s, w, h)) = resize_rx.recv_async() => {
-                *size = (s, w, h);
+            Ok(new) = resize_rx.recv_async() => {
+                *size = new;
+                let (s,w,h) = dimensions(new);
                 let _ = input
                     .window_change(
                         s.cols as u32,

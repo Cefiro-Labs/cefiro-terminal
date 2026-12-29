@@ -2,13 +2,14 @@
 
 Everything [Cefiro Terminal](../README.md) does, feature by feature: a native macOS terminal
 written in Rust (gpui + libghostty-vt + russh), with Local, SSH, Telnet, Serial, RDP,
-VNC, Proxmox VE and TrueNAS profiles, folders, gateways and SFTP.
+VNC, Proxmox VE, TrueNAS and Unraid profiles, folders, gateways and SFTP.
 
 **Contents:** [Install](#install) · [Updates](#updates) · [Shortcuts](#shortcuts) ·
 [Tabs, panes and windows](#tabs-panes-and-windows) · [Settings](#settings-) ·
 [Profiles and folders](#profiles-and-folders) · [Gateways](#gateways) · [SSH](#ssh) ·
 [Remote desktop](#remote-desktop-rdp-and-vnc) · [Proxmox VE](#proxmox-ve-server--cluster-machine-novnc-and-termproxy) ·
-[TrueNAS](#truenas-server-machine-spice-vnc-and-text-consoles) · [SFTP](#sftp) · [Tests](#tests) ·
+[TrueNAS](#truenas-server-machine-spice-vnc-and-text-consoles) ·
+[Unraid](#unraid) · [SFTP](#sftp) · [Tests](#tests) ·
 [License](#license)
 
 ## Install
@@ -320,7 +321,7 @@ Cefiro Terminal updates itself from the [GitHub releases](https://github.com/Cef
   `~/.config/cefiro-terminal/session.toml.invalid`, together with the terminal history it
   names, and the windows, tabs and panes that can be read are restored. Delete that file
   when you no longer need it.
-- If an SSH, Telnet, serial, RDP, VNC, Proxmox or TrueNAS connection drops (or never gets to connect), the
+- If an SSH, Telnet, serial, RDP, VNC, Proxmox, TrueNAS or Unraid connection drops (or never gets to connect), the
   pane does not close: a band at the bottom explains the reason and the gateway route, and says if the
   cause is that its VPN is down or that the gateway no longer exists. **Reconnect** and **Close**
   also work in read-only mode; with the keyboard, **R** or **Return** reconnects and **Esc**
@@ -455,8 +456,8 @@ The sidebar shows your profiles in folders (which can be nested) and, separately
   left only the sections that protocol uses appear, each with a counter of the
   settings that are not at their defaults. Under **Location** you see how the connection leaves, drawn
   step by step from this Mac to its destination: directly, through its own ProxyJump or proxy (SSH, in
-  **Network**), or through the gateways it inherits from its folder (or from the linked Proxmox or
-  TrueNAS server). A gateway that no longer exists is shown in red.
+  **Network**), or through the gateways it inherits from its folder (or from the linked Proxmox,
+  TrueNAS or Unraid server). A gateway that no longer exists is shown in red.
 - If something fails when saving, the editor jumps to its section and field. The port goes from 1 to
   65535, IPv6 addresses may be in brackets, and ProxyJump hops, proxy addresses, baud rates and
   environment variable names are checked too. **Save and connect** (**Save and open** in Local)
@@ -469,12 +470,12 @@ The sidebar shows your profiles in folders (which can be nested) and, separately
   ProxyJump it stops at the first hop (counting the ProxyJump that hop has in `~/.ssh/config`), Telnet only connects, a serial port is looked up without
   opening it, and Local checks the shell and the folder. A gateway or proxy on the way does sign
   in, but with an unknown host key it stops instead of asking. **Stop test** cancels it, and editing
-  any field discards the result. In Proxmox VE and TrueNAS the test does sign in: it checks the route,
+  any field discards the result. In Proxmox VE, TrueNAS and Unraid the test does sign in: it checks the route,
   the server's certificate and the sign-in to its API, once per click, and the button waits for the
   answer. A server profile shows it in **General**; a machine, whose test is that of its linked server
   (or of its own host), shows it above the buttons, with **Trust certificate** if the server's
   certificate isn't trusted yet. Changing the user, the password or the key discards that answer too.
-- A Proxmox VE or TrueNAS server that machines are linked to keeps its type and its **Server** mode
+- A Proxmox VE, TrueNAS or Unraid server that machines are linked to keeps its type and its **Server** mode
   until those machines have another server or a direct connection. And a save never writes over what
   it didn't open: if the connection was changed somewhere else meanwhile (another window, an import,
   its dashboard), or the server a machine is linked to was deleted, the editor says so and saves
@@ -490,6 +491,7 @@ The sidebar shows your profiles in folders (which can be nested) and, separately
 | VNC / RDP | host, port, user, domain (RDP), save password; display and control in their sections |
 | Proxmox VE | host, port (`8006`), API token or user+password (2FA), node, resource (QEMU/LXC/Node), VMID, console (`noVNC` or `Terminal`) and the **Detect compatible VMs…** button |
 | TrueNAS | mode (Server or Machine), linked server, host, port (`443`), API key or user+password (2FA), target (VM, container, app or system shell) with its name (and an app's container), VM console (`Auto`, `SPICE`, `VNC` or `Serial`), auto-start and the **Choose from the server…** button |
+| Unraid | mode (Server or Machine), linked server, host, HTTPS port (`443`), API key, SSH user and port (`root`, `22`), VM, Docker container or system shell, VM console (`Auto`, `VNC`, `SPICE` or `Serial`), auto-start and **Choose from the server…** |
 
 They are saved in `~/.config/cefiro-terminal/profiles.toml`; hosts from the old `config.toml` are
 imported the first time.
@@ -525,7 +527,7 @@ right-click menu has **Export…** for what is inside it.
   password is also cleared if the file protects it less for the same server: VNC encryption or its
   SSH tunnel lowered, RDP without required NLA, a looser SSH host key policy or old algorithms, or
   more Proxmox failover nodes.
-- An imported Proxmox or TrueNAS machine linked to a server already on this Mac is unlinked if it
+- An imported Proxmox, TrueNAS or Unraid machine linked to a server already on this Mac is unlinked if it
   goes out through a gateway the server doesn't use: it keeps the address and asks for the password.
 - What isn't in the file stays as it is: an imported item can go inside a folder or gateway you
   already have, but no file moves or changes a folder, gateway or connection it doesn't hold.
@@ -548,7 +550,7 @@ separate field that is kept in the Keychain), a
 **command** that connects its input and output to the destination (`%h %p %r`, like
 `ProxyCommand`) or an **SSH jump host** (an alias from `~/.ssh/config`, `user@host[:port]` or a
 `a,b` chain, like `ssh -J`). It works for SSH (also for ProxyJump's first hop and
-for SFTP), Telnet, VNC, RDP, Proxmox VE and TrueNAS.
+for SFTP), Telnet, VNC, RDP, Proxmox VE, TrueNAS and Unraid.
 
 - A gateway is just another folder in the tree: **everything under it goes out through it**, with
   nothing to pick in the connection editor. Right-click a gateway › **New connection
@@ -585,8 +587,8 @@ for SFTP), Telnet, VNC, RDP, Proxmox VE and TrueNAS.
   profile now hangs from that gateway, and the gateway takes the place of the first one that moves.
 - The keys of servers reached through a gateway are stored separately, because the same
   address can be a different machine on each gateway's network: SSH in
-  `~/.config/cefiro-terminal/known_hosts.d/<id>`, and RDP, Proxmox and TrueNAS in `rdp_known_hosts`,
-  `proxmox_known_hosts` and `truenas_known_hosts` with the prefix `gw/<id>/`. The first connection through a gateway asks for the fingerprint again even if the
+  `~/.config/cefiro-terminal/known_hosts.d/<id>`, and RDP, Proxmox, TrueNAS and Unraid in
+  `rdp_known_hosts`, `proxmox_known_hosts`, `truenas_known_hosts` and `unraid_known_hosts` with the prefix `gw/<id>/`. The first connection through a gateway asks for the fingerprint again even if the
   server was already in `~/.ssh/known_hosts`. CAs (`@cert-authority`) and revoked
   keys in `~/.ssh/known_hosts` still apply.
 - If the SSH profile also has its own proxy or `ProxyCommand`, the gateway wins.
@@ -985,7 +987,7 @@ Tabs, splits and session restore work the same as with a terminal.
     to change resolution once the pane size settles. This can affect everyone
     sharing the desktop and is off by default. In view-only mode, on a server
     with several displays or if the request fails, Cefiro fits the image locally.
-    The same option applies to the desktops of Proxmox and TrueNAS profiles.
+    The same option applies to the desktops of Proxmox, TrueNAS and Unraid profiles.
   - The clipboard carries any text with servers that have the extended clipboard (TigerVNC,
     UltraVNC, noVNC…). Classic VNC only has Latin-1: `año` and `café` arrive as they are, typographic quotes,
     dashes, `…`, `•`, `€` and `™` become `"`, `-`, `...`, `*`, `EUR` and `(TM)`, and anything else
@@ -1228,6 +1230,48 @@ server and gateway. Each connection still checks the TLS certificate.
   one when opening a console, it is asked for again there; the saved one is replaced only by one that
   works. On TrueNAS 24.10 a session with an API key cannot open shells (use a password).
 
+### Unraid
+
+Choose **New connection → Unraid → Server**. Enter the host and HTTPS port
+(`443` by default) of the Unraid web interface. Cefiro uses the
+[Unraid GraphQL API](https://docs.unraid.net/API/how-to-use-the-api/) at `/graphql`.
+
+- Create an **API key** in Unraid under **Settings → Management Access → API Keys**.
+  Allow read access to **VMS** and/or **DOCKER** for the lists you want, and update
+  access to control their power. Read access to **VARS** adds the server name and version.
+  **Test connection** checks the API. Opening a console requires a separate SSH sign-in.
+- You can leave the key blank and enter it when connecting. **Save in the macOS Keychain**
+  lets linked machines use the same key. Verify the SHA-256 fingerprint of a self-signed
+  certificate before accepting it. Cefiro remembers it in
+  `~/.config/cefiro-terminal/unraid_known_hosts`, separately for each gateway.
+- The **dashboard** reads the VM and Docker lists independently every 30 seconds and on
+  **Refresh**. Filter by state, type, name or image. Click **Connect** for a running
+  machine or **Start** or **Resume** to bring one up. Hold ⌥ when connecting to open
+  a split. The **⋯** menu also offers **Start and connect**, **Save as connection**,
+  **Restart…** and **Shut down…** or **Stop…**, depending on the machine and its state.
+  Restarting and stopping ask for confirmation. Unraid can force a VM off if it takes
+  too long to shut down. Older API versions may lack some Docker actions.
+  If a reply is lost, check the state with **Refresh**. Cefiro never repeats the order.
+- In **Machine** mode, link to a saved Unraid server to inherit its address, API key,
+  SSH settings and gateway, or enter your own. Select **Choose from the server…**
+  or enter the exact VM or container name. Opening a saved machine asks before starting
+  or resuming it unless you enabled automatic start. Automatic reconnection never starts it.
+- **Consoles** use SSH to the Unraid host through the same gateway. Enable SSH in Unraid
+  and use an account with access to the relevant commands (default `root`, port `22`).
+  Cefiro checks its SSH host key separately. **System shell** opens the host terminal.
+  A Docker shell uses `/bin/sh` inside the container. **Logs** shows the last 500 lines
+  and follows new output, read-only, for the selected container.
+- For a VM, **Auto** checks its virtual displays with `virsh domdisplay --all`.
+  It opens **VNC** first if present, otherwise **SPICE**. Both appear in a pane with
+  keyboard and mouse control. Cefiro asks for the display password if needed.
+  The viewer uses SSH tunnels to the Unraid host's loopback address. The display must
+  listen there on a TCP port and SSH must allow TCP forwarding.
+  For SPICE, set **Control → Keyboard of the VM** to the guest's keyboard layout.
+  Clipboard sharing and desktop resizing need the SPICE agent in the guest.
+  Without a display, **Auto** tries `virsh console`. You can also choose **VNC**,
+  **SPICE** or **Serial console** explicitly. Serial needs a serial device and a guest
+  configured to use it. Press **Ctrl+]** to leave it.
+
 ### Zmodem
 
 Run `sz file` on the server and confirm the download to Downloads: Return accepts it, as a
@@ -1361,7 +1405,7 @@ back as the last 64 KiB of a very long line. A write failure stops the log and s
 When a connection drops, the pane leaves whatever the program running there had turned on
 (full-screen view, mouse, keyboard modes), so the next shell starts clean; the history stays.
 
-With *Reconnect by itself*, an SSH, Telnet, RDP, VNC, Proxmox or TrueNAS session that was connected and drops is tried again
+With *Reconnect by itself*, an SSH, Telnet, RDP, VNC, Proxmox, TrueNAS or Unraid session that was connected and drops is tried again
 until it is back, waiting 3 seconds at first and up to a minute between tries. **R** or **Return**
 tries at once and **Esc** stops it. It also stops, and leaves it to you, if the login or the host
 key is refused, a setting is wrong or that try had to ask you something, so a password is never

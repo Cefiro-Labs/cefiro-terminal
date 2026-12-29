@@ -11,6 +11,7 @@ use gpui::prelude::FluentBuilder;
 use gpui::*;
 
 use crate::forward::{Forward, ForwardKind};
+use crate::nas::Nas;
 use crate::profiles::{
     AuthTarget, COLORS, Group, KindTag, Profile, ProfileKind, Store, available_shells, new_id, shell_chip_label,
     shell_short_name,
@@ -105,7 +106,7 @@ impl EditorTab {
     }
 
     /// The sections a protocol shows, General first (`opens` matters only
-    /// for Proxmox and TrueNAS).
+    /// for Proxmox, TrueNAS and Unraid).
     fn for_kind(kind: KindTag, opens: Opens) -> &'static [EditorTab] {
         use EditorTab::*;
         match kind {
@@ -114,7 +115,7 @@ impl EditorTab {
             // The login script answers terminal output; VNC has none.
             KindTag::Vnc => &[General, Security, Display, Control],
             // A dashboard opens desktops (VNC) itself, with the profile's options.
-            KindTag::Proxmox | KindTag::TrueNas => match opens {
+            KindTag::Proxmox | KindTag::TrueNas | KindTag::Unraid => match opens {
                 Opens::Dashboard | Opens::Desktop => &[General, Display, Control],
                 Opens::Either => &[General, Display, Control, Terminal],
                 Opens::Text => &[General, Terminal],
@@ -126,7 +127,7 @@ impl EditorTab {
     }
 }
 
-/// What a Proxmox or TrueNAS profile opens, which decides its sections.
+/// What a Proxmox, TrueNAS or Unraid profile opens, which decides its sections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Opens {
     /// The server dashboard.
@@ -729,18 +730,18 @@ impl ProxmoxPicker {
     }
 }
 
-/// The list of what a TrueNAS server runs, to fill in a machine profile.
-struct TrueNasPicker {
+/// The list of what a NAS server runs, to fill in a machine profile.
+struct NasPicker {
     request_id: u64,
     host: String,
     port: u16,
-    auth: crate::truenas::TrueNasAuth,
+    auth: crate::nas::TrueNasAuth,
     user: String,
     keychain_id: Option<String>,
     gateway: Option<crate::gateway::Gateway>,
     loading: bool,
-    info: Option<crate::truenas::SystemInfo>,
-    resources: Vec<crate::truenas::TrueNasResource>,
+    info: Option<crate::nas::SystemInfo>,
+    resources: Vec<crate::nas::NasResource>,
     selected: Option<usize>,
     filter: Entity<TextInput>,
     /// `(host_to_trust, key_id, fingerprint, changed)`.
@@ -749,7 +750,7 @@ struct TrueNasPicker {
     _sub: Subscription,
 }
 
-impl TrueNasPicker {
+impl NasPicker {
     fn filtered_indices(&self, cx: &App) -> Vec<usize> {
         let q = self.filter.read(cx).text().trim().to_ascii_lowercase();
         self.resources
@@ -871,7 +872,7 @@ fn theme_swatch(th: &Theme) -> Div {
         .child(div().size(px(6.)).rounded_full().bg(to_hsla(th.accent)))
 }
 
-/// The Proxmox or TrueNAS API an answer came from: a certificate, a test or
+/// The Proxmox, TrueNAS or Unraid API an answer came from: a certificate, a test or
 /// the cluster's nodes only count for the same host, port and route.
 #[derive(Clone)]
 struct ApiEndpoint {
@@ -981,23 +982,24 @@ pub struct ProfileEditor {
     proxmox_test: Option<ApiTestState>,
     proxmox_picker: Option<ProxmoxPicker>,
     proxmox_req_seq: u64,
-    truenas_mode: crate::truenas::TrueNasMode,
-    /// Saved TrueNAS Server profiles a machine can take its connection from.
-    truenas_servers: Vec<Profile>,
-    truenas_server_id: Option<String>,
-    truenas_auto_start: bool,
+    unraid_ssh_port: Entity<TextInput>,
+    nas_mode: crate::nas::NasMode,
+    /// Saved NAS Server profiles a machine can take its connection from.
+    nas_servers: Vec<Profile>,
+    nas_server_id: Option<String>,
+    nas_auto_start: bool,
     /// Name of the VM, container or app.
-    truenas_machine: Entity<TextInput>,
+    nas_machine: Entity<TextInput>,
     /// App container (Compose service); empty = the first one.
-    truenas_service: Entity<TextInput>,
-    truenas_resource: crate::truenas::ResourceKind,
-    truenas_console: crate::truenas::ConsoleKind,
-    truenas_auth: crate::truenas::TrueNasAuth,
-    truenas_auto_name: Option<String>,
-    truenas_detected_probe: Option<crate::truenas::ConsoleProbe>,
-    truenas_test: Option<ApiTestState>,
-    truenas_picker: Option<TrueNasPicker>,
-    truenas_req_seq: u64,
+    nas_service: Entity<TextInput>,
+    nas_resource: crate::nas::ResourceKind,
+    nas_console: crate::nas::ConsoleKind,
+    nas_auth: crate::nas::TrueNasAuth,
+    nas_auto_name: Option<String>,
+    nas_detected_probe: Option<crate::nas::ConsoleProbe>,
+    nas_test: Option<ApiTestState>,
+    nas_picker: Option<NasPicker>,
+    nas_req_seq: u64,
     forwards: Vec<(ForwardKind, Entity<TextInput>)>,
     agent_forward: bool,
     x11: bool,
@@ -1093,7 +1095,7 @@ impl ProfileEditor {
         };
         let not_itself = |p: &Profile| p.id != profile.id;
         let proxmox_servers: Vec<Profile> = store.proxmox_servers().into_iter().filter(not_itself).collect();
-        let truenas_servers: Vec<Profile> = store.truenas_servers().into_iter().filter(not_itself).collect();
+        let nas_servers: Vec<Profile> = store.nas_servers().into_iter().filter(not_itself).collect();
         let (groups, gateways) = (store.groups, store.gateways);
         let mk = |ph: &str, text: String, cx: &mut Context<Self>| {
             cx.new(|cx| TextInput::new(ph.to_string(), cx).with_text(text))
@@ -1124,12 +1126,13 @@ impl ProfileEditor {
         let mut pve_console = crate::proxmox::ConsoleKind::default();
         let mut pve_auth = crate::proxmox::ProxmoxAuth::default();
         let (mut tn_machine, mut tn_service) = (String::new(), String::new());
-        let mut tn_mode = crate::truenas::TrueNasMode::Server;
+        let mut unraid_ssh_port = String::new();
+        let mut tn_mode = crate::nas::NasMode::Server;
         let mut tn_server_id: Option<String> = None;
         let mut tn_auto_start = false;
-        let mut tn_resource = crate::truenas::ResourceKind::default();
-        let mut tn_console = crate::truenas::ConsoleKind::default();
-        let mut tn_auth = crate::truenas::TrueNasAuth::default();
+        let mut tn_resource = crate::nas::ResourceKind::default();
+        let mut tn_console = crate::nas::ConsoleKind::default();
+        let mut tn_auth = crate::nas::TrueNasAuth::default();
         let (mut auth, mut save_password) = (AuthMethod::Auto, false);
         let (mut fwds, mut agent_forward, mut x11, mut proxy) = (Vec::new(), false, false, Proxy::default());
         let mut rdp = crate::rdp_client::RdpOptions::default();
@@ -1282,6 +1285,41 @@ impl ProfileEditor {
                 save_password = *sp;
                 vnc = vnc_options.clone();
             }
+            ProfileKind::Unraid {
+                mode,
+                host: h,
+                port: p,
+                server_id,
+                resource,
+                machine,
+                console,
+                auto_start,
+                user: u,
+                ssh_port,
+                save_password: sp,
+                vnc_options,
+            } => {
+                tn_mode = *mode;
+                host = h.clone();
+                if *p != crate::nas::DEFAULT_PORT {
+                    port = p.to_string();
+                }
+                if !crate::nas::standard_ssh(ssh_port) {
+                    unraid_ssh_port = ssh_port.to_string();
+                }
+                tn_server_id = server_id.clone().filter(|sid| {
+                    nas_servers
+                        .iter()
+                        .any(|s| s.id == *sid && s.kind.tag() == KindTag::Unraid)
+                });
+                tn_resource = *resource;
+                tn_machine = machine.clone();
+                tn_console = *console;
+                tn_auto_start = *auto_start;
+                user = u.clone();
+                save_password = *sp;
+                vnc = vnc_options.clone();
+            }
             ProfileKind::TrueNas {
                 mode,
                 host: h,
@@ -1299,14 +1337,16 @@ impl ProfileEditor {
             } => {
                 tn_mode = *mode;
                 host = h.clone();
-                port = if *p == crate::truenas::DEFAULT_PORT {
+                port = if *p == crate::nas::DEFAULT_PORT {
                     String::new()
                 } else {
                     p.to_string()
                 };
-                tn_server_id = server_id
-                    .clone()
-                    .filter(|sid| truenas_servers.iter().any(|s| s.id == *sid));
+                tn_server_id = server_id.clone().filter(|sid| {
+                    nas_servers
+                        .iter()
+                        .any(|s| s.id == *sid && s.kind.tag() == KindTag::TrueNas)
+                });
                 tn_resource = *resource;
                 tn_machine = machine.clone();
                 tn_service = service.clone();
@@ -1374,20 +1414,21 @@ impl ProfileEditor {
             proxmox_test: None,
             proxmox_picker: None,
             proxmox_req_seq: 0,
-            truenas_mode: tn_mode,
-            truenas_servers,
-            truenas_server_id: tn_server_id,
-            truenas_auto_start: tn_auto_start,
-            truenas_machine: mk("ubuntu, plex…", tn_machine, cx),
-            truenas_service: mk(tr!("First container"), tn_service, cx),
-            truenas_resource: tn_resource,
-            truenas_console: tn_console,
-            truenas_auth: tn_auth,
-            truenas_auto_name: None,
-            truenas_detected_probe: None,
-            truenas_test: None,
-            truenas_picker: None,
-            truenas_req_seq: 0,
+            unraid_ssh_port: mk("22", unraid_ssh_port, cx),
+            nas_mode: tn_mode,
+            nas_servers,
+            nas_server_id: tn_server_id,
+            nas_auto_start: tn_auto_start,
+            nas_machine: mk("ubuntu, plex…", tn_machine, cx),
+            nas_service: mk(tr!("First container"), tn_service, cx),
+            nas_resource: tn_resource,
+            nas_console: tn_console,
+            nas_auth: tn_auth,
+            nas_auto_name: None,
+            nas_detected_probe: None,
+            nas_test: None,
+            nas_picker: None,
+            nas_req_seq: 0,
             forwards: fwds
                 .iter()
                 .map(|f| (f.kind, mk(f.kind.example(), f.spec.clone(), cx)))
@@ -1489,7 +1530,8 @@ impl ProfileEditor {
             this.watch(&input, window, cx);
         }
         this.update_port_placeholder(cx);
-        if existing && matches!(this.kind, KindTag::Proxmox | KindTag::TrueNas) && this.save_password {
+        if existing && matches!(this.kind, KindTag::Proxmox | KindTag::TrueNas | KindTag::Unraid) && this.save_password
+        {
             let pid = this.id.clone();
             cx.spawn_in(window, async move |ed, cx| {
                 let has = cx
@@ -1514,8 +1556,8 @@ impl ProfileEditor {
             InputEvent::Submit => {
                 if ed.proxmox_picker.is_some() {
                     ed.confirm_proxmox_picker(cx);
-                } else if ed.truenas_picker.is_some() {
-                    ed.confirm_truenas_picker(cx);
+                } else if ed.nas_picker.is_some() {
+                    ed.confirm_nas_picker(cx);
                 } else if ed.theme_picker.is_some() {
                     ed.confirm_theme_picker(window, cx);
                 } else if let Some(p) = ed.folder_picker.take() {
@@ -1527,7 +1569,7 @@ impl ProfileEditor {
             }
             InputEvent::Cancel => {
                 if ed.proxmox_picker.take().is_some()
-                    || ed.truenas_picker.take().is_some()
+                    || ed.nas_picker.take().is_some()
                     || ed.folder_picker.take().is_some()
                 {
                     cx.notify();
@@ -1597,8 +1639,9 @@ impl ProfileEditor {
             self.domain.clone(),
             self.proxmox_node.clone(),
             self.proxmox_vmid.clone(),
-            self.truenas_machine.clone(),
-            self.truenas_service.clone(),
+            self.nas_machine.clone(),
+            self.nas_service.clone(),
+            self.unraid_ssh_port.clone(),
             self.api_secret.clone(),
             self.rdp_w.clone(),
             self.rdp_h.clone(),
@@ -1679,12 +1722,7 @@ impl ProfileEditor {
         ));
         out.push_str(&format!(
             "{:?}|{:?}|{:?}|{:?}|{:?}|{}|",
-            self.truenas_mode,
-            self.truenas_server_id,
-            self.truenas_resource,
-            self.truenas_console,
-            self.truenas_auth,
-            self.truenas_auto_start,
+            self.nas_mode, self.nas_server_id, self.nas_resource, self.nas_console, self.nas_auth, self.nas_auto_start,
         ));
         out.push_str(&format!("{:?}|", self.proxmox_nodes(cx)));
         let mut draft = crate::draft::Draft::default();
@@ -1739,16 +1777,30 @@ impl ProfileEditor {
         {
             self.error = Some(why);
         } else if self.kind != k {
+            if k == KindTag::Unraid || self.kind == KindTag::Unraid {
+                self.nas_server_id = None;
+                self.nas_auth = Default::default();
+                if self.nas_resource == crate::nas::ResourceKind::App {
+                    self.nas_resource = Default::default();
+                }
+                if self.nas_console == crate::nas::ConsoleKind::Logs {
+                    self.nas_console = Default::default();
+                }
+                self.api_secret.update(cx, |field, cx| {
+                    field.set_text("");
+                    cx.notify();
+                });
+            }
             self.kind = k;
             self.proxmox_req_seq = self.proxmox_req_seq.wrapping_add(1);
-            self.truenas_req_seq = self.truenas_req_seq.wrapping_add(1);
+            self.nas_req_seq = self.nas_req_seq.wrapping_add(1);
             self.proxmox_test = None;
             self.proxmox_detected_probe = None;
             self.proxmox_picker = None;
-            self.truenas_test = None;
-            self.truenas_detected_probe = None;
-            self.truenas_picker = None;
-            if !self.existing && matches!(k, KindTag::Proxmox | KindTag::TrueNas) {
+            self.nas_test = None;
+            self.nas_detected_probe = None;
+            self.nas_picker = None;
+            if !self.existing && matches!(k, KindTag::Proxmox | KindTag::TrueNas | KindTag::Unraid) {
                 self.save_password = true;
             }
             self.error = None;
@@ -1766,7 +1818,7 @@ impl ProfileEditor {
             KindTag::Vnc => "5900",
             KindTag::Rdp => "3389",
             KindTag::Proxmox => "8006",
-            KindTag::TrueNas => "443",
+            KindTag::TrueNas | KindTag::Unraid => "443",
             _ => "22",
         };
         self.port.update(cx, |i, cx| {
@@ -1779,9 +1831,10 @@ impl ProfileEditor {
                 crate::proxmox::ProxmoxMode::Server => tr!("Homelab cluster, pve…"),
                 crate::proxmox::ProxmoxMode::Machine => tr!("Ubuntu VM, pve…"),
             },
-            KindTag::TrueNas => match self.truenas_mode {
-                crate::truenas::TrueNasMode::Server => tr!("NAS, truenas…"),
-                crate::truenas::TrueNasMode::Machine => tr!("Ubuntu VM, Plex…"),
+            KindTag::Unraid => tr!("Tower, Plex…"),
+            KindTag::TrueNas => match self.nas_mode {
+                crate::nas::NasMode::Server => tr!("NAS, truenas…"),
+                crate::nas::NasMode::Machine => tr!("Ubuntu VM, Plex…"),
             },
             _ => tr!("My server"),
         };
@@ -1791,6 +1844,7 @@ impl ProfileEditor {
         });
         let host_ph = match self.kind {
             KindTag::Proxmox => tr!("pve.example.com or 192.168.1.10"),
+            KindTag::Unraid => tr!("tower.local or 192.168.1.30"),
             KindTag::TrueNas => tr!("truenas.local or 192.168.1.20"),
             _ => tr!("server.com, IP or ~/.ssh/config alias"),
         };
@@ -1803,6 +1857,7 @@ impl ProfileEditor {
                 crate::proxmox::ProxmoxAuth::ApiToken => "root@pam!cefiro-terminal".to_string(),
                 crate::proxmox::ProxmoxAuth::Password => "root@pam".to_string(),
             },
+            KindTag::Unraid => "root".to_string(),
             KindTag::TrueNas => "truenas_admin".to_string(),
             _ => std::env::var("USER").unwrap_or_default(),
         };
@@ -1812,10 +1867,12 @@ impl ProfileEditor {
         });
         let secret_ph = if self.api_has_saved_secret(cx) && self.save_password {
             tr!("Saved in Keychain (leave blank to keep)")
+        } else if self.kind == KindTag::Unraid {
+            tr!("Leave blank to prompt on connect")
         } else if self.kind == KindTag::TrueNas {
-            match self.truenas_auth {
-                crate::truenas::TrueNasAuth::ApiKey => "1-xxxxxxxxxxxxxxxx…",
-                crate::truenas::TrueNasAuth::Password => tr!("Leave blank to prompt on connect"),
+            match self.nas_auth {
+                crate::nas::TrueNasAuth::ApiKey => "1-xxxxxxxxxxxxxxxx…",
+                crate::nas::TrueNasAuth::Password => tr!("Leave blank to prompt on connect"),
             }
         } else {
             match self.proxmox_auth {
@@ -1852,13 +1909,15 @@ impl ProfileEditor {
             return false;
         }
         let host = self.text(&self.host, cx);
+        let host = check_host(&host, false).unwrap_or(host);
         let user = self.text(&self.user, cx);
         let port = self.text(&self.port, cx);
         let target = match self.kind {
             KindTag::Proxmox => parse_port(&port, crate::proxmox::DEFAULT_PORT)
                 .map(|p| AuthTarget::Proxmox(&host, p, &user, self.proxmox_auth, None)),
-            KindTag::TrueNas => parse_port(&port, crate::truenas::DEFAULT_PORT)
-                .map(|p| AuthTarget::TrueNas(&host, p, &user, self.truenas_auth, None)),
+            KindTag::Unraid => parse_port(&port, crate::nas::DEFAULT_PORT).map(|p| AuthTarget::Unraid(&host, p, None)),
+            KindTag::TrueNas => parse_port(&port, crate::nas::DEFAULT_PORT)
+                .map(|p| AuthTarget::TrueNas(&host, p, &user, self.nas_auth, None)),
             _ => return false,
         };
         target.is_ok_and(|t| self.original.kind.auth_target() == Some(t))
@@ -2192,23 +2251,27 @@ impl ProfileEditor {
                     }
                 }
             },
-            KindTag::TrueNas => {
-                use crate::truenas::{ResourceKind, TrueNasAuth, TrueNasMode};
-                let linked = (self.truenas_mode == TrueNasMode::Machine)
-                    .then(|| self.truenas_server_id.clone())
+            KindTag::TrueNas | KindTag::Unraid => {
+                use crate::nas::{NasMode, ResourceKind, TrueNasAuth};
+                let linked = (self.nas_mode == NasMode::Machine)
+                    .then(|| self.nas_server_id.clone())
                     .flatten()
-                    .filter(|sid| self.truenas_servers.iter().any(|s| s.id == *sid));
+                    .filter(|sid| {
+                        self.nas_servers
+                            .iter()
+                            .any(|s| s.id == *sid && s.kind.tag() == self.kind)
+                    });
                 let (host, port, user, save_password) = if linked.is_some() {
-                    (String::new(), crate::truenas::DEFAULT_PORT, String::new(), false)
+                    (String::new(), crate::nas::DEFAULT_PORT, String::new(), false)
                 } else {
                     let host = self.text(&self.host, cx);
                     if host.is_empty() {
                         return Err(missing_host());
                     }
                     let host = check_host(&host, false).map_err(Invalid::at(Tab::General, &self.host))?;
-                    let port = port(crate::truenas::DEFAULT_PORT)?;
+                    let port = port(crate::nas::DEFAULT_PORT)?;
                     let user = self.text(&self.user, cx);
-                    if user.is_empty() && self.truenas_auth == TrueNasAuth::Password {
+                    if self.kind == KindTag::TrueNas && user.is_empty() && self.nas_auth == TrueNasAuth::Password {
                         return Err(Invalid::new(
                             Tab::General,
                             Some(&self.user),
@@ -2217,42 +2280,73 @@ impl ProfileEditor {
                     }
                     (host, port, user, self.save_password)
                 };
-                let machine_mode = self.truenas_mode == TrueNasMode::Machine;
+                let machine_mode = self.nas_mode == NasMode::Machine;
                 let resource = if machine_mode {
-                    self.truenas_resource
+                    self.nas_resource
                 } else {
                     ResourceKind::Vm
                 };
-                let machine = self.text(&self.truenas_machine, cx);
+                let machine = self.text(&self.nas_machine, cx);
                 if machine_mode && resource != ResourceKind::Host && machine.is_empty() {
                     return Err(Invalid::new(
                         Tab::General,
-                        Some(&self.truenas_machine),
-                        tr!("The name of the VM, container or app is missing."),
+                        Some(&self.nas_machine),
+                        if self.kind == KindTag::Unraid {
+                            tr!("The name of the VM or container is missing.")
+                        } else {
+                            tr!("The name of the VM, container or app is missing.")
+                        },
                     ));
                 }
                 let keep = |v: String, on: bool| if on { v } else { String::new() };
-                ProfileKind::TrueNas {
-                    mode: self.truenas_mode,
-                    host,
-                    port,
-                    server_id: linked,
-                    resource,
-                    machine: keep(machine, machine_mode && resource != ResourceKind::Host),
-                    service: keep(
-                        self.text(&self.truenas_service, cx),
-                        machine_mode && resource == ResourceKind::App,
-                    ),
-                    console: if machine_mode && resource == ResourceKind::Vm {
-                        self.truenas_console
+                if self.kind == KindTag::Unraid {
+                    let ssh_port = if linked.is_some() {
+                        crate::nas::default_ssh_port()
                     } else {
-                        crate::truenas::ConsoleKind::Auto
-                    },
-                    auto_start: machine_mode && self.truenas_auto_start && resource != ResourceKind::Host,
-                    auth: self.truenas_auth,
-                    user,
-                    save_password,
-                    vnc_options: self.vnc.clone(),
+                        parse_port(&self.text(&self.unraid_ssh_port, cx), crate::nas::default_ssh_port())
+                            .map_err(Invalid::at(Tab::General, &self.unraid_ssh_port))?
+                    };
+                    ProfileKind::Unraid {
+                        mode: self.nas_mode,
+                        host,
+                        port,
+                        server_id: linked,
+                        resource,
+                        machine: keep(machine, machine_mode && resource != ResourceKind::Host),
+                        console: if machine_mode && resource == ResourceKind::Vm {
+                            self.nas_console
+                        } else {
+                            Default::default()
+                        },
+                        auto_start: machine_mode && self.nas_auto_start && resource != ResourceKind::Host,
+                        user,
+                        ssh_port,
+                        save_password,
+                        vnc_options: self.vnc.clone(),
+                    }
+                } else {
+                    ProfileKind::TrueNas {
+                        mode: self.nas_mode,
+                        host,
+                        port,
+                        server_id: linked,
+                        resource,
+                        machine: keep(machine, machine_mode && resource != ResourceKind::Host),
+                        service: keep(
+                            self.text(&self.nas_service, cx),
+                            machine_mode && resource == ResourceKind::App,
+                        ),
+                        console: if machine_mode && resource == ResourceKind::Vm {
+                            self.nas_console
+                        } else {
+                            crate::nas::ConsoleKind::Auto
+                        },
+                        auto_start: machine_mode && self.nas_auto_start && resource != ResourceKind::Host,
+                        auth: self.nas_auth,
+                        user,
+                        save_password,
+                        vnc_options: self.vnc.clone(),
+                    }
                 }
             }
         };
@@ -2297,6 +2391,17 @@ impl ProfileEditor {
                         }
                     }
                 }
+                ProfileKind::Unraid {
+                    host,
+                    machine,
+                    resource,
+                    mode,
+                    ..
+                } => match (mode, resource) {
+                    (crate::nas::NasMode::Server, _) => host.clone(),
+                    (_, crate::nas::ResourceKind::Host) => tr!("System shell").to_owned(),
+                    _ => machine.clone(),
+                },
                 ProfileKind::TrueNas {
                     mode,
                     host,
@@ -2304,9 +2409,9 @@ impl ProfileEditor {
                     machine,
                     service,
                     ..
-                } => match (mode, crate::truenas::machine_path(*resource, machine, service)) {
-                    (crate::truenas::TrueNasMode::Machine, Some(_)) => machine.clone(),
-                    (crate::truenas::TrueNasMode::Machine, None) if host.is_empty() => tr!("System shell").into(),
+                } => match (mode, crate::nas::machine_path(*resource, machine, service)) {
+                    (crate::nas::NasMode::Machine, Some(_)) => machine.clone(),
+                    (crate::nas::NasMode::Machine, None) if host.is_empty() => tr!("System shell").into(),
                     _ => host.clone(),
                 },
                 ProfileKind::Serial { device, .. } => device.trim_start_matches("/dev/").into(),
@@ -2337,7 +2442,7 @@ impl ProfileEditor {
             gateway: None,
             login_script,
             terminal: if matches!(self.kind, KindTag::Vnc | KindTag::Rdp)
-                || (matches!(self.kind, KindTag::Proxmox | KindTag::TrueNas)
+                || (matches!(self.kind, KindTag::Proxmox | KindTag::TrueNas | KindTag::Unraid)
                     && matches!(self.opens(), Opens::Dashboard | Opens::Desktop))
             {
                 Default::default()
@@ -2353,7 +2458,7 @@ impl ProfileEditor {
         })
     }
 
-    /// What a Proxmox or TrueNAS profile opens (others: text), for its sections.
+    /// What a Proxmox, TrueNAS or Unraid profile opens (others: text), for its sections.
     fn opens(&self) -> Opens {
         match self.kind {
             KindTag::Proxmox => match (self.proxmox_mode, self.proxmox_console) {
@@ -2362,10 +2467,10 @@ impl ProfileEditor {
                 (_, crate::proxmox::ConsoleKind::Novnc) => Opens::Desktop,
                 (_, crate::proxmox::ConsoleKind::Terminal) => Opens::Text,
             },
-            KindTag::TrueNas => {
-                use crate::truenas::{ConsoleKind, ResourceKind, TrueNasMode};
-                match (self.truenas_mode, self.truenas_resource, self.truenas_console) {
-                    (TrueNasMode::Server, _, _) => Opens::Dashboard,
+            KindTag::TrueNas | KindTag::Unraid => {
+                use crate::nas::{ConsoleKind, NasMode, ResourceKind};
+                match (self.nas_mode, self.nas_resource, self.nas_console) {
+                    (NasMode::Server, _, _) => Opens::Dashboard,
                     (_, ResourceKind::Vm, ConsoleKind::Auto) => Opens::Either,
                     (_, ResourceKind::Vm, ConsoleKind::Vnc | ConsoleKind::Spice) => Opens::Desktop,
                     _ => Opens::Text,
@@ -2404,7 +2509,7 @@ impl ProfileEditor {
             KindTag::Proxmox => {
                 self.proxmox_mode == crate::proxmox::ProxmoxMode::Server || self.proxmox_server_id.is_none()
             }
-            KindTag::TrueNas => self.linked_truenas_server().is_none(),
+            KindTag::TrueNas | KindTag::Unraid => self.linked_nas_server().is_none(),
             _ => false,
         };
         let api_secret = if own_api {
@@ -2455,7 +2560,7 @@ impl ProfileEditor {
     }
 
     /// «Test connection»: check the draft and the route it inherits,
-    /// without saving (see `conn_test`). Proxmox and TrueNAS sign in to the
+    /// without saving (see `conn_test`). Proxmox, TrueNAS and Unraid sign in to the
     /// API instead, one sign-in at a time: a server profile shows the answer
     /// in its General section and a machine profile above the footer (see
     /// [`Self::render_api_test`]).
@@ -2466,7 +2571,7 @@ impl ProfileEditor {
         if self.conn_test.as_ref().is_some_and(|r| r.running()) {
             return self.cancel_test_and_notify(cx);
         }
-        if matches!(self.kind, KindTag::Proxmox | KindTag::TrueNas) {
+        if matches!(self.kind, KindTag::Proxmox | KindTag::TrueNas | KindTag::Unraid) {
             if self.api_test(cx).is_some_and(|st| st.testing) {
                 return;
             }
@@ -2474,7 +2579,7 @@ impl ProfileEditor {
             return if self.kind == KindTag::Proxmox {
                 self.test_proxmox_connection(window, cx)
             } else {
-                self.test_truenas_connection(window, cx)
+                self.test_nas_connection(window, cx)
             };
         }
         let profile = match self.build(cx) {
@@ -2484,12 +2589,7 @@ impl ProfileEditor {
         let store = Store {
             groups: self.groups.clone(),
             gateways: self.gateways.clone(),
-            profiles: self
-                .proxmox_servers
-                .iter()
-                .chain(&self.truenas_servers)
-                .cloned()
-                .collect(),
+            profiles: self.proxmox_servers.iter().chain(&self.nas_servers).cloned().collect(),
             ..Default::default()
         };
         let mut launch = store.launch(&profile, &self.ssh_config);
@@ -2700,7 +2800,7 @@ impl ProfileEditor {
             KindTag::Proxmox => {
                 self.proxmox_mode == crate::proxmox::ProxmoxMode::Server || self.proxmox_server_id.is_none()
             }
-            KindTag::TrueNas => self.linked_truenas_server().is_none(),
+            KindTag::TrueNas | KindTag::Unraid => self.linked_nas_server().is_none(),
             _ => false,
         };
         let typed_secret = if own_api {
@@ -3740,15 +3840,15 @@ impl ProfileEditor {
     }
 
     fn render_vnc_page(&self, tab: EditorTab, col: Div, cx: &mut Context<Self>) -> Div {
+        use crate::nas::{ConsoleKind, NasMode};
         use crate::rdp_client::{ClipboardMode, KEYBOARD_LAYOUTS};
-        use crate::truenas::{ConsoleKind, TrueNasMode};
         use crate::vnc_client::{VncEncryption, VncOptions, VncQuality};
         let o = &self.vnc;
-        // What a TrueNAS connection may open says which options mean something.
-        let (spice, vnc) = match (self.kind, self.truenas_mode, self.truenas_console) {
-            (KindTag::TrueNas, TrueNasMode::Machine, ConsoleKind::Spice) => (true, false),
-            (KindTag::TrueNas, TrueNasMode::Machine, ConsoleKind::Vnc) => (false, true),
-            (KindTag::TrueNas, ..) => (true, true),
+        // What a NAS connection may open says which options mean something.
+        let (spice, vnc) = match (self.kind, self.nas_mode, self.nas_console) {
+            (KindTag::TrueNas | KindTag::Unraid, NasMode::Machine, ConsoleKind::Spice) => (true, false),
+            (KindTag::TrueNas | KindTag::Unraid, NasMode::Machine, ConsoleKind::Vnc) => (false, true),
+            (KindTag::TrueNas | KindTag::Unraid, ..) => (true, true),
             _ => (false, true),
         };
         let row = || div().flex().flex_wrap().gap(px(6.));
@@ -4213,7 +4313,10 @@ impl ProfileEditor {
             EditorTab::Terminal => self.render_terminal_page(col, cx),
             EditorTab::Port | EditorTab::Text => self.render_serial_page(tab, col, cx),
             EditorTab::Display | EditorTab::Control
-                if matches!(self.kind, KindTag::Vnc | KindTag::Proxmox | KindTag::TrueNas) =>
+                if matches!(
+                    self.kind,
+                    KindTag::Vnc | KindTag::Proxmox | KindTag::TrueNas | KindTag::Unraid
+                ) =>
             {
                 self.render_vnc_page(tab, col, cx)
             }
@@ -4242,7 +4345,10 @@ impl ProfileEditor {
                     + n(o.auto_reconnect != d.auto_reconnect)
             }
             EditorTab::Display | EditorTab::Control
-                if matches!(self.kind, KindTag::Vnc | KindTag::Proxmox | KindTag::TrueNas) =>
+                if matches!(
+                    self.kind,
+                    KindTag::Vnc | KindTag::Proxmox | KindTag::TrueNas | KindTag::Unraid
+                ) =>
             {
                 let d = crate::vnc_client::VncOptions::default();
                 let o = &self.vnc;
@@ -4568,7 +4674,9 @@ impl ProfileEditor {
         let detail = if self.gateway_for(self.group.as_deref()).is_some() {
             tr!("Inherited from its location. Choose another one to change it.")
         } else if gw.is_some() {
-            if self.kind == KindTag::TrueNas {
+            if self.kind == KindTag::Unraid {
+                tr!("Inherited from the linked Unraid server.")
+            } else if self.kind == KindTag::TrueNas {
                 tr!("Inherited from the linked TrueNAS server.")
             } else {
                 tr!("Inherited from the linked Proxmox server.")
@@ -4612,7 +4720,7 @@ impl ProfileEditor {
     /// until it has one, its host or its protocol.
     fn shown_name(&self, cx: &App) -> String {
         // The host of a linked machine is its server's, whatever the hidden field says.
-        let linked = self.linked_proxmox_server().is_some() || self.linked_truenas_server().is_some();
+        let linked = self.linked_proxmox_server().is_some() || self.linked_nas_server().is_some();
         let host = (!linked).then_some(&self.host);
         [Some(&self.name), host]
             .into_iter()
@@ -4647,11 +4755,13 @@ impl ProfileEditor {
     ) -> Div {
         let t = theme();
         let tone = if *changed { t.ansi[1] } else { t.ansi[3] };
-        let title = match (self.kind == KindTag::TrueNas, *changed) {
-            (true, true) => tr!("The TrueNAS server certificate has changed"),
-            (true, false) => tr!("Untrusted TrueNAS certificate"),
-            (false, true) => tr!("The Proxmox server certificate has changed"),
-            (false, false) => tr!("Untrusted Proxmox certificate"),
+        let title = match (self.kind, *changed) {
+            (KindTag::Unraid, true) => tr!("The Unraid server certificate has changed"),
+            (KindTag::Unraid, false) => tr!("Untrusted Unraid certificate"),
+            (KindTag::TrueNas, true) => tr!("The TrueNAS server certificate has changed"),
+            (KindTag::TrueNas, false) => tr!("Untrusted TrueNAS certificate"),
+            (_, true) => tr!("The Proxmox server certificate has changed"),
+            (_, false) => tr!("Untrusted Proxmox certificate"),
         };
         div()
             .p(px(12.))
@@ -5163,7 +5273,7 @@ impl ProfileEditor {
                         )
                     })
             }
-            KindTag::TrueNas => self.render_truenas_fields(col, cx),
+            KindTag::TrueNas | KindTag::Unraid => self.render_nas_fields(col, cx),
             KindTag::Serial => {
                 let typed = self.device.read(cx).text();
                 let devs = self
@@ -5245,7 +5355,7 @@ impl ProfileEditor {
     fn exit_gateway(&self) -> Option<crate::gateway::Gateway> {
         self.gateway_for(self.group.as_deref()).or_else(|| {
             self.linked_proxmox_server()
-                .or_else(|| self.linked_truenas_server())
+                .or_else(|| self.linked_nas_server())
                 .and_then(|srv| self.gateway_for(srv.group.as_deref()))
         })
     }
@@ -5253,19 +5363,27 @@ impl ProfileEditor {
     /// The API the form points at now: the linked server's, or its own host
     /// and port (`None` while the port isn't valid).
     fn api_endpoint(&self, cx: &App) -> Option<ApiEndpoint> {
-        let linked = self.linked_proxmox_server().or_else(|| self.linked_truenas_server());
+        let linked = self.linked_proxmox_server().or_else(|| self.linked_nas_server());
         let (host, port) = match linked.map(|srv| &srv.kind) {
-            Some(ProfileKind::Proxmox { host, port, .. } | ProfileKind::TrueNas { host, port, .. }) => {
-                (host.clone(), *port)
-            }
+            Some(
+                ProfileKind::Proxmox { host, port, .. }
+                | ProfileKind::TrueNas { host, port, .. }
+                | ProfileKind::Unraid { host, port, .. },
+            ) => (host.clone(), *port),
             _ => {
-                let default = if self.kind == KindTag::TrueNas {
-                    crate::truenas::DEFAULT_PORT
+                let default = if matches!(self.kind, KindTag::TrueNas | KindTag::Unraid) {
+                    crate::nas::DEFAULT_PORT
                 } else {
                     crate::proxmox::DEFAULT_PORT
                 };
                 let port = parse_port(&self.text(&self.port, cx), default).ok()?;
-                (self.text(&self.host, cx), port)
+                let host = self.text(&self.host, cx);
+                let host = if matches!(self.kind, KindTag::TrueNas | KindTag::Unraid) {
+                    check_host(&host, false).ok()?
+                } else {
+                    host
+                };
+                (host, port)
             }
         };
         Some(ApiEndpoint {
@@ -5300,8 +5418,8 @@ impl ProfileEditor {
     /// What the form would sign in to the API with now (see
     /// [`api_credentials`]): the linked server's, or its own.
     fn api_credentials(&self, cx: &App) -> crate::draft::Baseline {
-        let linked = self.linked_proxmox_server().or_else(|| self.linked_truenas_server());
-        let (auth, user, save_password) = match linked.map(|srv| &srv.kind) {
+        let linked = self.linked_proxmox_server().or_else(|| self.linked_nas_server());
+        let (auth, user, save_password): (String, &str, bool) = match linked.map(|srv| &srv.kind) {
             Some(ProfileKind::Proxmox {
                 auth,
                 user,
@@ -5314,9 +5432,12 @@ impl ProfileEditor {
                 save_password,
                 ..
             }) => (format!("{auth:?}"), user, *save_password),
+            Some(ProfileKind::Unraid { save_password, .. }) => ("Unraid".to_string(), "", *save_password),
             _ => {
-                let auth = if self.kind == KindTag::TrueNas {
-                    format!("{:?}", self.truenas_auth)
+                let auth = if self.kind == KindTag::Unraid {
+                    "Unraid".to_string()
+                } else if self.kind == KindTag::TrueNas {
+                    format!("{:?}", self.nas_auth)
                 } else {
                     format!("{:?}", self.proxmox_auth)
                 };
@@ -5342,11 +5463,11 @@ impl ProfileEditor {
             .then_some(test)
     }
 
-    /// The API test of a Proxmox or TrueNAS profile, while it stands for the form.
+    /// The API test of a Proxmox, TrueNAS or Unraid profile, while it stands for the form.
     fn api_test(&self, cx: &App) -> Option<&ApiTestState> {
         match self.kind {
             KindTag::Proxmox => self.current_test(&self.proxmox_test, cx),
-            KindTag::TrueNas => self.current_test(&self.truenas_test, cx),
+            KindTag::TrueNas | KindTag::Unraid => self.current_test(&self.nas_test, cx),
             _ => None,
         }
     }
@@ -5355,9 +5476,9 @@ impl ProfileEditor {
     /// like the report of the other protocols. A server profile shows it in
     /// General, under its own button.
     fn render_api_test(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
-        let truenas = self.kind == KindTag::TrueNas;
-        let machine = if truenas {
-            self.truenas_mode == crate::truenas::TrueNasMode::Machine
+        let nas = matches!(self.kind, KindTag::TrueNas | KindTag::Unraid);
+        let machine = if nas {
+            self.nas_mode == crate::nas::NasMode::Machine
         } else {
             self.proxmox_mode == crate::proxmox::ProxmoxMode::Machine
         };
@@ -5375,8 +5496,8 @@ impl ProfileEditor {
                 "api-test-trust",
                 cert,
                 move |ed, window, cx| {
-                    if truenas {
-                        ed.trust_truenas_test_cert_and_retry(window, cx)
+                    if nas {
+                        ed.trust_nas_test_cert_and_retry(window, cx)
                     } else {
                         ed.trust_proxmox_test_cert_and_retry(window, cx)
                     }
@@ -5390,7 +5511,7 @@ impl ProfileEditor {
         let close = crate::ui::btn("api-test-close", tr!("Close"), crate::ui::ButtonKind::Ghost).on_click(cx.listener(
             |ed, _, _, cx| {
                 ed.proxmox_test = None;
-                ed.truenas_test = None;
+                ed.nas_test = None;
                 cx.notify();
             },
         ));
@@ -6240,13 +6361,14 @@ impl ProfileEditor {
     }
 }
 
-// ---- TrueNAS ------------------------------------------------------------------------
+// ---- TrueNAS and Unraid ------------------------------------------------------------------------
 
-/// Where to reach a TrueNAS API from the editor, and with what.
-struct TrueNasApiParams {
+/// Where to reach a NAS API from the editor, and with what.
+struct NasApiParams {
+    nas: Nas,
     host: String,
     port: u16,
-    auth: crate::truenas::TrueNasAuth,
+    auth: crate::nas::TrueNasAuth,
     user: String,
     /// Typed in the form (empty: the Keychain's, under `keychain_id`).
     typed_secret: String,
@@ -6255,18 +6377,47 @@ struct TrueNasApiParams {
 }
 
 impl ProfileEditor {
-    /// The TrueNAS server a machine takes its host, credentials and gateway from.
-    fn linked_truenas_server(&self) -> Option<&Profile> {
-        if self.kind != KindTag::TrueNas || self.truenas_mode != crate::truenas::TrueNasMode::Machine {
+    fn nas(&self) -> Nas {
+        if self.kind == KindTag::Unraid {
+            Nas::Unraid
+        } else {
+            Nas::TrueNas
+        }
+    }
+
+    /// The NAS server a machine takes its host, credentials and gateway from.
+    fn linked_nas_server(&self) -> Option<&Profile> {
+        if !matches!(self.kind, KindTag::TrueNas | KindTag::Unraid) || self.nas_mode != crate::nas::NasMode::Machine {
             return None;
         }
-        let sid = self.truenas_server_id.as_deref()?;
-        self.truenas_servers.iter().find(|s| s.id == sid)
+        let sid = self.nas_server_id.as_deref()?;
+        self.nas_servers
+            .iter()
+            .find(|s| s.id == sid && s.kind.tag() == self.kind)
     }
 
     /// The API to ask, or why not (the field to fill in is focused).
-    fn truenas_api_params(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<TrueNasApiParams> {
-        if let Some(srv) = self.linked_truenas_server()
+    fn nas_api_params(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<NasApiParams> {
+        if let Some(srv) = self.linked_nas_server()
+            && let ProfileKind::Unraid {
+                host,
+                port,
+                save_password,
+                ..
+            } = &srv.kind
+        {
+            return Some(NasApiParams {
+                nas: Nas::Unraid,
+                host: host.clone(),
+                port: *port,
+                auth: Default::default(),
+                user: String::new(),
+                typed_secret: String::new(),
+                keychain_id: save_password.then(|| srv.id.clone()),
+                gateway: self.exit_gateway(),
+            });
+        }
+        if let Some(srv) = self.linked_nas_server()
             && let ProfileKind::TrueNas {
                 host,
                 port,
@@ -6276,7 +6427,8 @@ impl ProfileEditor {
                 ..
             } = &srv.kind
         {
-            return Some(TrueNasApiParams {
+            return Some(NasApiParams {
+                nas: self.nas(),
                 host: host.clone(),
                 port: *port,
                 auth: *auth,
@@ -6298,7 +6450,15 @@ impl ProfileEditor {
             fail(self, &f, tr!("The host is missing.").into(), window, cx);
             return None;
         }
-        let port = match parse_port(&self.text(&self.port, cx), crate::truenas::DEFAULT_PORT) {
+        let host = match check_host(&host, false) {
+            Ok(h) => h,
+            Err(e) => {
+                let f = self.host.clone();
+                fail(self, &f, e, window, cx);
+                return None;
+            }
+        };
+        let port = match parse_port(&self.text(&self.port, cx), crate::nas::DEFAULT_PORT) {
             Ok(p) => p,
             Err(e) => {
                 let f = self.port.clone();
@@ -6307,7 +6467,7 @@ impl ProfileEditor {
             }
         };
         let user = self.text(&self.user, cx);
-        if user.is_empty() && self.truenas_auth == crate::truenas::TrueNasAuth::Password {
+        if self.kind == KindTag::TrueNas && user.is_empty() && self.nas_auth == crate::nas::TrueNasAuth::Password {
             let f = self.user.clone();
             fail(self, &f, tr!("The TrueNAS user is missing.").into(), window, cx);
             return None;
@@ -6315,17 +6475,18 @@ impl ProfileEditor {
         let typed_secret = self.text(&self.api_secret, cx);
         if typed_secret.is_empty() && !self.api_has_saved_secret(cx) {
             let f = self.api_secret.clone();
-            let msg = match self.truenas_auth {
-                crate::truenas::TrueNasAuth::ApiKey => tr!("Enter the API key to list what the server runs."),
-                crate::truenas::TrueNasAuth::Password => tr!("Enter the password to list what the server runs."),
+            let msg = match self.nas_auth {
+                crate::nas::TrueNasAuth::ApiKey => tr!("Enter the API key to list what the server runs."),
+                crate::nas::TrueNasAuth::Password => tr!("Enter the password to list what the server runs."),
             };
             fail(self, &f, msg.into(), window, cx);
             return None;
         }
-        Some(TrueNasApiParams {
+        Some(NasApiParams {
+            nas: self.nas(),
             host,
             port,
-            auth: self.truenas_auth,
+            auth: self.nas_auth,
             user,
             typed_secret,
             keychain_id: self.api_has_saved_secret(cx).then(|| self.id.clone()),
@@ -6334,38 +6495,44 @@ impl ProfileEditor {
     }
 
     /// Sign in and read the server, in the background.
-    fn discover_truenas(
-        params: TrueNasApiParams,
-    ) -> flume::Receiver<Result<crate::truenas::ServerSnapshot, crate::truenas::ListError>> {
+    fn discover_nas(
+        params: NasApiParams,
+    ) -> flume::Receiver<Result<crate::nas::ServerSnapshot, crate::web::ListError>> {
         let (tx, rx) = flume::bounded(1);
         crate::ssh::runtime().spawn(async move {
-            let secret = if !params.typed_secret.is_empty() {
-                params.typed_secret
-            } else {
-                crate::keychain::get_async(params.keychain_id).await.unwrap_or_default()
+            let t = crate::nas::NasTarget {
+                host: params.host,
+                port: params.port,
+                gateway: params.gateway,
+                keychain_id: params.keychain_id,
+                user: params.user,
+                auth: params.auth,
+                ..Default::default()
             };
-            let res = crate::truenas::discover(
-                &params.host,
-                params.port,
-                params.auth,
-                &params.user,
-                &secret,
-                params.gateway.as_ref(),
-            )
-            .await;
+            let secret = params
+                .nas
+                .secret(&t, Some(params.typed_secret))
+                .await
+                .unwrap_or_default();
+            let res = match params.nas {
+                Nas::Unraid => crate::unraid::discover(&t, &secret).await,
+                Nas::TrueNas => {
+                    crate::truenas::discover(&t.host, t.port, t.auth, &t.user, &secret, t.gateway.as_ref()).await
+                }
+            };
             let _ = tx.send(res);
         });
         rx
     }
 
-    fn test_truenas_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(params) = self.truenas_api_params(window, cx) else {
+    fn test_nas_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(params) = self.nas_api_params(window, cx) else {
             return;
         };
         self.error = None;
-        self.truenas_req_seq = self.truenas_req_seq.wrapping_add(1);
-        let req_id = self.truenas_req_seq;
-        self.truenas_test = Some(ApiTestState {
+        self.nas_req_seq = self.nas_req_seq.wrapping_add(1);
+        let req_id = self.nas_req_seq;
+        self.nas_test = Some(ApiTestState {
             request_id: req_id,
             endpoint: ApiEndpoint {
                 host: params.host.clone(),
@@ -6379,33 +6546,39 @@ impl ProfileEditor {
             untrusted_cert: None,
         });
         cx.notify();
-        let rx = Self::discover_truenas(params);
+        let rx = Self::discover_nas(params);
         cx.spawn_in(window, async move |ed, cx| {
             let Ok(res) = rx.recv_async().await else { return };
             let _ = ed.update(cx, |ed, cx| {
-                if ed.truenas_test.as_ref().is_none_or(|st| st.request_id != req_id) {
+                if ed.nas_test.as_ref().is_none_or(|st| st.request_id != req_id) {
                     return;
                 }
-                if ed.current_test(&ed.truenas_test, cx).is_none() {
-                    ed.truenas_test = None;
+                if ed.current_test(&ed.nas_test, cx).is_none() {
+                    ed.nas_test = None;
                     cx.notify();
                     return;
                 }
-                let Some(st) = &mut ed.truenas_test else { return };
+                let Some(st) = &mut ed.nas_test else { return };
                 st.testing = false;
                 match res {
                     Ok(snap) => {
-                        use crate::truenas::ResourceKind;
+                        use crate::nas::ResourceKind;
                         let count = |k: ResourceKind| snap.resources.iter().filter(|r| r.kind == k).count();
                         let running = snap.resources.iter().filter(|r| r.running()).count();
                         let i = &snap.info;
                         let name = if i.hostname.is_empty() {
-                            "TrueNAS".to_string()
+                            ed.kind.label().to_string()
                         } else {
                             i.hostname.clone()
                         };
                         st.summary = Some(if i.version.is_empty() {
                             tr!("Connected to “{name}”", name = name)
+                        } else if ed.kind == KindTag::Unraid {
+                            tr!(
+                                "Connected to “{name}” (Unraid {version})",
+                                name = name,
+                                version = i.version
+                            )
                         } else {
                             tr!(
                                 "Connected to “{name}” (TrueNAS {version})",
@@ -6413,17 +6586,36 @@ impl ProfileEditor {
                                 version = i.version
                             )
                         });
-                        st.detail = Some(tr!(
-                            "{vms} VMs, {cts} containers and {apps} apps ({running} running)",
-                            vms = count(ResourceKind::Vm),
-                            cts = count(ResourceKind::Container),
-                            apps = count(ResourceKind::App),
-                            running = running
-                        ));
+                        st.detail = Some(if ed.kind == KindTag::Unraid {
+                            let mut detail = tr!(
+                                "{vms} VMs and {cts} containers ({running} running)",
+                                vms = count(ResourceKind::Vm),
+                                cts = count(ResourceKind::Container),
+                                running = running
+                            );
+                            if !snap.unavailable.is_empty() {
+                                detail.push_str(&format!(
+                                    " · {}",
+                                    tr!(
+                                        "Incomplete inventory. Unavailable services: {}",
+                                        snap.unavailable.join(", ")
+                                    )
+                                ));
+                            }
+                            detail
+                        } else {
+                            tr!(
+                                "{vms} VMs, {cts} containers and {apps} apps ({running} running)",
+                                vms = count(ResourceKind::Vm),
+                                cts = count(ResourceKind::Container),
+                                apps = count(ResourceKind::App),
+                                running = running
+                            )
+                        });
                         st.untrusted_cert = None;
                         ed.error = None;
                     }
-                    Err(crate::truenas::ListError::UntrustedCert {
+                    Err(crate::web::ListError::UntrustedCert {
                         host,
                         key_id,
                         fingerprint,
@@ -6432,8 +6624,8 @@ impl ProfileEditor {
                         st.untrusted_cert = Some((host, key_id, fingerprint, changed));
                         ed.error = None;
                     }
-                    Err(crate::truenas::ListError::Other(msg) | crate::truenas::ListError::Rejected(msg)) => {
-                        ed.truenas_test = None;
+                    Err(crate::web::ListError::Other(msg) | crate::web::ListError::Rejected(msg)) => {
+                        ed.nas_test = None;
                         ed.error = Some(msg);
                     }
                 }
@@ -6443,41 +6635,43 @@ impl ProfileEditor {
         .detach();
     }
 
-    fn trust_truenas_test_cert_and_retry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn trust_nas_test_cert_and_retry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // As for Proxmox: only what was tested.
         let Some((at, (host, _, fp, _))) = self
-            .current_test(&self.truenas_test, cx)
+            .current_test(&self.nas_test, cx)
             .and_then(|st| Some((st.endpoint.clone(), st.untrusted_cert.clone()?)))
         else {
-            self.truenas_test = None;
+            self.nas_test = None;
             cx.notify();
             return;
         };
-        self.truenas_test = None;
-        if let Err(e) = crate::truenas::trust_host_fingerprint(at.gateway.as_ref(), &host, at.port, &fp) {
+        self.nas_test = None;
+        if let Err(e) =
+            crate::web::trust_host_fingerprint(self.nas().service(), at.gateway.as_ref(), &host, at.port, &fp)
+        {
             self.error = Some(format!("{e:#}"));
             cx.notify();
             return;
         }
-        self.test_truenas_connection(window, cx);
+        self.test_nas_connection(window, cx);
     }
 
-    fn open_truenas_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(params) = self.truenas_api_params(window, cx) else {
+    fn open_nas_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(params) = self.nas_api_params(window, cx) else {
             return;
         };
         self.error = None;
-        self.truenas_req_seq = self.truenas_req_seq.wrapping_add(1);
-        let req_id = self.truenas_req_seq;
+        self.nas_req_seq = self.nas_req_seq.wrapping_add(1);
+        let req_id = self.nas_req_seq;
         let filter = cx.new(|cx| TextInput::new(tr!("Filter"), cx));
         let sub = cx.subscribe_in(&filter, window, |ed, _, ev: &InputEvent, _, cx| match ev {
             InputEvent::Cancel => {
-                ed.truenas_picker = None;
+                ed.nas_picker = None;
                 cx.notify();
             }
-            InputEvent::Submit => ed.confirm_truenas_picker(cx),
+            InputEvent::Submit => ed.confirm_nas_picker(cx),
             InputEvent::Changed => {
-                if let Some(p) = &mut ed.truenas_picker {
+                if let Some(p) = &mut ed.nas_picker {
                     let indices = p.filtered_indices(cx);
                     if p.selected.is_none_or(|s| !indices.contains(&s)) {
                         p.selected = p.first_compatible(&indices);
@@ -6487,7 +6681,7 @@ impl ProfileEditor {
             }
             _ => {}
         });
-        self.truenas_picker = Some(TrueNasPicker {
+        self.nas_picker = Some(NasPicker {
             request_id: req_id,
             host: params.host.clone(),
             port: params.port,
@@ -6505,21 +6699,15 @@ impl ProfileEditor {
             _sub: sub,
         });
         cx.notify();
-        self.fetch_truenas_resources(req_id, params, window, cx);
+        self.fetch_nas_resources(req_id, params, window, cx);
     }
 
-    fn fetch_truenas_resources(
-        &mut self,
-        req_id: u64,
-        params: TrueNasApiParams,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let rx = Self::discover_truenas(params);
+    fn fetch_nas_resources(&mut self, req_id: u64, params: NasApiParams, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = Self::discover_nas(params);
         cx.spawn_in(window, async move |ed, cx| {
             let Ok(res) = rx.recv_async().await else { return };
             let _ = ed.update_in(cx, |ed, window, cx| {
-                let Some(p) = &mut ed.truenas_picker else { return };
+                let Some(p) = &mut ed.nas_picker else { return };
                 if p.request_id != req_id {
                     return;
                 }
@@ -6527,14 +6715,19 @@ impl ProfileEditor {
                 match res {
                     Ok(snap) => {
                         p.untrusted_cert = None;
-                        p.error = None;
+                        p.error = (!snap.unavailable.is_empty()).then(|| {
+                            tr!(
+                                "Incomplete inventory. Unavailable services: {}",
+                                snap.unavailable.join(", ")
+                            )
+                        });
                         p.info = Some(snap.info);
                         p.resources = snap.resources;
                         let all: Vec<usize> = (0..p.resources.len()).collect();
                         p.selected = p.first_compatible(&all);
                         p.filter.read(cx).focus(window);
                     }
-                    Err(crate::truenas::ListError::UntrustedCert {
+                    Err(crate::web::ListError::UntrustedCert {
                         host,
                         key_id,
                         fingerprint,
@@ -6543,7 +6736,7 @@ impl ProfileEditor {
                         p.error = None;
                         p.untrusted_cert = Some((host, key_id, fingerprint, changed));
                     }
-                    Err(crate::truenas::ListError::Other(msg) | crate::truenas::ListError::Rejected(msg)) => {
+                    Err(crate::web::ListError::Other(msg) | crate::web::ListError::Rejected(msg)) => {
                         p.untrusted_cert = None;
                         p.error = Some(msg);
                     }
@@ -6554,30 +6747,33 @@ impl ProfileEditor {
         .detach();
     }
 
-    fn trust_truenas_cert_and_retry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let typed_secret = if self.linked_truenas_server().is_none() {
+    fn trust_nas_cert_and_retry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let typed_secret = if self.linked_nas_server().is_none() {
             self.text(&self.api_secret, cx)
         } else {
             String::new()
         };
-        let Some(p) = &mut self.truenas_picker else { return };
+        let nas = self.nas();
+        let Some(p) = &mut self.nas_picker else { return };
         if p.loading {
             return;
         }
         let Some((trust_host, _, fp, _)) = p.untrusted_cert.take() else {
             return;
         };
-        if let Err(e) = crate::truenas::trust_host_fingerprint(p.gateway.as_ref(), &trust_host, p.port, &fp) {
+        if let Err(e) = crate::web::trust_host_fingerprint(nas.service(), p.gateway.as_ref(), &trust_host, p.port, &fp)
+        {
             p.error = Some(format!("{e:#}"));
             cx.notify();
             return;
         }
-        self.truenas_req_seq = self.truenas_req_seq.wrapping_add(1);
-        let req_id = self.truenas_req_seq;
+        self.nas_req_seq = self.nas_req_seq.wrapping_add(1);
+        let req_id = self.nas_req_seq;
         p.request_id = req_id;
         p.loading = true;
         p.error = None;
-        let params = TrueNasApiParams {
+        let params = NasApiParams {
+            nas,
             host: p.host.clone(),
             port: p.port,
             auth: p.auth,
@@ -6587,41 +6783,41 @@ impl ProfileEditor {
             gateway: p.gateway.clone(),
         };
         cx.notify();
-        self.fetch_truenas_resources(req_id, params, window, cx);
+        self.fetch_nas_resources(req_id, params, window, cx);
     }
 
-    fn apply_truenas_resource(&mut self, r: crate::truenas::TrueNasResource, cx: &mut Context<Self>) {
+    fn apply_nas_resource(&mut self, r: crate::nas::NasResource, cx: &mut Context<Self>) {
         let probe = r.probe();
         if !probe.compatible {
             return;
         }
-        self.truenas_resource = r.kind;
-        self.truenas_detected_probe = Some(probe);
-        self.truenas_machine.update(cx, |i, cx| {
+        self.nas_resource = r.kind;
+        self.nas_detected_probe = Some(probe);
+        self.nas_machine.update(cx, |i, cx| {
             i.set_text(r.name.clone());
             cx.notify();
         });
         // Another app's container would not exist.
-        self.truenas_service.update(cx, |i, cx| {
+        self.nas_service.update(cx, |i, cx| {
             i.set_text("");
             cx.notify();
         });
         let cur_name = self.name.read(cx).text().trim().to_string();
-        let auto_ok = cur_name.is_empty() || self.truenas_auto_name.as_deref() == Some(cur_name.as_str());
+        let auto_ok = cur_name.is_empty() || self.nas_auto_name.as_deref() == Some(cur_name.as_str());
         if auto_ok && !r.name.trim().is_empty() {
             self.name.update(cx, |i, cx| {
                 i.set_text(r.name.clone());
                 cx.notify();
             });
-            self.truenas_auto_name = Some(r.name);
+            self.nas_auto_name = Some(r.name);
         }
         self.error = None;
-        self.truenas_picker = None;
+        self.nas_picker = None;
         cx.notify();
     }
 
-    fn confirm_truenas_picker(&mut self, cx: &mut Context<Self>) {
-        let picked = self.truenas_picker.as_ref().and_then(|p| {
+    fn confirm_nas_picker(&mut self, cx: &mut Context<Self>) {
+        let picked = self.nas_picker.as_ref().and_then(|p| {
             if p.loading || p.untrusted_cert.is_some() {
                 return None;
             }
@@ -6633,13 +6829,15 @@ impl ProfileEditor {
             p.resources.get(idx).filter(|r| r.probe().compatible).cloned()
         });
         if let Some(r) = picked {
-            self.apply_truenas_resource(r, cx);
+            self.apply_nas_resource(r, cx);
         }
     }
 
-    fn render_truenas_fields(&self, col: Div, cx: &mut Context<Self>) -> Div {
-        use crate::truenas::{ConsoleKind, ResourceKind, TrueNasAuth, TrueNasMode};
-        let mode_row = TrueNasMode::ALL
+    fn render_nas_fields(&self, col: Div, cx: &mut Context<Self>) -> Div {
+        use crate::nas::{ConsoleKind, NasMode, ResourceKind, TrueNasAuth};
+        let unraid = self.kind == KindTag::Unraid;
+        let servers: Vec<_> = self.nas_servers.iter().filter(|s| s.kind.tag() == self.kind).collect();
+        let mode_row = NasMode::ALL
             .iter()
             .copied()
             .fold(div().flex().flex_wrap().gap(px(6.)), |d, m| {
@@ -6647,71 +6845,72 @@ impl ProfileEditor {
                     crate::ui::chip(
                         SharedString::from(format!("tn-mode-{m:?}")),
                         m.label(),
-                        self.truenas_mode == m,
+                        self.nas_mode == m,
                     )
                     .on_click(cx.listener(move |ed, _, _, cx| {
-                        if ed.truenas_mode != m
+                        if ed.nas_mode != m
                             && let Some(why) = ed.must_stay_server()
                         {
                             ed.error = Some(why);
                             cx.notify();
                             return;
                         }
-                        ed.truenas_mode = m;
-                        if m == TrueNasMode::Machine
-                            && ed.truenas_server_id.is_none()
+                        ed.nas_mode = m;
+                        if m == NasMode::Machine
+                            && ed.nas_server_id.is_none()
                             && ed.host.read(cx).text().trim().is_empty()
-                            && let Some(first) = ed.truenas_servers.first()
+                            && let Some(first) = ed.nas_servers.iter().find(|s| s.kind.tag() == ed.kind)
                         {
-                            ed.truenas_server_id = Some(first.id.clone());
+                            ed.nas_server_id = Some(first.id.clone());
                         }
                         ed.error = None;
-                        ed.truenas_test = None;
+                        ed.nas_test = None;
                         ed.update_port_placeholder(cx);
                         cx.notify();
                     })),
                 )
             });
-        let mode_hint = match self.truenas_mode {
-            TrueNasMode::Server => tr!(
+        let mode_hint = match self.nas_mode {
+            NasMode::Server if unraid => {
+                tr!("Lists Unraid VMs and Docker containers. Use the dashboard to manage power and open consoles.")
+            }
+            NasMode::Machine if unraid => tr!("Connects to a VM, a Docker container or the Unraid system shell."),
+            NasMode::Server => tr!(
                 "Opens a live dashboard with the server's VMs, containers and apps, to connect to them, start or stop them, and open its system shell."
             ),
-            TrueNasMode::Machine => {
+            NasMode::Machine => {
                 tr!("Connects directly to one VM (its display or serial console), container, app or the system shell.")
             }
         };
-        let is_server = self.truenas_mode == TrueNasMode::Server;
-        let linked = self.linked_truenas_server();
+        let is_server = self.nas_mode == NasMode::Server;
+        let linked = self.linked_nas_server();
 
         let mut c = col.child(field_hint(tr!("Connection mode"), mode_row, mode_hint));
 
-        if !is_server && !self.truenas_servers.is_empty() {
+        if !is_server && !servers.is_empty() {
             let mut srv_chips = div().flex().flex_wrap().gap(px(6.));
-            for (i, srv) in self.truenas_servers.iter().enumerate() {
+            for (i, srv) in servers.iter().enumerate() {
                 let sid = srv.id.clone();
-                let on = self.truenas_server_id.as_deref() == Some(sid.as_str());
+                let on = self.nas_server_id.as_deref() == Some(sid.as_str());
                 srv_chips = srv_chips.child(crate::ui::chip(("tn-srv-pick", i), srv.name.clone(), on).on_click(
                     cx.listener(move |ed, _, _, cx| {
-                        ed.truenas_server_id = Some(sid.clone());
-                        ed.truenas_detected_probe = None;
+                        ed.nas_server_id = Some(sid.clone());
+                        ed.nas_detected_probe = None;
                         ed.error = None;
                         cx.notify();
                     }),
                 ));
             }
             srv_chips = srv_chips.child(
-                crate::ui::chip(
-                    "tn-srv-direct",
-                    tr!("Direct connection"),
-                    self.truenas_server_id.is_none(),
-                )
-                .on_click(cx.listener(|ed, _, _, cx| {
-                    ed.truenas_server_id = None;
-                    ed.truenas_detected_probe = None;
-                    ed.error = None;
-                    ed.update_port_placeholder(cx);
-                    cx.notify();
-                })),
+                crate::ui::chip("tn-srv-direct", tr!("Direct connection"), self.nas_server_id.is_none()).on_click(
+                    cx.listener(|ed, _, _, cx| {
+                        ed.nas_server_id = None;
+                        ed.nas_detected_probe = None;
+                        ed.error = None;
+                        ed.update_port_placeholder(cx);
+                        cx.notify();
+                    }),
+                ),
             );
             c = c.child(field(tr!("Server"), srv_chips));
         }
@@ -6727,18 +6926,18 @@ impl ProfileEditor {
                         crate::ui::chip(
                             SharedString::from(format!("tn-auth-{m:?}")),
                             m.label(),
-                            self.truenas_auth == m,
+                            self.nas_auth == m,
                         )
                         .on_click(cx.listener(move |ed, _, _, cx| {
-                            ed.truenas_auth = m;
+                            ed.nas_auth = m;
                             ed.error = None;
-                            ed.truenas_test = None;
+                            ed.nas_test = None;
                             ed.update_port_placeholder(cx);
                             cx.notify();
                         })),
                     )
                 });
-            let (user_label, secret_label, auth_hint) = match self.truenas_auth {
+            let (user_label, secret_label, auth_hint) = match self.nas_auth {
                 TrueNasAuth::ApiKey => (
                     tr!("User (the key's owner)"),
                     tr!("API key"),
@@ -6756,9 +6955,21 @@ impl ProfileEditor {
             };
             c = c
                 .child(self.host_port_row())
-                .child(field(tr!("Authentication"), auth_row))
-                .child(field(user_label, self.user.clone()))
-                .child(field_hint(secret_label, self.api_secret.clone(), auth_hint))
+                .when(!unraid, |d| {
+                    d.child(field(tr!("Authentication"), auth_row))
+                        .child(field(user_label, self.user.clone()))
+                })
+                .child(field_hint(
+                    secret_label,
+                    self.api_secret.clone(),
+                    if unraid {
+                        tr!(
+                            "Create an API key in Unraid under Settings › Management Access › API Keys. Requires HTTPS."
+                        )
+                    } else {
+                        auth_hint
+                    },
+                ))
                 .child(
                     checkbox("save-pw-truenas", self.save_password, tr!("Save in the macOS Keychain")).on_click(
                         cx.listener(|ed, _, _, cx| {
@@ -6770,8 +6981,28 @@ impl ProfileEditor {
                 );
         }
 
+        if unraid && linked.is_none() {
+            let ssh = div()
+                .flex()
+                .gap(px(12.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(field(tr!("SSH user"), self.user.clone())),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(108.))
+                        .child(field(tr!("SSH port"), self.unraid_ssh_port.clone())),
+                );
+            c = c.child(noted(ssh, tr!(
+                "Consoles use SSH on the same host. Enable SSH in Unraid and sign in separately with a key or password."
+            )));
+        }
         if is_server {
-            let test = self.current_test(&self.truenas_test, cx);
+            let test = self.current_test(&self.nas_test, cx);
             let testing = test.is_some_and(|st| st.testing);
             c = c.child(crate::ui::divider()).child(
                 div()
@@ -6796,7 +7027,7 @@ impl ProfileEditor {
                         .when(testing, crate::ui::disabled)
                         .on_click(cx.listener(move |ed, _, window, cx| {
                             if !testing {
-                                ed.test_truenas_connection(window, cx);
+                                ed.test_nas_connection(window, cx);
                             }
                         })),
                     ),
@@ -6806,7 +7037,7 @@ impl ProfileEditor {
                     c = c.child(self.cert_card(
                         "tn-test-trust",
                         cert,
-                        |ed, window, cx| ed.trust_truenas_test_cert_and_retry(window, cx),
+                        |ed, window, cx| ed.trust_nas_test_cert_and_retry(window, cx),
                         cx,
                     ));
                 } else if let Some(summary) = &st.summary {
@@ -6819,24 +7050,25 @@ impl ProfileEditor {
         // Machine mode.
         let res_row = ResourceKind::ALL
             .iter()
+            .filter(|k| !unraid || **k != ResourceKind::App)
             .copied()
             .fold(div().flex().flex_wrap().gap(px(6.)), |d, r| {
                 d.child(
                     crate::ui::chip(
                         SharedString::from(format!("tn-res-{r:?}")),
                         r.label(),
-                        self.truenas_resource == r,
+                        self.nas_resource == r,
                     )
                     .on_click(cx.listener(move |ed, _, _, cx| {
-                        ed.truenas_resource = r;
-                        ed.truenas_detected_probe = None;
+                        ed.nas_resource = r;
+                        ed.nas_detected_probe = None;
                         ed.error = None;
                         cx.notify();
                     })),
                 )
             });
-        let loading = self.truenas_picker.as_ref().is_some_and(|p| p.loading);
-        let resource = self.truenas_resource;
+        let loading = self.nas_picker.as_ref().is_some_and(|p| p.loading);
+        let resource = self.nas_resource;
         let mut connects = field(
             tr!("Connects to"),
             div()
@@ -6855,13 +7087,17 @@ impl ProfileEditor {
                     .when(loading, crate::ui::disabled)
                     .on_click(cx.listener(move |ed, _, window, cx| {
                         if !loading {
-                            ed.open_truenas_picker(window, cx);
+                            ed.open_nas_picker(window, cx);
                         }
                     })),
                 ),
         );
         if resource == ResourceKind::Host {
-            connects = connects.child(note(tr!("Opens the TrueNAS system shell, as the signed-in user.")));
+            connects = connects.child(note(if unraid {
+                tr!("Opens the Unraid system shell over SSH.")
+            } else {
+                tr!("Opens the TrueNAS system shell, as the signed-in user.")
+            }));
         }
         c = c.child(crate::ui::divider()).child(connects);
         match resource {
@@ -6877,13 +7113,13 @@ impl ProfileEditor {
                             div()
                                 .flex_1()
                                 .min_w(px(120.))
-                                .child(field(tr!("App"), self.truenas_machine.clone())),
+                                .child(field(tr!("App"), self.nas_machine.clone())),
                         )
                         .child(
                             div()
                                 .flex_none()
                                 .w(px(200.))
-                                .child(field(tr!("Container (service)"), self.truenas_service.clone())),
+                                .child(field(tr!("Container (service)"), self.nas_service.clone())),
                         ),
                     tr!("Opens a shell in the app's container: sh (from TrueNAS 27, bash if the image has it)."),
                 ));
@@ -6891,7 +7127,7 @@ impl ProfileEditor {
             ResourceKind::Container => {
                 c = c.child(field_hint(
                     tr!("Container"),
-                    self.truenas_machine.clone(),
+                    self.nas_machine.clone(),
                     tr!("Opens a shell in the container."),
                 ));
             }
@@ -6905,22 +7141,28 @@ impl ProfileEditor {
                                 crate::ui::chip(
                                     SharedString::from(format!("tn-con-{k:?}")),
                                     k.label(),
-                                    self.truenas_console == k,
+                                    self.nas_console == k,
                                 )
                                 .on_click(cx.listener(move |ed, _, _, cx| {
-                                    ed.truenas_console = k;
+                                    ed.nas_console = k;
                                     ed.error = None;
                                     cx.notify();
                                 })),
                             )
                         });
-                let console_hint: String = match (self.truenas_console, &self.truenas_detected_probe) {
+                let console_hint: String = match (self.nas_console, &self.nas_detected_probe) {
+                    (ConsoleKind::Auto, _) if unraid => {
+                        tr!("Checks for VNC and SPICE over SSH. If neither is configured, opens the serial console.").into()
+                    }
+                    (ConsoleKind::Vnc | ConsoleKind::Spice, _) if unraid => {
+                        tr!("Opens the VM's {kind} display through an SSH tunnel to Unraid.", kind = self.nas_console.label())
+                    }
                     (ConsoleKind::Auto, Some(probe)) if probe.compatible => tr!(
                         "Detected: {} ({}). Opens {}, and adapts if you change the VM's display later.",
                         probe.badge,
                         probe.detail,
                         match probe.consoles.first() {
-                            Some(crate::truenas::ResolvedConsole::Display(kind)) => kind.label(),
+                            Some(crate::nas::ResolvedConsole::Display(kind)) => kind.label(),
                             _ => tr!("the serial console"),
                         }
                     ),
@@ -6940,7 +7182,7 @@ impl ProfileEditor {
                         tr!("Text console of the VM (needs a getty on its serial port, ttyS0).").into()
                     }
                 };
-                c = c.child(field("VM", self.truenas_machine.clone())).child(field_hint(
+                c = c.child(field("VM", self.nas_machine.clone())).child(field_hint(
                     tr!("Console"),
                     console_row,
                     console_hint,
@@ -6951,11 +7193,11 @@ impl ProfileEditor {
             d.child(
                 checkbox(
                     "tn-auto-start",
-                    self.truenas_auto_start,
+                    self.nas_auto_start,
                     tr!("Start automatically if stopped when connecting"),
                 )
                 .on_click(cx.listener(|ed, _, _, cx| {
-                    ed.truenas_auto_start = !ed.truenas_auto_start;
+                    ed.nas_auto_start = !ed.nas_auto_start;
                     cx.notify();
                 })),
             )
@@ -7191,7 +7433,7 @@ impl ProfileEditor {
             .child(sheet)
     }
 
-    fn render_truenas_picker(&self, picker: &TrueNasPicker, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn render_nas_picker(&self, picker: &NasPicker, cx: &mut Context<Self>) -> Stateful<Div> {
         let t = theme();
         let muted = to_hsla(t.muted);
         let visible = picker.filtered_indices(cx);
@@ -7201,8 +7443,12 @@ impl ProfileEditor {
             .or_else(|| picker.first_compatible(&visible));
         let subtitle = match &picker.info {
             Some(i) if !i.hostname.is_empty() => format!(
-                "{}:{} · {} · TrueNAS {}",
-                picker.host, picker.port, i.hostname, i.version
+                "{}:{} · {} · {} {}",
+                picker.host,
+                picker.port,
+                i.hostname,
+                self.kind.label(),
+                i.version
             ),
             _ => format!("{}:{}", picker.host, picker.port),
         };
@@ -7217,7 +7463,7 @@ impl ProfileEditor {
                 .justify_center()
                 .text_size(px(13.))
                 .text_color(muted)
-                .child(tr!("Loading VMs, containers and apps from TrueNAS…"))
+                .child(self.nas().loading())
                 .into_any_element()
         } else if let Some(cert) = &picker.untrusted_cert {
             div()
@@ -7227,7 +7473,7 @@ impl ProfileEditor {
                 .child(self.cert_card(
                     "tn-trust-cert",
                     cert,
-                    |ed, window, cx| ed.trust_truenas_cert_and_retry(window, cx),
+                    |ed, window, cx| ed.trust_nas_cert_and_retry(window, cx),
                     cx,
                 ))
                 .into_any_element()
@@ -7251,7 +7497,7 @@ impl ProfileEditor {
                         .text_size(px(12.))
                         .text_color(muted)
                         .child(if picker.resources.is_empty() {
-                            tr!("No VMs, containers or apps on this server")
+                            self.nas().empty()
                         } else {
                             tr!("No matching machines")
                         }),
@@ -7283,8 +7529,8 @@ impl ProfileEditor {
                                 return;
                             }
                             if ev.click_count() >= 2 {
-                                ed.apply_truenas_resource(r_click.clone(), cx);
-                            } else if let Some(p) = &mut ed.truenas_picker {
+                                ed.apply_nas_resource(r_click.clone(), cx);
+                            } else if let Some(p) = &mut ed.nas_picker {
                                 p.selected = Some(idx);
                                 cx.notify();
                             }
@@ -7343,7 +7589,11 @@ impl ProfileEditor {
         let sheet = crate::ui::sheet_frame(540.)
             .id("truenas-picker-dialog")
             .child(picker_header(
-                tr!("What the TrueNAS server runs"),
+                if self.kind == KindTag::Unraid {
+                    tr!("What the Unraid server runs")
+                } else {
+                    tr!("What the TrueNAS server runs")
+                },
                 div()
                     .font_family(crate::theme::mono_font())
                     .text_size(px(11.))
@@ -7357,7 +7607,7 @@ impl ProfileEditor {
                     .child(
                         crate::ui::btn("tn-pk-cancel", tr!("Cancel"), crate::ui::ButtonKind::Ghost).on_click(
                             cx.listener(|ed, _, _, cx| {
-                                ed.truenas_picker = None;
+                                ed.nas_picker = None;
                                 cx.notify();
                             }),
                         ),
@@ -7367,7 +7617,7 @@ impl ProfileEditor {
                             .when(!can_select, crate::ui::disabled)
                             .on_click(cx.listener(move |ed, _, _, cx| {
                                 if can_select {
-                                    ed.confirm_truenas_picker(cx);
+                                    ed.confirm_nas_picker(cx);
                                 }
                             })),
                     ),
@@ -7386,7 +7636,7 @@ impl ProfileEditor {
                 MouseButton::Left,
                 cx.listener(|ed, _, _, cx| {
                     cx.stop_propagation();
-                    ed.truenas_picker = None;
+                    ed.nas_picker = None;
                     cx.notify();
                 }),
             )
@@ -7485,7 +7735,7 @@ impl Render for ProfileEditor {
                     crate::ui::ButtonKind::Ghost,
                 )
                 .tooltip(crate::ui::tooltip(
-                    if matches!(self.kind, KindTag::Proxmox | KindTag::TrueNas) {
+                    if matches!(self.kind, KindTag::Proxmox | KindTag::TrueNas | KindTag::Unraid) {
                         tr!("Check the route, the server's certificate and the sign-in to its API, without saving")
                     } else {
                         tr!("Check the route, the connection and what the server answers, without saving or signing in")
@@ -7545,10 +7795,10 @@ impl Render for ProfileEditor {
             .proxmox_picker
             .as_ref()
             .map(|picker| self.render_proxmox_picker(picker, cx));
-        let truenas_overlay = self
-            .truenas_picker
+        let nas_overlay = self
+            .nas_picker
             .as_ref()
-            .map(|picker| self.render_truenas_picker(picker, cx));
+            .map(|picker| self.render_nas_picker(picker, cx));
 
         let kind_menu = self.kind_menu.map(|pos| self.render_kind_menu(pos, window, cx));
 
@@ -7569,13 +7819,13 @@ impl Render for ProfileEditor {
                     }
                     return;
                 }
-                if ed.truenas_picker.is_some() {
+                if ed.nas_picker.is_some() {
                     if ev.keystroke.key == "escape" {
-                        ed.truenas_picker = None;
+                        ed.nas_picker = None;
                         cx.stop_propagation();
                         cx.notify();
                     } else if ev.keystroke.key == "enter" {
-                        ed.confirm_truenas_picker(cx);
+                        ed.confirm_nas_picker(cx);
                         cx.stop_propagation();
                     }
                     return;
@@ -7636,7 +7886,7 @@ impl Render for ProfileEditor {
             .on_action(cx.listener(|ed, _: &crate::workspace::CloseActive, window, cx| {
                 if ed.kind_menu.take().is_some()
                     || ed.proxmox_picker.take().is_some()
-                    || ed.truenas_picker.take().is_some()
+                    || ed.nas_picker.take().is_some()
                     || ed.folder_picker.take().is_some()
                 {
                     cx.notify();
@@ -7650,7 +7900,7 @@ impl Render for ProfileEditor {
             .children(picker_overlay)
             .children(theme_overlay)
             .children(proxmox_overlay)
-            .children(truenas_overlay)
+            .children(nas_overlay)
             .children(kind_menu)
     }
 }
@@ -7931,9 +8181,13 @@ fn server_of(kind: &ProfileKind) -> Option<KindTag> {
             ..
         } => Some(KindTag::Proxmox),
         ProfileKind::TrueNas {
-            mode: crate::truenas::TrueNasMode::Server,
+            mode: crate::nas::NasMode::Server,
             ..
         } => Some(KindTag::TrueNas),
+        ProfileKind::Unraid {
+            mode: crate::nas::NasMode::Server,
+            ..
+        } => Some(KindTag::Unraid),
         _ => None,
     }
 }
@@ -7948,6 +8202,9 @@ fn linked_to(kind: &ProfileKind) -> Option<(KindTag, &str)> {
         ProfileKind::TrueNas {
             server_id: Some(id), ..
         } => Some((KindTag::TrueNas, id.as_str())),
+        ProfileKind::Unraid {
+            server_id: Some(id), ..
+        } => Some((KindTag::Unraid, id.as_str())),
         _ => None,
     }
 }
@@ -8252,8 +8509,8 @@ mod tests {
     use crate::profiles::{KindTag, Profile, ProfileKind, SecretChanges, Store};
     use crate::proxy::{Proxy, ProxyKind};
 
-    /// A Proxmox cluster with two machines, a TrueNAS server with one, and a
-    /// machine with a host of its own.
+    /// A Proxmox cluster with two machines, a TrueNAS and an Unraid server
+    /// with one each, and a machine with a host of its own.
     fn servers() -> Store {
         toml::from_str(
             r#"
@@ -8304,6 +8561,22 @@ server_id = "nas"
 machine = "plex"
 
 [[profiles]]
+id = "tower"
+name = "Tower"
+type = "unraid"
+mode = "server"
+host = "tower.lan"
+
+[[profiles]]
+id = "docker"
+name = "Docker"
+type = "unraid"
+mode = "machine"
+server_id = "tower"
+resource = "container"
+machine = "nextcloud"
+
+[[profiles]]
 id = "own"
 name = "standalone"
 type = "proxmox"
@@ -8327,6 +8600,13 @@ vmid = 7
         let (pve, nas) = (saved(&s, "pve"), saved(&s, "nas"));
         assert_eq!(linked_machines(&s.profiles, &pve), 2);
         assert_eq!(linked_machines(&s.profiles, &nas), 1);
+        let tower = saved(&s, "tower");
+        assert_eq!(linked_machines(&s.profiles, &tower), 1);
+        let other_nas = Profile {
+            id: tower.id.clone(),
+            ..nas.clone()
+        };
+        assert!(save_refused(&s, Some(&tower), &other_nas).is_some());
         assert_eq!(linked_machines(&s.profiles, &saved(&s, "vm1")), 0);
         // Its name or its host may change.
         let mut renamed = pve.clone();

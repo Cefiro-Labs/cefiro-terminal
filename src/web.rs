@@ -1,5 +1,5 @@
 //! HTTPS and WebSocket plumbing shared by the web-API integrations (Proxmox
-//! VE and TrueNAS): TCP through a Cefiro Terminal gateway, TLS whose self-signed
+//! VE, TrueNAS and Unraid): TCP through a Cefiro Terminal gateway, TLS whose self-signed
 //! certificates are pinned Trust-On-First-Use per service and gateway in
 //! `~/.config/cefiro-terminal/<service>_known_hosts`, a minimal HTTP/1.1 Keep-Alive
 //! client and an RFC 6455 WebSocket client.
@@ -1075,7 +1075,9 @@ pub async fn http_request_keepalive<S: AsyncRead + AsyncWrite + Unpin>(
             req.push_str(&format!("{k}: {v}\r\n"));
         }
         if !body.is_empty() || method == "POST" {
-            req.push_str("Content-Type: application/x-www-form-urlencoded\r\n");
+            if !headers.iter().any(|(key, _)| key.eq_ignore_ascii_case("content-type")) {
+                req.push_str("Content-Type: application/x-www-form-urlencoded\r\n");
+            }
             req.push_str(&format!("Content-Length: {}\r\n", body.len()));
         }
         req.push_str("\r\n");

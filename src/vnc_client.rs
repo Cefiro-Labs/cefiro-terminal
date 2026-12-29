@@ -655,10 +655,50 @@ pub(crate) async fn run_rfb_stream<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + Sync + 'static,
 {
+    rfb(stream, password, false, o, tty, remote, input).await
+}
+
+/// A VM reached over SSH. Ask for its own password only when RFB requests one.
+pub(crate) async fn run_tunneled_rfb<S>(
+    stream: S,
+    o: &VncOptions,
+    tty: &Tty,
+    remote: &Arc<Remote>,
+    input: &flume::Receiver<Input>,
+) -> Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + Sync + 'static,
+{
+    rfb(stream, None, true, o, tty, remote, input).await
+}
+
+async fn rfb<S>(
+    stream: S,
+    password: Option<String>,
+    prompt: bool,
+    o: &VncOptions,
+    tty: &Tty,
+    remote: &Arc<Remote>,
+    input: &flume::Receiver<Input>,
+) -> Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + Sync + 'static,
+{
     let reduced = o.quality == VncQuality::Reduced;
     let mut connector = VncConnector::new(stream);
-    if let Some(pass) = password {
-        connector = connector.set_auth_method(async move { Ok(pass) });
+    let waiting = Arc::new(crate::ssh::UserWait::default());
+    if password.is_some() || prompt {
+        let t = tty.clone();
+        let wait = waiting.clone();
+        connector = connector.set_auth_method(async move {
+            if let Some(pass) = password {
+                return Ok(pass);
+            }
+            let _waiting = crate::ssh::UserWaitGuard::new(&wait);
+            t.read_line(tr!("VNC password: "), false)
+                .await
+                .map_err(|_| vnc::VncError::NoPassword)
+        });
     }
     connector = add_encodings(connector, o, reduced);
     let starting = connector
@@ -667,8 +707,8 @@ where
         .build()?
         .try_start();
     let started = tokio::select! {
-        r = tokio::time::timeout(Duration::from_secs(20), starting) => {
-            r.map_err(|_| anyhow!("{}", tr!("timed out in the VNC handshake")))?
+        r = crate::ssh::timeout_excluding_prompts(Duration::from_secs(20), &waiting, starting) => {
+            r.ok_or_else(|| anyhow!("{}", tr!("timed out in the VNC handshake")))?
         }
         _ = crate::remote::until_closed(input) => return Ok(()),
     };
@@ -1265,7 +1305,7 @@ fn handle_event(ev: VncEvent, remote: &Remote, allow_clipboard: bool, pf: Pixels
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::time::{Duration, Instant};
 
     use rustvncserver::VncServer;
@@ -1649,7 +1689,7 @@ mod tests {
     }
 
     /// Both without a password. Returns the encodings the client asked for.
-    async fn rfb_handshake(peer: &mut tokio::net::TcpStream, w: u16, h: u16) -> Vec<i32> {
+    pub(crate) async fn rfb_handshake(peer: &mut tokio::net::TcpStream, w: u16, h: u16) -> Vec<i32> {
         rfb_security(peer, None).await;
         rfb_init(peer, w, h).await;
         loop {

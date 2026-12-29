@@ -1,4 +1,4 @@
-//! Interactive TrueNAS server dashboard tab.
+//! Shared TrueNAS and Unraid server dashboard tabs.
 //!
 //! A header with the server (host name, version, uptime) and its system
 //! shell; filters by state, type (VMs, containers, apps) and text pinned
@@ -13,7 +13,8 @@
 //! events (`truenas::watch`) and reads again only what changed; it
 //! reconnects by itself and reconciles what it missed. Servers without
 //! events (older or restricted) are refreshed by hand. App containers also
-//! open their live log (read-only) in a pane.
+//! open their live log (read-only) in a pane. Unraid polls GraphQL and opens
+//! consoles through SSH, including the logs of individual Docker containers.
 //!
 //! A power action marks its row from the click until it has ended and the
 //! list has said how the machine is ([`BusyRows`]): the old state with live
@@ -32,23 +33,25 @@ use gpui::*;
 
 use crate::dashboard::{self, Asked, MORE_BTN, Outcome, Refresh, Row, Rows, UntrustedPrompt};
 use crate::menu::{Entry, context_menu_at};
+use crate::nas::{
+    AppContainer, ConsoleKind, Nas, NasMode, NasResource, NasTarget, PowerAction, ResolvedConsole, ResourceKind,
+    ServerSnapshot, TrueNasAuth,
+};
 use crate::profiles::{Profile, ProfileKind, Store, new_id};
 use crate::session::Link;
 use crate::text_input::{InputEvent, TextInput};
 use crate::theme::{theme, to_hsla};
-use crate::truenas::{
-    AppContainer, ConsoleKind, ListError, LiveCommand, LiveEvent, LiveState, PowerAction, ResolvedConsole,
-    ResourceKind, ServerSnapshot, TrueNasAuth, TrueNasMode, TrueNasResource, TrueNasTarget,
-};
+use crate::truenas::{LiveCommand, LiveEvent, LiveState};
 use crate::ui::ButtonKind;
 use crate::ui::OneLine;
+use crate::web::ListError;
 
-pub enum TrueNasViewEvent {
-    OpenMachine { target: Box<TrueNasTarget>, in_split: bool },
+pub enum NasViewEvent {
+    OpenMachine { target: Box<NasTarget>, in_split: bool },
     ProfilesChanged,
 }
 
-impl EventEmitter<TrueNasViewEvent> for TrueNasView {}
+impl EventEmitter<NasViewEvent> for NasView {}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StatusFilter {
@@ -58,9 +61,9 @@ enum StatusFilter {
 }
 
 /// What identifies a VM, container or app on the server.
-type Key = (crate::truenas::Api, ResourceKind, String);
+type Key = (crate::nas::Api, ResourceKind, String);
 
-fn key_of(res: &TrueNasResource) -> Key {
+fn key_of(res: &NasResource) -> Key {
     (res.api, res.kind, res.id.clone())
 }
 
@@ -181,13 +184,16 @@ enum LiveMsg {
     Event(LiveEvent),
 }
 
-pub struct TrueNasView {
+pub struct NasView {
     /// The window it is in, only to give the focus to its fields.
     window: AnyWindowHandle,
     /// The keyboard focus of the pane the dashboard fills: what the
     /// workspace focuses to give it the keyboard.
     pane: FocusHandle,
-    target: TrueNasTarget,
+    /// In a narrow Unraid split the status goes under the machine's name.
+    compact: bool,
+    nas: Nas,
+    target: NasTarget,
     link: Link,
     dashboard: Refresh,
     snapshot: Option<ServerSnapshot>,
@@ -220,7 +226,7 @@ pub struct TrueNasView {
 
 /// How a menu names a container of app `res`: its service, with its short
 /// id when two share it (or only the id).
-fn container_label(res: &TrueNasResource, c: &AppContainer) -> String {
+fn container_label(res: &NasResource, c: &AppContainer) -> String {
     let short_id: String = c.id.chars().take(12).collect();
     let duplicate = !c.service.is_empty() && res.containers.iter().filter(|x| x.service == c.service).count() > 1;
     if c.service.is_empty() {
@@ -243,9 +249,9 @@ fn kind_name(kind: ResourceKind) -> &'static str {
 }
 
 /// Second line of a row: type (and VM number), size, and what was found.
-fn machine_meta(res: &TrueNasResource) -> String {
+fn machine_meta(res: &NasResource) -> String {
     let mut parts = vec![match res.kind {
-        ResourceKind::Vm if res.api == crate::truenas::Api::Vm => format!("VM {}", res.id),
+        ResourceKind::Vm if res.api == crate::nas::Api::Vm => format!("VM {}", res.id),
         k => kind_name(k).to_string(),
     }];
     if let Some(c) = res.cpus {
@@ -274,11 +280,19 @@ fn busy_label(action: PowerAction, kind: ResourceKind) -> &'static str {
 }
 
 /// Name of a console of `res` in buttons and menus.
-fn console_label(res: &TrueNasResource, console: Option<ResolvedConsole>) -> &'static str {
+fn console_label(res: &NasResource, console: Option<ResolvedConsole>) -> &'static str {
     match (console, res.kind) {
         (Some(ResolvedConsole::Display(kind)), _) => kind.label(),
         (_, ResourceKind::Vm) => tr!("Serial"),
         _ => tr!("Shell"),
+    }
+}
+
+fn connect_label(res: &NasResource, console: Option<ResolvedConsole>) -> String {
+    if res.api == crate::nas::Api::Unraid && res.kind == ResourceKind::Vm {
+        tr!("Connect").to_owned()
+    } else {
+        tr!("Connect · {mode}", mode = console_label(res, console))
     }
 }
 
@@ -298,9 +312,9 @@ fn asks_for_secret(dashboard: &Refresh) -> bool {
 
 /// A menu action on machine `res` of the dashboard `view`.
 fn row_action(
-    view: &WeakEntity<TrueNasView>,
-    res: &TrueNasResource,
-    f: impl Fn(&mut TrueNasView, TrueNasResource, &mut Window, &mut Context<TrueNasView>) + 'static,
+    view: &WeakEntity<NasView>,
+    res: &NasResource,
+    f: impl Fn(&mut NasView, NasResource, &mut Window, &mut Context<NasView>) + 'static,
 ) -> impl Fn(&mut Window, &mut App) + 'static {
     let (view, res) = (view.clone(), res.clone());
     move |window, cx| {
@@ -308,7 +322,7 @@ fn row_action(
     }
 }
 
-impl TrueNasView {
+impl NasView {
     /// What the fields do, in the window the dashboard is in.
     fn bind_inputs(
         search: &Entity<TextInput>,
@@ -371,7 +385,8 @@ impl TrueNasView {
 
     /// `pane`: the focus of the pane the dashboard is shown in.
     pub fn new(
-        target: TrueNasTarget,
+        nas: Nas,
+        target: NasTarget,
         link: Link,
         pane: FocusHandle,
         window: &mut Window,
@@ -389,6 +404,8 @@ impl TrueNasView {
         let mut this = Self {
             window: window.window_handle(),
             pane,
+            compact: false,
+            nas,
             target,
             link,
             dashboard: Refresh::default(),
@@ -421,8 +438,19 @@ impl TrueNasView {
         self.saved.clear();
         let Ok(store) = Store::load() else { return };
         for p in &store.profiles {
-            if let ProfileKind::TrueNas {
-                mode: TrueNasMode::Machine,
+            if (self.nas == Nas::Unraid) != matches!(p.kind, ProfileKind::Unraid { .. }) {
+                continue;
+            }
+            if let ProfileKind::Unraid {
+                mode: NasMode::Machine,
+                server_id,
+                host,
+                resource,
+                machine,
+                ..
+            }
+            | ProfileKind::TrueNas {
+                mode: NasMode::Machine,
                 server_id,
                 host,
                 resource,
@@ -501,10 +529,19 @@ impl TrueNasView {
             return;
         };
         let Some(id) = self.keychain_target() else { return };
-        let (entry, server) = (id.clone(), self.target.server_id.clone());
-        let kept = cx
-            .background_executor()
-            .spawn(async move { crate::profiles::keep_server_secret(&entry, server.as_deref(), &secret) });
+        let (entry, target, nas) = (id.clone(), self.target.clone(), self.nas);
+        let kept = cx.background_executor().spawn(async move {
+            match nas {
+                Nas::TrueNas => crate::profiles::keep_server_secret(&entry, target.server_id.as_deref(), &secret),
+                Nas::Unraid => Store::edit_credentials(|store, changes| {
+                    if store.unraid_key_owner(&entry, &target).is_none() {
+                        return Err(tr!("Connections changed on disk. Reload and try again.").into());
+                    }
+                    changes.insert(entry.clone(), Some(secret));
+                    Ok(store.enable_save_password(&entry))
+                }),
+            }
+        });
         cx.spawn(async move |this, cx| {
             let kept = kept.await;
             let _ = this.update(cx, |v, cx| {
@@ -512,7 +549,7 @@ impl TrueNasView {
                     Ok(changed) => {
                         v.target.keychain_id = Some(id);
                         if changed {
-                            cx.emit(TrueNasViewEvent::ProfilesChanged);
+                            cx.emit(NasViewEvent::ProfilesChanged);
                         }
                     }
                     Err(e) => v.dashboard.error = Some(tr!("Couldn't save: {e}", e = e)),
@@ -521,11 +558,6 @@ impl TrueNasView {
             });
         })
         .detach();
-    }
-
-    /// The secret to sign in with: the one typed in this tab, else the Keychain's.
-    fn secret_source(&self) -> (Option<String>, Option<String>) {
-        (self.dashboard.session_secret.clone(), self.target.keychain_id.clone())
     }
 
     /// Read everything again: on the live connection when there is one,
@@ -543,7 +575,7 @@ impl TrueNasView {
     }
 
     /// Changes to what `api` lists arrive by themselves.
-    fn follows(&self, api: crate::truenas::Api) -> bool {
+    fn follows(&self, api: crate::nas::Api) -> bool {
         self.live.is_some() && self.live_state.as_ref().is_some_and(|s| s.follows(api))
     }
 
@@ -555,14 +587,12 @@ impl TrueNasView {
         self.live_state = Some(LiveState::Connecting);
         let (cmd_tx, cmd_rx) = flume::unbounded();
         self.live = Some(cmd_tx);
+        let nas = self.nas;
         let target = self.target.clone();
-        let (cached, keychain_id) = self.secret_source();
+        let cached = self.dashboard.session_secret.clone();
         let (tx, rx) = flume::unbounded();
         crate::ssh::runtime().spawn(async move {
-            let secret = match cached {
-                Some(s) if !s.is_empty() => s,
-                _ => crate::keychain::get_async(keychain_id).await.unwrap_or_default(),
-            };
+            let secret = nas.secret(&target, cached).await.unwrap_or_default();
             if secret.is_empty() {
                 let _ = tx.send(LiveMsg::NoSecret);
                 return;
@@ -576,7 +606,10 @@ impl TrueNasView {
                     }
                 }
             });
-            crate::truenas::watch(target, secret, etx, cmd_rx).await;
+            match nas {
+                Nas::TrueNas => crate::truenas::watch(target, secret, etx, cmd_rx).await,
+                Nas::Unraid => crate::unraid::watch(target, secret, etx, cmd_rx).await,
+            }
             let _ = forward.await;
         });
         // Not tied to a window: the tab may move to another one meanwhile.
@@ -780,7 +813,8 @@ impl TrueNasView {
         let Some(u) = self.dashboard.untrusted.take() else {
             return;
         };
-        if let Err(e) = crate::truenas::trust_host_fingerprint(
+        if let Err(e) = crate::web::trust_host_fingerprint(
+            self.nas.service(),
             self.target.gateway.as_ref(),
             &u.host,
             self.target.port,
@@ -795,21 +829,21 @@ impl TrueNasView {
 
     fn open_console(
         &mut self,
-        res: &TrueNasResource,
+        res: &NasResource,
         console: ConsoleKind,
         service: Option<&str>,
         in_split: bool,
         cx: &mut Context<Self>,
     ) {
         let machine = self.target.machine_target(res, console, service);
-        cx.emit(TrueNasViewEvent::OpenMachine {
+        cx.emit(NasViewEvent::OpenMachine {
             target: Box::new(machine),
             in_split,
         });
     }
 
     /// The live log of container `id` of app `res`, in a pane of its own.
-    fn open_logs(&mut self, res: &TrueNasResource, id: &str, in_split: bool, cx: &mut Context<Self>) {
+    fn open_logs(&mut self, res: &NasResource, id: &str, in_split: bool, cx: &mut Context<Self>) {
         let mut target = self.target.machine_target(res, ConsoleKind::Logs, Some(id));
         let what = res
             .containers
@@ -822,7 +856,7 @@ impl TrueNasView {
         } else {
             tr!("{app} logs", app = res.name)
         });
-        cx.emit(TrueNasViewEvent::OpenMachine {
+        cx.emit(NasViewEvent::OpenMachine {
             target: Box::new(target),
             in_split,
         });
@@ -834,13 +868,13 @@ impl TrueNasView {
             .as_ref()
             .map(|s| s.info.hostname.clone())
             .unwrap_or_default();
-        cx.emit(TrueNasViewEvent::OpenMachine {
-            target: Box::new(self.target.host_shell_target(&hostname)),
+        cx.emit(NasViewEvent::OpenMachine {
+            target: Box::new(self.target.host_shell_target(&hostname, self.nas)),
             in_split,
         });
     }
 
-    fn trigger_power(&mut self, res: TrueNasResource, action: PowerAction, auto_connect: bool, cx: &mut Context<Self>) {
+    fn trigger_power(&mut self, res: NasResource, action: PowerAction, auto_connect: bool, cx: &mut Context<Self>) {
         let key = key_of(&res);
         let Some(serial) = self.busy.start(key.clone(), action, &res.status) else {
             return;
@@ -848,26 +882,29 @@ impl TrueNasView {
         self.dashboard.error = None;
         cx.notify();
 
+        let nas = self.nas;
         let target = self.target.clone();
-        let (cached, keychain_id) = self.secret_source();
+        let cached = self.dashboard.session_secret.clone();
         let (tx, rx) = flume::bounded(1);
         let r = res.clone();
         crate::ssh::runtime().spawn(async move {
-            let secret = match cached {
-                Some(s) if !s.is_empty() => s,
-                _ => crate::keychain::get_async(keychain_id).await.unwrap_or_default(),
+            let secret = nas.secret(&target, cached).await.unwrap_or_default();
+            let act = match nas {
+                Nas::Unraid => crate::unraid::power_action(&target, &secret, &r, action).await,
+                Nas::TrueNas => {
+                    crate::truenas::power_action(
+                        &target.host,
+                        target.port,
+                        target.auth,
+                        &target.user,
+                        &secret,
+                        target.gateway.as_ref(),
+                        &r,
+                        action,
+                    )
+                    .await
+                }
             };
-            let act = crate::truenas::power_action(
-                &target.host,
-                target.port,
-                target.auth,
-                &target.user,
-                &secret,
-                target.gateway.as_ref(),
-                &r,
-                action,
-            )
-            .await;
             let _ = tx.send(act);
         });
 
@@ -947,15 +984,29 @@ impl TrueNasView {
 
     /// Stop (or shut down) or restart `res` once the user confirms it in an alert that
     /// names it (other actions run directly).
-    fn confirm_power(
-        &mut self,
-        res: TrueNasResource,
-        action: PowerAction,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn confirm_power(&mut self, res: NasResource, action: PowerAction, window: &mut Window, cx: &mut Context<Self>) {
         let kind = kind_name(res.kind);
         let (title, detail, confirm) = match action {
+            PowerAction::Stop if self.nas == Nas::Unraid && res.kind == ResourceKind::Vm => (
+                tr!("Shut down “{}”?", res.name),
+                tr!("Unraid may force the VM off if it doesn't shut down in time. Unsaved work may be lost.")
+                    .to_owned(),
+                tr!("Shut down"),
+            ),
+            PowerAction::Stop if self.nas == Nas::Unraid => (
+                tr!("Stop “{}”?", res.name),
+                tr!("Unraid will stop this Docker container and disconnect its open shells.").to_owned(),
+                tr!("Stop"),
+            ),
+            PowerAction::Restart if self.nas == Nas::Unraid => (
+                tr!("Restart “{}”?", res.name),
+                tr!(
+                    "Unraid will restart {kind} {name} and disconnect its open consoles.",
+                    kind = kind,
+                    name = res.name
+                ),
+                tr!("Restart"),
+            ),
             PowerAction::Stop if res.kind == ResourceKind::App => (
                 tr!("Stop “{}”?", res.name),
                 tr!(
@@ -1006,7 +1057,7 @@ impl TrueNasView {
         .detach();
     }
 
-    fn save_as_machine_profile(&mut self, res: &TrueNasResource, cx: &mut Context<Self>) {
+    fn save_as_machine_profile(&mut self, res: &NasResource, cx: &mut Context<Self>) {
         let key = (res.kind, res.name.clone());
         if !self.saving.insert(key.clone()) {
             return;
@@ -1021,28 +1072,53 @@ impl TrueNasView {
             login_script: Vec::new(),
             terminal: Default::default(),
             gateway: None,
-            kind: ProfileKind::TrueNas {
-                mode: TrueNasMode::Machine,
-                host: if linked.is_some() {
-                    String::new()
-                } else {
-                    self.target.host.clone()
-                },
-                port: self.target.port,
-                server_id: linked.clone(),
-                resource: res.kind,
-                machine: res.name.clone(),
-                service: String::new(),
-                console: ConsoleKind::Auto,
-                auto_start: false,
-                auth: self.target.auth,
-                user: if linked.is_some() {
-                    String::new()
-                } else {
-                    self.target.user.clone()
-                },
-                save_password: false,
-                vnc_options: self.target.vnc_options.clone(),
+            kind: if self.nas == Nas::Unraid {
+                ProfileKind::Unraid {
+                    mode: NasMode::Machine,
+                    host: if linked.is_some() {
+                        String::new()
+                    } else {
+                        self.target.host.clone()
+                    },
+                    port: self.target.port,
+                    server_id: linked.clone(),
+                    resource: res.kind,
+                    machine: res.name.clone(),
+                    console: ConsoleKind::Auto,
+                    auto_start: false,
+                    user: if linked.is_some() {
+                        String::new()
+                    } else {
+                        self.target.user.clone()
+                    },
+                    ssh_port: self.target.ssh_port,
+                    save_password: false,
+                    vnc_options: self.target.vnc_options.clone(),
+                }
+            } else {
+                ProfileKind::TrueNas {
+                    mode: NasMode::Machine,
+                    host: if linked.is_some() {
+                        String::new()
+                    } else {
+                        self.target.host.clone()
+                    },
+                    port: self.target.port,
+                    server_id: linked.clone(),
+                    resource: res.kind,
+                    machine: res.name.clone(),
+                    service: String::new(),
+                    console: ConsoleKind::Auto,
+                    auto_start: false,
+                    auth: self.target.auth,
+                    user: if linked.is_some() {
+                        String::new()
+                    } else {
+                        self.target.user.clone()
+                    },
+                    save_password: false,
+                    vnc_options: self.target.vnc_options.clone(),
+                }
             },
         };
         // Off the UI thread: writing the profiles may wait for the Keychain.
@@ -1055,7 +1131,7 @@ impl TrueNasView {
                 v.saving.remove(&key);
                 match saved {
                     Ok(()) => {
-                        cx.emit(TrueNasViewEvent::ProfilesChanged);
+                        cx.emit(NasViewEvent::ProfilesChanged);
                         v.show_notice(tr!("Saved as connection “{}”", key.1), cx);
                         v.saved.insert(key);
                     }
@@ -1069,7 +1145,7 @@ impl TrueNasView {
 
     /// One machine: name, console badge, type and size; state; its one
     /// visible action; and the ⋯ menu with everything else.
-    fn render_row(&self, res: &TrueNasResource, cx: &mut Context<Self>) -> AnyElement {
+    fn render_row(&self, res: &NasResource, cx: &mut Context<Self>) -> AnyElement {
         let t = theme();
         let muted = to_hsla(t.muted);
         let key = key_of(res);
@@ -1077,6 +1153,7 @@ impl TrueNasView {
         let running = res.running();
         let paused = res.paused();
         let moving = res.transitioning();
+        let unknown = res.status == "unknown" && self.nas == Nas::Unraid;
         let probe = res.probe();
         let compat = probe.compatible;
         let menu_here = self.menu.as_ref().is_some_and(|m| m.key == key);
@@ -1090,6 +1167,7 @@ impl TrueNasView {
             None if res.status == "crashed" || res.status == "error" => {
                 (Some(to_hsla(t.ansi[1])), tr!("Crashed").into())
             }
+            None if unknown => (None, tr!("Unknown").into()),
             None if moving => (Some(to_hsla(t.ansi[3])), res.transition_label().unwrap_or("…").into()),
             None => (None, tr!("Stopped").into()),
         };
@@ -1098,7 +1176,9 @@ impl TrueNasView {
 
         // The one visible action; inert while a power action runs.
         let inert = busy.is_some() || moving;
-        let action: AnyElement = if !compat {
+        let action: AnyElement = if self.nas == Nas::Unraid && !running && !paused && res.status != "stopped" {
+            div().into_any_element()
+        } else if !compat {
             div()
                 .id(id("na"))
                 .text_size(px(12.))
@@ -1109,8 +1189,15 @@ impl TrueNasView {
                 })
                 .into_any_element()
         } else if running {
-            let mode = console_label(res, probe.consoles.first().copied());
-            let b = crate::ui::btn(id("con"), tr!("Connect · {mode}", mode = mode), ButtonKind::Secondary);
+            let b = crate::ui::btn(
+                id("con"),
+                if self.compact {
+                    tr!("Connect").to_owned()
+                } else {
+                    connect_label(res, probe.consoles.first().copied())
+                },
+                ButtonKind::Secondary,
+            );
             if inert {
                 crate::ui::disabled(b).into_any_element()
             } else {
@@ -1159,39 +1246,51 @@ impl TrueNasView {
                 .into_any_element()
         };
 
-        dashboard::machine(id("row"), menu_here)
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
-                    cx.stop_propagation();
-                    v.menu = Some(RowMenu {
-                        key: key.clone(),
-                        position: ev.position,
-                        corner: Corner::TopLeft,
-                    });
-                    cx.notify();
-                }),
+        let row = dashboard::machine(id("row"), menu_here).on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                v.menu = Some(RowMenu {
+                    key: key.clone(),
+                    position: ev.position,
+                    corner: Corner::TopLeft,
+                });
+                cx.notify();
+            }),
+        );
+        let status = dashboard::machine_state(id("state"), dot, state);
+        let row = if self.compact {
+            row.child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .one_line(res.name.clone())
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::MEDIUM),
+                    )
+                    .child(status.w_full().tooltip(crate::ui::tooltip(machine_meta(res)))),
             )
-            .child(dashboard::machine_name(
+            .child(action)
+        } else {
+            row.child(dashboard::machine_name(
                 res.name.clone(),
                 crate::ui::badge(t, probe.badge, tone),
                 machine_meta(res),
                 compat,
             ))
-            .child(dashboard::machine_state(id("state"), dot, state))
+            .child(status)
             .child(dashboard::machine_action(action))
-            .child(more)
-            .into_any_element()
+        };
+        row.child(more).into_any_element()
     }
 
     /// The ⋯ / right-click menu of `res`: every action on it.
-    fn render_menu(
-        &self,
-        res: &TrueNasResource,
-        menu: &RowMenu,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn render_menu(&self, res: &NasResource, menu: &RowMenu, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let busy = self.busy.contains(&menu.key) || res.transitioning();
         let running = res.running();
         let paused = res.paused();
@@ -1210,10 +1309,9 @@ impl TrueNasView {
         let mut items = vec![Entry::label(format!("{} · {}", res.name, kind_name(res.kind)))];
         if running && probe.compatible {
             let primary = probe.consoles.first().copied();
-            let mode = console_label(res, primary);
             items.push(
                 Entry::item(
-                    tr!("Connect · {mode}", mode = mode),
+                    connect_label(res, primary),
                     row_action(&view, res, |v, r, _, cx| {
                         v.open_console(&r, ConsoleKind::Auto, None, false, cx)
                     }),
@@ -1231,7 +1329,8 @@ impl TrueNasView {
                 .icon("split")
                 .enabled(!busy),
             );
-            for sec in probe.consoles.iter().skip(1).copied() {
+            let skip = usize::from(self.nas != Nas::Unraid || res.kind != ResourceKind::Vm);
+            for sec in probe.consoles.iter().skip(skip).copied() {
                 let label = console_label(res, Some(sec));
                 items.push(
                     Entry::item(
@@ -1305,7 +1404,17 @@ impl TrueNasView {
                 );
             }
         }
-        if !running {
+        if self.nas == Nas::Unraid && res.kind == ResourceKind::Container {
+            items.push(
+                Entry::item(
+                    tr!("Logs"),
+                    row_action(&view, res, |v, r, _, cx| v.open_logs(&r, &r.id, false, cx)),
+                )
+                .icon("scan-text")
+                .enabled(!busy),
+            );
+        }
+        if !running && (self.nas != Nas::Unraid || paused || res.status == "stopped") {
             let act = if paused {
                 PowerAction::Resume
             } else {
@@ -1360,7 +1469,8 @@ impl TrueNasView {
                 .icon("refresh")
                 .enabled(!busy),
                 Entry::item(
-                    if res.kind == ResourceKind::App {
+                    if res.kind == ResourceKind::App || (self.nas == Nas::Unraid && res.kind == ResourceKind::Container)
+                    {
                         tr!("Stop…")
                     } else {
                         tr!("Shut down…")
@@ -1376,19 +1486,21 @@ impl TrueNasView {
     }
 }
 
-impl Render for TrueNasView {
+impl Render for NasView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme();
 
+        let product = self.nas.service().name;
+        let unraid = self.nas == Nas::Unraid;
         // Header: the server once it answered (or the target before).
         let (about, dot) = match &self.snapshot {
             Some(snap) => {
                 let i = &snap.info;
                 let mut parts = Vec::new();
                 parts.push(if i.version.is_empty() {
-                    "TrueNAS".to_string()
+                    product.to_string()
                 } else {
-                    format!("TrueNAS {}", i.version)
+                    format!("{product} {}", i.version)
                 });
                 if !i.hostname.is_empty() {
                     parts.push(i.hostname.clone());
@@ -1405,18 +1517,23 @@ impl Render for TrueNasView {
                 (parts, Some(to_hsla(t.ansi[2])))
             }
             None if self.dashboard.loading => (vec![tr!("Connecting…").to_string()], Some(to_hsla(t.ansi[3]))),
-            None => (vec!["TrueNAS".to_string()], None),
+            None => (vec![product.to_string()], None),
         };
         let mut facts: Vec<Div> = about.into_iter().map(|f| div().one_line(f)).collect();
         let address = crate::web::host_header(&self.target.host, self.target.port);
         facts.push(dashboard::mono_fact(format!("https://{address}")));
         let user = self.target.user.trim();
-        if !user.is_empty() {
+        if !user.is_empty() && !unraid {
             facts.push(dashboard::mono_fact(user.to_string()));
         }
         let connected = self.snapshot.is_some();
         // Whether the list follows the server by itself.
         let live_badge: Option<(Option<Hsla>, String, String)> = match &self.live_state {
+            _ if unraid && self.live.is_some() && connected => Some((
+                Some(to_hsla(t.ansi[2])),
+                tr!("Every 30 s").into(),
+                tr!("Refreshes the Unraid inventory every 30 seconds.").into(),
+            )),
             Some(LiveState::Live { manual }) if self.live.is_some() && connected => Some((
                 Some(to_hsla(t.ansi[2])),
                 tr!("Live").into(),
@@ -1455,7 +1572,7 @@ impl Render for TrueNasView {
             )
         });
 
-        let live = live_badge.map(|(dot, text, tip)| {
+        let live = live_badge.filter(|_| !self.compact).map(|(dot, text, tip)| {
             div()
                 .id("tn-live")
                 .flex_none()
@@ -1485,19 +1602,26 @@ impl Render for TrueNasView {
             None => refresh.when(loading, crate::ui::disabled),
         };
         let buttons = div().child(refresh).when(connected, |d| {
-            d.child(
+            let shell = if self.compact {
+                crate::ui::icon_btn("tn-host-shell", "terminal", MORE_BTN, false)
+            } else {
                 crate::ui::btn_icon("tn-host-shell", "terminal", tr!("System shell"), ButtonKind::Secondary)
-                    .tooltip(crate::ui::tooltip(tr!(
-                        "Shell on the TrueNAS server · ⌥-click opens it in a split"
-                    )))
+            };
+            d.child(
+                shell
+                    .tooltip(crate::ui::tooltip(if unraid {
+                        tr!("SSH shell on Unraid · ⌥-click opens it in a split")
+                    } else {
+                        tr!("Shell on the TrueNAS server · ⌥-click opens it in a split")
+                    }))
                     .on_click(cx.listener(|v, ev: &ClickEvent, _, cx| {
                         v.open_host_shell(ev.modifiers().alt, cx);
                     })),
             )
         });
         let header = dashboard::header(
-            "truenas",
-            self.target.label(),
+            if unraid { "unraid" } else { "truenas" },
+            self.target.label(self.nas),
             live,
             dashboard::facts(dot, facts),
             buttons,
@@ -1521,7 +1645,11 @@ impl Render for TrueNasView {
         let body: AnyElement = if let Some(u) = &self.dashboard.untrusted {
             dashboard::certificate_prompt(
                 u,
-                if u.changed {
+                if unraid && u.changed {
+                    tr!("The Unraid server certificate has changed")
+                } else if unraid {
+                    tr!("Untrusted Unraid certificate")
+                } else if u.changed {
                     tr!("The TrueNAS server certificate has changed")
                 } else {
                     tr!("Untrusted TrueNAS certificate")
@@ -1540,7 +1668,11 @@ impl Render for TrueNasView {
             dashboard::centered()
                 .child(
                     dashboard::prompt_card(440.)
-                        .child(dashboard::prompt_title(tr!("Sign in to TrueNAS")))
+                        .child(dashboard::prompt_title(if unraid {
+                            tr!("Sign in to Unraid")
+                        } else {
+                            tr!("Sign in to TrueNAS")
+                        }))
                         .child(crate::ui::field(label, self.secret_input.clone()))
                         .when(can_save, |d| {
                             d.child(
@@ -1566,18 +1698,18 @@ impl Render for TrueNasView {
         } else if self.snapshot.is_none() && loading {
             dashboard::centered()
                 .text_color(to_hsla(t.muted))
-                .child(tr!("Loading VMs, containers and apps from TrueNAS…"))
+                .child(self.nas.loading())
                 .into_any_element()
         } else if let Some(snap) = &self.snapshot {
             let query = self.search.read(cx).text().trim().to_ascii_lowercase();
             let all = &snap.resources;
             let count = |k: ResourceKind| all.iter().filter(|r| r.kind == k).count();
-            let in_kind = |r: &&TrueNasResource| self.kind_filter.is_none_or(|k| r.kind == k);
+            let in_kind = |r: &&NasResource| self.kind_filter.is_none_or(|k| r.kind == k);
             let running_count = all.iter().filter(in_kind).filter(|r| r.running()).count();
             let kind_total = all.iter().filter(in_kind).count();
             let stopped_count = kind_total - running_count;
 
-            let matches = |r: &TrueNasResource| -> bool {
+            let matches = |r: &NasResource| -> bool {
                 if !in_kind(&r) {
                     return false;
                 }
@@ -1623,7 +1755,7 @@ impl Render for TrueNasView {
             }
             if rows.is_empty() {
                 rows.push(Row::Empty(if all.is_empty() {
-                    tr!("No VMs, containers or apps on this server")
+                    self.nas.empty()
                 } else {
                     tr!("No matching machines")
                 }));
@@ -1718,7 +1850,11 @@ impl Render for TrueNasView {
                 .into_any_element()
         } else {
             dashboard::no_answer(
-                tr!("Couldn't connect to TrueNAS."),
+                if unraid {
+                    tr!("Couldn't connect to Unraid.")
+                } else {
+                    tr!("Couldn't connect to TrueNAS.")
+                },
                 // When the saved key or password is the problem.
                 crate::ui::btn("tn-sign-in-again", tr!("Sign in again"), ButtonKind::Secondary).on_click(cx.listener(
                     |v, _, _, cx| {
@@ -1740,8 +1876,27 @@ impl Render for TrueNasView {
 
         // No background of its own: like a terminal, the pane shows the
         // window's (theme, opacity, animated gradient).
+        let compact = self.compact;
+        let view = cx.entity().downgrade();
         div()
-            .id("truenas-dashboard")
+            .when(unraid, |d| {
+                d.on_children_prepainted(move |children, window, _| {
+                    // Use the pane's width, not the window's. Only crossing
+                    // the threshold requires an extra frame.
+                    let Some(header) = children.first() else { return };
+                    let narrow = header.size.width < px(580.);
+                    if narrow != compact {
+                        let view = view.clone();
+                        window.on_next_frame(move |_, cx| {
+                            let _ = view.update(cx, |v, cx| {
+                                v.compact = narrow;
+                                cx.notify();
+                            });
+                        });
+                    }
+                })
+            })
+            .id("nas-dashboard")
             .relative()
             .size_full()
             .flex()
@@ -1762,7 +1917,7 @@ impl Render for TrueNasView {
 mod tests {
     use super::{BusyRows, Key, asks_for_secret, machine_meta};
     use crate::dashboard::{Refresh, UntrustedPrompt};
-    use crate::truenas::{Api, PowerAction, ResourceKind, TrueNasResource};
+    use crate::nas::{Api, NasResource, PowerAction, ResourceKind};
 
     fn vm_key(id: &str) -> Key {
         (Api::Vm, ResourceKind::Vm, id.into())
@@ -1859,7 +2014,7 @@ mod tests {
 
     #[test]
     fn meta_line() {
-        let vm = TrueNasResource {
+        let vm = NasResource {
             kind: ResourceKind::Vm,
             id: "3".into(),
             name: "web".into(),

@@ -2,6 +2,7 @@
 //! echoes input and an SFTP subsystem. Exercises Cefiro Terminal's connect flow through
 //! the terminal: host-key prompt, known_hosts, password prompt, certificates, ssh-agent, PTY and SFTP,
 //! and several tabs sharing one connection (one sign-in with a second factor, a PTY each).
+//! Unraid uses the same server to exercise Docker and libvirt over SSH.
 //! Also what goes wrong: sign-ins in several steps, pastes and forwards that
 //! stall, no free descriptors, and reconnecting until the server is back.
 
@@ -21,6 +22,8 @@ use crate::ssh::{SshTarget, connect_session, runtime};
 
 #[derive(Clone, Default)]
 struct Srv {
+    /// Display URIs returned by virsh on the SSH host.
+    displays: Option<String>,
     user_ca: Option<russh::keys::PublicKey>,
     channels: Arc<Mutex<HashMap<ChannelId, Channel<Msg>>>>,
     pty: Arc<std::sync::Mutex<Option<(u32, u32)>>>,
@@ -208,7 +211,25 @@ impl russh::server::Handler for Srv {
         Ok(())
     }
 
+    async fn exec_request(&mut self, channel: ChannelId, data: &[u8], s: &mut SrvSession) -> Result<(), Self::Error> {
+        s.channel_success(channel)?;
+        if data.starts_with(b"virsh domdisplay ") && data.ends_with(b" --all") {
+            if let Some(uris) = &self.displays {
+                s.data(channel, uris.as_bytes().to_vec())?;
+            }
+            s.exit_status_request(channel, u32::from(self.displays.is_none()))?;
+            s.eof(channel)?;
+            s.close(channel)?;
+        } else {
+            self.shells.lock().unwrap().insert(channel);
+            s.data(channel, data.to_vec())?;
+            s.data(channel, b"\r\n$ ".to_vec())?;
+        }
+        Ok(())
+    }
+
     async fn shell_request(&mut self, channel: ChannelId, s: &mut SrvSession) -> Result<(), Self::Error> {
+        s.channel_success(channel)?;
         self.shells.lock().unwrap().insert(channel);
         s.data(channel, b"bienvenido\r\n$ ".to_vec())?;
         Ok(())
@@ -551,6 +572,170 @@ fn serve_with(srv: Srv, config: russh::server::Config) -> u16 {
         }
     });
     port
+}
+
+#[test]
+fn unraid_consoles_use_separate_ssh_auth_and_the_selected_id() {
+    use crate::nas::{self, ConsoleKind, Nas, NasTarget, ResourceKind};
+    if !isolated_home("unraid") {
+        return;
+    }
+    let server = Srv::default();
+    let sizes = server.sizes.clone();
+    let ssh_port = serve(server, keygen(&home_dir().join("hostkey")));
+    let mut t = NasTarget {
+        host: "127.0.0.1".into(),
+        user: "tester".into(),
+        ssh_port,
+        resource: ResourceKind::Host,
+        keychain_id: Some("unraid".into()),
+        ..Default::default()
+    };
+    crate::keychain::set("unraid", "only-for-graphql");
+    let open = |t: &NasTarget| nas::connect_session_with_snapshot(Nas::Unraid, t.clone(), None);
+    let login = |s: &Session| {
+        wait_for(s, "password:");
+        assert!(!screen(s).contains("Permission denied"));
+        s.write(b"secret\r".to_vec());
+    };
+    let mut shell = open(&t);
+    wait_for(&shell, "(yes/no)");
+    shell.write(b"yes\r".to_vec());
+    login(&shell);
+    wait_for(&shell, "bienvenido");
+    shell.resize(crate::session::GridSize { cols: 122, rows: 30 }, 8, 16);
+    shell.write(b"echo-host\r".to_vec());
+    wait_for(&shell, "echo-host");
+    let start = Instant::now();
+    while !sizes.lock().unwrap().values().any(|&s| s == (122, 30)) {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    t.resource = ResourceKind::Container;
+    t.resource_id = Some(format!("tower:{}", "a".repeat(64)));
+    t.machine = "this-is-not-a-command".into();
+    let ct = open(&t);
+    login(&ct);
+    wait_for(&ct, "docker exec -it aaaaaaaa");
+    ct.write(b"echo-docker\r".to_vec());
+    wait_for(&ct, "echo-docker");
+    assert!(!screen(&ct).contains(&t.machine));
+    t.console = ConsoleKind::Logs;
+    let logs = open(&t);
+    login(&logs);
+    wait_for(&logs, "docker logs --tail 500 --follow aaaaaaaa");
+    logs.write(b"must-not-be-sent\r".to_vec());
+    t.resource = ResourceKind::Vm;
+    t.resource_id = Some("lab:18ff9d02-d1c5-4928-86f3-fd493099c141".into());
+    t.console = ConsoleKind::Auto;
+    let vm = open(&t);
+    login(&vm);
+    wait_for(&vm, "virsh console 18ff9d02-d1c5-4928-86f3-fd493099c141");
+    assert!(!screen(&logs).contains("must-not-be-sent"));
+    assert_eq!(crate::keychain::get("unraid").as_deref(), Some("only-for-graphql"));
+}
+
+#[test]
+fn unraid_vm_vnc_tunnel() {
+    use crate::nas::{self, Nas, NasTarget};
+    if !isolated_home("unraid-vnc") {
+        return;
+    }
+    let listener = runtime()
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
+    let display = listener.local_addr().unwrap().port() - 5900;
+    let ssh_port = serve(
+        Srv {
+            displays: Some(format!("vnc://localhost:{display}\nspice://localhost:1\n")),
+            ..Default::default()
+        },
+        keygen(&home_dir().join("hostkey")),
+    );
+    let t = NasTarget {
+        host: "127.0.0.1".into(),
+        user: "tester".into(),
+        ssh_port,
+        resource_id: Some("12345678-4321-1234-1234-123456789abc".into()),
+        ..Default::default()
+    };
+    let s = nas::connect_session_with_snapshot(Nas::Unraid, t, None);
+    wait_for(&s, "(yes/no)");
+    s.write(b"yes\r".to_vec());
+    wait_for(&s, "password:");
+    s.write(b"secret\r".to_vec());
+    runtime().block_on(async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (mut peer, _) = listener.accept().await.unwrap();
+            crate::vnc_client::tests::rfb_handshake(&mut peer, 100, 80).await;
+            let remote = s.remote.as_ref().unwrap();
+            while !remote.is_active() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(matches!(
+                &*remote.encryption.lock().unwrap(),
+                crate::remote::Encryption::EndToEnd(_)
+            ));
+        })
+        .await
+        .unwrap();
+    });
+}
+
+#[test]
+fn unraid_vm_spice_tunnel() {
+    use crate::nas::{self, Nas, NasTarget};
+    if !isolated_home("unraid-spice") {
+        return;
+    }
+    let listener = runtime()
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let ssh_port = serve(
+        Srv {
+            displays: Some(format!("spice://127.0.0.1:{port}\n")),
+            ..Default::default()
+        },
+        keygen(&home_dir().join("hostkey")),
+    );
+    let t = NasTarget {
+        host: "127.0.0.1".into(),
+        user: "tester".into(),
+        ssh_port,
+        machine: "Studio".into(),
+        resource_id: Some("12345678-4321-1234-1234-123456789abc".into()),
+        ..Default::default()
+    };
+    let s = nas::connect_session_with_snapshot(Nas::Unraid, t, None);
+    wait_for(&s, "(yes/no)");
+    s.write(b"yes\r".to_vec());
+    wait_for(&s, "password:");
+    s.write(b"secret\r".to_vec());
+    runtime().block_on(async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (mut peer, _) = listener.accept().await.unwrap();
+            crate::spice::testing::serve(&mut peer, true, |_| ()).await.unwrap();
+            drop(peer);
+            wait_for(&s, "SPICE password");
+            s.write(b"display-only\r".to_vec());
+            let mut channels = tokio::task::JoinSet::new();
+            for _ in 0..4 {
+                let (peer, _) = listener.accept().await.unwrap();
+                channels.spawn(crate::spice::testing::serve(peer, false, |_| ()));
+            }
+            let remote = s.remote.as_ref().unwrap();
+            while !remote.is_active() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(matches!(
+                &*remote.encryption.lock().unwrap(),
+                crate::remote::Encryption::EndToEnd(_)
+            ));
+        })
+        .await
+        .unwrap();
+    });
 }
 
 /// A new key pair in `path`, without a passphrase.
