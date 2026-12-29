@@ -669,6 +669,13 @@ mod tests {
     /// Serve one GraphQL reply per request and record the actual wire data.
     /// A null reply drops the connection before sending the response.
     async fn serve(replies: Vec<Value>) -> (NasTarget, tokio::task::JoinHandle<Vec<Value>>) {
+        serve_with_status("HTTP/1.1 200 OK\r\nConnection: close", replies).await
+    }
+
+    async fn serve_with_status(
+        status: &'static str,
+        replies: Vec<Value>,
+    ) -> (NasTarget, tokio::task::JoinHandle<Vec<Value>>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let target = NasTarget {
             host: "unraid.test".into(),
@@ -705,7 +712,7 @@ mod tests {
                 if !reply.is_null() {
                     let body = reply.to_string();
                     let response = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        "{status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
                         body.len()
                     );
                     socket.write_all(response.as_bytes()).await.unwrap();
@@ -714,6 +721,25 @@ mod tests {
             requests
         });
         (target, task)
+    }
+
+    #[test]
+    fn unraid_inventory_reopens_http_10_connections() {
+        ssh::runtime().block_on(async {
+            let (t, requests) = serve_with_status(
+                "HTTP/1.0 200 OK",
+                vec![
+                    json!({"data":{"vms":{"domains":[]}}}),
+                    json!({"data":{"docker":{"containers":[]}}}),
+                    json!({"data":{"vars":{"name":"Tower"}}}),
+                ],
+            )
+            .await;
+            let snap = discover(&t, "test-key").await.unwrap();
+            assert!(snap.unavailable.is_empty(), "{:?}", snap.unavailable);
+            assert_eq!(snap.info.hostname, "Tower");
+            assert_eq!(requests.await.unwrap().len(), 3);
+        });
     }
 
     #[test]
