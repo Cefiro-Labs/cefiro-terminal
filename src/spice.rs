@@ -29,7 +29,8 @@ use std::time::Duration;
 use anyhow::{Result, anyhow};
 use tokio::time::Instant;
 
-use crate::remote::keyboard::{TextStroke, mac_layout, rdp_stroke, text_strokes};
+use crate::remote::keyboard::{TextStroke, rdp_stroke, text_strokes};
+use crate::remote::typing::{Typing, goes_after_text, next_input, until};
 use crate::remote::{Input, Mod, Remote, mod_scancode};
 use crate::ssh::Tty;
 use crate::vnc_client::{VncOptions, resize_target, set_clipboard};
@@ -67,8 +68,6 @@ mod msg {
 const MAIN_CAPS: u32 = 1 << 2;
 /// Pieces the agent takes before giving out more, if it doesn't say.
 const AGENT_TOKENS: u32 = 10;
-/// Longest text typed at once.
-const MAX_TYPED: usize = 10_000;
 /// Between saying that there is something new to paste and pressing the
 /// keys that paste it: they go apart, and the keys are faster.
 const OFFER_FIRST: Duration = Duration::from_millis(150);
@@ -268,45 +267,6 @@ impl Mouse {
     }
 }
 
-/// Text on its way to the guest, a character at a time so that its keyboard
-/// keeps up.
-#[derive(Default)]
-struct Typing {
-    left: VecDeque<char>,
-    next: Option<Instant>,
-}
-
-impl Typing {
-    fn start(&mut self, text: &str, remote: &Remote) {
-        self.left.extend(text.chars().take(MAX_TYPED));
-        if !self.left.is_empty() && self.next.is_none() {
-            self.next = Some(Instant::now() + Duration::from_millis(15));
-            remote.typing_paste.store(true, Ordering::Release);
-            remote.wake_view();
-        }
-    }
-
-    fn stop(&mut self, remote: &Remote) {
-        self.left.clear();
-        if self.next.take().is_some() || remote.typing_paste.load(Ordering::Acquire) {
-            remote.typing_paste.store(false, Ordering::Release);
-            remote.wake_view();
-        }
-    }
-
-    fn step(&mut self, keyboard: &Keyboard, layout: u32, windows: bool, remote: &Remote) {
-        let Some(c) = self.left.pop_front() else {
-            return self.stop(remote);
-        };
-        keyboard.write(&text_strokes(c, layout, windows));
-        let gap = if c == '\n' { 25 } else { 10 };
-        self.next = Some(Instant::now() + Duration::from_millis(gap));
-        if self.left.is_empty() {
-            self.stop(remote);
-        }
-    }
-}
-
 /// The clipboards, as far as this session knows.
 #[derive(Default)]
 struct Clipboards {
@@ -385,8 +345,6 @@ struct Start {
     agent: Option<u32>,
 }
 
-/// The Windows layout of a US keyboard.
-const US: u32 = 0x0409;
 /// The mouse mode that takes positions.
 const ABSOLUTE: u16 = 2;
 
@@ -515,11 +473,6 @@ pub async fn show(
     if let Some(tokens) = started.agent {
         agent.connect(tokens);
     }
-    // The likeliest for a Mac whose layout Windows doesn't have: US.
-    let layout = || {
-        let l = [o.keyboard_layout, mac_layout(), US];
-        l.into_iter().find(|l| *l != 0).unwrap_or(US)
-    };
     let view_only = || remote.view_only.load(Ordering::Acquire);
     let (to_guest, to_mac) = (o.clipboard.to_remote(), o.clipboard.to_local());
     // Input waits here for a clipboard offer to arrive first,
@@ -574,9 +527,12 @@ pub async fn show(
             }
             _ = until(typing.next), if typing.next.is_some() => {
                 if view_only() {
+                    waiting.clear();
                     typing.stop(remote);
                 } else {
-                    typing.step(&keyboard, layout(), agent.windows, remote);
+                    let (_, strokes) = typing.current();
+                    keyboard.write(strokes);
+                    typing.advance(remote);
                 }
             }
             _ = until(hold), if hold.is_some() => hold = None,
@@ -607,7 +563,7 @@ pub async fn show(
                         typing.stop(remote);
                     }
                     Input::Key { key, code, down } => {
-                        if let Some(s) = rdp_stroke(&key, code, layout()) {
+                        if let Some(s) = rdp_stroke(&key, code, o.vm_layout()) {
                             match s.shift.filter(|_| down) {
                                 Some(shift) => keyboard.with_shift(shift, |k| k.key(s.code, true)),
                                 None => keyboard.key(s.code, down),
@@ -615,21 +571,15 @@ pub async fn show(
                         }
                     }
                     Input::Modifier { which, down } => keyboard.modifier(which, down),
-                    Input::Text(t) => {
-                        let t = t.replace("\r\n", "\n").replace('\r', "\n");
-                        // What is typed goes at once.
-                        if t.chars().count() <= 4 {
-                            for c in t.chars() {
-                                keyboard.write(&text_strokes(c, layout(), agent.windows));
-                            }
-                        } else {
-                            keyboard.release_modifiers();
-                            typing.start(&t, remote);
+                    Input::Text(t) if t.chars().count() <= 4 => {
+                        for c in t.replace("\r\n", "\n").chars() {
+                            keyboard.write(&text_strokes(c, o.vm_layout(), agent.windows));
                         }
                     }
-                    Input::TypeText(t) => {
-                        keyboard.release_modifiers();
-                        typing.start(&t.replace("\r\n", "\n").replace('\r', "\n"), remote);
+                    Input::Text(t) | Input::TypeText(t) => {
+                        if typing.start(&t, Some((o.vm_layout(), agent.windows)), remote) {
+                            keyboard.release_modifiers();
+                        }
                     }
                     Input::CancelType => {
                         waiting.clear();
@@ -655,39 +605,6 @@ pub async fn show(
     drop(stop_drawing);
     channels.shutdown().await;
     result
-}
-
-/// The next thing the user does, first what waited for the text being typed;
-/// `None` once the pane is gone.
-async fn next_input(waiting: &mut VecDeque<Input>, typing: bool, input: &flume::Receiver<Input>) -> Option<Input> {
-    if !typing && let Some(i) = waiting.pop_front() {
-        return Some(i);
-    }
-    input.recv_async().await.ok()
-}
-
-/// Whether `i` has to wait for the text being typed: a Return would cut it
-/// short, and Control turn its letters into shortcuts. What is let go only
-/// waits for its own press.
-fn goes_after_text(i: &Input, waiting: &VecDeque<Input>) -> bool {
-    match i {
-        Input::Key { key, down: true, .. } => key != "escape",
-        Input::Modifier { down: true, .. } | Input::Text(_) | Input::TypeText(_) => true,
-        Input::Key { key, down: false, .. } => waiting
-            .iter()
-            .any(|w| matches!(w, Input::Key { key: k, down: true, .. } if k == key)),
-        Input::Modifier { which, down: false } => waiting
-            .iter()
-            .any(|w| matches!(w, Input::Modifier { which: m, down: true } if m == which)),
-        _ => false,
-    }
-}
-
-/// Resolves at `at`; only for a branch that is off without one.
-async fn until(at: Option<Instant>) {
-    if let Some(at) = at {
-        tokio::time::sleep_until(at).await;
-    }
 }
 
 /// The server hung up, rather than something going wrong.
@@ -908,43 +825,6 @@ mod tests {
         k.unlock_caps();
         k.unlock_caps();
         assert_eq!(sent(&rx), [(msg::C_LOCKS, vec![1, 0])]);
-    }
-
-    #[test]
-    fn keys_wait_for_the_text_being_typed() {
-        let key = |key: &str, down| Input::Key {
-            key: key.into(),
-            code: None,
-            down,
-        };
-        let mut waiting = VecDeque::new();
-        // Held since before, and let go now; Esc stops the text.
-        assert!(!goes_after_text(&key("v", false), &waiting));
-        assert!(!goes_after_text(&key("escape", true), &waiting));
-        assert!(!goes_after_text(&Input::CancelType, &waiting));
-        for i in [key("enter", true), key("enter", false), Input::Text("a".into())] {
-            assert!(goes_after_text(&i, &waiting));
-            waiting.push_back(i);
-        }
-        let control = |down| Input::Modifier {
-            which: Mod::Control,
-            down,
-        };
-        assert!(!goes_after_text(&control(false), &waiting));
-        assert!(goes_after_text(&control(true), &waiting));
-
-        runtime().block_on(async {
-            let (tx, rx) = flume::unbounded();
-            tx.send(Input::CancelType).unwrap();
-            // While it types, only what is new; then, in their order.
-            let next = next_input(&mut waiting, true, &rx).await;
-            assert!(matches!(next, Some(Input::CancelType)));
-            let next = next_input(&mut waiting, false, &rx).await;
-            assert!(matches!(next, Some(Input::Key { down: true, .. })));
-            waiting.clear();
-            drop(tx);
-            assert!(next_input(&mut waiting, false, &rx).await.is_none());
-        });
     }
 
     #[test]

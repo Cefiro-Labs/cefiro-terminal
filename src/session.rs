@@ -104,6 +104,8 @@ pub enum SessionEvent {
     /// Remote/local program wrote text to the clipboard via OSC 52, with the
     /// pane's clipboard policy at that moment.
     SetClipboard(crate::vt::ClipboardWrite),
+    /// The VM keyboard can't type all the text. Never include clipboard contents.
+    PasteUnrepresentable,
     /// Desktop notification (OSC 9 / OSC 777).
     Notify {
         title: String,

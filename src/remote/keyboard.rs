@@ -8,7 +8,7 @@
 //! profile announces, where that layout has the character; without one, the
 //! position of the key pressed on the Mac, like Microsoft's clients.
 //!
-//! SPICE only has key positions too, also for text: [`text_strokes`] says
+//! SPICE and VNC paste with QEMU extended keys use key positions for text. [`text_strokes`] says
 //! which keys write it on the guest's layout (AltGr and dead keys included),
 //! by default the one closest to the Mac's ([`mac_layout`]).
 //!
@@ -549,6 +549,8 @@ const ACCENTS: [(char, &str, &str); 5] = [
 /// A key to press to write something, and what to hold meanwhile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TextStroke {
+    /// Symbol of this particular key (an accent and its base are separate).
+    pub symbol: char,
     /// PC set-1 scancode.
     pub code: u16,
     pub shift: bool,
@@ -559,6 +561,7 @@ impl WindowsLayout {
     /// The key that writes `c`, dead or not.
     fn key(&self, c: char, windows: bool) -> Option<TextStroke> {
         let plain = |s: Stroke| TextStroke {
+            symbol: c,
             code: s.code,
             shift: s.shift == Some(true),
             altgr: false,
@@ -577,6 +580,7 @@ impl WindowsLayout {
     fn write(&self, c: char, windows: bool) -> Option<Vec<TextStroke>> {
         let dead = |c| self.dead.contains(c) || windows && self.windows_dead.contains(c);
         let space = TextStroke {
+            symbol: ' ',
             code: 0x39,
             shift: false,
             altgr: false,
@@ -610,6 +614,7 @@ pub fn text_strokes(c: char, layout: u32, windows: bool) -> Vec<TextStroke> {
     };
     if let Some(code) = special {
         return vec![TextStroke {
+            symbol: c,
             code,
             shift: false,
             altgr: false,

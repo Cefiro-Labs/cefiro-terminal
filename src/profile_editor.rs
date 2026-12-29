@@ -3998,9 +3998,15 @@ impl ProfileEditor {
         let layouts = field_hint(
             tr!("Keyboard of the VM"),
             layouts,
-            tr!(
-                "SPICE sends which key is pressed, not what it writes: with another layout than the VM's, other characters come out."
-            ),
+            if vnc {
+                tr!(
+                    "Choose the layout used inside the VM if pasted symbols come out wrong. VNC needs support for QEMU extended keys."
+                )
+            } else {
+                tr!(
+                    "SPICE sends which key is pressed, not what it writes: with another layout than the VM's, other characters come out."
+                )
+            },
         );
         col.child(check(
             "vnc-view",
@@ -4022,7 +4028,7 @@ impl ProfileEditor {
                     )))
                 }),
         )
-        .when(spice, |d| d.child(layouts))
+        .child(layouts)
         .child(
             checks()
                 .child(check(

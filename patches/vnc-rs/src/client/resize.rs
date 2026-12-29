@@ -15,6 +15,8 @@ const RESIZE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 pub(super) struct DesktopState {
+    /// The server acknowledged the QEMU Extended Key Event pseudo-encoding.
+    pub(super) extended_keys: std::sync::atomic::AtomicBool,
     inner: Mutex<State>,
 }
 

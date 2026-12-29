@@ -7,6 +7,7 @@ pub(super) enum ClientMsg {
     SetEncodings(Vec<VncEncoding>),
     FramebufferUpdateRequest(Rect, u8),
     KeyEvent(u32, bool),
+    ExtendedKeyEvent(u32, u8, bool),
     PointerEvent(u16, u16, u8),
     /// Classic cut text, sent as Latin-1.
     ClientCutText(String),
@@ -88,6 +89,12 @@ impl ClientMsg {
                 // +--------------+--------------+--------------+
                 let mut payload = vec![4, down as u8, 0, 0];
                 payload.write_u32(keycode).await?;
+                writer.write_all(&payload).await?;
+                Ok(())
+            }
+            ClientMsg::ExtendedKeyEvent(keysym, code, down) => {
+                let mut payload = [255, 0, 0, down as u8, 0, 0, 0, 0, 0, 0, 0, code];
+                payload[4..8].copy_from_slice(&keysym.to_be_bytes());
                 writer.write_all(&payload).await?;
                 Ok(())
             }

@@ -2338,6 +2338,8 @@
 "“{}” has no {kind} display." = "«{}» no tiene pantalla {kind}."
 "Like this Mac's" = "Como el de este Mac"
 "Keyboard of the VM" = "Teclado de la VM"
+"Choose the layout used inside the VM if pasted symbols come out wrong. VNC needs support for QEMU extended keys." = "Si al pegar salen otros símbolos, elige la distribución que usa la VM. En VNC, el servidor debe admitir las teclas extendidas de QEMU."
+"Nothing pasted. The selected VM keyboard can't type all the characters." = "No se ha pegado nada. El teclado elegido para la VM no permite escribir todos los caracteres."
 "SPICE sends which key is pressed, not what it writes: with another layout than the VM's, other characters come out." = "SPICE envía qué tecla se pulsa, no lo que escribe: si no es la distribución que usa la VM, salen otros caracteres."
 "SPICE needs its agent in the VM: spice-vdagent on Linux, the SPICE guest tools on Windows." = "SPICE necesita su agente en la VM: spice-vdagent en Linux, las SPICE guest tools en Windows."
 "Send Ctrl+Alt+Del to “{}”?" = "¿Enviar Ctrl+Alt+Supr a «{}»?"

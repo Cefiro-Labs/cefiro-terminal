@@ -996,6 +996,15 @@ Tabs, splits and session restore work the same as with a terminal.
     both directions, only to the remote, only to the Mac or none; what you copy on the Mac
     is transferred on click, unless something was copied on the remote after it), send ⌘ as Ctrl for PC or Linux, share the session with other
     viewers and reconnect by itself.
+  - **Control › Keyboard of the VM** sets the layout for typed paste when the VNC server
+    accepts QEMU extended keys. This works in TrueNAS, Unraid and Proxmox VM consoles
+    and in direct VNC connections to QEMU. If `https://` comes out as `httpsñ--`, choose
+    **Spanish** for a VM using the Spanish keyboard, save and reconnect. If you open the
+    VM from a dashboard, set the layout in the server profile.
+  - Cefiro detects support for extended keys. VNC doesn't report the active keyboard
+    inside the VM. **Like this Mac's** uses the closest layout to the Mac's when the
+    paste starts, or US if none matches. On other VNC desktops this default keeps
+    sending characters. Without extended keys the server always translates the characters.
 - **Reconnect by itself** (RDP and VNC): a desktop that was up and drops is tried again after 3 seconds,
   and then less and less often, up to once a minute, until it comes back or you press **Esc**. The band
   says how long until the next try. It stops, and waits for **R** or **Return**, if the server refuses
@@ -1014,8 +1023,11 @@ Tabs, splits and session restore work the same as with a terminal.
   Microsoft's clients do. If Windows uses another layout and a shortcut does something else (⌃Z redoes, ⌃A
   closes), choose the Windows layout in the profile's **Keyboard** section: each shortcut then goes to the key that
   has that character there. ⌥ with a special key is Alt with that key, and Alt stays down for as long as you hold ⌥:
-  ⌥⇥, ⇥, ⇥ walks through the remote's window switcher. Keys still held are let go when the pane loses the keyboard. ⌘V pastes the clipboard on the remote; **⇧⌘V** always types the
-  clipboard character by character (cancel with **Esc**); **⌥ + drag** or **⇧⌘C**
+  ⌥⇥, ⇥, ⇥ walks through the remote's window switcher. Keys still held are let go when the pane loses the keyboard.
+  **⌘V** uses the remote clipboard on RDP when sharing to the remote is enabled. On VNC
+  it types the text unless **Send ⌘ as Ctrl** is on, in which case it sends Ctrl+V.
+  **⇧⌘V** always types the clipboard character by character (cancel with **Esc**).
+  **⌥ + drag** or **⇧⌘C**
   copies text from the screen using **native OCR (Apple Vision)**, from one line across the whole desktop
   to a full window (the first time, macOS needs some seconds to prepare it); ⌥ + click, without dragging, is an Alt + click on the remote; the other ⌘ shortcuts
   remain Cefiro Terminal's. A bar over the image (not covering it) offers **Copy text**
@@ -1204,11 +1216,11 @@ server and gateway. Each connection still checks the TLS certificate.
   - A SPICE display shows to **one viewer at a time**: opening it takes it from whoever had it. When that happens to
     a pane, or the VM stops, the pane says so and waits for you instead of reconnecting by itself.
   - Through an SSH jump host, the API and the display share one connection to it: one sign-in, also with a code.
-  - SPICE sends which key is pressed, not what it writes. **Control › Keyboard of the VM** says the layout the VM
-    uses, so that typed and pasted text comes out right; by default, the one closest to the Mac's, or the US one if
-    none is close. What that keyboard can't write is left out. Windows types a few characters differently from Linux
-    (`~` on a Spanish keyboard, for one): Cefiro Terminal knows it is Windows by the SPICE guest tools. Keys
-    pressed while pasted text is still being typed wait for it to end; **Esc** stops it.
+  - Set **Control › Keyboard of the VM** to the layout used inside the guest for SPICE
+    typing and paste, and for VNC paste with QEMU extended keys. By default it follows
+    the Mac's layout (US if unknown). Windows types a few characters differently from
+    Linux, including `~` on a Spanish keyboard. VNC uses the Linux mapping. SPICE
+    can identify Windows through its guest tools.
   - **VNC** goes to the port TrueNAS provides, at the server's address; if nothing answers there and the
     display listens on a single address of its own, that one is tried next. If it only listens on `127.0.0.1`, it
     can't be reached: change that address in TrueNAS, or give the VM a SPICE display.
@@ -1266,7 +1278,8 @@ Choose **New connection → Unraid → Server**. Enter the host and HTTPS port
   keyboard and mouse control. Cefiro asks for the display password if needed.
   The viewer uses SSH tunnels to the Unraid host's loopback address. The display must
   listen there on a TCP port and SSH must allow TCP forwarding.
-  For SPICE, set **Control → Keyboard of the VM** to the guest's keyboard layout.
+  For SPICE and VNC paste with QEMU extended keys, set **Control › Keyboard of the VM**
+  to the guest's keyboard layout.
   Clipboard sharing and desktop resizing need the SPICE agent in the guest.
   Without a display, **Auto** tries `virsh console`. You can also choose **VNC**,
   **SPICE** or **Serial console** explicitly. Serial needs a serial device and a guest
@@ -1416,7 +1429,10 @@ thing the new attempt asks (a password, whether to trust a host key).
 SSH and Telnet reconnect with the latest pane dimensions. A connection change cancels
 a pending paste preview. If bracketed paste mode changes, review the new preview.
 Typed remote desktop paste accepts up to 10,000 characters at once and stops on Escape,
-view-only mode or disconnect.
+view-only mode or disconnect. On VNC and SPICE, keys pressed during the paste wait
+until it finishes. When using physical keys (SPICE or VNC with QEMU extended keys),
+Cefiro checks the whole paste first. If the selected keyboard can't type a character,
+a notice appears and nothing is typed.
 
 ## Tests
 

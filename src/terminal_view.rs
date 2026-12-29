@@ -215,6 +215,7 @@ enum SelectionKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ClipboardNotice {
     TooLong,
+    Unrepresentable,
     /// Triggered by the user (e.g. right-click on a selection or OCR copy).
     Copied,
     /// Triggered by the program inside the terminal via OSC 52.
@@ -1132,6 +1133,7 @@ impl TerminalView {
                                 cx.emit(TerminalEvent::TitleChanged);
                             }
                             SessionEvent::SetClipboard(write) => view.deliver_program_clipboard(write, cx),
+                            SessionEvent::PasteUnrepresentable => view.show_clipboard_notice(ClipboardNotice::Unrepresentable, cx),
                             SessionEvent::Notify { title, body } => {
                                 let heading = if title.is_empty() {
                                     view.title.as_ref()
@@ -1474,7 +1476,7 @@ impl TerminalView {
     /// Shows a brief clipboard confirmation pill at the bottom of the pane.
     fn show_clipboard_notice(&mut self, kind: ClipboardNotice, cx: &mut Context<Self>) {
         let d = match kind {
-            ClipboardNotice::OcrFailed(_) => std::time::Duration::from_secs(5),
+            ClipboardNotice::OcrFailed(_) | ClipboardNotice::Unrepresentable => std::time::Duration::from_secs(5),
             ClipboardNotice::Copied => std::time::Duration::from_millis(1200),
             ClipboardNotice::ProgramCopied
             | ClipboardNotice::ProgramCopyBlocked
@@ -2326,6 +2328,11 @@ impl TerminalView {
                 "check",
                 to_hsla(th.ansi[2]),
                 tr!("Copied to clipboard by the program").into(),
+            ),
+            ClipboardNotice::Unrepresentable => (
+                "alert",
+                to_hsla(th.ansi[3]),
+                tr!("Nothing pasted. The selected VM keyboard can't type all the characters.").into(),
             ),
             ClipboardNotice::TooLong => (
                 "alert",
