@@ -104,6 +104,8 @@ pub enum SessionEvent {
     /// Remote/local program wrote text to the clipboard via OSC 52, with the
     /// pane's clipboard policy at that moment.
     SetClipboard(crate::vt::ClipboardWrite),
+    /// The VM keyboard can't type all the text. Never include clipboard contents.
+    PasteUnrepresentable,
     /// Desktop notification (OSC 9 / OSC 777).
     Notify {
         title: String,
@@ -2350,8 +2352,8 @@ mod tests {
             ..Default::default()
         };
         let proxmox = toml::from_str(&format!("mode = \"machine\"\nhost = \"{host}\"\nport = {port}")).unwrap();
-        let truenas = crate::truenas::TrueNasTarget {
-            mode: crate::truenas::TrueNasMode::Machine,
+        let truenas = crate::nas::NasTarget {
+            mode: crate::nas::NasMode::Machine,
             host: host.clone(),
             port,
             ..Default::default()
@@ -2367,7 +2369,14 @@ mod tests {
                 crate::serial::connect_session("/dev/cu.none".into(), 9600, Default::default()),
             ),
             ("proxmox", crate::proxmox::connect_session_with_snapshot(proxmox, None)),
-            ("truenas", crate::truenas::connect_session_with_snapshot(truenas, None)),
+            (
+                "unraid",
+                crate::nas::connect_session_with_snapshot(crate::nas::Nas::Unraid, truenas.clone(), None),
+            ),
+            (
+                "truenas",
+                crate::nas::connect_session_with_snapshot(crate::nas::Nas::TrueNas, truenas, None),
+            ),
         ] {
             assert!(s.link.screen.get().is_some(), "{name}");
         }

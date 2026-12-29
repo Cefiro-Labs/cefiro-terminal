@@ -449,7 +449,7 @@ pub async fn probe(launch: Launch) -> Report {
         }
         Launch::Serial { device, .. } => serial(&mut r, device),
         Launch::Local(o) => local(&mut r, o),
-        Launch::Proxmox(_) | Launch::TrueNas(_) => {
+        Launch::Proxmox(_) | Launch::TrueNas(_) | Launch::Unraid(_) => {
             r.push(
                 false,
                 tr!("Use “Test connection” in General for this server.").into(),

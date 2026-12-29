@@ -1,6 +1,6 @@
 //! Connection profiles, folders and gateways, stored in ~/.config/cefiro-terminal/profiles.toml.
-//! Eight kinds: local shell, SSH, Telnet, serial port, VNC, RDP, Proxmox VE and
-//! TrueNAS.
+//! Nine kinds: local shell, SSH, Telnet, serial port, VNC, RDP, Proxmox VE,
+//! TrueNAS and Unraid.
 //!
 //! Folders and gateways are both containers: profiles, folders and gateways
 //! hang from either. A connection goes out through the nearest gateway above
@@ -207,18 +207,45 @@ pub enum ProfileKind {
         #[serde(default)]
         vnc_options: crate::vnc_client::VncOptions,
     },
-    TrueNas {
+    Unraid {
         #[serde(default)]
-        mode: crate::truenas::TrueNasMode,
+        mode: crate::nas::NasMode,
         #[serde(default, skip_serializing_if = "is_empty")]
         host: String,
-        #[serde(default = "default_truenas_port")]
+        #[serde(default = "default_nas_port")]
+        port: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        server_id: Option<String>,
+        #[serde(default)]
+        resource: crate::nas::ResourceKind,
+        #[serde(default, skip_serializing_if = "is_empty")]
+        machine: String,
+        #[serde(default)]
+        console: crate::nas::ConsoleKind,
+        #[serde(default, skip_serializing_if = "is_false")]
+        auto_start: bool,
+        /// SSH access to the console is separate from the GraphQL API key.
+        #[serde(default, skip_serializing_if = "is_empty")]
+        user: String,
+        #[serde(default = "default_ssh_port", skip_serializing_if = "crate::nas::standard_ssh")]
+        ssh_port: u16,
+        #[serde(default, skip_serializing_if = "is_false")]
+        save_password: bool,
+        #[serde(default)]
+        vnc_options: crate::vnc_client::VncOptions,
+    },
+    TrueNas {
+        #[serde(default)]
+        mode: crate::nas::NasMode,
+        #[serde(default, skip_serializing_if = "is_empty")]
+        host: String,
+        #[serde(default = "default_nas_port")]
         port: u16,
         /// Optional saved TrueNAS Server profile id to inherit host, credentials, Keychain and gateway from.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         server_id: Option<String>,
         #[serde(default)]
-        resource: crate::truenas::ResourceKind,
+        resource: crate::nas::ResourceKind,
         /// Name of the VM, container or app (empty for the system shell).
         #[serde(default, skip_serializing_if = "is_empty")]
         machine: String,
@@ -226,12 +253,12 @@ pub enum ProfileKind {
         #[serde(default, skip_serializing_if = "is_empty")]
         service: String,
         #[serde(default)]
-        console: crate::truenas::ConsoleKind,
+        console: crate::nas::ConsoleKind,
         /// Automatically start a stopped VM, container or app when connecting directly.
         #[serde(default, skip_serializing_if = "is_false")]
         auto_start: bool,
         #[serde(default)]
-        auth: crate::truenas::TrueNasAuth,
+        auth: crate::nas::TrueNasAuth,
         /// TrueNAS user (`truenas_admin`, `root`…); also the owner of an API key.
         #[serde(default, skip_serializing_if = "is_empty")]
         user: String,
@@ -251,8 +278,8 @@ fn default_rdp_port() -> u16 {
 fn default_proxmox_port() -> u16 {
     crate::proxmox::DEFAULT_PORT
 }
-fn default_truenas_port() -> u16 {
-    crate::truenas::DEFAULT_PORT
+fn default_nas_port() -> u16 {
+    crate::nas::DEFAULT_PORT
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -265,10 +292,11 @@ pub enum KindTag {
     Rdp,
     Proxmox,
     TrueNas,
+    Unraid,
 }
 
 impl KindTag {
-    pub const ALL: [KindTag; 8] = [
+    pub const ALL: [KindTag; 9] = [
         KindTag::Local,
         KindTag::Ssh,
         KindTag::Telnet,
@@ -277,6 +305,7 @@ impl KindTag {
         KindTag::Rdp,
         KindTag::Proxmox,
         KindTag::TrueNas,
+        KindTag::Unraid,
     ];
 
     pub fn label(self) -> &'static str {
@@ -289,6 +318,7 @@ impl KindTag {
             KindTag::Rdp => "RDP",
             KindTag::Proxmox => "Proxmox",
             KindTag::TrueNas => "TrueNAS",
+            KindTag::Unraid => "Unraid",
         }
     }
 
@@ -296,7 +326,13 @@ impl KindTag {
     pub fn uses_gateway(self) -> bool {
         matches!(
             self,
-            KindTag::Ssh | KindTag::Telnet | KindTag::Vnc | KindTag::Rdp | KindTag::Proxmox | KindTag::TrueNas
+            KindTag::Ssh
+                | KindTag::Telnet
+                | KindTag::Vnc
+                | KindTag::Rdp
+                | KindTag::Proxmox
+                | KindTag::TrueNas
+                | KindTag::Unraid
         )
     }
 
@@ -311,6 +347,7 @@ impl KindTag {
             KindTag::Rdp => "remote-desktop",
             KindTag::Proxmox => "proxmox",
             KindTag::TrueNas => "truenas",
+            KindTag::Unraid => "unraid",
         }
     }
 }
@@ -330,7 +367,8 @@ pub(crate) enum AuthTarget<'a> {
     Rdp(&'a str, u16, &'a str, &'a str),
     Vnc(&'a str, u16, &'a str),
     Proxmox(&'a str, u16, &'a str, crate::proxmox::ProxmoxAuth, Option<&'a str>),
-    TrueNas(&'a str, u16, &'a str, crate::truenas::TrueNasAuth, Option<&'a str>),
+    Unraid(&'a str, u16, Option<&'a str>),
+    TrueNas(&'a str, u16, &'a str, crate::nas::TrueNasAuth, Option<&'a str>),
 }
 
 impl ProfileKind {
@@ -368,6 +406,9 @@ impl ProfileKind {
                 server_id,
                 ..
             } => AuthTarget::Proxmox(host, *port, user, *auth, server_id.as_deref()),
+            Self::Unraid {
+                host, port, server_id, ..
+            } => AuthTarget::Unraid(host, *port, server_id.as_deref()),
             Self::TrueNas {
                 host,
                 port,
@@ -436,6 +477,9 @@ impl ProfileKind {
             } | Self::Proxmox {
                 save_password: true,
                 ..
+            } | Self::Unraid {
+                save_password: true,
+                ..
             } | Self::TrueNas {
                 save_password: true,
                 ..
@@ -453,6 +497,7 @@ impl ProfileKind {
             ProfileKind::Rdp { .. } => KindTag::Rdp,
             ProfileKind::Proxmox { .. } => KindTag::Proxmox,
             ProfileKind::TrueNas { .. } => KindTag::TrueNas,
+            ProfileKind::Unraid { .. } => KindTag::Unraid,
         }
     }
 }
@@ -555,7 +600,8 @@ pub enum Launch {
     Rdp(crate::rdp_client::RdpTarget),
     Proxmox(crate::proxmox::ProxmoxTarget),
     #[serde(rename = "truenas")]
-    TrueNas(crate::truenas::TrueNasTarget),
+    TrueNas(crate::nas::NasTarget),
+    Unraid(crate::nas::NasTarget),
 }
 
 impl Launch {
@@ -573,6 +619,7 @@ impl Launch {
             Launch::Rdp(_) => KindTag::Rdp,
             Launch::Proxmox(_) => KindTag::Proxmox,
             Launch::TrueNas(_) => KindTag::TrueNas,
+            Launch::Unraid(_) => KindTag::Unraid,
         }
     }
 
@@ -584,7 +631,7 @@ impl Launch {
             Launch::Vnc(t) => t.gateway.as_ref(),
             Launch::Rdp(t) => t.gateway.as_ref(),
             Launch::Proxmox(t) => t.gateway.as_ref(),
-            Launch::TrueNas(t) => t.gateway.as_ref(),
+            Launch::TrueNas(t) | Launch::Unraid(t) => t.gateway.as_ref(),
             Launch::Local(_) | Launch::Serial { .. } => None,
         }
     }
@@ -597,7 +644,7 @@ impl Launch {
             Launch::Vnc(t) => t.gateway = gw,
             Launch::Rdp(t) => t.gateway = gw,
             Launch::Proxmox(t) => t.gateway = gw,
-            Launch::TrueNas(t) => t.gateway = gw,
+            Launch::TrueNas(t) | Launch::Unraid(t) => t.gateway = gw,
             Launch::Local(_) | Launch::Serial { .. } => {}
         }
     }
@@ -616,7 +663,8 @@ impl Launch {
             Launch::Vnc(t) => t.label(),
             Launch::Rdp(t) => t.label(),
             Launch::Proxmox(t) => t.label(),
-            Launch::TrueNas(t) => t.label(),
+            Launch::TrueNas(t) => t.label(crate::nas::Nas::TrueNas),
+            Launch::Unraid(t) => t.label(crate::nas::Nas::Unraid),
         }
     }
 }
@@ -679,8 +727,8 @@ impl Launch {
                     None => server,
                 }
             }
-            Launch::TrueNas(t) => {
-                let server = host_port(&t.host, t.port, crate::truenas::DEFAULT_PORT);
+            Launch::TrueNas(t) | Launch::Unraid(t) => {
+                let server = host_port(&t.host, t.port, crate::nas::DEFAULT_PORT);
                 match t.machine_path() {
                     Some(m) if t.host.is_empty() => m,
                     Some(m) => format!("{server} · {m}"),
@@ -869,6 +917,28 @@ impl Profile {
                     _ => format!("pve {host}{p} · {con}"),
                 }
             }
+            ProfileKind::Unraid {
+                mode,
+                host,
+                port,
+                resource,
+                machine,
+                console,
+                ..
+            } => {
+                let address = host_port(host, *port, crate::nas::DEFAULT_PORT);
+                if *mode == crate::nas::NasMode::Server {
+                    return format!("unraid {address}");
+                }
+                match crate::nas::machine_path(*resource, machine, "") {
+                    Some(path) if *resource == crate::nas::ResourceKind::Vm => {
+                        format!("unraid {path} · {}", console.short())
+                    }
+                    Some(path) => format!("unraid {path}"),
+                    None if host.is_empty() => format!("unraid · {}", tr!("shell")),
+                    None => format!("unraid {address} · {}", tr!("shell")),
+                }
+            }
             ProfileKind::TrueNas {
                 mode,
                 host,
@@ -879,17 +949,17 @@ impl Profile {
                 console,
                 ..
             } => {
-                let p = if *port == crate::truenas::DEFAULT_PORT {
+                let p = if *port == crate::nas::DEFAULT_PORT {
                     String::new()
                 } else {
                     format!(":{port}")
                 };
-                if *mode == crate::truenas::TrueNasMode::Server {
+                if *mode == crate::nas::NasMode::Server {
                     return format!("truenas {host}{p}");
                 }
-                let path = crate::truenas::machine_path(*resource, machine, service);
+                let path = crate::nas::machine_path(*resource, machine, service);
                 match (resource, path) {
-                    (crate::truenas::ResourceKind::Vm, Some(path)) => {
+                    (crate::nas::ResourceKind::Vm, Some(path)) => {
                         format!("truenas {path} · {}", console.short())
                     }
                     (_, Some(path)) => format!("truenas {path}"),
@@ -1060,11 +1130,11 @@ impl Profile {
                 user,
                 save_password,
                 vnc_options,
-            } => Launch::TrueNas(crate::truenas::TrueNasTarget {
+            } => Launch::TrueNas(crate::nas::NasTarget {
                 mode: *mode,
                 host: host.clone(),
                 port: *port,
-                server_id: if *mode == crate::truenas::TrueNasMode::Server {
+                server_id: if *mode == crate::nas::NasMode::Server {
                     Some(self.id.clone())
                 } else {
                     server_id.clone()
@@ -1079,8 +1149,40 @@ impl Profile {
                 keychain_id: save_password.then(|| self.id.clone()),
                 name: Some(self.name.clone()),
                 vnc_options: vnc_options.clone(),
-                api: None,
-                gateway: None,
+                ..Default::default()
+            }),
+            ProfileKind::Unraid {
+                mode,
+                host,
+                port,
+                server_id,
+                resource,
+                machine,
+                console,
+                auto_start,
+                user,
+                ssh_port,
+                save_password,
+                vnc_options,
+            } => Launch::Unraid(crate::nas::NasTarget {
+                mode: *mode,
+                host: host.clone(),
+                port: *port,
+                server_id: if *mode == crate::nas::NasMode::Server {
+                    Some(self.id.clone())
+                } else {
+                    server_id.clone()
+                },
+                resource: *resource,
+                machine: machine.clone(),
+                console: *console,
+                auto_start: *auto_start,
+                user: user.clone(),
+                ssh_port: *ssh_port,
+                keychain_id: save_password.then(|| self.id.clone()),
+                name: Some(self.name.clone()),
+                vnc_options: vnc_options.clone(),
+                ..Default::default()
             }),
         }
     }
@@ -1360,7 +1462,7 @@ pub(crate) fn credential_owner(account: &str) -> &str {
     }
 }
 
-/// A secret typed in a server dashboard (Proxmox, TrueNAS) with “Save in
+/// A secret typed in a server dashboard (Proxmox, TrueNAS, Unraid) with “Save in
 /// the macOS Keychain”, once it signed in: store it under `keychain_id`, and
 /// mark the saved profile `profile_id` as keeping it, so the next launch
 /// reads it and the profile editor doesn't drop it. `Ok(true)` when the
@@ -1493,7 +1595,7 @@ impl Store {
 
     pub fn delete_detail(id: &str) -> String {
         let linked=Self::load().ok().map_or(0,|s|s.profiles.iter().filter(|p|
-            matches!(&p.kind,ProfileKind::Proxmox{server_id:Some(s),..}|ProfileKind::TrueNas{server_id:Some(s),..} if s==id)
+            matches!(&p.kind,ProfileKind::Proxmox{server_id:Some(s),..}|ProfileKind::TrueNas{server_id:Some(s),..}|ProfileKind::Unraid{server_id:Some(s),..} if s==id)
         ).count());
         if linked == 0 {
             tr!("This can't be undone.").into()
@@ -1519,7 +1621,7 @@ impl Store {
     }
 
     /// The copy and the secrets it needs under its own accounts: the proxy
-    /// password and the credentials of its own Proxmox or TrueNAS server. A
+    /// password and the credentials of its own Proxmox, TrueNAS or Unraid server. A
     /// denied read stops the copy.
     fn copy_with_secrets(
         p: &Profile,
@@ -1531,7 +1633,9 @@ impl Store {
         copy.name = name;
         let mut secrets = SecretChanges::new();
         let own_server = match &p.kind {
-            ProfileKind::Proxmox { server_id, .. } | ProfileKind::TrueNas { server_id, .. } => server_id.is_none(),
+            ProfileKind::Proxmox { server_id, .. }
+            | ProfileKind::TrueNas { server_id, .. }
+            | ProfileKind::Unraid { server_id, .. } => server_id.is_none(),
             _ => false,
         };
         if own_server
@@ -1794,15 +1898,18 @@ impl Store {
         }
     }
 
-    /// Saved TrueNAS Server profiles (for Machine profile linking).
-    pub fn truenas_servers(&self) -> Vec<Profile> {
+    /// Saved NAS servers. The editor offers only those of the selected kind.
+    pub fn nas_servers(&self) -> Vec<Profile> {
         self.profiles
             .iter()
             .filter(|p| {
                 matches!(
                     p.kind,
-                    ProfileKind::TrueNas {
-                        mode: crate::truenas::TrueNasMode::Server,
+                    ProfileKind::Unraid {
+                        mode: crate::nas::NasMode::Server,
+                        ..
+                    } | ProfileKind::TrueNas {
+                        mode: crate::nas::NasMode::Server,
                         ..
                     }
                 )
@@ -1811,14 +1918,16 @@ impl Store {
             .collect()
     }
 
-    /// Mark a Proxmox or TrueNAS profile as keeping its secret in the
+    /// Mark a Proxmox, TrueNAS or Unraid profile as keeping its secret in the
     /// Keychain; whether it changed.
     pub fn enable_save_password(&mut self, id: &str) -> bool {
         let Some(p) = self.profiles.iter_mut().find(|p| p.id == id) else {
             return false;
         };
         match &mut p.kind {
-            ProfileKind::Proxmox { save_password, .. } | ProfileKind::TrueNas { save_password, .. }
+            ProfileKind::Proxmox { save_password, .. }
+            | ProfileKind::TrueNas { save_password, .. }
+            | ProfileKind::Unraid { save_password, .. }
                 if !*save_password =>
             {
                 *save_password = true;
@@ -1866,8 +1975,29 @@ impl Store {
         }
     }
 
-    /// How a profile opens, with the gateways it hangs from (and resolving any
-    /// linked Proxmox Server/Cluster or TrueNAS Server profile).
+    /// A restored or still-open Unraid tab must not pick up a key from
+    /// another server if the profile or its route changed in the meantime.
+    pub(crate) fn unraid_key_owner(&self, id: &str, target: &crate::nas::NasTarget) -> Option<&Profile> {
+        let p = self.profiles.iter().find(|p| p.id == id)?;
+        let ProfileKind::Unraid {
+            host,
+            port,
+            server_id: None,
+            mode,
+            ..
+        } = &p.kind
+        else {
+            return None;
+        };
+        let route = self.gateway_chain(p.group.as_deref());
+        (host.trim().eq_ignore_ascii_case(target.host.trim())
+            && *port == target.port
+            && (target.server_id.is_none() || *mode == crate::nas::NasMode::Server)
+            && crate::transfer::same_gateway_chain(route.as_ref(), target.gateway.as_ref(), &Default::default()))
+        .then_some(p)
+    }
+
+    /// How a profile opens, resolving gateways and linked server profiles.
     pub fn launch(&self, p: &Profile, ssh: &SshConfig) -> Launch {
         let mut l = p.launch(ssh);
         let mut inherited_group: Option<&str> = None;
@@ -1894,7 +2024,7 @@ impl Store {
             inherited_group = srv.group.as_deref();
         }
         if let Launch::TrueNas(t) = &mut l
-            && t.mode == crate::truenas::TrueNasMode::Machine
+            && t.mode == crate::nas::NasMode::Machine
             && let Some(sid) = t.server_id.clone()
             && let Some(srv) = self.profiles.iter().find(|x| x.id == sid)
             && let ProfileKind::TrueNas {
@@ -1912,6 +2042,32 @@ impl Store {
             t.user = user.clone();
             t.keychain_id = save_password.then(|| srv.id.clone());
             inherited_group = srv.group.as_deref();
+        }
+        if let Launch::Unraid(t) = &mut l
+            && t.mode == crate::nas::NasMode::Machine
+            && let Some(sid) = &t.server_id
+        {
+            // A missing or mismatched link must not use a stale inline host or key.
+            t.host.clear();
+            t.keychain_id = None;
+            if let Some(srv) = self.profiles.iter().find(|x| &x.id == sid)
+                && let ProfileKind::Unraid {
+                    mode: crate::nas::NasMode::Server,
+                    host,
+                    port,
+                    user,
+                    ssh_port,
+                    save_password,
+                    ..
+                } = &srv.kind
+            {
+                t.host = host.clone();
+                t.port = *port;
+                t.user = user.clone();
+                t.ssh_port = *ssh_port;
+                t.keychain_id = save_password.then(|| srv.id.clone());
+                inherited_group = srv.group.as_deref();
+            }
         }
         if p.kind.tag().uses_gateway() {
             let gw = self
@@ -2381,7 +2537,7 @@ impl Store {
         if self.gateway_chain(parent.as_deref()).is_some() {
             for i in 0..self.profiles.len() {
                 let p = &self.profiles[i];
-                if matches!(&p.kind,ProfileKind::Proxmox{server_id:Some(s),..}|ProfileKind::TrueNas{server_id:Some(s),..} if s==id)
+                if matches!(&p.kind,ProfileKind::Proxmox{server_id:Some(s),..}|ProfileKind::TrueNas{server_id:Some(s),..}|ProfileKind::Unraid{server_id:Some(s),..} if s==id)
                     && self.gateway_chain(p.group.as_deref()).is_none()
                 {
                     self.profiles[i].group = parent.clone();
@@ -2390,6 +2546,18 @@ impl Store {
         }
         self.detach_proxmox_machines(id);
         self.detach_truenas_machines(id);
+        if let Some(server) = self
+            .profiles
+            .iter()
+            .find(|p| p.id == id && p.kind.tag() == KindTag::Unraid)
+            .cloned()
+        {
+            for machine in &mut self.profiles {
+                if matches!(&machine.kind,ProfileKind::Unraid{server_id:Some(s),..} if s==id) {
+                    crate::transfer::unlink(machine, &server);
+                }
+            }
+        }
         self.profiles.retain(|p| p.id != id);
     }
 
@@ -3212,12 +3380,12 @@ save_password = true
 
     #[test]
     fn truenas_profile_roundtrip_and_launch() {
-        use crate::truenas::{ConsoleKind, ResourceKind, TrueNasAuth, TrueNasMode};
+        use crate::nas::{ConsoleKind, NasMode, ResourceKind, TrueNasAuth};
         let tn =
             |mode, host: &str, server_id: Option<&str>, resource, machine: &str, service: &str| ProfileKind::TrueNas {
                 mode,
                 host: host.into(),
-                port: crate::truenas::DEFAULT_PORT,
+                port: crate::nas::DEFAULT_PORT,
                 server_id: server_id.map(String::from),
                 resource,
                 machine: machine.into(),
@@ -3247,18 +3415,18 @@ save_password = true
         s.profiles.push(profile(
             "tn-srv",
             "NAS",
-            tn(TrueNasMode::Server, "nas.lan", None, ResourceKind::Vm, "", ""),
+            tn(NasMode::Server, "nas.lan", None, ResourceKind::Vm, "", ""),
         ));
         s.profiles.push(profile(
             "tn-vm",
             "Ubuntu",
-            tn(TrueNasMode::Machine, "", Some("tn-srv"), ResourceKind::Vm, "ubuntu", ""),
+            tn(NasMode::Machine, "", Some("tn-srv"), ResourceKind::Vm, "ubuntu", ""),
         ));
         s.profiles.push(profile(
             "tn-app",
             "Immich",
             tn(
-                TrueNasMode::Machine,
+                NasMode::Machine,
                 "",
                 Some("tn-srv"),
                 ResourceKind::App,
@@ -3270,7 +3438,7 @@ save_password = true
         assert!(raw.contains("type = \"truenas\""), "{raw}");
         let back: Store = toml::from_str(&raw).unwrap();
         assert_eq!(back, s);
-        assert_eq!(back.truenas_servers().len(), 1);
+        assert_eq!(back.nas_servers().len(), 1);
         assert_eq!(back.profiles[0].subtitle(), "truenas nas.lan");
         assert_eq!(back.profiles[1].subtitle(), "truenas vm/ubuntu · auto");
         assert_eq!(back.profiles[2].subtitle(), "truenas app/immich/server");
@@ -3284,7 +3452,7 @@ save_password = true
         assert_eq!(t.user, "truenas_admin");
         assert_eq!(t.keychain_id.as_deref(), Some("tn-srv"));
         assert_eq!((t.resource, t.machine.as_str()), (ResourceKind::Vm, "ubuntu"));
-        assert_eq!(t.label(), "Ubuntu");
+        assert_eq!(t.label(crate::nas::Nas::TrueNas), "Ubuntu");
 
         // A secret the dashboard saved in the Keychain is kept from then on,
         // by the server and the machines linked to it.
@@ -3326,7 +3494,7 @@ resource = "host"
         };
         assert_eq!(
             (m.mode, m.port, m.resource),
-            (TrueNasMode::Machine, 443, ResourceKind::Host)
+            (NasMode::Machine, 443, ResourceKind::Host)
         );
         assert_eq!(parsed.profiles[0].subtitle(), "truenas 10.0.0.5 · shell");
     }

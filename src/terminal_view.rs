@@ -4,7 +4,7 @@
 //! it shows why in a band at the foot of the pane, with Reconnect / Close
 //! buttons that send the same keys as the keyboard. A remote desktop (VNC,
 //! RDP, Proxmox noVNC, TrueNAS SPICE or VNC) is drawn under a toolbar band, and can be
-//! switched to view-only while connected; a Proxmox or TrueNAS server pane
+//! switched to view-only while connected; a Proxmox, TrueNAS or Unraid server pane
 //! shows its dashboard instead. Reports what the status bar shows about the
 //! pane (`PaneStatus`).
 //!
@@ -215,6 +215,7 @@ enum SelectionKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ClipboardNotice {
     TooLong,
+    Unrepresentable,
     /// Triggered by the user (e.g. right-click on a selection or OCR copy).
     Copied,
     /// Triggered by the program inside the terminal via OSC 52.
@@ -477,8 +478,8 @@ pub struct TerminalView {
     profile_missing: bool,
     /// Proxmox Server/Cluster interactive dashboard (mounted when `Launch::Proxmox` has `ProxmoxMode::Server`).
     proxmox_browser: Option<Entity<crate::proxmox_view::ProxmoxView>>,
-    /// TrueNAS server dashboard (mounted when `Launch::TrueNas` has `TrueNasMode::Server`).
-    truenas_browser: Option<Entity<crate::truenas_view::TrueNasView>>,
+    /// TrueNAS or Unraid server dashboard.
+    nas_browser: Option<Entity<crate::nas_view::NasView>>,
     /// Last status sent with [`TerminalEvent::StatusChanged`].
     last_status: Option<StatusSig>,
     _window_subs: Vec<Subscription>,
@@ -1132,6 +1133,7 @@ impl TerminalView {
                                 cx.emit(TerminalEvent::TitleChanged);
                             }
                             SessionEvent::SetClipboard(write) => view.deliver_program_clipboard(write, cx),
+                            SessionEvent::PasteUnrepresentable => view.show_clipboard_notice(ClipboardNotice::Unrepresentable, cx),
                             SessionEvent::Notify { title, body } => {
                                 let heading = if title.is_empty() {
                                     view.title.as_ref()
@@ -1303,21 +1305,26 @@ impl TerminalView {
             }
             _ => None,
         };
-        let truenas_browser = match &session.launch {
-            Some(Launch::TrueNas(t)) if t.mode == crate::truenas::TrueNasMode::Server => {
+        let nas_browser = match &session.launch {
+            Some(Launch::TrueNas(t) | Launch::Unraid(t)) if t.mode == crate::nas::NasMode::Server => {
+                let nas = if matches!(&session.launch, Some(Launch::Unraid(_))) {
+                    crate::nas::Nas::Unraid
+                } else {
+                    crate::nas::Nas::TrueNas
+                };
                 let target = t.clone();
                 let link = session.link.clone();
-                let view = cx.new(|cx| crate::truenas_view::TrueNasView::new(target, link, focus.clone(), window, cx));
-                let sub = cx.subscribe(&view, |_, _, ev: &crate::truenas_view::TrueNasViewEvent, cx| match ev {
-                    crate::truenas_view::TrueNasViewEvent::OpenMachine { target, in_split } => {
-                        let title = Some(target.label());
+                let view = cx.new(|cx| crate::nas_view::NasView::new(nas, target, link, focus.clone(), window, cx));
+                let sub = cx.subscribe(&view, move |_, _, ev: &crate::nas_view::NasViewEvent, cx| match ev {
+                    crate::nas_view::NasViewEvent::OpenMachine { target, in_split } => {
+                        let title = Some(target.label(nas));
                         cx.emit(TerminalEvent::OpenLaunch {
-                            launch: Box::new(Launch::TrueNas(target.as_ref().clone())),
+                            launch: Box::new(nas.launch(target.as_ref().clone())),
                             title,
                             in_split: *in_split,
                         });
                     }
-                    crate::truenas_view::TrueNasViewEvent::ProfilesChanged => {
+                    crate::nas_view::NasViewEvent::ProfilesChanged => {
                         cx.emit(TerminalEvent::ProfilesChanged);
                     }
                 });
@@ -1333,7 +1340,7 @@ impl TerminalView {
             sftp_panel: None,
             focus,
             proxmox_browser,
-            truenas_browser,
+            nas_browser,
             last_status: None,
             _window_subs: window_subs,
             _entity_subs: entity_subs,
@@ -1469,7 +1476,7 @@ impl TerminalView {
     /// Shows a brief clipboard confirmation pill at the bottom of the pane.
     fn show_clipboard_notice(&mut self, kind: ClipboardNotice, cx: &mut Context<Self>) {
         let d = match kind {
-            ClipboardNotice::OcrFailed(_) => std::time::Duration::from_secs(5),
+            ClipboardNotice::OcrFailed(_) | ClipboardNotice::Unrepresentable => std::time::Duration::from_secs(5),
             ClipboardNotice::Copied => std::time::Duration::from_millis(1200),
             ClipboardNotice::ProgramCopied
             | ClipboardNotice::ProgramCopyBlocked
@@ -1837,7 +1844,7 @@ impl TerminalView {
                 .and_then(|r| r.encryption.lock().unwrap_or_else(|e| e.into_inner()).summary()),
             is_remote_desktop: desktop.is_some(),
             is_proxmox: kind == crate::profiles::KindTag::Proxmox,
-            is_dashboard: self.proxmox_browser.is_some() || self.truenas_browser.is_some(),
+            is_dashboard: self.proxmox_browser.is_some() || self.nas_browser.is_some(),
             can_sftp: self.is_ssh(),
             profile_id: self.session.profile_id.clone(),
         }
@@ -1904,7 +1911,7 @@ impl TerminalView {
     /// paste. It types `text` and nothing more: no Return is added. Read-only
     /// and disconnected panes say why themselves and refuse it.
     pub fn insert_text_with_preview(&mut self, text: String, cx: &mut Context<Self>) -> Result<(), InsertRefused> {
-        if self.active_remote().is_some() || self.proxmox_browser.is_some() || self.truenas_browser.is_some() {
+        if self.active_remote().is_some() || self.proxmox_browser.is_some() || self.nas_browser.is_some() {
             return Err(InsertRefused::NotATerminal);
         }
         if self.pending_paste.is_some() || self.exited || self.exit_hold {
@@ -2061,7 +2068,7 @@ impl TerminalView {
         if let Some(v) = &self.proxmox_browser {
             v.update(cx, |v, cx| v.rebind_window(window, cx));
         }
-        if let Some(v) = &self.truenas_browser {
+        if let Some(v) = &self.nas_browser {
             v.update(cx, |v, cx| v.rebind_window(window, cx));
         }
         let active = window.is_window_active() && self.focus.is_focused(window);
@@ -2321,6 +2328,11 @@ impl TerminalView {
                 "check",
                 to_hsla(th.ansi[2]),
                 tr!("Copied to clipboard by the program").into(),
+            ),
+            ClipboardNotice::Unrepresentable => (
+                "alert",
+                to_hsla(th.ansi[3]),
+                tr!("Nothing pasted. The selected VM keyboard can't type all the characters.").into(),
             ),
             ClipboardNotice::TooLong => (
                 "alert",
@@ -5576,12 +5588,12 @@ impl Render for TerminalView {
                 .child(browser)
                 .into_any_element();
         }
-        if let Some(browser) = self.truenas_browser.clone() {
+        if let Some(browser) = self.nas_browser.clone() {
             if self.sync_secure_input(false) {
                 cx.defer_in(window, |v, _, cx| v.sync_status(cx));
             }
             return div()
-                .id("truenas-pane")
+                .id("nas-pane")
                 .size_full()
                 .track_focus(&self.focus)
                 .child(browser)

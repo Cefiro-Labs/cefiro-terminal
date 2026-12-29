@@ -2,7 +2,8 @@
 //! (macOS user + password), Tight/ZRLE/CopyRect/Raw and optional ExtendedDesktopSize.
 //! TLS with the server's certificate pinned when it offers VeNCrypt
 //! (`vencrypt`), or an SSH tunnel to its host, and the pane says which part
-//! of the way is encrypted (`remote::Encryption`).
+//! of the way is encrypted (`remote::Encryption`). VM consoles can negotiate
+//! QEMU extended keys for paced paste on the guest's keyboard layout.
 
 mod vencrypt;
 
@@ -18,6 +19,8 @@ use serde::{Deserialize, Serialize};
 use vnc::{PixelFormat, VncConnector, VncEncoding, VncEvent, X11Event};
 
 use crate::profiles::Launch;
+use crate::remote::keyboard::{TextStroke, mac_layout};
+use crate::remote::typing::{Typing, goes_after_text, next_input, until};
 use crate::remote::{Final, Input, Mod, Remote, char_keysym, final_error, is_io_trouble, keysym, mod_keysym};
 use crate::session::{GridSize, Resizer, Session};
 use crate::ssh::{ChanReader, ChanWriter, Tty, runtime};
@@ -89,8 +92,8 @@ pub struct VncOptions {
     pub cmd_as_ctrl: bool,
     /// Draw the remote pointer here, so it follows the mouse without lag.
     pub local_cursor: bool,
-    /// The desktop's keyboard (a Windows layout), for SPICE, which sends keys
-    /// by their position; 0: like this Mac's.
+    /// Guest layout for SPICE and VNC paste with QEMU extended keys.
+    /// 0 follows the Mac's current input source.
     #[serde(default, skip_serializing_if = "is_mac_layout")]
     pub keyboard_layout: u32,
     /// TLS with the server (VeNCrypt), pinning its certificate on first use.
@@ -103,6 +106,15 @@ pub struct VncOptions {
     /// SSH user for the tunnel; empty = `~/.ssh/config` or the Mac's user.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub ssh_user: String,
+}
+
+impl VncOptions {
+    pub(crate) fn vm_layout(&self) -> u32 {
+        [self.keyboard_layout, mac_layout()]
+            .into_iter()
+            .find(|&id| id != 0)
+            .unwrap_or(0x0409)
+    }
 }
 
 fn is_mac_layout(layout: &u32) -> bool {
@@ -628,7 +640,10 @@ async fn run(
     }
     *remote.encryption.lock().unwrap_or_else(|e| e.into_inner()) = route;
     tty.info(tr!("Connected."));
-    run_vnc_loop(vnc, o, reduced, remote, input).await
+    // Desktop servers (including TigerVNC) can also offer extended keys.
+    // Keep their layout-independent keysyms unless a VM layout was chosen.
+    let vm = vnc.server_name() == "QEMU" || vnc.server_name().starts_with("QEMU (");
+    run_vnc_loop(vnc, o, reduced, vm, remote, input).await
 }
 
 /// Why a session didn't start. Only a connection that broke is worth trying
@@ -643,7 +658,7 @@ fn start_error(e: vnc::VncError, password_sent: bool) -> anyhow::Error {
 }
 
 /// Run an RFB (VNC) session over an already-established async stream (used by
-/// Proxmox VE `noVNC` WebSocket connections).
+/// Proxmox VE `noVNC` and TrueNAS VM displays).
 pub(crate) async fn run_rfb_stream<S>(
     stream: S,
     password: Option<String>,
@@ -655,10 +670,55 @@ pub(crate) async fn run_rfb_stream<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + Sync + 'static,
 {
+    rfb(stream, password, false, o, tty, remote, input).await
+}
+
+/// A VM reached over SSH. Ask for its own password only when RFB requests one.
+pub(crate) async fn run_tunneled_rfb<S>(
+    stream: S,
+    o: &VncOptions,
+    tty: &Tty,
+    remote: &Arc<Remote>,
+    input: &flume::Receiver<Input>,
+) -> Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + Sync + 'static,
+{
+    rfb(stream, None, true, o, tty, remote, input).await
+}
+
+async fn rfb<S>(
+    stream: S,
+    password: Option<String>,
+    prompt: bool,
+    o: &VncOptions,
+    tty: &Tty,
+    remote: &Arc<Remote>,
+    input: &flume::Receiver<Input>,
+) -> Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + Sync + 'static,
+{
     let reduced = o.quality == VncQuality::Reduced;
     let mut connector = VncConnector::new(stream);
-    if let Some(pass) = password {
-        connector = connector.set_auth_method(async move { Ok(pass) });
+    let waiting = Arc::new(crate::ssh::UserWait::default());
+    let password_sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    if password.is_some() || prompt {
+        let t = tty.clone();
+        let wait = waiting.clone();
+        let sent = password_sent.clone();
+        connector = connector.set_auth_method(async move {
+            let pass = if let Some(pass) = password {
+                pass
+            } else {
+                let _waiting = crate::ssh::UserWaitGuard::new(&wait);
+                t.read_line(tr!("VNC password: "), false)
+                    .await
+                    .map_err(|_| vnc::VncError::NoPassword)?
+            };
+            sent.store(true, Ordering::Release);
+            Ok(pass)
+        });
     }
     connector = add_encodings(connector, o, reduced);
     let starting = connector
@@ -667,15 +727,17 @@ where
         .build()?
         .try_start();
     let started = tokio::select! {
-        r = tokio::time::timeout(Duration::from_secs(20), starting) => {
-            r.map_err(|_| anyhow!("{}", tr!("timed out in the VNC handshake")))?
+        r = crate::ssh::timeout_excluding_prompts(Duration::from_secs(20), &waiting, starting) => {
+            r.ok_or_else(|| anyhow!("{}", tr!("timed out in the VNC handshake")))?
         }
         _ = crate::remote::until_closed(input) => return Ok(()),
     };
-    let vnc = started.map_err(|e| start_error(e, false))?.finish()?;
+    let vnc = started
+        .map_err(|e| start_error(e, password_sent.load(Ordering::Acquire)))?
+        .finish()?;
     install_clipboard_policy(&vnc, o, remote).await;
     tty.info(tr!("Connected."));
-    run_vnc_loop(vnc, o, reduced, remote, input).await
+    run_vnc_loop(vnc, o, reduced, true, remote, input).await
 }
 
 /// Gate `vnc-rs` Extended Clipboard protocol replies against the session's
@@ -706,7 +768,8 @@ where
         .add_encoding(VncEncoding::Zrle)
         .add_encoding(VncEncoding::CopyRect)
         .add_encoding(VncEncoding::Raw)
-        .add_encoding(VncEncoding::DesktopSizePseudo);
+        .add_encoding(VncEncoding::DesktopSizePseudo)
+        .add_encoding(VncEncoding::QemuExtendedKeyEvent);
     if o.follow_resize {
         connector = connector.add_encoding(VncEncoding::ExtendedDesktopSizePseudo);
     }
@@ -728,6 +791,39 @@ fn char_to_keysym(c: char) -> u32 {
     }
 }
 
+/// One complete character per timer tick. Release Shift and right Alt
+/// before accepting a cancellation, including after a dead key.
+fn paste_events(c: char, strokes: &[TextStroke]) -> Vec<X11Event> {
+    if strokes.is_empty() {
+        let k = char_to_keysym(c);
+        return vec![
+            X11Event::KeyEvent((k, true).into()),
+            X11Event::KeyEvent((k, false).into()),
+        ];
+    }
+    let mut events = Vec::new();
+    let mut key = |keysym, code, down| events.push(X11Event::ExtendedKeyEvent { keysym, code, down });
+    for s in strokes {
+        // RFB folds the E0 prefix of right Alt (E0 38) into bit 7.
+        if s.shift {
+            key(0xffe1, 0x2a, true);
+        }
+        if s.altgr {
+            key(0xffea, 0xb8, true);
+        }
+        let sym = char_to_keysym(s.symbol);
+        key(sym, s.code as u8, true);
+        key(sym, s.code as u8, false);
+        if s.altgr {
+            key(0xffea, 0xb8, false);
+        }
+        if s.shift {
+            key(0xffe1, 0x2a, false);
+        }
+    }
+    events
+}
+
 /// The size to ask for a desktop that follows a pane of this one.
 pub(crate) fn resize_target(pane: (f32, f32, f32), view_only: bool) -> Option<(u16, u16)> {
     let (w, h, _) = pane;
@@ -741,6 +837,7 @@ async fn run_vnc_loop(
     vnc: vnc::VncClient,
     o: &VncOptions,
     reduced: bool,
+    vm: bool,
     remote: &Arc<Remote>,
     input: &flume::Receiver<Input>,
 ) -> Result<()> {
@@ -761,8 +858,8 @@ async fn run_vnc_loop(
     let clipboard_ok = || to_local && remote.clipboard_open();
     let pf = if reduced { Pixels::Rgb565 } else { Pixels::Bgra };
     // Paced clipboard-typing queue so QEMU's PS/2 buffer doesn't drop characters.
-    let mut type_queue: VecDeque<char> = VecDeque::new();
-    let mut type_next: Option<tokio::time::Instant> = None;
+    let mut typing = Typing::default();
+    let mut waiting = VecDeque::new();
     let mut remote_clip = RemoteClip::default();
 
     let res = loop {
@@ -832,47 +929,30 @@ async fn run_vnc_loop(
                 resizing = None;
                 resize_enabled = result.is_ok();
             }
-            _ = async {
-                if let Some(deadline) = type_next {
-                    tokio::time::sleep_until(deadline).await;
-                }
-            }, if type_next.is_some() => {
+            _ = until(typing.next), if typing.next.is_some() => {
                 if remote.view_only.load(Ordering::Acquire) {
-                    type_queue.clear();
-                    type_next = None;
-                    remote.typing_paste.store(false, Ordering::Release);
-                    remote.wake_view();
-                } else if let Some(c) = type_queue.pop_front() {
-                    let k = char_to_keysym(c);
-                    for down in [true, false] {
-                        if let Err(e) = vnc.input(X11Event::KeyEvent((k, down).into())).await {
-                            remote.typing_paste.store(false, Ordering::Release);
-                            return Err(anyhow!("VNC: {e}"));
-                        }
-                    }
-                    if type_queue.is_empty() {
-                        type_next = None;
-                        remote.typing_paste.store(false, Ordering::Release);
-                        remote.wake_view();
-                    } else {
-                        let gap = if c == '\n' {
-                            Duration::from_millis(25)
-                        } else {
-                            Duration::from_millis(10)
-                        };
-                        type_next = Some(tokio::time::Instant::now() + gap);
-                    }
-                } else {
-                    type_next = None;
-                    remote.typing_paste.store(false, Ordering::Release);
-                    remote.wake_view();
+                    waiting.clear();
+                    typing.stop(remote);
+                    continue;
                 }
+                let (c, strokes) = typing.current();
+                for event in paste_events(c, strokes) {
+                    if let Err(e) = vnc.input(event).await {
+                        typing.stop(remote);
+                        return Err(anyhow!("VNC: {e}"));
+                    }
+                }
+                typing.advance(remote);
             }
-            i = input.recv_async() => {
-                let Ok(i) = i else { break Ok(()) };
+            i = next_input(&mut waiting, typing.next.is_some(), input) => {
+                let Some(i) = i else { break Ok(()) };
                 // Watching only (switchable while connected): nothing that
                 // acts on the desktop goes out, only letting go and closing.
                 if remote.view_only.load(Ordering::Acquire) && !i.passes_view_only() {
+                    continue;
+                }
+                if typing.next.is_some() && goes_after_text(&i, &waiting) {
+                    waiting.push_back(i);
                     continue;
                 }
                 remote.note_input(&i);
@@ -894,68 +974,32 @@ async fn run_vnc_loop(
                         v
                     }
                     Input::Key { key, down, .. } => {
-                        if down && key == "escape" && !type_queue.is_empty() {
-                            type_queue.clear();
-                            type_next = None;
-                            remote.typing_paste.store(false, Ordering::Release);
-                            remote.wake_view();
+                        if down && key == "escape" && typing.next.is_some() {
+                            waiting.clear();
+                            typing.stop(remote);
                             Vec::new()
                         } else {
                             keysym(&key).map(|k| vec![X11Event::KeyEvent((k, down).into())]).unwrap_or_default()
                         }
                     }
                     Input::Modifier { which, down } => vec![X11Event::KeyEvent((mod_keysym(which), down).into())],
-                    Input::Text(t) => {
-                        let norm = t.replace("\r\n", "\n").replace('\r', "\n");
-                        if norm.chars().count() > 4 {
-                            // Release held modifiers before paced typing.
-                            type_queue.extend(norm.chars().take(10_000));
-                            if !type_queue.is_empty() {
-                                type_next = Some(tokio::time::Instant::now() + Duration::from_millis(15));
-                                remote.typing_paste.store(true, Ordering::Release);
-                                remote.wake_view();
-                            }
-                            vec![
-                                X11Event::KeyEvent((mod_keysym(Mod::Shift), false).into()),
-                                X11Event::KeyEvent((mod_keysym(Mod::Control), false).into()),
-                                X11Event::KeyEvent((mod_keysym(Mod::Alt), false).into()),
-                                X11Event::KeyEvent((mod_keysym(Mod::Win), false).into()),
-                            ]
-                        } else {
-                            norm.chars()
-                                .flat_map(|c| {
-                                    let k = char_to_keysym(c);
-                                    [X11Event::KeyEvent((k, true).into()), X11Event::KeyEvent((k, false).into())]
-                                })
-                                .collect()
-                        }
+                    Input::Text(t) if t.chars().count() <= 4 => {
+                        t.replace("\r\n", "\n").chars().flat_map(|c| paste_events(c, &[])).collect()
                     }
-                    Input::TypeText(t) => {
-                        let norm = t.replace("\r\n", "\n").replace('\r', "\n");
-                        type_queue.clear();
-                        type_queue.extend(norm.chars().take(10_000));
-                        if !type_queue.is_empty() {
-                            type_next = Some(tokio::time::Instant::now() + Duration::from_millis(15));
-                            remote.typing_paste.store(true, Ordering::Release);
-                            remote.wake_view();
+                    Input::Text(t) | Input::TypeText(t) => {
+                        let physical = (vm || o.keyboard_layout != 0) && vnc.extended_keys();
+                        if typing.start(&t, physical.then(|| (o.vm_layout(), false)), remote) {
                             // Ensure no held Shift/Ctrl/Alt corrupts the typed text.
-                            vec![
-                                X11Event::KeyEvent((mod_keysym(Mod::Shift), false).into()),
-                                X11Event::KeyEvent((mod_keysym(Mod::Control), false).into()),
-                                X11Event::KeyEvent((mod_keysym(Mod::Alt), false).into()),
-                                X11Event::KeyEvent((mod_keysym(Mod::Win), false).into()),
-                            ]
+                            [Mod::Shift, Mod::Control, Mod::Alt, Mod::Win].into_iter()
+                                .map(|m| X11Event::KeyEvent((mod_keysym(m), false).into()))
+                                .collect()
                         } else {
                             Vec::new()
                         }
                     }
                     Input::CancelType => {
-                        if !type_queue.is_empty() || remote.typing_paste.load(Ordering::Acquire) {
-                            type_queue.clear();
-                            type_next = None;
-                            remote.typing_paste.store(false, Ordering::Release);
-                            remote.wake_view();
-                        }
+                        waiting.clear();
+                        typing.stop(remote);
                         Vec::new()
                     }
                     Input::CtrlAltDel => vec![
@@ -1265,7 +1309,7 @@ fn handle_event(ev: VncEvent, remote: &Remote, allow_clipboard: bool, pf: Pixels
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::time::{Duration, Instant};
 
     use rustvncserver::VncServer;
@@ -1649,7 +1693,7 @@ mod tests {
     }
 
     /// Both without a password. Returns the encodings the client asked for.
-    async fn rfb_handshake(peer: &mut tokio::net::TcpStream, w: u16, h: u16) -> Vec<i32> {
+    pub(crate) async fn rfb_handshake(peer: &mut tokio::net::TcpStream, w: u16, h: u16) -> Vec<i32> {
         rfb_security(peer, None).await;
         rfb_init(peer, w, h).await;
         loop {
@@ -1673,6 +1717,8 @@ mod tests {
     #[derive(Debug)]
     enum ClientMsg {
         Encodings(Vec<i32>),
+        Key(u32, bool),
+        ExtendedKey(u32, u32, bool),
         Pointer,
         CutText(Vec<u8>),
         Extended(u32, Vec<u8>),
@@ -1702,8 +1748,19 @@ mod tests {
                 ClientMsg::Other
             }
             4 => {
-                peer.read_exact(&mut skip(7)).await.unwrap();
-                ClientMsg::Other
+                let down = peer.read_u8().await.unwrap() != 0;
+                peer.read_u16().await.unwrap();
+                ClientMsg::Key(peer.read_u32().await.unwrap(), down)
+            }
+            255 => {
+                assert_eq!(peer.read_u8().await.unwrap(), 0);
+                let down = peer.read_u16().await.unwrap();
+                assert!(down <= 1);
+                ClientMsg::ExtendedKey(
+                    peer.read_u32().await.unwrap(),
+                    peer.read_u32().await.unwrap(),
+                    down == 1,
+                )
             }
             5 => {
                 peer.read_exact(&mut skip(5)).await.unwrap();
@@ -2129,6 +2186,82 @@ mod tests {
             })
             .await
             .unwrap_or_else(|_| panic!("{}", screen(&session)));
+        });
+    }
+
+    /// On a Spanish VM, a US translation of `-:/|` gave `'ñ-ç`.
+    /// Check the wire before and after the server opts in to raw keys.
+    #[test]
+    fn vnc_paste_on_a_spanish_vm() {
+        use tokio::io::AsyncWriteExt;
+        runtime().block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let session = connect_session(VncTarget {
+                host: "127.0.0.1".into(),
+                port: listener.local_addr().unwrap().port(),
+                options: super::VncOptions {
+                    keyboard_layout: 0x040a,
+                    clipboard: crate::rdp_client::ClipboardMode::Off,
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+            let remote = session.remote.as_ref().unwrap();
+            tokio::time::timeout(Duration::from_secs(8), async {
+                let (mut peer, _) = listener.accept().await.unwrap();
+                assert!(rfb_handshake(&mut peer, 320, 200).await.contains(&-258));
+                wait_until_shown(remote).await;
+                remote.input.send(Input::TypeText("|".into())).unwrap();
+                loop {
+                    if let ClientMsg::Key(sym, true) = next_msg(&mut peer).await {
+                        assert_eq!(sym, 124);
+                        break;
+                    }
+                }
+                // Follow the acknowledgement with a resize as a barrier.
+                let mut update = vec![0, 0, 0, 2];
+                for (width, height, encoding) in [(0u16, 0u16, -258i32), (321, 200, -223)] {
+                    update.extend([0; 4]);
+                    update.extend(width.to_be_bytes());
+                    update.extend(height.to_be_bytes());
+                    update.extend(encoding.to_be_bytes());
+                }
+                peer.write_all(&update).await.unwrap();
+                while remote.screen.lock().unwrap().width != 321 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                remote.input.send(Input::TypeText("-S:/|".into())).unwrap();
+                let mut expected = Vec::new();
+                let mut key = |sym: char, code, modifier: Option<(u32, u32)>| {
+                    if let Some((m, k)) = modifier {
+                        expected.push((m, k, true));
+                    }
+                    expected.extend([(sym as u32, code, true), (sym as u32, code, false)]);
+                    if let Some((m, k)) = modifier {
+                        expected.push((m, k, false));
+                    }
+                };
+                let shift = Some((0xffe1, 0x2a));
+                key('-', 0x35, None);
+                key('S', 0x1f, shift);
+                key(':', 0x34, shift);
+                key('/', 0x08, shift);
+                key('|', 0x02, Some((0xffea, 0xb8)));
+                for want in expected {
+                    loop {
+                        match next_msg(&mut peer).await {
+                            ClientMsg::ExtendedKey(sym, code, down) => {
+                                assert_eq!((sym, code, down), want);
+                                break;
+                            }
+                            ClientMsg::Key(_, true) => panic!("sent a standard key during extended paste"),
+                            _ => {}
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("VNC keyboard negotiation timed out");
         });
     }
 

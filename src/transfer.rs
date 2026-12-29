@@ -374,14 +374,18 @@ impl SecretKind {
 
 fn server_of(p: &Profile) -> Option<&String> {
     match &p.kind {
-        ProfileKind::Proxmox { server_id, .. } | ProfileKind::TrueNas { server_id, .. } => server_id.as_ref(),
+        ProfileKind::Proxmox { server_id, .. }
+        | ProfileKind::TrueNas { server_id, .. }
+        | ProfileKind::Unraid { server_id, .. } => server_id.as_ref(),
         _ => None,
     }
 }
 
 fn server_of_mut(p: &mut Profile) -> Option<&mut Option<String>> {
     match &mut p.kind {
-        ProfileKind::Proxmox { server_id, .. } | ProfileKind::TrueNas { server_id, .. } => Some(server_id),
+        ProfileKind::Proxmox { server_id, .. }
+        | ProfileKind::TrueNas { server_id, .. }
+        | ProfileKind::Unraid { server_id, .. } => Some(server_id),
         _ => None,
     }
 }
@@ -1485,7 +1489,7 @@ fn foreign_route(
 
 /// Give a linked machine the address of its `server` to keep as its own. The
 /// failover nodes belong to the server's route, so they don't go with it.
-fn unlink(machine: &mut Profile, server: &Profile) {
+pub(crate) fn unlink(machine: &mut Profile, server: &Profile) {
     match (&mut machine.kind, &server.kind) {
         (
             ProfileKind::Proxmox {
@@ -1531,6 +1535,30 @@ fn unlink(machine: &mut Profile, server: &Profile) {
             *server_id = None;
             if host.is_empty() {
                 (*host, *port, *auth, *user) = (h.clone(), *p, *a, u.clone());
+            }
+        }
+        (
+            ProfileKind::Unraid {
+                server_id,
+                host,
+                port,
+                user,
+                ssh_port,
+                save_password,
+                ..
+            },
+            ProfileKind::Unraid {
+                host: h,
+                port: p,
+                user: u,
+                ssh_port: ssh,
+                ..
+            },
+        ) => {
+            *server_id = None;
+            *save_password = false;
+            if host.is_empty() {
+                (*host, *port, *user, *ssh_port) = (h.clone(), *p, u.clone(), *ssh);
             }
         }
         // Not a server of its kind: there is nothing to take from it.
@@ -2658,7 +2686,7 @@ mod tests {
 
     #[test]
     fn replacing_a_service_port_retires_only_the_local_password() {
-        for protocol in ["ssh", "rdp", "vnc", "proxmox", "truenas"] {
+        for protocol in ["ssh", "rdp", "vnc", "proxmox", "truenas", "unraid"] {
             let store = catalogue(&format!(
                 r#"
                 [credential_slots]
@@ -2679,7 +2707,8 @@ mod tests {
                 | ProfileKind::Vnc { port, .. }
                 | ProfileKind::Rdp { port, .. }
                 | ProfileKind::Proxmox { port, .. }
-                | ProfileKind::TrueNas { port, .. } => *port = 2223,
+                | ProfileKind::TrueNas { port, .. }
+                | ProfileKind::Unraid { port, .. } => *port = 2223,
                 _ => unreachable!(),
             }
             let mut bundle = Bundle {
@@ -2955,7 +2984,7 @@ mod tests {
     /// server's saved credentials out through the file's gateway.
     #[test]
     fn imported_machines_cannot_reroute_a_local_servers_credentials() {
-        for kind in ["proxmox", "truenas"] {
+        for kind in ["proxmox", "truenas", "unraid"] {
             let here = catalogue(&format!(
                 r#"
                 [credential_slots]
@@ -3008,7 +3037,9 @@ mod tests {
                 let p = s.profiles.iter().find(|p| p.id == id).unwrap();
                 match s.launch(p, &Default::default()) {
                     crate::profiles::Launch::Proxmox(t) => (t.host, t.keychain_id, t.gateway.map(|g| g.id)),
-                    crate::profiles::Launch::TrueNas(t) => (t.host, t.keychain_id, t.gateway.map(|g| g.id)),
+                    crate::profiles::Launch::TrueNas(t) | crate::profiles::Launch::Unraid(t) => {
+                        (t.host, t.keychain_id, t.gateway.map(|g| g.id))
+                    }
                     _ => unreachable!(),
                 }
             };

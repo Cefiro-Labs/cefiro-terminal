@@ -1,5 +1,5 @@
 //! Shared inventory request ordering, credential retry and connection state for
-//! the Proxmox and TrueNAS dashboards. Network requests and views stay separate.
+//! the Proxmox, TrueNAS and Unraid dashboards. Network requests and views stay separate.
 //! An account that asks for a one-time code (2FA) keeps its secret while the
 //! code is asked for; a refused code asks again, never replaying anything.
 //! A field of theirs that an answer of the server brings up takes the keyboard

@@ -2,8 +2,9 @@
 //! paints, the input events it sends back (and which of them a view-only
 //! desktop still lets through), when the remote may use the Mac's clipboard
 //! (`Remote::clipboard_open`), key tables (layouts in `remote/keyboard.rs`),
-//! where the picture is in the pane (`remote/picture.rs`), copying the text
-//! in it (`remote/ocr.rs`), which failures are not worth trying again by
+//! paced paste on a VM (`remote/typing.rs`), where the picture is in the pane
+//! (`remote/picture.rs`), copying the text in it (`remote/ocr.rs`),
+//! which failures are not worth trying again by
 //! itself (`Final`), and how a backend learns that its pane was closed
 //! (`until_closed`, `until_pane_gone`).
 
@@ -16,6 +17,7 @@ use crate::session::SessionEvent;
 pub mod keyboard;
 mod ocr;
 pub mod picture;
+pub mod typing;
 
 pub use ocr::recognize_text_rgba;
 

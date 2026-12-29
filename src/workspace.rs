@@ -1787,6 +1787,11 @@ impl Workspace {
                 snapshot,
                 profile,
             } => {
+                // Restoring an Unraid console must not power on its VM
+                // or container without the user's confirmation.
+                if let Launch::Unraid(t) = &mut launch {
+                    t.auto_start = false;
+                }
                 // Refresh persisted gateway snapshots against the current Store so edits or
                 // deletions take effect on session restore (fail-closed if deleted), with the
                 // gateways it is reached through.
@@ -1873,12 +1878,22 @@ impl Workspace {
                                     console: crate::proxmox::ConsoleKind::Novnc,
                                     ..
                                 })
-                                | Launch::TrueNas(crate::truenas::TrueNasTarget {
-                                    mode: crate::truenas::TrueNasMode::Server,
+                                | Launch::Unraid(crate::nas::NasTarget {
+                                    mode: crate::nas::NasMode::Server,
                                     ..
                                 })
-                                | Launch::TrueNas(crate::truenas::TrueNasTarget {
-                                    console: crate::truenas::ConsoleKind::Vnc | crate::truenas::ConsoleKind::Spice,
+                                | Launch::Unraid(crate::nas::NasTarget {
+                                    console: crate::nas::ConsoleKind::Vnc
+                                        | crate::nas::ConsoleKind::Spice
+                                        | crate::nas::ConsoleKind::Logs,
+                                    ..
+                                })
+                                | Launch::TrueNas(crate::nas::NasTarget {
+                                    mode: crate::nas::NasMode::Server,
+                                    ..
+                                })
+                                | Launch::TrueNas(crate::nas::NasTarget {
+                                    console: crate::nas::ConsoleKind::Vnc | crate::nas::ConsoleKind::Spice,
                                     ..
                                 })
                         );
@@ -2013,7 +2028,12 @@ impl Workspace {
             Launch::Vnc(t) => crate::vnc_client::connect_session(t.clone()),
             Launch::Rdp(t) => crate::rdp_client::connect_session(t.clone()),
             Launch::Proxmox(t) => crate::proxmox::connect_session_with_snapshot(t.clone(), snapshot),
-            Launch::TrueNas(t) => crate::truenas::connect_session_with_snapshot(t.clone(), snapshot),
+            Launch::TrueNas(t) => {
+                crate::nas::connect_session_with_snapshot(crate::nas::Nas::TrueNas, t.clone(), snapshot)
+            }
+            Launch::Unraid(t) => {
+                crate::nas::connect_session_with_snapshot(crate::nas::Nas::Unraid, t.clone(), snapshot)
+            }
         };
         self.add_terminal(session, title, color, setup, window, cx)
     }
@@ -2821,8 +2841,12 @@ impl Workspace {
                 mode: crate::proxmox::ProxmoxMode::Server,
                 ..
             }))
-            | Some(Launch::TrueNas(crate::truenas::TrueNasTarget {
-                mode: crate::truenas::TrueNasMode::Server,
+            | Some(Launch::Unraid(crate::nas::NasTarget {
+                mode: crate::nas::NasMode::Server,
+                ..
+            }))
+            | Some(Launch::TrueNas(crate::nas::NasTarget {
+                mode: crate::nas::NasMode::Server,
                 ..
             })) => None,
             Some(Launch::Vnc(_) | Launch::Rdp(_)) => matches!(
@@ -2830,7 +2854,7 @@ impl Workspace {
                 LINK_UP | LINK_CONNECTING
             )
             .then(|| tr!("remote desktop “{name}”", name = name)),
-            Some(Launch::Proxmox(_) | Launch::TrueNas(_)) => matches!(
+            Some(Launch::Proxmox(_) | Launch::TrueNas(_) | Launch::Unraid(_)) => matches!(
                 s.link.load(std::sync::atomic::Ordering::Relaxed),
                 LINK_UP | LINK_CONNECTING
             )

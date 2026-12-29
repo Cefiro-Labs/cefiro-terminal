@@ -1,5 +1,5 @@
 //! HTTPS and WebSocket plumbing shared by the web-API integrations (Proxmox
-//! VE and TrueNAS): TCP through a Cefiro Terminal gateway, TLS whose self-signed
+//! VE, TrueNAS and Unraid): TCP through a Cefiro Terminal gateway, TLS whose self-signed
 //! certificates are pinned Trust-On-First-Use per service and gateway in
 //! `~/.config/cefiro-terminal/<service>_known_hosts`, a minimal HTTP/1.1 Keep-Alive
 //! client and an RFC 6455 WebSocket client.
@@ -915,7 +915,7 @@ pub struct HttpResponse {
 async fn read_http_head_buf<S: AsyncRead + Unpin>(
     stream: &mut S,
     buf: &mut Vec<u8>,
-) -> Result<(u16, String, HashMap<String, String>)> {
+) -> Result<(u16, String, HashMap<String, String>, bool)> {
     let mut chunk = [0u8; 2048];
     let head_end = loop {
         if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
@@ -935,7 +935,7 @@ async fn read_http_head_buf<S: AsyncRead + Unpin>(
     let mut lines = head_str.split("\r\n");
     let status_line = lines.next().ok_or_else(|| anyhow!("empty HTTP response"))?;
     let mut parts = status_line.splitn(3, ' ');
-    let _ver = parts.next();
+    let persistent_by_default = parts.next() == Some("HTTP/1.1");
     let status: u16 = parts
         .next()
         .and_then(|s| s.parse().ok())
@@ -944,17 +944,29 @@ async fn read_http_head_buf<S: AsyncRead + Unpin>(
     let mut headers = HashMap::new();
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
-            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            if key == "connection" {
+                headers
+                    .entry(key)
+                    .and_modify(|prev: &mut String| {
+                        prev.push_str(", ");
+                        prev.push_str(val);
+                    })
+                    .or_insert_with(|| val.to_string());
+            } else {
+                headers.insert(key, val.to_string());
+            }
         }
     }
-    Ok((status, reason, headers))
+    Ok((status, reason, headers, persistent_by_default))
 }
 
 async fn read_http_head<S: AsyncRead + Unpin>(
     stream: &mut S,
 ) -> Result<(u16, String, HashMap<String, String>, Vec<u8>)> {
     let mut buf = Vec::with_capacity(1024);
-    let (status, reason, headers) = read_http_head_buf(stream, &mut buf).await?;
+    let (status, reason, headers, _) = read_http_head_buf(stream, &mut buf).await?;
     Ok((status, reason, headers, buf))
 }
 
@@ -1075,7 +1087,9 @@ pub async fn http_request_keepalive<S: AsyncRead + AsyncWrite + Unpin>(
             req.push_str(&format!("{k}: {v}\r\n"));
         }
         if !body.is_empty() || method == "POST" {
-            req.push_str("Content-Type: application/x-www-form-urlencoded\r\n");
+            if !headers.iter().any(|(key, _)| key.eq_ignore_ascii_case("content-type")) {
+                req.push_str("Content-Type: application/x-www-form-urlencoded\r\n");
+            }
             req.push_str(&format!("Content-Length: {}\r\n", body.len()));
         }
         req.push_str("\r\n");
@@ -1083,15 +1097,20 @@ pub async fn http_request_keepalive<S: AsyncRead + AsyncWrite + Unpin>(
         stream.write_all(req.as_bytes()).await?;
         stream.flush().await?;
 
-        let (status, reason, resp_headers) = loop {
+        let (status, reason, resp_headers, persistent_by_default) = loop {
             let head = read_http_head_buf(stream, buf).await?;
             if head.0 == 101 || !(100..200).contains(&head.0) {
                 break head;
             }
         };
-        let server_close = resp_headers
-            .get("connection")
-            .is_some_and(|v| v.to_ascii_lowercase().contains("close"));
+        // An HTTP/1.0 response can have a length and still close the
+        // connection. Only reuse it if the server agreed to keep it open.
+        let has_option = |option: &str| {
+            resp_headers
+                .get("connection")
+                .is_some_and(|v| v.split(',').any(|token| token.trim().eq_ignore_ascii_case(option)))
+        };
+        let server_close = has_option("close") || (!persistent_by_default && !has_option("keep-alive"));
         let is_chunked = resp_headers
             .get("transfer-encoding")
             .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
@@ -1914,6 +1933,27 @@ pub(crate) mod tests {
                 .unwrap();
             assert!(resp2.keep_alive);
             assert_eq!(resp2.body, b"{\"data\":\"two\"}");
+            srv.await.unwrap();
+        });
+    }
+
+    #[test]
+    fn http_multiple_connection_headers_preserve_close() {
+        runtime().block_on(async {
+            let (mut client, mut server) = tokio::io::duplex(4096);
+            let srv = tokio::spawn(async move {
+                let mut tmp = [0u8; 1024];
+                let _ = server.read(&mut tmp).await.unwrap();
+                let r =
+                    b"HTTP/1.1 200 OK\r\nConnection: close\r\nConnection: keep-alive\r\nContent-Length: 2\r\n\r\nok";
+                server.write_all(r).await.unwrap();
+            });
+            let mut buf = Vec::new();
+            let resp = http_request_keepalive(&mut client, &mut buf, "GET", "/", "h:443", &[], "", true)
+                .await
+                .unwrap();
+            assert!(!resp.keep_alive);
+            assert_eq!(resp.body, b"ok");
             srv.await.unwrap();
         });
     }

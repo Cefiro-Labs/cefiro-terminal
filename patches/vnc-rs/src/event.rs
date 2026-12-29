@@ -153,6 +153,13 @@ pub enum X11Event {
     /// Key down/up
     ///
     KeyEvent(ClientKeyEvent),
+    /// QEMU extended key, only after the server acknowledges support.
+    ExtendedKeyEvent {
+        keysym: u32,
+        /// XT make code with an E0 prefix folded into bit 7.
+        code: u8,
+        down: bool,
+    },
     /// Mouse move/up/down/scroll
     ///
     PointerEvent(ClientMouseEvent),

@@ -2,13 +2,14 @@
 
 Everything [Cefiro Terminal](../README.md) does, feature by feature: a native macOS terminal
 written in Rust (gpui + libghostty-vt + russh), with Local, SSH, Telnet, Serial, RDP,
-VNC, Proxmox VE and TrueNAS profiles, folders, gateways and SFTP.
+VNC, Proxmox VE, TrueNAS and Unraid profiles, folders, gateways and SFTP.
 
 **Contents:** [Install](#install) · [Updates](#updates) · [Shortcuts](#shortcuts) ·
 [Tabs, panes and windows](#tabs-panes-and-windows) · [Settings](#settings-) ·
 [Profiles and folders](#profiles-and-folders) · [Gateways](#gateways) · [SSH](#ssh) ·
 [Remote desktop](#remote-desktop-rdp-and-vnc) · [Proxmox VE](#proxmox-ve-server--cluster-machine-novnc-and-termproxy) ·
-[TrueNAS](#truenas-server-machine-spice-vnc-and-text-consoles) · [SFTP](#sftp) · [Tests](#tests) ·
+[TrueNAS](#truenas-server-machine-spice-vnc-and-text-consoles) ·
+[Unraid](#unraid) · [SFTP](#sftp) · [Tests](#tests) ·
 [License](#license)
 
 ## Install
@@ -320,7 +321,7 @@ Cefiro Terminal updates itself from the [GitHub releases](https://github.com/Cef
   `~/.config/cefiro-terminal/session.toml.invalid`, together with the terminal history it
   names, and the windows, tabs and panes that can be read are restored. Delete that file
   when you no longer need it.
-- If an SSH, Telnet, serial, RDP, VNC, Proxmox or TrueNAS connection drops (or never gets to connect), the
+- If an SSH, Telnet, serial, RDP, VNC, Proxmox, TrueNAS or Unraid connection drops (or never gets to connect), the
   pane does not close: a band at the bottom explains the reason and the gateway route, and says if the
   cause is that its VPN is down or that the gateway no longer exists. **Reconnect** and **Close**
   also work in read-only mode; with the keyboard, **R** or **Return** reconnects and **Esc**
@@ -455,8 +456,8 @@ The sidebar shows your profiles in folders (which can be nested) and, separately
   left only the sections that protocol uses appear, each with a counter of the
   settings that are not at their defaults. Under **Location** you see how the connection leaves, drawn
   step by step from this Mac to its destination: directly, through its own ProxyJump or proxy (SSH, in
-  **Network**), or through the gateways it inherits from its folder (or from the linked Proxmox or
-  TrueNAS server). A gateway that no longer exists is shown in red.
+  **Network**), or through the gateways it inherits from its folder (or from the linked Proxmox,
+  TrueNAS or Unraid server). A gateway that no longer exists is shown in red.
 - If something fails when saving, the editor jumps to its section and field. The port goes from 1 to
   65535, IPv6 addresses may be in brackets, and ProxyJump hops, proxy addresses, baud rates and
   environment variable names are checked too. **Save and connect** (**Save and open** in Local)
@@ -469,12 +470,12 @@ The sidebar shows your profiles in folders (which can be nested) and, separately
   ProxyJump it stops at the first hop (counting the ProxyJump that hop has in `~/.ssh/config`), Telnet only connects, a serial port is looked up without
   opening it, and Local checks the shell and the folder. A gateway or proxy on the way does sign
   in, but with an unknown host key it stops instead of asking. **Stop test** cancels it, and editing
-  any field discards the result. In Proxmox VE and TrueNAS the test does sign in: it checks the route,
+  any field discards the result. In Proxmox VE, TrueNAS and Unraid the test does sign in: it checks the route,
   the server's certificate and the sign-in to its API, once per click, and the button waits for the
   answer. A server profile shows it in **General**; a machine, whose test is that of its linked server
   (or of its own host), shows it above the buttons, with **Trust certificate** if the server's
   certificate isn't trusted yet. Changing the user, the password or the key discards that answer too.
-- A Proxmox VE or TrueNAS server that machines are linked to keeps its type and its **Server** mode
+- A Proxmox VE, TrueNAS or Unraid server that machines are linked to keeps its type and its **Server** mode
   until those machines have another server or a direct connection. And a save never writes over what
   it didn't open: if the connection was changed somewhere else meanwhile (another window, an import,
   its dashboard), or the server a machine is linked to was deleted, the editor says so and saves
@@ -490,6 +491,7 @@ The sidebar shows your profiles in folders (which can be nested) and, separately
 | VNC / RDP | host, port, user, domain (RDP), save password; display and control in their sections |
 | Proxmox VE | host, port (`8006`), API token or user+password (2FA), node, resource (QEMU/LXC/Node), VMID, console (`noVNC` or `Terminal`) and the **Detect compatible VMs…** button |
 | TrueNAS | mode (Server or Machine), linked server, host, port (`443`), API key or user+password (2FA), target (VM, container, app or system shell) with its name (and an app's container), VM console (`Auto`, `SPICE`, `VNC` or `Serial`), auto-start and the **Choose from the server…** button |
+| Unraid | mode (Server or Machine), linked server, host, HTTPS port (`443`), API key, SSH user and port (`root`, `22`), VM, Docker container or system shell, VM console (`Auto`, `VNC`, `SPICE` or `Serial`), auto-start and **Choose from the server…** |
 
 They are saved in `~/.config/cefiro-terminal/profiles.toml`; hosts from the old `config.toml` are
 imported the first time.
@@ -525,7 +527,7 @@ right-click menu has **Export…** for what is inside it.
   password is also cleared if the file protects it less for the same server: VNC encryption or its
   SSH tunnel lowered, RDP without required NLA, a looser SSH host key policy or old algorithms, or
   more Proxmox failover nodes.
-- An imported Proxmox or TrueNAS machine linked to a server already on this Mac is unlinked if it
+- An imported Proxmox, TrueNAS or Unraid machine linked to a server already on this Mac is unlinked if it
   goes out through a gateway the server doesn't use: it keeps the address and asks for the password.
 - What isn't in the file stays as it is: an imported item can go inside a folder or gateway you
   already have, but no file moves or changes a folder, gateway or connection it doesn't hold.
@@ -548,7 +550,7 @@ separate field that is kept in the Keychain), a
 **command** that connects its input and output to the destination (`%h %p %r`, like
 `ProxyCommand`) or an **SSH jump host** (an alias from `~/.ssh/config`, `user@host[:port]` or a
 `a,b` chain, like `ssh -J`). It works for SSH (also for ProxyJump's first hop and
-for SFTP), Telnet, VNC, RDP, Proxmox VE and TrueNAS.
+for SFTP), Telnet, VNC, RDP, Proxmox VE, TrueNAS and Unraid.
 
 - A gateway is just another folder in the tree: **everything under it goes out through it**, with
   nothing to pick in the connection editor. Right-click a gateway › **New connection
@@ -585,8 +587,8 @@ for SFTP), Telnet, VNC, RDP, Proxmox VE and TrueNAS.
   profile now hangs from that gateway, and the gateway takes the place of the first one that moves.
 - The keys of servers reached through a gateway are stored separately, because the same
   address can be a different machine on each gateway's network: SSH in
-  `~/.config/cefiro-terminal/known_hosts.d/<id>`, and RDP, Proxmox and TrueNAS in `rdp_known_hosts`,
-  `proxmox_known_hosts` and `truenas_known_hosts` with the prefix `gw/<id>/`. The first connection through a gateway asks for the fingerprint again even if the
+  `~/.config/cefiro-terminal/known_hosts.d/<id>`, and RDP, Proxmox, TrueNAS and Unraid in
+  `rdp_known_hosts`, `proxmox_known_hosts`, `truenas_known_hosts` and `unraid_known_hosts` with the prefix `gw/<id>/`. The first connection through a gateway asks for the fingerprint again even if the
   server was already in `~/.ssh/known_hosts`. CAs (`@cert-authority`) and revoked
   keys in `~/.ssh/known_hosts` still apply.
 - If the SSH profile also has its own proxy or `ProxyCommand`, the gateway wins.
@@ -985,7 +987,7 @@ Tabs, splits and session restore work the same as with a terminal.
     to change resolution once the pane size settles. This can affect everyone
     sharing the desktop and is off by default. In view-only mode, on a server
     with several displays or if the request fails, Cefiro fits the image locally.
-    The same option applies to the desktops of Proxmox and TrueNAS profiles.
+    The same option applies to the desktops of Proxmox, TrueNAS and Unraid profiles.
   - The clipboard carries any text with servers that have the extended clipboard (TigerVNC,
     UltraVNC, noVNC…). Classic VNC only has Latin-1: `año` and `café` arrive as they are, typographic quotes,
     dashes, `…`, `•`, `€` and `™` become `"`, `-`, `...`, `*`, `EUR` and `(TM)`, and anything else
@@ -994,6 +996,15 @@ Tabs, splits and session restore work the same as with a terminal.
     both directions, only to the remote, only to the Mac or none; what you copy on the Mac
     is transferred on click, unless something was copied on the remote after it), send ⌘ as Ctrl for PC or Linux, share the session with other
     viewers and reconnect by itself.
+  - **Control › Keyboard of the VM** sets the layout for typed paste when the VNC server
+    accepts QEMU extended keys. This works in TrueNAS, Unraid and Proxmox VM consoles
+    and in direct VNC connections to QEMU. If `https://` comes out as `httpsñ--`, choose
+    **Spanish** for a VM using the Spanish keyboard, save and reconnect. If you open the
+    VM from a dashboard, set the layout in the server profile.
+  - Cefiro detects support for extended keys. VNC doesn't report the active keyboard
+    inside the VM. **Like this Mac's** uses the closest layout to the Mac's when the
+    paste starts, or US if none matches. On other VNC desktops this default keeps
+    sending characters. Without extended keys the server always translates the characters.
 - **Reconnect by itself** (RDP and VNC): a desktop that was up and drops is tried again after 3 seconds,
   and then less and less often, up to once a minute, until it comes back or you press **Esc**. The band
   says how long until the next try. It stops, and waits for **R** or **Return**, if the server refuses
@@ -1012,8 +1023,11 @@ Tabs, splits and session restore work the same as with a terminal.
   Microsoft's clients do. If Windows uses another layout and a shortcut does something else (⌃Z redoes, ⌃A
   closes), choose the Windows layout in the profile's **Keyboard** section: each shortcut then goes to the key that
   has that character there. ⌥ with a special key is Alt with that key, and Alt stays down for as long as you hold ⌥:
-  ⌥⇥, ⇥, ⇥ walks through the remote's window switcher. Keys still held are let go when the pane loses the keyboard. ⌘V pastes the clipboard on the remote; **⇧⌘V** always types the
-  clipboard character by character (cancel with **Esc**); **⌥ + drag** or **⇧⌘C**
+  ⌥⇥, ⇥, ⇥ walks through the remote's window switcher. Keys still held are let go when the pane loses the keyboard.
+  **⌘V** uses the remote clipboard on RDP when sharing to the remote is enabled. On VNC
+  it types the text unless **Send ⌘ as Ctrl** is on, in which case it sends Ctrl+V.
+  **⇧⌘V** always types the clipboard character by character (cancel with **Esc**).
+  **⌥ + drag** or **⇧⌘C**
   copies text from the screen using **native OCR (Apple Vision)**, from one line across the whole desktop
   to a full window (the first time, macOS needs some seconds to prepare it); ⌥ + click, without dragging, is an Alt + click on the remote; the other ⌘ shortcuts
   remain Cefiro Terminal's. A bar over the image (not covering it) offers **Copy text**
@@ -1202,11 +1216,11 @@ server and gateway. Each connection still checks the TLS certificate.
   - A SPICE display shows to **one viewer at a time**: opening it takes it from whoever had it. When that happens to
     a pane, or the VM stops, the pane says so and waits for you instead of reconnecting by itself.
   - Through an SSH jump host, the API and the display share one connection to it: one sign-in, also with a code.
-  - SPICE sends which key is pressed, not what it writes. **Control › Keyboard of the VM** says the layout the VM
-    uses, so that typed and pasted text comes out right; by default, the one closest to the Mac's, or the US one if
-    none is close. What that keyboard can't write is left out. Windows types a few characters differently from Linux
-    (`~` on a Spanish keyboard, for one): Cefiro Terminal knows it is Windows by the SPICE guest tools. Keys
-    pressed while pasted text is still being typed wait for it to end; **Esc** stops it.
+  - Set **Control › Keyboard of the VM** to the layout used inside the guest for SPICE
+    typing and paste, and for VNC paste with QEMU extended keys. By default it follows
+    the Mac's layout (US if unknown). Windows types a few characters differently from
+    Linux, including `~` on a Spanish keyboard. VNC uses the Linux mapping. SPICE
+    can identify Windows through its guest tools.
   - **VNC** goes to the port TrueNAS provides, at the server's address; if nothing answers there and the
     display listens on a single address of its own, that one is tried next. If it only listens on `127.0.0.1`, it
     can't be reached: change that address in TrueNAS, or give the VM a SPICE display.
@@ -1227,6 +1241,51 @@ server and gateway. Each connection still checks the TLS certificate.
   in, and the server profile (and linked machines) use it from then on. If TrueNAS refuses a saved
   one when opening a console, it is asked for again there; the saved one is replaced only by one that
   works. On TrueNAS 24.10 a session with an API key cannot open shells (use a password).
+
+### Unraid
+
+Choose **New connection → Unraid → Server**. Enter the host and HTTPS port
+(`443` by default) of the Unraid web interface. Cefiro uses the
+[Unraid GraphQL API](https://docs.unraid.net/API/how-to-use-the-api/) at `/graphql`.
+
+- Create an **API key** in Unraid under **Settings → Management Access → API Keys**.
+  Allow read access to **VMS** and/or **DOCKER** for the lists you want, and update
+  access to control their power. Read access to **VARS** adds the server name and version.
+  **Test connection** checks the API. Opening a console requires a separate SSH sign-in.
+- You can leave the key blank and enter it when connecting. **Save in the macOS Keychain**
+  lets linked machines use the same key. Verify the SHA-256 fingerprint of a self-signed
+  certificate before accepting it. Cefiro remembers it in
+  `~/.config/cefiro-terminal/unraid_known_hosts`, separately for each gateway.
+- The **dashboard** reads the VM and Docker lists independently every 30 seconds and on
+  **Refresh**. Filter by state, type, name or image. Click **Connect** for a running
+  machine or **Start** or **Resume** to bring one up. Hold ⌥ when connecting to open
+  a split. The **⋯** menu also offers **Start and connect**, **Save as connection**,
+  **Restart…** and **Shut down…** or **Stop…**, depending on the machine and its state.
+  Restarting and stopping ask for confirmation. Unraid can force a VM off if it takes
+  too long to shut down. Older API versions may lack some Docker actions.
+  If a reply is lost, check the state with **Refresh**. Cefiro never repeats the order.
+- In **Machine** mode, link to a saved Unraid server to inherit its address, API key,
+  SSH settings and gateway, or enter your own. Select **Choose from the server…**
+  or enter the exact VM or container name. Opening a saved machine asks before starting
+  or resuming it unless you enabled automatic start. Automatic reconnection never starts it.
+- **Consoles** use SSH to the Unraid host through the same gateway. Enable SSH in Unraid
+  and use an account with access to the relevant commands (default `root`, port `22`).
+  Cefiro checks its SSH host key separately. **System shell** opens the host terminal.
+  A Docker shell uses `/bin/sh` inside the container. **Logs** shows the last 500 lines
+  and follows new output, read-only, for the selected container, also when it is stopped.
+  A saved machine checks the Unraid certificate before it sends or asks for the API key.
+- For a VM, **Auto** checks its virtual displays with `virsh domdisplay --all`.
+  It opens **VNC** first if present, otherwise **SPICE**. Both appear in a pane with
+  keyboard and mouse control. Cefiro asks for the display password if needed, up to three times.
+  The viewer uses SSH tunnels to the Unraid host's loopback address. The display must
+  listen there on a TCP port and SSH must allow TCP forwarding; if the server refuses it,
+  the pane says so and doesn't reconnect by itself.
+  For SPICE and VNC paste with QEMU extended keys, set **Control › Keyboard of the VM**
+  to the guest's keyboard layout.
+  Clipboard sharing and desktop resizing need the SPICE agent in the guest.
+  Without a display, **Auto** tries `virsh console`. You can also choose **VNC**,
+  **SPICE** or **Serial console** explicitly. Serial needs a serial device and a guest
+  configured to use it. Press **Ctrl+]** to leave it.
 
 ### Zmodem
 
@@ -1361,7 +1420,7 @@ back as the last 64 KiB of a very long line. A write failure stops the log and s
 When a connection drops, the pane leaves whatever the program running there had turned on
 (full-screen view, mouse, keyboard modes), so the next shell starts clean; the history stays.
 
-With *Reconnect by itself*, an SSH, Telnet, RDP, VNC, Proxmox or TrueNAS session that was connected and drops is tried again
+With *Reconnect by itself*, an SSH, Telnet, RDP, VNC, Proxmox, TrueNAS or Unraid session that was connected and drops is tried again
 until it is back, waiting 3 seconds at first and up to a minute between tries. **R** or **Return**
 tries at once and **Esc** stops it. It also stops, and leaves it to you, if the login or the host
 key is refused, a setting is wrong or that try had to ask you something, so a password is never
@@ -1372,7 +1431,10 @@ thing the new attempt asks (a password, whether to trust a host key).
 SSH and Telnet reconnect with the latest pane dimensions. A connection change cancels
 a pending paste preview. If bracketed paste mode changes, review the new preview.
 Typed remote desktop paste accepts up to 10,000 characters at once and stops on Escape,
-view-only mode or disconnect.
+view-only mode or disconnect. On VNC and SPICE, keys pressed during the paste wait
+until it finishes. When using physical keys (SPICE or VNC with QEMU extended keys),
+Cefiro checks the whole paste first. If the selected keyboard can't type a character,
+a notice appears and nothing is typed.
 
 ## Tests
 

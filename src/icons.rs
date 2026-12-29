@@ -61,6 +61,7 @@ fn icon_bytes(path: &str) -> Option<&'static [u8]> {
         "icons/layers.svg" => svg_icon!(r#"<polygon points="8 2.2 13.8 5.4 8 8.6 2.2 5.4 8 2.2"/><polyline points="2.2 8.4 8 11.6 13.8 8.4"/><polyline points="2.2 11.2 8 14.2 13.8 11.2"/>"#),
         "icons/lock.svg" => svg_icon!(r#"<rect x="3.2" y="7.2" width="9.6" height="6.3" rx="1.4"/><path d="M5.2 7.2V5.3a2.8 2.8 0 0 1 5.6 0v1.9"/>"#),
         "icons/maximize.svg" => svg_icon!(r#"<polyline points="9.5 2.8 13.2 2.8 13.2 6.5"/><polyline points="6.5 13.2 2.8 13.2 2.8 9.5"/><line x1="13.2" y1="2.8" x2="9" y2="7"/><line x1="2.8" y1="13.2" x2="7" y2="9"/>"#),
+        "icons/unraid.svg" => svg_icon!(r#"<path d="M2 5.5v5M5 3v10M8 6.5v3M11 3v10M14 5.5v5"/>"#),
         "icons/truenas.svg" => svg_icon!(r#"<ellipse cx="8" cy="3.9" rx="5.2" ry="1.8"/><path d="M2.8 3.9v8.2c0 1 2.3 1.8 5.2 1.8s5.2-.8 5.2-1.8V3.9"/><path d="M2.8 8c0 1 2.3 1.8 5.2 1.8s5.2-.8 5.2-1.8"/>"#),
         "icons/proxmox.svg" => svg_icon!(r#"<polyline points="2.8 4.2 6.4 8 2.8 11.8"/><polyline points="13.2 4.2 9.6 8 13.2 11.8"/><polyline points="4.8 2.8 8 6 11.2 2.8"/><polyline points="4.8 13.2 8 10 11.2 13.2"/>"#),
         "icons/clipboard.svg" => svg_icon!(r#"<rect x="3.2" y="3.5" width="9.6" height="10.3" rx="1.4"/><path d="M6 3.5V2.8a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v.7"/><line x1="5.6" y1="7.5" x2="10.4" y2="7.5"/><line x1="5.6" y1="10.3" x2="9.2" y2="10.3"/>"#),

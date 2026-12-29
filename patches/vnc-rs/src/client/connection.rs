@@ -296,6 +296,12 @@ impl VncInner {
                     0, // non-incremental: server sends entire framebuffer
                 ),
                 X11Event::KeyEvent(key) => ClientMsg::KeyEvent(key.keycode, key.down),
+                X11Event::ExtendedKeyEvent { keysym, code, down } => {
+                    if !self.desktop.extended_keys.load(Ordering::Acquire) {
+                        return Err(VncError::General("Extended keys were not negotiated".into()));
+                    }
+                    ClientMsg::ExtendedKeyEvent(keysym, code, down)
+                }
                 X11Event::PointerEvent(mouse) => {
                     ClientMsg::PointerEvent(mouse.position_x, mouse.position_y, mouse.bottons)
                 }
@@ -440,6 +446,11 @@ impl VncClient {
             .await
             .clipboard
             .set_policy(allow_to_remote, allow_to_local);
+    }
+
+    /// The server has requested raw XT keycodes in addition to keysyms.
+    pub fn extended_keys(&self) -> bool {
+        self.desktop.extended_keys.load(Ordering::Acquire)
     }
 
     /// Last validated ExtendedDesktopSize layout; None means support is unconfirmed.
@@ -642,6 +653,7 @@ where
                         VncEncoding::DesktopSizePseudo
                             | VncEncoding::ExtendedDesktopSizePseudo
                             | VncEncoding::LastRectPseudo
+                            | VncEncoding::QemuExtendedKeyEvent
                             | VncEncoding::CursorPseudo
                     ) {
                         crate::limits::rectangle(&rect.rect, screen)?;
@@ -651,6 +663,7 @@ where
                         VncEncoding::CursorPseudo
                             | VncEncoding::ExtendedDesktopSizePseudo
                             | VncEncoding::LastRectPseudo
+                            | VncEncoding::QemuExtendedKeyEvent
                     ) {
                         if !updates.is_empty() {
                             return Err(VncError::InvalidImageData);
@@ -723,6 +736,9 @@ where
                         }
                         VncEncoding::LastRectPseudo => {
                             break;
+                        }
+                        VncEncoding::QemuExtendedKeyEvent => {
+                            desktop.extended_keys.store(true, Ordering::Release);
                         }
                         // Never a rectangle (`from_wire` does not produce it).
                         VncEncoding::ExtendedClipboardPseudo => {
