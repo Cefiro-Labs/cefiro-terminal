@@ -2,6 +2,12 @@
 
 All notable changes to **Cefiro Terminal** are documented here. Detailed release notes for every version live in [`docs/releases/`](docs/releases/) and on [GitHub Releases](https://github.com/Cefiro-Labs/cefiro-terminal/releases). Security-relevant fixes are explicitly called out in each release entry.
 
+## [v0.5.4] — 2026-12-30
+
+- Manage Unraid VMs and Docker containers from a dashboard. Open VM consoles, container shells, logs and the host shell over SSH.
+- Typed paste on compatible VNC consoles now uses the selected VM keyboard layout. Caps Lock follows the Mac on RDP, SPICE and VNC servers that report its state.
+- Tab titles stay the same size on hover. Point to the tab icon for connection details. See [the full release notes](docs/releases/v0.5.4.md).
+
 ## [v0.5.3] — 2026-12-26
 
 - Safer `Ctrl+Alt+Del` confirmation and an on-screen key bar for VNC, RDP, SPICE, and Proxmox VE / TrueNAS consoles.
