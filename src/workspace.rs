@@ -4419,12 +4419,8 @@ impl Workspace {
             .when(!active, |d| {
                 d.border_color(transparent_black())
                     .text_color(to_hsla(t.muted))
-                    .hover(|d| {
-                        d.bg(to_hsla(t.surface_hover).opacity(0.65))
-                            .text_color(to_hsla(t.foreground))
-                    })
+                    .hover(|d| d.bg(to_hsla(t.surface_hover).opacity(0.65)))
             })
-            .tooltip(crate::ui::tooltip(tip.join(" · ")))
             // The color the user gave the tab.
             .when_some(tab.color, |d, c| {
                 d.child(
@@ -4440,6 +4436,8 @@ impl Workspace {
             })
             .child(
                 div()
+                    .id(("tab-kind", i))
+                    .tooltip(crate::ui::tooltip(tip.join(" · ")))
                     .relative()
                     .flex_none()
                     .child(crate::ui::icon(kind.icon(), 14., icon_tint(color, active, t)))

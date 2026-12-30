@@ -230,6 +230,8 @@ pub enum Input {
     TypeText(String),
     /// Cancel an in-progress paced [`Input::TypeText`].
     CancelType,
+    /// Apply the focused Mac keyboard's current lock state.
+    SyncCapsLock,
     /// Send Ctrl+Alt+Del to the remote desktop.
     CtrlAltDel,
     /// The Mac clipboard's text, offered to the remote clipboard.
@@ -255,7 +257,7 @@ impl Input {
     /// Whether the user is doing something there: not the pointer passing
     /// over the desktop, nor what is let go when the pane loses the focus.
     pub fn is_deliberate(&self) -> bool {
-        !self.passes_view_only()
+        !self.passes_view_only() && !matches!(self, Input::SyncCapsLock)
     }
 }
 
@@ -310,6 +312,8 @@ pub struct Remote {
     pub encryption: Mutex<Encryption>,
     /// The pane has the keyboard, in the active window.
     focused: AtomicBool,
+    /// Mac Caps Lock for this connection and focus interval.
+    caps_lock: Mutex<Option<bool>>,
     /// The last thing the user did on the desktop ([`Input::is_deliberate`]).
     last_input: Mutex<Option<Instant>>,
     /// Bumped each time view-only is switched on or off.
@@ -408,6 +412,7 @@ impl Remote {
             default_pointer: AtomicBool::new(false),
             encryption: Mutex::default(),
             focused: AtomicBool::new(false),
+            caps_lock: Mutex::new(None),
             last_input: Mutex::new(None),
             mode_changes: AtomicU64::new(0),
             remote_copy: Mutex::new(None),
@@ -443,6 +448,7 @@ impl Remote {
             }
             crate::session::set_link(&self.link, crate::session::LINK_UP);
         } else {
+            self.forget_caps_lock();
             // A disconnected tab can sit at a reconnect prompt indefinitely.
             *self.screen.lock().unwrap_or_else(|e| e.into_inner()) = Screen::default();
             *self.cursor.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -460,6 +466,7 @@ impl Remote {
     /// remote clipboard before no longer counts.
     pub fn set_view_only(&self, on: bool) {
         if self.view_only.swap(on, Ordering::AcqRel) != on {
+            self.forget_caps_lock();
             self.mode_changes.fetch_add(1, Ordering::AcqRel);
         }
     }
@@ -469,7 +476,32 @@ impl Remote {
     }
 
     pub fn set_focused(&self, on: bool) {
-        self.focused.store(on, Ordering::Relaxed);
+        if self.focused.swap(on, Ordering::Relaxed) && !on {
+            self.forget_caps_lock();
+        }
+    }
+
+    pub fn forget_caps_lock(&self) {
+        *self.caps_lock.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    fn controls_keyboard(&self) -> bool {
+        self.is_active() && self.is_focused() && !self.view_only.load(Ordering::Acquire)
+    }
+
+    /// The first frame after connection or focus, then only changes. A queued
+    /// request reads the latest value so losing control also cancels it.
+    pub fn sync_caps_lock(&self, on: bool) {
+        let mut last = self.caps_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.controls_keyboard() && *last != Some(on) {
+            *last = Some(on);
+            let _ = self.input.send(Input::SyncCapsLock);
+        }
+    }
+
+    pub fn wanted_caps_lock(&self) -> Option<bool> {
+        let last = self.caps_lock.lock().unwrap_or_else(|e| e.into_inner());
+        last.filter(|_| self.controls_keyboard())
     }
 
     pub fn is_focused(&self) -> bool {
@@ -924,6 +956,40 @@ mod tests {
         }
         assert_eq!(scancode("left"), Some(0xe04b));
         assert_eq!(scancode("ñ"), None);
+    }
+
+    #[test]
+    fn caps_lock_follows_control_without_opening_the_clipboard() {
+        let (r, rx) = Remote::new(flume::unbounded().0);
+        r.set_active(true);
+        r.sync_caps_lock(true);
+        assert!(rx.is_empty());
+        r.set_focused(true);
+        for on in [true, false] {
+            r.sync_caps_lock(on);
+            r.sync_caps_lock(on);
+            let event = rx.try_recv().unwrap();
+            assert_eq!(event, Input::SyncCapsLock);
+            assert!(!event.passes_view_only());
+            r.note_input(&event);
+            assert!(!r.clipboard_open());
+            assert!(rx.is_empty());
+            assert_eq!(r.wanted_caps_lock(), Some(on));
+        }
+        r.set_view_only(true);
+        r.sync_caps_lock(true);
+        assert_eq!(r.wanted_caps_lock(), None);
+        assert!(rx.is_empty());
+        r.set_view_only(false);
+        r.sync_caps_lock(false);
+        r.set_focused(false);
+        assert_eq!(r.wanted_caps_lock(), None);
+        r.set_focused(true);
+        r.sync_caps_lock(false);
+        r.set_active(false);
+        r.set_active(true);
+        r.sync_caps_lock(false);
+        assert_eq!(rx.len(), 3);
     }
 
     #[test]

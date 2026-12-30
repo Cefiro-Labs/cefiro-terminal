@@ -80,7 +80,7 @@ struct Keyboard {
     alt: bool,
     win: bool,
     /// The locks that are on, as the server says.
-    locks: u16,
+    locks: Option<u16>,
 }
 
 impl Keyboard {
@@ -124,8 +124,9 @@ impl Keyboard {
     }
 
     fn write(&self, strokes: &[TextStroke]) {
+        let caps = self.locks.unwrap_or(0) & Self::CAPS_LOCK != 0;
         for s in strokes {
-            self.with_shift(s.shift, |k| {
+            self.with_shift(s.shift_for_caps(caps), |k| {
                 if s.altgr {
                     k.key(Self::ALTGR, true);
                 }
@@ -151,12 +152,13 @@ impl Keyboard {
         }
     }
 
-    /// The guest's Caps Lock would turn the case of what is typed around:
-    /// the Mac's is already in the text.
-    fn unlock_caps(&mut self) {
-        if self.locks & Self::CAPS_LOCK != 0 {
-            self.locks &= !Self::CAPS_LOCK;
-            self.out.send(msg::C_LOCKS, &self.locks.to_le_bytes());
+    /// Wait for the guest's other lock bits before sending the whole mask.
+    fn sync_caps_lock(&mut self, wanted: Option<bool>) {
+        if let (Some(locks), Some(on)) = (&mut self.locks, wanted)
+            && (*locks & Self::CAPS_LOCK != 0) != on
+        {
+            *locks ^= Self::CAPS_LOCK;
+            self.out.send(msg::C_LOCKS, &locks.to_le_bytes());
         }
     }
 }
@@ -460,7 +462,7 @@ pub async fn show(
         control: false,
         alt: false,
         win: false,
-        locks: 0,
+        locks: None,
     };
     let mut mouse = Mouse::new(inputs.1);
     mouse.absolute = started.mouse_mode == u32::from(ABSOLUTE);
@@ -504,11 +506,15 @@ pub async fn show(
                         }
                         on_main(kind, &body, &main_out, &mut mouse, &mut agent, &mut clip, remote, (to_guest, to_mac))
                     }
-                    FromServer::Inputs(kind, body) => on_inputs(kind, &body, &mut keyboard, &mut mouse),
+                    FromServer::Inputs(kind, body) => {
+                        let first = keyboard.locks.is_none();
+                        let result = on_inputs(kind, &body, &mut keyboard, &mut mouse);
+                        if first && keyboard.locks.is_some() {
+                            keyboard.sync_caps_lock(remote.wanted_caps_lock());
+                        }
+                        result
+                    }
                 };
-                if !view_only() {
-                    keyboard.unlock_caps();
-                }
                 if let Err(e) = taken {
                     break Err(e);
                 }
@@ -541,10 +547,6 @@ pub async fn show(
                 if view_only() && !i.passes_view_only() {
                     continue;
                 }
-                // On since before the pane stopped watching only.
-                if !view_only() {
-                    keyboard.unlock_caps();
-                }
                 remote.note_input(&i);
                 if typing.next.is_some() && goes_after_text(&i, &waiting) {
                     waiting.push_back(i);
@@ -570,6 +572,7 @@ pub async fn show(
                             }
                         }
                     }
+                    Input::SyncCapsLock => keyboard.sync_caps_lock(remote.wanted_caps_lock()),
                     Input::Modifier { which, down } => keyboard.modifier(which, down),
                     Input::Text(t) if t.chars().count() <= 4 => {
                         for c in t.replace("\r\n", "\n").chars() {
@@ -679,7 +682,7 @@ fn on_main(
 
 fn on_inputs(kind: u16, body: &[u8], keyboard: &mut Keyboard, mouse: &mut Mouse) -> Result<()> {
     match kind {
-        msg::INPUTS_INIT | msg::INPUTS_LOCKS => keyboard.locks = Fields::new(body).u16()?,
+        msg::INPUTS_INIT | msg::INPUTS_LOCKS => keyboard.locks = Some(Fields::new(body).u16()?),
         msg::INPUTS_MOTION_ACK => mouse.confirmed(),
         _ => {}
     }
@@ -788,7 +791,7 @@ mod tests {
     }
 
     #[test]
-    fn keys_and_text() {
+    fn keys_and_text_with_caps_lock() {
         let (out, rx) = Outgoing::for_tests();
         let mut k = Keyboard {
             out,
@@ -796,7 +799,7 @@ mod tests {
             control: false,
             alt: false,
             win: false,
-            locks: 0,
+            locks: None,
         };
         k.tap(0xe048);
         assert_eq!(keys(&rx), [[0xe0, 0x48], [0xe0, 0xc8]]);
@@ -819,12 +822,18 @@ mod tests {
         // Only Caps Lock changes what is typed.
         let mut m = Mouse::new(k.out.clone());
         on_inputs(msg::INPUTS_LOCKS, &[0b011, 0], &mut k, &mut m).unwrap();
-        k.unlock_caps();
+        k.sync_caps_lock(Some(false));
         assert_eq!(sent(&rx), []);
         on_inputs(msg::INPUTS_LOCKS, &[0b101, 0], &mut k, &mut m).unwrap();
-        k.unlock_caps();
-        k.unlock_caps();
+        k.sync_caps_lock(Some(false));
+        k.sync_caps_lock(Some(false));
         assert_eq!(sent(&rx), [(msg::C_LOCKS, vec![1, 0])]);
+        k.sync_caps_lock(Some(true));
+        assert_eq!(sent(&rx), [(msg::C_LOCKS, vec![5, 0])]);
+        for c in ['a', 'A', '1'] {
+            k.write(&text_strokes(c, SPANISH, false));
+        }
+        assert_eq!(keys(&rx), [[0x2a], [0x1e], [0x9e], [0xaa], [0x1e], [0x9e], [2], [0x82]]);
     }
 
     #[test]

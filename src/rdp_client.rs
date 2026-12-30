@@ -1,6 +1,6 @@
 //! RDP sessions with IronRDP: TLS + NLA (CredSSP/NTLM), or TLS alone with servers
 //! that have no NLA (xrdp), desktop sized to the pane (Retina aware), keyboard
-//! (scancodes + Unicode) and mouse.
+//! (scancodes, Unicode and lock synchronization) and mouse.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -1641,6 +1641,11 @@ async fn run(
                         continue;
                     }
                     stage.process_fastpath_input(&mut image, &events).map_err(|e| anyhow!("RDP: {e}"))?
+                } else if i == Input::SyncCapsLock {
+                    let Some(on) = remote.wanted_caps_lock() else { continue };
+                    // RDP sends all four flags together. A Mac keypad types numbers.
+                    let sync = ironrdp_input::synchronize_event(false, true, on, false);
+                    stage.process_fastpath_input(&mut image, &[sync]).map_err(|e| anyhow!("RDP: {e}"))?
                 } else if i == Input::Close {
                     closing = true;
                     stage.graceful_shutdown().map_err(|e| anyhow!("{e}"))?
@@ -1780,6 +1785,7 @@ async fn run(
                         .unwrap_or_else(|e| e.into_inner())
                         .resize(size.width as u32, size.height as u32);
                     dirty_rects.clear();
+                    remote.forget_caps_lock();
                     remote.changed();
                 }
                 _ => {}
@@ -2020,7 +2026,7 @@ fn operations(i: &Input, db: &Database, o: &RdpOptions) -> Vec<Operation> {
             Operation::KeyReleased(sc(mod_scancode(crate::remote::Mod::Alt))),
             Operation::KeyReleased(sc(mod_scancode(crate::remote::Mod::Control))),
         ],
-        Input::CancelType | Input::Clipboard(_) | Input::Close => Vec::new(),
+        Input::SyncCapsLock | Input::CancelType | Input::Clipboard(_) | Input::Close => Vec::new(),
     }
 }
 

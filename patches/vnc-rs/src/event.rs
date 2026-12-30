@@ -35,6 +35,8 @@ type DstRect = Rect;
 #[non_exhaustive]
 #[derive(Debug, Clone)]
 pub enum VncEvent {
+    /// Caps Lock in a QEMU LED State update.
+    CapsLock(bool),
     /// Tell the client how to display the images
     ///
     /// ```no_compile

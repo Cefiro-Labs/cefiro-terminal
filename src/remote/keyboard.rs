@@ -555,6 +555,15 @@ pub struct TextStroke {
     pub code: u16,
     pub shift: bool,
     pub altgr: bool,
+    case_pair: bool,
+}
+
+impl TextStroke {
+    /// Only invert Shift on a letter key with both cases. In particular,
+    /// French é shares a key with 2, and AltGr combinations are separate.
+    pub fn shift_for_caps(&self, caps: bool) -> bool {
+        self.shift ^ (caps && self.case_pair)
+    }
 }
 
 impl WindowsLayout {
@@ -565,6 +574,18 @@ impl WindowsLayout {
             code: s.code,
             shift: s.shift == Some(true),
             altgr: false,
+            case_pair: c.is_ascii_alphabetic()
+                || (!c.is_ascii() && {
+                    let other = if c.is_lowercase() {
+                        c.to_uppercase().next()
+                    } else {
+                        c.to_lowercase().next()
+                    };
+                    other
+                        .filter(|&o| o != c)
+                        .and_then(|o| self.find(o))
+                        .is_some_and(|o| o.code == s.code)
+                }),
         };
         self.find(c).map(plain).or_else(|| {
             let more = if windows { self.windows_altgr } else { self.linux_altgr };
@@ -572,6 +593,7 @@ impl WindowsLayout {
             let [_, on] = pairs.as_chunks::<2>().0.iter().find(|[to, _]| *to == c)?;
             Some(TextStroke {
                 altgr: true,
+                case_pair: false,
                 ..plain(self.find(*on)?)
             })
         })
@@ -584,6 +606,7 @@ impl WindowsLayout {
             code: 0x39,
             shift: false,
             altgr: false,
+            case_pair: false,
         };
         if let Some(k) = self.key(c, windows) {
             // On its own, an accent takes a space after it. On Linux that
@@ -618,6 +641,7 @@ pub fn text_strokes(c: char, layout: u32, windows: bool) -> Vec<TextStroke> {
             code,
             shift: false,
             altgr: false,
+            case_pair: false,
         }];
     }
     windows_layout(layout)
@@ -771,6 +795,24 @@ mod tests {
                 assert_eq!(on_windows(id, s), c, "{name}");
             }
         }
+    }
+
+    #[test]
+    fn caps_lock_only_reverses_letter_pairs() {
+        let shifted = |c, layout| {
+            text_strokes(c, layout, false)
+                .iter()
+                .map(|s| s.shift_for_caps(true))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(shifted('ñ', ES_ID), [true]);
+        assert_eq!(shifted('Ñ', ES_ID), [false]);
+        assert_eq!(shifted('á', ES_ID), [false, true]);
+        assert_eq!(shifted('Ü', ES_ID), [true, false]);
+        assert_eq!(shifted('é', FR_ID), [false]);
+        assert_eq!(shifted('2', FR_ID), [true]);
+        assert_eq!(shifted('€', ES_ID), [false]);
+        assert_eq!(shifted('|', ES_ID), [false]);
     }
 
     /// Text as keys: Shift, AltGr and accents, each on its layout.

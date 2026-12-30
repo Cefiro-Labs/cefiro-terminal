@@ -39,6 +39,7 @@ integration test and dev-dependencies) changes:
 - `src/config.rs`, `src/event.rs`, `src/client/{connection,messages,resize}.rs`: negotiate
   the QEMU Extended Key Event pseudo-encoding (-258). Only after the server acknowledges
   it can the client send an XT keycode alongside a keysym for VM paste.
+  QEMU LED State (-261) reports the guest's Caps Lock bit to the client.
 - `src/limits.rs`: a desktop may have 64 Mpx and 16384 pixels per side, the same as
   `remote::screen_fits` in the app (5K, 6K and 8K displays fit). A larger one is
   `VncError::DesktopTooLarge` when connecting and `VncEvent::DesktopTooLarge` on a resize, with its

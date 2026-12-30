@@ -163,8 +163,8 @@ Cefiro Terminal updates itself from the [GitHub releases](https://github.com/Cef
   active one does not narrow (up to 200 pt, or whatever fits if the window is very narrow) and always
   stays in view, also when the window narrows. An amber dot on the icon means the
   connection is being established, and a red **!** that it dropped or its gateway is failing (in
-  any pane of the tab, also in the background). The tab tooltip shows
-  the destination, the gateway route and the number of panes.
+  any pane of the tab, also in the background). Tab titles stay the same size under the pointer.
+  Hover over the tab icon for the full title, destination, gateway route and number of panes.
 - **Top bar**: the traffic-light area is as wide as the sidebar and holds the
   button that shows or hides it (⌘B). On the right: **SFTP** (only on SSH tabs, ⇧⌘F), the
   **split** button (layout, broadcast, navigation and close pane) and **⋯** with the active pane's actions: **Session
@@ -576,7 +576,7 @@ for SFTP), Telnet, VNC, RDP, Proxmox VE, TrueNAS and Unraid.
 - Inside a gateway there are only remote connections: the local terminal and the serial port
   do not appear when creating a connection there, and cannot be dragged in.
 - The status bar shows the active pane's gateway route (e.g. `Office VPN →
-  Bastion`), and so does the tab tooltip. If a gateway has disappeared or its VPN
+  Bastion`), and so does the tooltip on the tab icon. If a gateway has disappeared or its VPN
   drops, the tab shows a red **!**.
 - The server name is resolved at the gateway, never with the Mac's DNS.
 - A connection whose gateway was deleted by hand in `profiles.toml` does not connect directly:
@@ -1005,6 +1005,11 @@ Tabs, splits and session restore work the same as with a terminal.
     inside the VM. **Like this Mac's** uses the closest layout to the Mac's when the
     paste starts, or US if none matches. On other VNC desktops this default keeps
     sending characters. Without extended keys the server always translates the characters.
+- **Caps Lock** follows the Mac when you connect, return to a desktop or change the lock
+  while controlling it. RDP and SPICE support this directly. VNC requires a server that
+  reports QEMU LED State, as many VM consoles do. Cefiro leaves the lock alone in
+  view-only mode and on VNC servers that do not report its state. RDP sends all locks
+  together, with Num Lock on for the numeric keypad and Scroll Lock and Kana Lock off.
 - **Reconnect by itself** (RDP and VNC): a desktop that was up and drops is tried again after 3 seconds,
   and then less and less often, up to once a minute, until it comes back or you press **Esc**. The band
   says how long until the next try. It stops, and waits for **R** or **Return**, if the server refuses
