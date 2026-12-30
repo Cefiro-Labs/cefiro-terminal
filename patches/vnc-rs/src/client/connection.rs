@@ -654,6 +654,7 @@ where
                             | VncEncoding::ExtendedDesktopSizePseudo
                             | VncEncoding::LastRectPseudo
                             | VncEncoding::QemuExtendedKeyEvent
+                            | VncEncoding::QemuLedState
                             | VncEncoding::CursorPseudo
                     ) {
                         crate::limits::rectangle(&rect.rect, screen)?;
@@ -664,6 +665,7 @@ where
                             | VncEncoding::ExtendedDesktopSizePseudo
                             | VncEncoding::LastRectPseudo
                             | VncEncoding::QemuExtendedKeyEvent
+                            | VncEncoding::QemuLedState
                     ) {
                         if !updates.is_empty() {
                             return Err(VncError::InvalidImageData);
@@ -736,6 +738,10 @@ where
                         }
                         VncEncoding::LastRectPseudo => {
                             break;
+                        }
+                        VncEncoding::QemuLedState => {
+                            let leds = stream.read_u8().await?;
+                            output_func(VncEvent::CapsLock(leds & 4 != 0)).await?;
                         }
                         VncEncoding::QemuExtendedKeyEvent => {
                             desktop.extended_keys.store(true, Ordering::Release);

@@ -19,6 +19,7 @@ pub enum VncEncoding {
     LastRectPseudo = -224,
     ExtendedDesktopSizePseudo = -308,
     QemuExtendedKeyEvent = -258,
+    QemuLedState = -261,
     /// UTF-8 clipboard text (the "Extended Clipboard"), when the server has it.
     ExtendedClipboardPseudo = crate::clipboard::PSEUDO_ENCODING,
 }
@@ -41,6 +42,7 @@ impl VncEncoding {
             -224 => Ok(Self::LastRectPseudo),
             -308 => Ok(Self::ExtendedDesktopSizePseudo),
             -258 => Ok(Self::QemuExtendedKeyEvent),
+            -261 => Ok(Self::QemuLedState),
             _ => Err(VncError::InvalidImageData),
         }
     }

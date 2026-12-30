@@ -2766,7 +2766,9 @@ impl TerminalView {
     /// Shift and Ctrl follow the local keys; not while only watching. Alt
     /// only goes down with a key that takes it (`remote_key`), so ⌥-typed
     /// symbols like @ arrive as text, and comes up here, when ⌥ does.
-    fn remote_modifiers(&mut self, m: Modifiers, r: &Remote) {
+    fn remote_modifiers(&mut self, ev: &ModifiersChangedEvent, r: &Remote) {
+        let m = ev.modifiers;
+        r.sync_caps_lock(ev.capslock.on);
         if r.view_only.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
@@ -5603,6 +5605,13 @@ impl Render for TerminalView {
             if self.sync_secure_input(false) {
                 cx.defer_in(window, |v, _, cx| v.sync_status(cx));
             }
+            let focused = window.is_window_active() && self.focus.is_focused(window);
+            if focused != self.is_pane_focused {
+                self.set_pane_focused(focused);
+            }
+            if focused {
+                r.sync_caps_lock(window.capslock().on);
+            }
             return self.render_remote(r, window, cx).into_any_element();
         }
         for (_, image) in self.video.take().into_iter().chain(self.cursor_img.take()) {
@@ -5939,7 +5948,7 @@ impl Render for TerminalView {
             .on_mouse_up_out(MouseButton::Middle, cx.listener(Self::on_mouse_up))
             .on_modifiers_changed(cx.listener(|v, ev: &ModifiersChangedEvent, _, cx| {
                 if let Some(r) = v.active_remote() {
-                    v.remote_modifiers(ev.modifiers, &r);
+                    v.remote_modifiers(ev, &r);
                     return;
                 }
                 if !ev.modifiers.platform && v.hover_link.take().is_some() {
@@ -6427,7 +6436,7 @@ impl TerminalView {
             .on_key_up(cx.listener(Self::on_key_up))
             .on_modifiers_changed(cx.listener(|v, ev: &ModifiersChangedEvent, _, _| {
                 if let Some(r) = v.active_remote() {
-                    v.remote_modifiers(ev.modifiers, &r);
+                    v.remote_modifiers(ev, &r);
                 }
             }))
             .on_scroll_wheel(cx.listener(Self::on_scroll))

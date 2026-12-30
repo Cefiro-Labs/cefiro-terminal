@@ -3,7 +3,7 @@
 //! TLS with the server's certificate pinned when it offers VeNCrypt
 //! (`vencrypt`), or an SSH tunnel to its host, and the pane says which part
 //! of the way is encrypted (`remote::Encryption`). VM consoles can negotiate
-//! QEMU extended keys for paced paste on the guest's keyboard layout.
+//! QEMU extended keys for paced paste and LED state for Caps Lock.
 
 mod vencrypt;
 
@@ -769,7 +769,8 @@ where
         .add_encoding(VncEncoding::CopyRect)
         .add_encoding(VncEncoding::Raw)
         .add_encoding(VncEncoding::DesktopSizePseudo)
-        .add_encoding(VncEncoding::QemuExtendedKeyEvent);
+        .add_encoding(VncEncoding::QemuExtendedKeyEvent)
+        .add_encoding(VncEncoding::QemuLedState);
     if o.follow_resize {
         connector = connector.add_encoding(VncEncoding::ExtendedDesktopSizePseudo);
     }
@@ -793,7 +794,7 @@ fn char_to_keysym(c: char) -> u32 {
 
 /// One complete character per timer tick. Release Shift and right Alt
 /// before accepting a cancellation, including after a dead key.
-fn paste_events(c: char, strokes: &[TextStroke]) -> Vec<X11Event> {
+fn paste_events(c: char, strokes: &[TextStroke], caps: bool) -> Vec<X11Event> {
     if strokes.is_empty() {
         let k = char_to_keysym(c);
         return vec![
@@ -804,8 +805,9 @@ fn paste_events(c: char, strokes: &[TextStroke]) -> Vec<X11Event> {
     let mut events = Vec::new();
     let mut key = |keysym, code, down| events.push(X11Event::ExtendedKeyEvent { keysym, code, down });
     for s in strokes {
+        let shift = s.shift_for_caps(caps);
         // RFB folds the E0 prefix of right Alt (E0 38) into bit 7.
-        if s.shift {
+        if shift {
             key(0xffe1, 0x2a, true);
         }
         if s.altgr {
@@ -817,11 +819,26 @@ fn paste_events(c: char, strokes: &[TextStroke]) -> Vec<X11Event> {
         if s.altgr {
             key(0xffea, 0xb8, false);
         }
-        if s.shift {
+        if shift {
             key(0xffe1, 0x2a, false);
         }
     }
     events
+}
+
+/// Classic RFB can toggle a lock, but cannot set it. Only do that after
+/// the first LED report, once per local change or acquisition of focus.
+/// Later reports update the state without starting a feedback loop.
+fn sync_caps_lock(caps: &mut Option<bool>, remote: &Remote) -> Vec<X11Event> {
+    if let (Some(current), Some(wanted)) = (caps, remote.wanted_caps_lock())
+        && *current != wanted
+    {
+        *current = wanted;
+        return [true, false]
+            .map(|down| X11Event::KeyEvent((0xffe5, down).into()))
+            .into();
+    }
+    Vec::new()
 }
 
 /// The size to ask for a desktop that follows a pane of this one.
@@ -861,6 +878,7 @@ async fn run_vnc_loop(
     let mut typing = Typing::default();
     let mut waiting = VecDeque::new();
     let mut remote_clip = RemoteClip::default();
+    let mut caps = None;
 
     let res = loop {
         tokio::select! {
@@ -875,10 +893,11 @@ async fn run_vnc_loop(
                 // A pointer alone also answers the pending request: the server
                 // sends no pixels until the next one.
                 let answers = |ev: &VncEvent| pixels(ev) || matches!(ev, VncEvent::SetCursor(..));
+                let unknown = caps.is_none();
                 let mut dirty = pixels(&ev);
                 let mut answered = answers(&ev);
                 let echo = remote_clip.note(&ev, remote);
-                let mut need_full_refresh = match handle_event(ev, remote, !echo && clipboard_ok(), pf) {
+                let mut need_full_refresh = match handle_event(ev, remote, !echo && clipboard_ok(), pf, &mut caps) {
                     Ok(resized) => resized,
                     Err(e) => break Err(e),
                 };
@@ -887,12 +906,17 @@ async fn run_vnc_loop(
                     dirty |= pixels(&ev);
                     answered |= answers(&ev);
                     let echo = remote_clip.note(&ev, remote);
-                    match handle_event(ev, remote, !echo && clipboard_ok(), pf) {
+                    match handle_event(ev, remote, !echo && clipboard_ok(), pf, &mut caps) {
                         Ok(resized) => need_full_refresh |= resized,
                         Err(e) => {
                             remote.typing_paste.store(false, Ordering::Release);
                             return Err(e);
                         }
+                    }
+                }
+                if unknown && caps.is_some() {
+                    for event in sync_caps_lock(&mut caps, remote) {
+                        vnc.input(event).await.map_err(|e| anyhow!("VNC: {e}"))?;
                     }
                 }
                 if need_full_refresh
@@ -936,7 +960,7 @@ async fn run_vnc_loop(
                     continue;
                 }
                 let (c, strokes) = typing.current();
-                for event in paste_events(c, strokes) {
+                for event in paste_events(c, strokes, caps == Some(true)) {
                     if let Err(e) = vnc.input(event).await {
                         typing.stop(remote);
                         return Err(anyhow!("VNC: {e}"));
@@ -982,9 +1006,10 @@ async fn run_vnc_loop(
                             keysym(&key).map(|k| vec![X11Event::KeyEvent((k, down).into())]).unwrap_or_default()
                         }
                     }
+                    Input::SyncCapsLock => sync_caps_lock(&mut caps, remote),
                     Input::Modifier { which, down } => vec![X11Event::KeyEvent((mod_keysym(which), down).into())],
                     Input::Text(t) if t.chars().count() <= 4 => {
-                        t.replace("\r\n", "\n").chars().flat_map(|c| paste_events(c, &[])).collect()
+                        t.replace("\r\n", "\n").chars().flat_map(|c| paste_events(c, &[], false)).collect()
                     }
                     Input::Text(t) | Input::TypeText(t) => {
                         let physical = (vm || o.keyboard_layout != 0) && vnc.extended_keys();
@@ -1207,9 +1232,16 @@ fn came_back(sent: &str, got: &str) -> bool {
     got == sent || got == clipboard_for_remote(sent, false) || got == latin1(sent)
 }
 
-fn handle_event(ev: VncEvent, remote: &Remote, allow_clipboard: bool, pf: Pixels) -> Result<bool> {
+fn handle_event(
+    ev: VncEvent,
+    remote: &Remote,
+    allow_clipboard: bool,
+    pf: Pixels,
+    caps: &mut Option<bool>,
+) -> Result<bool> {
     let mut resized = false;
     match ev {
+        VncEvent::CapsLock(on) => *caps = Some(on),
         VncEvent::DesktopUpdate(update) => {
             if let Some(layout) = update.layout {
                 resized = update_resolution(remote, layout.width, layout.height)?;
@@ -2191,6 +2223,60 @@ pub(crate) mod tests {
 
     /// On a Spanish VM, a US translation of `-:/|` gave `'ñ-ç`.
     /// Check the wire before and after the server opts in to raw keys.
+    #[test]
+    fn vnc_caps_lock_waits_for_the_guest_and_toggles_once() {
+        use tokio::io::AsyncWriteExt;
+        async fn key(peer: &mut tokio::net::TcpStream) -> (u32, bool) {
+            loop {
+                if let ClientMsg::Key(sym, down) = next_msg(peer).await {
+                    return (sym, down);
+                }
+            }
+        }
+        let leds = |mask| {
+            let mut update = vec![0, 0, 0, 1];
+            update.extend([0; 8]);
+            update.extend((-261i32).to_be_bytes());
+            update.push(mask);
+            update
+        };
+        runtime().block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let session = connect_session(VncTarget {
+                host: "127.0.0.1".into(),
+                port: listener.local_addr().unwrap().port(),
+                ..Default::default()
+            });
+            let remote = session.remote.as_ref().unwrap();
+            tokio::time::timeout(Duration::from_secs(8), async {
+                let (mut peer, _) = listener.accept().await.unwrap();
+                assert!(rfb_handshake(&mut peer, 320, 200).await.contains(&-261));
+                wait_until_shown(remote).await;
+                remote.set_focused(true);
+                remote.sync_caps_lock(true);
+                // No guess before a report. A server without LEDs stops here.
+                remote.input.send(Input::Text("1".into())).unwrap();
+                assert_eq!(key(&mut peer).await, (49, true));
+                assert_eq!(key(&mut peer).await, (49, false));
+                peer.write_all(&leds(3)).await.unwrap();
+                assert_eq!(key(&mut peer).await, (0xffe5, true));
+                assert_eq!(key(&mut peer).await, (0xffe5, false));
+                peer.write_all(&leds(7)).await.unwrap();
+                remote.set_focused(false);
+                remote.set_focused(true);
+                remote.sync_caps_lock(true);
+                remote.input.send(Input::Text("2".into())).unwrap();
+                assert_eq!(key(&mut peer).await, (50, true));
+                assert_eq!(key(&mut peer).await, (50, false));
+                remote.sync_caps_lock(false);
+                assert_eq!(key(&mut peer).await, (0xffe5, true));
+                assert_eq!(key(&mut peer).await, (0xffe5, false));
+            })
+            .await
+            .unwrap();
+        });
+    }
+
     #[test]
     fn vnc_paste_on_a_spanish_vm() {
         use tokio::io::AsyncWriteExt;
