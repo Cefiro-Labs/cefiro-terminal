@@ -1,0 +1,272 @@
+diff --git a/src/sftp_panel/edits.rs b/src/sftp_panel/edits.rs
+--- a/src/sftp_panel/edits.rs
++++ b/src/sftp_panel/edits.rs
+@@ -519,3 +519,59 @@
+         std::fs::remove_dir_all(root).unwrap();
+     }
+ }
++
++#[cfg(test)]
++mod audit_scope_tests {
++    #[test]
++    fn audit_probe_scope() {
++        let mut g = crate::gateway::Gateway::new_socks5();
++        let scoped = |gw| {
++            super::edit_scope(
++                &crate::ssh::SshTarget {
++                    host: "db.lan".into(),
++                    port: 22,
++                    user: "a".into(),
++                    gateway: Some(gw),
++                    ..Default::default()
++                },
++                Some("p"),
++            )
++        };
++        let before = scoped(g.clone());
++        let crate::gateway::GatewayKind::Proxy { proxy } = &mut g.kind else {
++            panic!()
++        };
++        proxy.value = "new-gateway.example:1080".into();
++        assert_eq!(before, scoped(g));
++    }
++}
++
++#[cfg(test)]
++mod audit_edit_tests {
++    use super::{Editing, mtime};
++    #[test]
++    fn followup_probe_unsent_copy() {
++        let root = std::env::temp_dir().join(crate::profiles::new_id("checkout-probe"));
++        let mut edit = Editing::create(root.clone(), "route", Some("profile"), "a@db", "/d/c", "c").unwrap();
++        let file = edit.local.clone();
++        std::fs::write(&file, b"base").unwrap();
++        let original = mtime(&file).unwrap();
++        let digest = crate::ssh::runtime()
++            .block_on(crate::sftp_panel::local_digest_hex(&file))
++            .unwrap();
++        edit.record((Some(4), Some(42)), Some(digest), Some(original)).unwrap();
++        std::fs::write(&file, b"edit").unwrap();
++        std::fs::File::options()
++            .write(true)
++            .open(&file)
++            .unwrap()
++            .set_modified(original)
++            .unwrap();
++        assert_eq!(mtime(&file), Some(original));
++        assert_eq!(std::fs::read(&file).unwrap(), b"edit");
++        assert!(!edit.dirty());
++        drop(edit);
++        assert!(!file.exists());
++        std::fs::remove_dir(root).unwrap();
++    }
++}
+diff --git a/src/sidebar.rs b/src/sidebar.rs
+--- a/src/sidebar.rs
++++ b/src/sidebar.rs
+@@ -2582,3 +2582,15 @@
+         assert!(!fits_state_word(200., "connecting", 3));
+     }
+ }
++
++#[cfg(test)]
++mod audit_search_tests {
++    #[test]
++    fn followup_probe_sidebar() {
++        assert_eq!(super::fuzzy("", "Hidden server"), Some(0));
++        assert_eq!(super::fuzzy("produccion", "Producción"), None);
++        assert!(super::fuzzy("prod", "Producción").is_some());
++        assert_eq!(super::fuzzy("abc", "a--------abc"), super::fuzzy("abc", "---------abc"));
++        assert_ne!(super::fuzzy("prod", "1234prod"), super::fuzzy("prod", "á234prod"));
++    }
++}
+diff --git a/src/snippets.rs b/src/snippets.rs
+--- a/src/snippets.rs
++++ b/src/snippets.rs
+@@ -321,3 +321,42 @@
+         assert_eq!(summary(&"x".repeat(100)).chars().count(), 81);
+     }
+ }
++
++#[test]
++fn audit_probe_overwrite() {
++    let path = std::env::temp_dir().join(new_id());
++    let put = |text: &str| {
++        edit_at(&path, |lib| {
++            lib.validate(Some("id"), "Report", text).unwrap();
++            lib.upsert(Snippet {
++                id: "id".into(),
++                name: "Report".into(),
++                text: text.into(),
++            });
++            Ok(())
++        })
++    };
++    put("base").unwrap();
++    let mut b = load_from(&path).unwrap().find("id").unwrap().clone();
++    put("A").unwrap();
++    b.text.push('B');
++    put(&b.text).unwrap();
++    assert_eq!(load_from(&path).unwrap().find("id").unwrap().text, "baseB");
++    edit_at(&path, |lib| Ok(lib.remove("id"))).unwrap();
++    put("baseC").unwrap();
++    assert!(load_from(&path).unwrap().find("id").is_some());
++    std::fs::remove_file(path).unwrap();
++}
++
++#[test]
++fn audit_probe_unicode() {
++    let lib = Library {
++        snippets: vec![Snippet {
++            id: "a".into(),
++            name: "Configuración".into(),
++            text: "sample".into(),
++        }],
++    };
++    assert_eq!(lib.search("Configuracio\u{301}n").len(), 0);
++    assert!(lib.validate(None, "Configuracio\u{301}n", "x").is_ok());
++}
+diff --git a/src/state.rs b/src/state.rs
+--- a/src/state.rs
++++ b/src/state.rs
+@@ -938,4 +938,22 @@
+         flush();
+         assert_eq!(saved(), ["full"]);
+     }
+-}
++
++    #[test]
++    fn audit_probe_persisted_reply() {
++        let _dir = crate::profiles::test_dir::fresh("probe-reply");
++        let mut leaf = proxied_leaf(Some("p"));
++        if let SavedPane::Leaf { script, .. } = &mut leaf {
++            script.push(crate::script::Step {
++                expect: "Prompt".into(),
++                send: "TEST-MARKER".into(),
++            });
++        }
++        save_generation(&one_window(leaf), &HashSet::new()).unwrap();
++        assert!(
++            std::fs::read_to_string(path().unwrap())
++                .unwrap()
++                .contains("TEST-MARKER")
++        );
++    }
++}
+diff --git a/src/theme.rs b/src/theme.rs
+--- a/src/theme.rs
++++ b/src/theme.rs
+@@ -1229,3 +1229,29 @@
+         assert!(contrast_ratio(darkened, light_bg) >= 7.0);
+     }
+ }
++
++#[cfg(test)]
++mod audit_theme_tests {
++    use super::*;
++    #[::core::prelude::v1::test]
++    fn visual_probe_colors() {
++        for t in THEMES {
++            let card = if is_light(t) {
++                t.background
++            } else {
++                shift_rgb(t.surface, 10)
++            };
++            for (name, ink, fill) in [
++                ("muted on card", t.muted, card),
++                ("muted on hover", t.muted, t.surface_hover),
++                ("primary label", on_accent_rgb(t), t.accent),
++            ] {
++                let ratio = contrast_ratio(ink, fill);
++                if ratio < 4.5 {
++                    println!("{} {name} {ratio:.3}", t.name);
++                }
++            }
++        }
++        println!("{} palettes", THEMES.len());
++    }
++}
+diff --git a/src/transfer.rs b/src/transfer.rs
+--- a/src/transfer.rs
++++ b/src/transfer.rs
+@@ -3061,4 +3061,24 @@
+             assert!(forward(kind, spec).is_empty(), "{spec}");
+         }
+     }
+-}
++
++    #[test]
++    fn audit_probe_exported_reply() {
++        let mut s = sample("exp");
++        s.profiles
++            .iter_mut()
++            .find(|p| p.id == "p-exp-web")
++            .unwrap()
++            .login_script
++            .push(crate::script::Step {
++                expect: "Prompt".into(),
++                send: "TEST-MARKER".into(),
++            });
++        let b = exported(&s, &["p-exp-web"], &[]);
++        assert!(b.credentials.is_empty());
++        assert_eq!(
++            b.profiles.iter().find(|p| p.id == "p-exp-web").unwrap().login_script[0].send,
++            "TEST-MARKER"
++        );
++    }
++}
+diff --git a/src/workspace/tools.rs b/src/workspace/tools.rs
+--- a/src/workspace/tools.rs
++++ b/src/workspace/tools.rs
+@@ -722,3 +722,51 @@
+         ));
+     }
+ }
++
++#[cfg(test)]
++mod audit_route_tests {
++    use super::{Launch, Profile, SshConfig, Store, route};
++    #[test]
++    fn audit_probe_routes() {
++        use crate::{
++            proxmox::ProxmoxTarget,
++            serial::{SerialOptions, UsbIdentity},
++        };
++        let mut t = ProxmoxTarget {
++            host: "pve.test".into(),
++            node: "n".into(),
++            vmid: Some(102),
++            ..Default::default()
++        };
++        let a = route(&Launch::Proxmox(t.clone()));
++        t.fallback_hosts.push("secondary.test".into());
++        assert_eq!(a, route(&Launch::Proxmox(t)));
++        let serial = |id: &str| Launch::Serial {
++            device: "/dev/cu.example".into(),
++            baud: 115200,
++            options: SerialOptions {
++                usb: Some(UsbIdentity {
++                    vendor_id: 1,
++                    product_id: 2,
++                    serial: Some(id.to_string()),
++                    location_id: None,
++                    interface: None,
++                }),
++                ..Default::default()
++            },
++        };
++        assert_eq!(route(&serial("A")), route(&serial("B")));
++        let mut p = Profile::new_ssh(None, "server.example");
++        if let crate::profiles::ProfileKind::Ssh { proxy_jump, .. } = &mut p.kind {
++            *proxy_jump = "bastion".into()
++        }
++        let store = Store::default();
++        let a = SshConfig::parse("Host bastion\n HostName first.example");
++        let b = SshConfig::parse("Host bastion\n HostName second.example");
++        assert_ne!(
++            crate::ssh::SshTarget::resolve("bastion", &a).host,
++            crate::ssh::SshTarget::resolve("bastion", &b).host
++        );
++        assert_eq!(route(&store.launch(&p, &a)), route(&store.launch(&p, &b)));
++    }
++}

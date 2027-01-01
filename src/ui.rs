@@ -512,7 +512,7 @@ pub fn checkbox(id: impl Into<ElementId>, on: bool, label: impl Into<SharedStrin
 pub fn note(text: impl Into<SharedString>) -> Div {
     div()
         .text_size(px(12.))
-        .text_color(to_hsla(theme().muted))
+        .text_color(to_hsla(crate::theme::card_muted(theme())))
         .child(text.into())
 }
 
@@ -520,7 +520,7 @@ pub fn note(text: impl Into<SharedString>) -> Div {
 pub fn note_line(text: impl Into<SharedString>) -> Div {
     div()
         .text_size(px(12.))
-        .text_color(to_hsla(theme().muted))
+        .text_color(to_hsla(crate::theme::card_muted(theme())))
         .one_line(text)
 }
 
@@ -754,7 +754,12 @@ pub fn info_box(
                         .child(title.into()),
                 )
                 .when(!detail.is_empty(), |d| {
-                    d.child(div().text_size(px(12.)).text_color(to_hsla(t.muted)).child(detail))
+                    d.child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(to_hsla(crate::theme::card_muted(t)))
+                            .child(detail),
+                    )
                 }),
         )
 }

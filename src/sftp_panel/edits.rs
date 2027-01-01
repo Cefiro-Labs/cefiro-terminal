@@ -20,22 +20,7 @@ pub(super) async fn remote_stamp(s: &SftpSession, path: &str) -> Result<Stamp, S
 }
 
 pub fn edit_scope(target: &crate::ssh::SshTarget, profile: Option<&str>) -> String {
-    use sha2::{Digest, Sha256};
-    let route = target
-        .gateway
-        .as_ref()
-        .map(|g| g.hops().into_iter().map(|h| &h.id).collect::<Vec<_>>());
-    let bytes = serde_json::to_vec(&(
-        profile,
-        &target.host,
-        target.port,
-        &target.user,
-        route,
-        &target.proxy_jump,
-        &target.proxy,
-    ))
-    .expect("SSH route is serializable");
-    hex(&Sha256::digest(bytes))
+    crate::route::fingerprint(&(profile, crate::route::route(&Launch::Ssh(target.clone()))))
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -106,7 +91,8 @@ pub(super) struct Editing {
     pub in_place: bool,
     pub origin: Origin,
     dir: PathBuf,
-    _lease: Lease,
+    lease: Option<Lease>,
+    observed: Option<FileState>,
     record: Record,
     discard: bool,
 }
@@ -115,6 +101,41 @@ fn root() -> std::io::Result<PathBuf> {
     dirs::data_local_dir()
         .map(|p| p.join("Cefiro Terminal/edits"))
         .ok_or_else(|| std::io::Error::other(tr!("Application Support is unavailable.")))
+}
+
+// An atomic replacement or a write restoring mtime still changes inode or ctime.
+#[derive(PartialEq, Eq)]
+struct FileState(u64, u64, u64, i64, i64);
+fn state(path: &Path) -> Option<FileState> {
+    use std::os::unix::fs::MetadataExt;
+    let m = path.symlink_metadata().ok()?;
+    m.is_file()
+        .then(|| FileState(m.dev(), m.ino(), m.len(), m.ctime(), m.ctime_nsec()))
+}
+
+// Only a stable, byte-for-byte match authorizes automatic removal. The caller
+// holds the directory lease throughout and runs on a worker.
+fn verified(path: &Path, digest: Option<&str>) -> Option<FileState> {
+    use sha2::{Digest, Sha256};
+    let expected = digest?;
+    let before = state(path)?;
+    if path.parent()?.is_symlink() {
+        return None;
+    }
+    let mut file = File::open(path).ok()?;
+    let mut hash = Sha256::new();
+    let mut buffer = [0; 65536];
+    loop {
+        let n = std::io::Read::read(&mut file, &mut buffer).ok()?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buffer[..n]);
+    }
+    if hex(&hash.finalize()) != expected || state(path)? != before {
+        return None;
+    }
+    Some(before)
 }
 
 impl Editing {
@@ -153,7 +174,8 @@ impl Editing {
             local,
             remote: remote.into(),
             record,
-            _lease: lease,
+            lease: Some(lease),
+            observed: None,
             busy: false,
             paused: false,
             conflict: false,
@@ -185,13 +207,20 @@ impl Editing {
         }
     }
     pub fn dirty(&self) -> bool {
-        mtime(&self.local) != self.record.modified
+        self.observed.is_none() || state(&self.local) != self.observed || mtime(&self.local) != self.record.modified
+    }
+    pub fn check_route(&mut self, scope: &str) {
+        if self.origin == Origin::Here && self.record.scope != scope {
+            self.origin = Origin::OtherRoute;
+            self.paused = true;
+        }
     }
     /// The local copy now matches the server's `stamp` and content `digest`.
     pub fn record(&mut self, stamp: Stamp, digest: Option<String>, modified: Option<SystemTime>) -> Result<(), String> {
         if modified.is_none() {
             return Err(tr!("Local copy is unavailable.").into());
         }
+        self.observed = state(&self.local);
         self.record.modified = modified;
         self.record.stamp = stamp;
         self.record.digest = digest;
@@ -214,7 +243,12 @@ impl Editing {
             std::mem::replace(&mut self.record.host, host.into()),
             std::mem::replace(&mut self.record.orphaned, false),
         );
+        // A temporary remote file belongs to the old server only.
+        let leftover = (before.0 != scope).then(|| self.record.leftover.take());
         if let Err(e) = self.save() {
+            if let Some(part) = leftover {
+                self.record.leftover = part;
+            }
             (
                 self.record.scope,
                 self.record.profile_id,
@@ -245,13 +279,14 @@ impl Editing {
             .filter(|d| d.file_type().is_ok_and(|t| t.is_dir()))
             .filter_map(|d| Self::load(d.path()))
             .filter_map(|mut e| {
-                e.origin = if e.record.scope == scope {
+                e.observed = verified(&e.local, e.record.digest.as_deref());
+                e.origin = if e.record.orphaned {
+                    Origin::Deleted
+                } else if e.record.scope == scope {
                     Origin::Here
                 } else if !e.dirty() {
                     // Nothing unsent: nothing to offer from elsewhere.
                     return None;
-                } else if e.record.orphaned {
-                    Origin::Deleted
                 } else if profile_id.is_some_and(|p| e.record.profile_id.as_deref() == Some(p))
                     || (!e.record.host.is_empty() && e.record.host == host)
                 {
@@ -278,7 +313,8 @@ impl Editing {
             local,
             remote: record.remote.clone(),
             record,
-            _lease: lease,
+            lease: Some(lease),
+            observed: None,
             busy: false,
             paused: true,
             conflict: false,
@@ -325,7 +361,8 @@ pub(crate) fn delete_profile_checkouts(profile_id: &str) {
     let Ok(dirs) = root().and_then(std::fs::read_dir) else {
         return;
     };
-    forget_profile_in(dirs, profile_id);
+    let id = profile_id.to_owned();
+    runtime().spawn_blocking(move || forget_profile_in(dirs, &id));
 }
 
 /// Profiles deleted since Cefiro Terminal started.
@@ -349,11 +386,11 @@ fn forget_profile_in(dirs: std::fs::ReadDir, profile_id: &str) {
         if record.profile_id.as_deref() != Some(profile_id) {
             continue;
         }
-        let unsent = validate_remote_name(record.remote.rsplit('/').next().unwrap_or_default())
+        let clean = validate_remote_name(record.remote.rsplit('/').next().unwrap_or_default())
             .ok()
             .map(|name| dir.join("data").join(&*local_name(name)))
-            .is_some_and(|local| local.is_file() && mtime(&local) != record.modified);
-        if unsent {
+            .is_some_and(|local| verified(&local, record.digest.as_deref()).is_some());
+        if !clean {
             record.orphaned = true;
             if let Ok(json) = serde_json::to_string(&record) {
                 let _ = crate::profiles::atomic_write_private(&dir.join("edit.json"), &json);
@@ -365,7 +402,7 @@ fn forget_profile_in(dirs: std::fs::ReadDir, profile_id: &str) {
 }
 impl Drop for Editing {
     fn drop(&mut self) {
-        if self.discard || (!self.paused && !self.busy && !self.dirty()) {
+        if self.discard {
             let _ = std::fs::remove_dir_all(&self.dir);
             return;
         }
@@ -377,6 +414,20 @@ impl Drop for Editing {
         if gone && !self.record.orphaned {
             self.record.orphaned = true;
             let _ = self.save();
+        }
+        if !self.paused && !self.busy && !self.dirty() {
+            let lease = self.lease.take();
+            let (dir, local, digest) = (self.dir.clone(), self.local.clone(), self.record.digest.take());
+            let cleanup = move || {
+                let _lease = lease;
+                if verified(&local, digest.as_deref()).is_some() {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
+            };
+            #[cfg(test)]
+            cleanup();
+            #[cfg(not(test))]
+            runtime().spawn_blocking(cleanup);
         }
     }
 }
@@ -440,7 +491,12 @@ mod tests {
         };
         let mut sent = Editing::create(root.clone(), "via-vpn", Some("p1"), "u@h:22", "/etc/clean", "clean").unwrap();
         std::fs::write(&sent.local, b"saved").unwrap();
-        sent.record((Some(5), Some(1)), None, mtime(&sent.local)).unwrap();
+        sent.record(
+            (Some(5), Some(1)),
+            Some(runtime().block_on(local_digest_hex(&sent.local)).unwrap()),
+            mtime(&sent.local),
+        )
+        .unwrap();
         let sent_dir = sent.dir.clone();
         sent.paused = true;
         drop(sent);
@@ -478,7 +534,7 @@ mod tests {
         assert_eq!(same_host.len(), 1);
         // A shell starting concurrently can inherit the open directory until
         // exec. Keep a duplicate descriptor alive across the profile deletion.
-        let inherited = same_host[0]._lease.0.try_clone().unwrap();
+        let inherited = same_host[0].lease.as_ref().unwrap().0.try_clone().unwrap();
         drop(same_host);
         assert!(all("x", Some("p9"), "z@q:22").is_empty());
 
@@ -509,7 +565,9 @@ mod tests {
         std::fs::remove_file(&copy).unwrap();
 
         // Used here: it belongs to this connection now, paused, its base kept.
+        e.set_leftover(Some("/tmp/old-server.part".into()));
         e.adopt("new-scope", Some("p9"), "z@q:22").unwrap();
+        assert_eq!(e.leftover(), None);
         assert!(e.paused && e.origin == Origin::Here);
         drop(e);
         let e = all("new-scope", Some("p9"), "z@q:22").pop().unwrap();
@@ -518,5 +576,59 @@ mod tests {
         assert_eq!(std::fs::read(&e.local).unwrap(), b"unsent change");
         e.discard();
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn gateway_endpoint_changes_scope() {
+        let mut g = crate::gateway::Gateway::new_socks5();
+        let scoped = |gw| {
+            super::edit_scope(
+                &crate::ssh::SshTarget {
+                    host: "db.lan".into(),
+                    port: 22,
+                    user: "a".into(),
+                    gateway: Some(gw),
+                    ..Default::default()
+                },
+                Some("p"),
+            )
+        };
+        let before = scoped(g.clone());
+        let crate::gateway::GatewayKind::Proxy { proxy } = &mut g.kind else {
+            panic!()
+        };
+        proxy.value = "new-gateway.example:1080".into();
+        assert_ne!(before, scoped(g));
+    }
+
+    #[::core::prelude::v1::test]
+    fn restoring_mtime_cannot_discard_unsent_bytes() {
+        let root = std::env::temp_dir().join(crate::profiles::new_id("checkout-probe"));
+        let mut edit = Editing::create(root.clone(), "route", Some("profile"), "a@db", "/d/c", "c").unwrap();
+        let file = edit.local.clone();
+        std::fs::write(&file, b"base").unwrap();
+        let original = mtime(&file).unwrap();
+        let digest = crate::ssh::runtime()
+            .block_on(crate::sftp_panel::local_digest_hex(&file))
+            .unwrap();
+        edit.record((Some(4), Some(42)), Some(digest), Some(original)).unwrap();
+        std::fs::write(&file, b"edit").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(original)
+            .unwrap();
+        assert_eq!(mtime(&file), Some(original));
+        assert_eq!(std::fs::read(&file).unwrap(), b"edit");
+        assert!(edit.dirty());
+        drop(edit);
+        assert!(file.exists());
+        let recovered = Editing::recover_in(std::fs::read_dir(&root).unwrap(), "route", None, "a@db")
+            .pop()
+            .unwrap();
+        assert!(recovered.dirty());
+        recovered.discard();
+        std::fs::remove_dir(root).unwrap();
     }
 }

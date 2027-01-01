@@ -3,13 +3,12 @@
 //! machine may switch from text to a remote desktop after discovering its display.
 
 use crate::profiles::Launch;
-use crate::remote::Remote;
-use crate::session::{GridSize, Resizer, Session};
-use crate::ssh::{ChanReader, ChanWriter, Tty, runtime};
+
+use crate::session::{GridSize, Session};
+use crate::ssh::runtime;
 use crate::web::{Attempt, Refused, retry_countdown};
 use anyhow::anyhow;
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::Ordering;
 
 pub const DEFAULT_PORT: u16 = 443;
 fn default_port() -> u16 {
@@ -51,7 +50,7 @@ impl Nas {
         }
         let id = target.keychain_id.clone()?;
         match self {
-            Self::TrueNas => crate::keychain::get_async(Some(id)).await,
+            Self::TrueNas => crate::route::saved(Some(id), self.launch(target.clone())).await,
             Self::Unraid => {
                 let target = target.clone();
                 tokio::task::spawn_blocking(move || {
@@ -716,13 +715,8 @@ pub enum PowerAction {
 
 // ---- Session entry points ---------------------------------------------------------
 
-pub(crate) struct TermResizer(pub flume::Sender<GridSize>);
-impl Resizer for TermResizer {
-    fn resize(&self, size: GridSize, _: u16, _: u16) {
-        let _ = self.0.send(size);
-    }
-}
-
+#[cfg(test)]
+pub(crate) use crate::console::TermResizer;
 /// Open a NAS session: the dashboard of a server (drawn by
 /// `nas_view.rs`), or the console of one machine, optionally restoring
 /// a saved terminal snapshot first.
@@ -732,33 +726,8 @@ impl Resizer for TermResizer {
 /// enter either one of its displays or a text console.
 pub fn connect_session_with_snapshot(nas: Nas, target: NasTarget, snapshot: Option<&[u8]>) -> Session {
     if target.mode == NasMode::Server {
-        let (screen_tx, screen_rx) = flume::bounded::<Vec<u8>>(1);
-        let (keys_tx, keys_rx) = flume::unbounded::<Vec<u8>>();
-        struct IdleResize;
-        impl Resizer for IdleResize {
-            fn resize(&self, _: GridSize, _: u16, _: u16) {}
-        }
-        let mut session = Session::from_streams(
-            GridSize { cols: 80, rows: 24 },
-            Box::new(ChanReader {
-                rx: screen_rx,
-                pending: Vec::new(),
-            }),
-            Box::new(ChanWriter(keys_tx)),
-            Box::new(IdleResize),
-        );
-        session.launch = Some(nas.launch(target));
-        // Keep the stream open until the dashboard pane is closed.
-        runtime().spawn(async move {
-            let _hold = screen_tx;
-            while keys_rx.recv_async().await.is_ok() {}
-        });
-        return session;
+        return crate::console::dashboard(nas.launch(target));
     }
-    let (screen_tx, screen_rx) = flume::bounded::<Vec<u8>>(256);
-    let (keys_tx, keys_rx) = flume::unbounded::<Vec<u8>>();
-    let backlog = keys_tx.downgrade();
-    let (resize_tx, resize_rx) = flume::unbounded::<GridSize>();
     // A display has no text to restore; logs are read again from their tail.
     let snap = (!matches!(
         target.console,
@@ -766,33 +735,16 @@ pub fn connect_session_with_snapshot(nas: Nas, target: NasTarget, snapshot: Opti
     ))
     .then_some(snapshot)
     .flatten();
-    let mut session = Session::from_streams_with_snapshot(
-        GridSize { cols: 80, rows: 24 },
-        Box::new(ChanReader {
-            rx: screen_rx,
-            pending: Vec::new(),
-        }),
-        Box::new(ChanWriter(keys_tx)),
-        Box::new(TermResizer(resize_tx)),
-        snap,
-    );
-    session.watch_backlog(backlog);
-    session.launch = Some(nas.launch(target.clone()));
-    let (remote, input) = Remote::new(session.waker());
-    {
-        let o = &target.vnc_options;
-        // Only while not watching only: the view checks `view_only` live.
-        remote.offer_clipboard.store(o.clipboard.to_remote(), Ordering::Relaxed);
-        remote.cmd_as_ctrl.store(o.cmd_as_ctrl, Ordering::Relaxed);
-        remote.actual_size.store(o.actual_size, Ordering::Relaxed);
-        remote.view_only.store(o.view_only, Ordering::Relaxed);
-    }
-    session.remote = Some(remote.clone());
-    session.link = remote.link.clone();
-    session.watch_screen(screen_tx.downgrade());
-    let down = session.down.clone();
-    let tty = Tty::new(screen_tx.clone(), keys_rx.clone());
-    session.secret_prompt = tty.secret_prompt.clone();
+    let crate::console::Console {
+        session,
+        screen_tx,
+        keys_rx,
+        resize_rx,
+        remote,
+        input,
+        tty,
+        down,
+    } = crate::console::machine(nas.launch(target.clone()), &target.vnc_options, snap);
 
     runtime().spawn(async move {
         use crate::session::{DownInfo, DownWait, set_down, set_down_wait};

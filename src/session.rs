@@ -315,9 +315,6 @@ impl LinkState {
         }
     }
 }
-/// Local shell, or a backend that does not report its state.
-#[allow(dead_code)]
-pub const LINK_NONE: u8 = 0;
 pub const LINK_CONNECTING: u8 = 1;
 pub const LINK_UP: u8 = 2;
 /// Connection failed or dropped; waiting for the user to reconnect or close.
@@ -985,7 +982,7 @@ impl Session {
     }
 
     /// Plain text currently visible on screen (used by tests and diagnostics).
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn screen_text(&self) -> String {
         self.term.lock().unwrap_or_else(|e| e.into_inner()).format_plain()
     }
@@ -2122,10 +2119,12 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(300));
         s.set_login_script(vec![
             Step {
+                secret: None,
                 expect: "usuario:".into(),
                 send: "ana".into(),
             },
             Step {
+                secret: None,
                 expect: "/[Cc]lave: $/".into(),
                 send: "s3cr3t".into(),
             },
@@ -2546,6 +2545,7 @@ mod tests {
 
     fn steps(pairs: &[(&str, &str)]) -> Vec<crate::script::Step> {
         let step = |(expect, send): &(&str, &str)| crate::script::Step {
+            secret: None,
             expect: (*expect).into(),
             send: (*send).into(),
         };

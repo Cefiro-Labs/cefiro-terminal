@@ -155,6 +155,9 @@ pub struct VncTarget {
     pub name: Option<String>,
     #[serde(default)]
     pub options: VncOptions,
+    /// Resolved SSH tunnel destination at launch, including indirect jumps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tunnel_route: Option<String>,
     /// Where the connection leaves from (see `gateway.rs`); `None` = from the Mac.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gateway: Option<crate::gateway::Gateway>,
@@ -268,7 +271,7 @@ pub fn connect_session(target: VncTarget) -> Session {
 /// Maximum clipboard text accepted for macOS `pbcopy`.
 const MAX_CLIP: usize = 4 * 1024 * 1024;
 /// Maximum RFB clipboard text, either way (`vnc-rs` skips larger server text).
-const MAX_COPY_TEXT: usize = 1024 * 1024;
+pub(crate) const MAX_COPY_TEXT: usize = 1024 * 1024;
 
 /// What tests would have put on the Mac clipboard: they never touch the real one.
 #[cfg(test)]
@@ -403,7 +406,7 @@ fn is_loopback_host(host: &str) -> bool {
 }
 
 /// `user@host` for the SSH tunnel to the VNC server's host.
-fn ssh_tunnel_login(target: &VncTarget) -> String {
+pub(crate) fn ssh_tunnel_login(target: &VncTarget) -> String {
     let host = target.host.trim();
     let host = if host.contains(':') && !host.starts_with('[') {
         format!("[{host}]")
@@ -424,6 +427,7 @@ async fn open_stream(target: &VncTarget, tty: &Tty) -> Result<Box<dyn crate::pro
         tty.info(&tr!("SSH tunnel to {}, then to its port {}…", login, target.port));
         return crate::ssh::open_tunnel(
             &login,
+            target.tunnel_route.as_deref(),
             "127.0.0.1",
             target.port,
             crate::ssh::HostKeyPolicy::Ask,
@@ -505,15 +509,13 @@ async fn run(
 ) -> Result<()> {
     tty.info(&tr!("Connecting to {}:{} (VNC)…", target.host, target.port));
     let o = &target.options;
-    let saved = crate::keychain::get_async(target.keychain_id.clone()).await;
+    let saved = crate::route::saved(target.keychain_id.clone(), crate::profiles::Launch::Vnc(target.clone())).await;
     // Set once the server has actually been handed the password.
     let password_sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let user_wait = Arc::new(crate::ssh::UserWait::default());
     let forget_saved = || {
-        if saved.is_some()
-            && let Some(id) = &target.keychain_id
-        {
-            crate::keychain::forget(id);
+        if let (Some(id), Some(value)) = (&target.keychain_id, saved.as_deref()) {
+            crate::route::refused(id, crate::profiles::Launch::Vnc(target.clone()), value);
         }
     };
 
@@ -636,7 +638,7 @@ async fn run(
         &target.keychain_id,
         typed.lock().unwrap_or_else(|e| e.into_inner()).as_deref(),
     ) {
-        crate::keychain::set(id, p);
+        crate::route::remember(id, crate::profiles::Launch::Vnc(target.clone()), p, None);
     }
     *remote.encryption.lock().unwrap_or_else(|e| e.into_inner()) = route;
     tty.info(tr!("Connected."));
@@ -1387,6 +1389,7 @@ pub(crate) mod tests {
         std::thread::sleep(Duration::from_millis(200));
 
         let s = connect_session(VncTarget {
+            tunnel_route: None,
             host: "127.0.0.1".into(),
             port,
             ..Default::default()
@@ -1487,6 +1490,7 @@ pub(crate) mod tests {
         std::thread::sleep(Duration::from_millis(200));
 
         let s = connect_session(VncTarget {
+            tunnel_route: None,
             host: "127.0.0.1".into(),
             port,
             options: super::VncOptions {
@@ -1570,6 +1574,7 @@ pub(crate) mod tests {
 
         let (sport, seen) = crate::gateway::testing::socks5_server("escritorio-interno");
         let s = connect_session(VncTarget {
+            tunnel_route: None,
             host: "escritorio-interno".into(),
             port,
             gateway: Some(crate::gateway::testing::socks5_gateway(sport)),
@@ -1616,6 +1621,7 @@ pub(crate) mod tests {
         runtime().block_on(async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let session = connect_session(VncTarget {
+                tunnel_route: None,
                 host: "127.0.0.1".into(),
                 port: listener.local_addr().unwrap().port(),
                 options: super::VncOptions {
@@ -1706,6 +1712,7 @@ pub(crate) mod tests {
 
     fn reconnecting(listener: &tokio::net::TcpListener) -> VncTarget {
         VncTarget {
+            tunnel_route: None,
             host: "127.0.0.1".into(),
             port: listener.local_addr().unwrap().port(),
             options: super::VncOptions {
@@ -1858,6 +1865,7 @@ pub(crate) mod tests {
         runtime().block_on(async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let session = connect_session(VncTarget {
+                tunnel_route: None,
                 host: "127.0.0.1".into(),
                 port: listener.local_addr().unwrap().port(),
                 ..Default::default()
@@ -1911,6 +1919,7 @@ pub(crate) mod tests {
         runtime().block_on(async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let session = connect_session(VncTarget {
+                tunnel_route: None,
                 host: "127.0.0.1".into(),
                 port: listener.local_addr().unwrap().port(),
                 ..Default::default()
@@ -1974,6 +1983,7 @@ pub(crate) mod tests {
         runtime().block_on(async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let session = connect_session(VncTarget {
+                tunnel_route: None,
                 host: "127.0.0.1".into(),
                 port: listener.local_addr().unwrap().port(),
                 ..Default::default()
@@ -2015,6 +2025,7 @@ pub(crate) mod tests {
         runtime().block_on(async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let session = connect_session(VncTarget {
+                tunnel_route: None,
                 host: "127.0.0.1".into(),
                 port: listener.local_addr().unwrap().port(),
                 ..Default::default()
@@ -2056,6 +2067,7 @@ pub(crate) mod tests {
         runtime().block_on(async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let session = connect_session(VncTarget {
+                tunnel_route: None,
                 host: "127.0.0.1".into(),
                 port: listener.local_addr().unwrap().port(),
                 ..Default::default()
@@ -2243,6 +2255,7 @@ pub(crate) mod tests {
         runtime().block_on(async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let session = connect_session(VncTarget {
+                tunnel_route: None,
                 host: "127.0.0.1".into(),
                 port: listener.local_addr().unwrap().port(),
                 ..Default::default()
@@ -2283,6 +2296,7 @@ pub(crate) mod tests {
         runtime().block_on(async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let session = connect_session(VncTarget {
+                tunnel_route: None,
                 host: "127.0.0.1".into(),
                 port: listener.local_addr().unwrap().port(),
                 options: super::VncOptions {
@@ -2356,6 +2370,7 @@ pub(crate) mod tests {
         runtime().block_on(async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let session = connect_session(VncTarget {
+                tunnel_route: None,
                 host: "127.0.0.1".into(),
                 port: listener.local_addr().unwrap().port(),
                 ..Default::default()
@@ -2460,6 +2475,7 @@ pub(crate) mod tests {
 
     fn target(host: &str, ssh_tunnel: bool, ssh_user: &str) -> super::VncTarget {
         super::VncTarget {
+            tunnel_route: None,
             host: host.into(),
             port: 5900,
             user: String::new(),
@@ -2540,6 +2556,7 @@ pub(crate) mod tests {
             }
         };
         let s = connect_session(VncTarget {
+            tunnel_route: None,
             host: "127.0.0.1".into(),
             port,
             options: super::VncOptions {
@@ -2616,6 +2633,7 @@ pub(crate) mod tests {
         if let Ok(anon) = std::env::var("CEFIRO_TERMINAL_TIGERVNC_ANON") {
             let port: u16 = anon.trim().parse().unwrap();
             let target = |encryption| VncTarget {
+                tunnel_route: None,
                 host: "127.0.0.1".into(),
                 port,
                 options: super::VncOptions {

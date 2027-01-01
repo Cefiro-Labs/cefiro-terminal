@@ -240,7 +240,7 @@ fn listed(dial: &Dial, id: &str) -> Option<bool> {
 
 /// The answer for a client whose request the agent didn't take or answer.
 fn no_answer(e: &std::io::Error) -> String {
-    serde_json::json!({ "ok": false, "error": msg!("the VM doesn't answer: {e}") }).to_string()
+    serde_json::json!({ "ok": false, "uncertain": true, "error": msg!("the VM doesn't answer: {e}") }).to_string()
 }
 
 /// Sends the request `line` to the agent and waits up to `wait` for its
@@ -254,7 +254,8 @@ fn ask_agent(dial: &Dial, line: &str, wait: Duration) -> Result<String, String> 
         // What a read that ran out of time gives.
         ErrorKind::WouldBlock | ErrorKind::TimedOut => {
             let secs = wait.as_secs();
-            serde_json::json!({ "ok": false, "error": msg!("the VM didn't answer in {secs} s") }).to_string()
+            serde_json::json!({ "ok": false, "uncertain": true, "error": msg!("the VM didn't answer in {secs} s") })
+                .to_string()
         }
         _ => no_answer(&e),
     })
@@ -514,10 +515,15 @@ pub fn serve(
                         .iter()
                         .map(|(own, g)| (*own, g.lock().unwrap_or_else(|e| e.into_inner())))
                         .collect();
+                    // A missing reply only proves creation if this generation
+                    // was absent before the request. Never reparent a live tunnel.
                     let nested = Nested::register(id, parent);
                     guards.retain(|(own, _)| *own);
-                    let reply = ask_agent(&dial, &line, Duration::from_secs(60));
-                    if reply.as_deref().is_ok_and(answered_ok) {
+                    let absent = parent.is_some() && listed(&dial, id) == Some(false);
+                    let reply = ask_agent(&dial, &line, crate::vpn::proto::GATEWAY_CREATE_TIMEOUT);
+                    if reply.as_deref().is_ok_and(answered_ok)
+                        || (absent && reply.is_err() && listed(&dial, id) == Some(true))
+                    {
                         uses().remove(id);
                         nested.keep();
                     } else {
@@ -1118,7 +1124,10 @@ mod tests {
     /// An agent that has the gateways `kept` and `silent`: it refuses to take
     /// any down, and closes without an answer when asked about the second.
     fn stubborn_agent() -> Dial {
-        Arc::new(|| {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let late = Arc::new(AtomicBool::new(false));
+        Arc::new(move || {
+            let late = late.clone();
             let (ours, theirs) = UnixStream::pair()?;
             std::thread::spawn(move || {
                 let mut s = theirs;
@@ -1127,10 +1136,20 @@ mod tests {
                 };
                 let req: serde_json::Value = serde_json::from_str(&line).unwrap();
                 let answer = match (req["op"].as_str(), req["id"].as_str()) {
-                    (Some("gw_list"), _) => serde_json::json!({ "ok": true, "gateways": [
-                        { "id": "kept", "state": "up" },
-                        { "id": "silent", "state": "up" },
-                    ]}),
+                    (Some("gw_list"), _) => {
+                        let mut gateways = vec![
+                            serde_json::json!({ "id": "kept", "state": "up" }),
+                            serde_json::json!({ "id": "silent", "state": "up" }),
+                        ];
+                        if late.load(Ordering::SeqCst) {
+                            gateways.push(serde_json::json!({ "id": "late", "state": "up" }));
+                        }
+                        serde_json::json!({ "ok": true, "gateways": gateways })
+                    }
+                    (Some("gw_up"), Some("late")) => {
+                        late.store(true, Ordering::SeqCst);
+                        return;
+                    }
                     (Some("gw_down" | "gw_up"), Some("silent")) => return,
                     (Some("gw_down"), Some(id)) => {
                         serde_json::json!({ "ok": false, "error": format!("can't take {id} down") })
@@ -1188,7 +1207,12 @@ mod tests {
             unanswered["error"].as_str().unwrap().contains("doesn't answer"),
             "{unanswered}"
         );
-        assert!(!parents().contains_key("silent"), "it never came up");
+        assert!(!parents().contains_key("silent"), "do not reparent a live gateway");
+        let lost = ask(r#"{"op":"gw_up","id":"late","parent":"kept"}"#);
+        assert_eq!(lost["ok"], false);
+        assert_eq!(lost["uncertain"], true);
+        assert_eq!(parents().get("late").map(String::as_str), Some("kept"));
+        forget("late");
         let long = ask(&format!(
             r#"{{"op":"gw_up","id":"big","pad":"{}"}}"#,
             "x".repeat(1 << 20)
@@ -1491,7 +1515,11 @@ mod tests {
             let (asked, go) = (asked_tx.lock().unwrap().clone(), go_rx.clone());
             std::thread::spawn(move || {
                 let mut s = theirs;
-                bridge::read_line_unbuffered(&mut s).unwrap();
+                let line = bridge::read_line_unbuffered(&mut s).unwrap();
+                if serde_json::from_str::<serde_json::Value>(&line).unwrap()["op"] == "gw_list" {
+                    writeln!(s, r#"{{"ok":true,"gateways":[]}}"#).unwrap();
+                    return;
+                }
                 asked.send(()).unwrap();
                 go.lock().unwrap().recv().unwrap();
                 writeln!(s, r#"{{"ok":false,"error":"no"}}"#).unwrap();

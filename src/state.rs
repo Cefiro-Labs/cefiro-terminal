@@ -73,6 +73,9 @@ pub enum SavedPane {
         launch: Launch,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         script: Vec<crate::script::Step>,
+        /// Profile scripts stay in the catalogue. A changed one needs a fresh launch.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        script_revision: Option<String>,
         #[serde(default, skip_serializing_if = "crate::term_options::TermOptions::is_default")]
         terminal: crate::term_options::TermOptions,
         /// Optional snapshot id under `~/.config/cefiro-terminal/snapshots/<id>.bin`.
@@ -157,7 +160,7 @@ fn each_launch(state: &mut SavedState, mut f: impl FnMut(&mut Launch, Option<&st
     }
 }
 
-/// The state without any proxy password; `true` if one was removed.
+/// Remove proxy passwords and replace login scripts with references before saving.
 fn scrub(state: &mut SavedState) -> bool {
     let mut found = false;
     each_launch(state, |launch, _| {
@@ -168,6 +171,24 @@ fn scrub(state: &mut SavedState) -> bool {
             }
         })
     });
+    fn reference(pane: &mut SavedPane) -> bool {
+        match pane {
+            SavedPane::Leaf {
+                script,
+                script_revision,
+                ..
+            } if !script.is_empty() => {
+                *script_revision = Some(crate::route::fingerprint(script));
+                script.clear();
+                true
+            }
+            SavedPane::Split { a, b, .. } => reference(a) | reference(b),
+            _ => false,
+        }
+    }
+    for tab in state.windows.iter_mut().flat_map(|w| &mut w.tabs) {
+        found |= reference(&mut tab.root);
+    }
     found
 }
 
@@ -190,8 +211,8 @@ fn refresh_proxies(state: &mut SavedState, store: &crate::profiles::Store) {
     });
 }
 
-/// Rewrite a `session.toml` left by an older version without its proxy
-/// passwords. Only if the file is still the one read: a save made in the
+/// Rewrite a `session.toml` left by an older version without proxy
+/// passwords or script replies. Only if the file is still the one read: a save made in the
 /// meantime is newer, and already clean.
 pub fn scrub_saved_file() {
     if let Some(p) = path() {
@@ -604,9 +625,41 @@ mod tests {
     }
 
     #[test]
+    fn session_persists_a_reference_instead_of_replies() {
+        let _dir = crate::profiles::test_dir::fresh("script-session");
+        let mut leaf = local_leaf("local", None);
+        if let SavedPane::Leaf { script, .. } = &mut leaf {
+            script.push(crate::script::Step {
+                send: "private-marker".into(),
+                ..Default::default()
+            });
+        }
+        save_generation(&one_window(leaf), &HashSet::new()).unwrap();
+        let data = std::fs::read_to_string(path().unwrap()).unwrap();
+        assert!(!data.contains("private-marker"));
+        assert!(data.contains("script_revision"));
+        // Startup also scrubs the old session before a new save is requested.
+        let mut old = local_leaf("old", None);
+        if let SavedPane::Leaf { script, .. } = &mut old {
+            script.push(crate::script::Step {
+                send: "old-marker".into(),
+                ..Default::default()
+            });
+        }
+        let file = path().unwrap();
+        std::fs::write(&file, codec::to_string(&one_window(old)).unwrap()).unwrap();
+        scrub_file_at(&file);
+        let cleaned = std::fs::read_to_string(file).unwrap();
+        assert!(!cleaned.contains("old-marker"));
+        assert!(cleaned.contains("script_revision"));
+    }
+
+    #[test]
     fn roundtrip() {
         let leaf = |launch| SavedPane::Leaf {
+            script_revision: None,
             script: vec![crate::script::Step {
+                secret: None,
                 expect: "$ ".into(),
                 send: "cd /srv".into(),
             }],
@@ -729,6 +782,7 @@ mod tests {
                 gateway: Some(inner),
                 ..Default::default()
             }),
+            script_revision: None,
             script: vec![],
             terminal: Default::default(),
             snapshot: None,
@@ -821,6 +875,7 @@ mod tests {
             title: name.into(),
             color: [1, 2, 3],
             launch: Launch::Local(LocalOpts::default()),
+            script_revision: None,
             script: vec![],
             terminal: Default::default(),
             snapshot: snapshot.map(Into::into),

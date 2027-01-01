@@ -507,10 +507,10 @@ impl ProxmoxView {
             return;
         };
         let Some(id) = self.keychain_target() else { return };
-        let (entry, server) = (id.clone(), self.target.server_id.clone());
-        let kept = cx
-            .background_executor()
-            .spawn(async move { crate::profiles::keep_server_secret(&entry, server.as_deref(), &secret) });
+        let (entry, server) = (id.clone(), self.target.clone());
+        let kept = cx.background_executor().spawn(async move {
+            crate::profiles::keep_server_secret(&entry, crate::profiles::Launch::Proxmox(server), &secret)
+        });
         cx.spawn(async move |this, cx| {
             let kept = kept.await;
             let _ = this.update(cx, |v, cx| {
@@ -571,9 +571,12 @@ impl ProxmoxView {
     async fn secret_for(target: &ProxmoxTarget, typed: Option<String>) -> String {
         match typed {
             Some(s) if !s.is_empty() => s,
-            _ => crate::keychain::get_async(target.keychain_id.clone())
-                .await
-                .unwrap_or_default(),
+            _ => crate::route::saved(
+                target.keychain_id.clone(),
+                crate::profiles::Launch::Proxmox(target.clone()),
+            )
+            .await
+            .unwrap_or_default(),
         }
     }
 

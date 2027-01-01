@@ -218,13 +218,6 @@ pub fn get(id: &str) -> Option<String> {
     try_get(id).ok().flatten()
 }
 
-/// `get` off the async threads: the Keychain can block on a system dialog,
-/// and the runtime is shared by every connection.
-pub async fn get_async(id: Option<String>) -> Option<String> {
-    let id = id?;
-    tokio::task::spawn_blocking(move || get(&id)).await.ok().flatten()
-}
-
 /// `try_get` off the async threads.
 pub async fn try_get_async(id: String) -> Result<Option<String>, String> {
     tokio::task::spawn_blocking(move || try_get(&id))
@@ -234,6 +227,7 @@ pub async fn try_get_async(id: String) -> Result<Option<String>, String> {
 
 /// Overwrite the item `id` resolves to now. The slot cannot be retired
 /// between resolving and writing it.
+#[cfg(test)]
 pub fn try_set(id: &str, password: &str) -> Result<(), String> {
     let _guard = crate::profiles::writer_lock();
     write_slot(&account_unlocked(id)?, password)
@@ -264,6 +258,7 @@ pub fn write_slot(slot: &str, password: &str) -> Result<(), String> {
     items::set(slot, password.as_bytes()).map_err(write_error)
 }
 
+#[cfg(test)]
 pub fn set(id: &str, password: &str) {
     if let Err(e) = try_set(id, password) {
         eprintln!("cefiro-terminal: {e}");
@@ -271,6 +266,7 @@ pub fn set(id: &str, password: &str) {
 }
 
 /// Delete the item `id` resolves to now (a wrong saved password).
+#[cfg(test)]
 pub fn forget(id: &str) {
     let _guard = crate::profiles::writer_lock();
     if let Ok(account) = account_unlocked(id) {
@@ -326,8 +322,32 @@ pub fn try_set_for(
     }
 }
 
+/// Only change the value used by this sign-in. A later successful sign-in
+/// or profile edit may already have published a replacement.
+pub fn replace_for(
+    id: &str,
+    previous: Option<&str>,
+    new: Option<&str>,
+    still: impl FnOnce(&crate::profiles::Store) -> bool,
+) -> Result<bool, String> {
+    let _guard = crate::profiles::writer_lock();
+    let Some(slot) = slot_if(id, still)? else {
+        return Ok(false);
+    };
+    let now = items::get(&slot).map_err(read_error)?.map(decode).transpose()?;
+    if now.as_deref() != previous {
+        return Ok(false);
+    }
+    match new {
+        Some(s) => write_slot(&slot, s)?,
+        None => try_remove_slot(&slot)?,
+    }
+    Ok(true)
+}
+
 /// Delete the secret `id` that the server of a tab refused, unless it is no
 /// longer the one kept for that destination (see [`try_get_for`]).
+#[cfg(test)]
 pub fn forget_for(id: &str, still: impl FnOnce(&crate::profiles::Store) -> bool) {
     let _guard = crate::profiles::writer_lock();
     if let Ok(Some(slot)) = slot_if(id, still) {

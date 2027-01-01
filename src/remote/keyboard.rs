@@ -128,6 +128,11 @@ impl Held {
     }
 }
 
+/// macOS reports forward Delete as Delete or Fn+Backspace (virtual key 117).
+pub fn secure_attention(key: &str, code: Option<u16>, control: bool, alt: bool) -> bool {
+    control && alt && (key == "delete" || code == Some(117))
+}
+
 /// The on-screen keys, by groups: gpui's name, and what they show (English;
 /// the pane translates it).
 pub const SCREEN_KEYS: [&[(&str, &str)]; 3] = [
@@ -1066,6 +1071,24 @@ mod tests {
 
     /// On-screen Ctrl and Alt, then F2: down in order, up in reverse, and the
     /// Ctrl the user holds is neither pressed nor let go.
+    #[test]
+    fn physical_and_latched_delete_need_confirmation() {
+        assert!(secure_attention("delete", None, true, true));
+        assert!(secure_attention("backspace", Some(117), true, true));
+        assert!(!secure_attention("backspace", Some(51), true, true));
+        assert!(!secure_attention("delete", None, false, true));
+        let mut held = Held::default();
+        held.set_modifiers(false, true);
+        held.set_alt(true);
+        assert!(secure_attention(
+            "delete",
+            None,
+            held.holds(Mod::Control),
+            held.holds(Mod::Alt)
+        ));
+        assert_eq!(held.release_all().len(), 2);
+        assert!(held.release("delete", Some(117)).is_none());
+    }
     #[test]
     fn on_screen_chords() {
         let modifier = |which, down| Input::Modifier { which, down };

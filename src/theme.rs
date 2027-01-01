@@ -19,10 +19,6 @@ pub struct Theme {
     /// UI chrome (tab bar, sidebar).
     pub surface: Rgb,
     pub surface_hover: Rgb,
-    /// Part of each palette, though nothing draws it now: every border is a
-    /// [`hairline`] derived from the foreground.
-    #[allow(dead_code)]
-    pub border: Rgb,
     pub muted: Rgb,
     pub accent: Rgb,
     /// Optional procedural gradient preset id (`src/gradients.rs`); `None` for solid themes.
@@ -44,7 +40,7 @@ const fn dark_grad_theme(
     background: u32,
     surface: u32,
     surface_hover: u32,
-    border: u32,
+    ansi_black: u32,
     foreground: u32,
     muted: u32,
     accent: u32,
@@ -57,7 +53,7 @@ const fn dark_grad_theme(
         cursor: hex(accent),
         selection: hex(selection),
         ansi: [
-            hex(border),
+            hex(ansi_black),
             hex(0xef7b7f),
             hex(0x82cf94),
             hex(0xebbf76),
@@ -76,7 +72,6 @@ const fn dark_grad_theme(
         ],
         surface: hex(surface),
         surface_hover: hex(surface_hover),
-        border: hex(border),
         muted: hex(muted),
         accent: hex(accent),
         gradient: Some(gradient_id),
@@ -90,7 +85,6 @@ const fn light_grad_theme(
     background: u32,
     surface: u32,
     surface_hover: u32,
-    border: u32,
     foreground: u32,
     muted: u32,
     accent: u32,
@@ -122,7 +116,6 @@ const fn light_grad_theme(
         ],
         surface: hex(surface),
         surface_hover: hex(surface_hover),
-        border: hex(border),
         muted: hex(muted),
         accent: hex(accent),
         gradient: Some(gradient_id),
@@ -156,7 +149,6 @@ pub const THEMES: &[Theme] = &[
         ],
         surface: hex(0x18191c),
         surface_hover: hex(0x25272c),
-        border: hex(0x282a30),
         muted: hex(0x92959e),
         accent: hex(0xdf6f42),
         gradient: None,
@@ -187,7 +179,6 @@ pub const THEMES: &[Theme] = &[
         ],
         surface: hex(0xf1efe9),
         surface_hover: hex(0xe6e3db),
-        border: hex(0xdcd8ce),
         muted: hex(0x66625a),
         accent: hex(0xc45127),
         gradient: None,
@@ -218,7 +209,6 @@ pub const THEMES: &[Theme] = &[
         ],
         surface: hex(0x1c1f26),
         surface_hover: hex(0x282d38),
-        border: hex(0x2a2f3a),
         muted: hex(0x8b93a8),
         accent: hex(0x7aa2f7),
         gradient: None,
@@ -249,7 +239,6 @@ pub const THEMES: &[Theme] = &[
         ],
         surface: hex(0x151820),
         surface_hover: hex(0x222733),
-        border: hex(0x232834),
         muted: hex(0x919bad),
         accent: hex(0x4f8ff7),
         gradient: None,
@@ -280,7 +269,6 @@ pub const THEMES: &[Theme] = &[
         ],
         surface: hex(0xf3f2ef),
         surface_hover: hex(0xe7e6e1),
-        border: hex(0xdcdbd5),
         muted: hex(0x61605b),
         accent: hex(0xc45127),
         gradient: None,
@@ -311,7 +299,6 @@ pub const THEMES: &[Theme] = &[
         ],
         surface: hex(0x181825),
         surface_hover: hex(0x313244),
-        border: hex(0x28293a),
         muted: hex(0x9399b2),
         accent: hex(0xcba6f7),
         gradient: None,
@@ -342,7 +329,6 @@ pub const THEMES: &[Theme] = &[
         ],
         surface: hex(0xe6e9ef),
         surface_hover: hex(0xd4d8e2),
-        border: hex(0xd0d4de),
         muted: hex(0x62667c),
         accent: hex(0x8839ef),
         gradient: None,
@@ -373,7 +359,6 @@ pub const THEMES: &[Theme] = &[
         ],
         surface: hex(0x21222c),
         surface_hover: hex(0x44475a),
-        border: hex(0x191a21),
         muted: hex(0x8a91b5),
         accent: hex(0xbd93f9),
         gradient: None,
@@ -404,7 +389,6 @@ pub const THEMES: &[Theme] = &[
         ],
         surface: hex(0x272c36),
         surface_hover: hex(0x3b4252),
-        border: hex(0x22262e),
         muted: hex(0x929eb3),
         accent: hex(0x88c0d0),
         gradient: None,
@@ -435,7 +419,6 @@ pub const THEMES: &[Theme] = &[
         ],
         surface: hex(0x1d2021),
         surface_hover: hex(0x3c3836),
-        border: hex(0x141617),
         muted: hex(0x9d8e7b),
         accent: hex(0xfe8019),
         gradient: None,
@@ -466,7 +449,6 @@ pub const THEMES: &[Theme] = &[
         ],
         surface: hex(0x00212b),
         surface_hover: hex(0x073642),
-        border: hex(0x001a21),
         muted: hex(0x7f9294),
         accent: hex(0x268bd2),
         gradient: None,
@@ -497,7 +479,6 @@ pub const THEMES: &[Theme] = &[
         ],
         surface: hex(0xeee8d5),
         surface_hover: hex(0xe4ddc8),
-        border: hex(0xd9d2bf),
         muted: hex(0x536a71),
         accent: hex(0x268bd2),
         gradient: None,
@@ -528,7 +509,6 @@ pub const THEMES: &[Theme] = &[
         ],
         surface: hex(0x21252b),
         surface_hover: hex(0x2c313a),
-        border: hex(0x181a1f),
         muted: hex(0x8f95a0),
         accent: hex(0x61afef),
         gradient: None,
@@ -559,7 +539,6 @@ pub const THEMES: &[Theme] = &[
         ],
         surface: hex(0x16161e),
         surface_hover: hex(0x292e42),
-        border: hex(0x101014),
         muted: hex(0x7b83ab),
         accent: hex(0x7aa2f7),
         gradient: None,
@@ -643,10 +622,9 @@ pub const THEMES: &[Theme] = &[
         0xf4f0d8,
         0xe9e3c4,
         0xdbd3ad,
-        0xcfc69c,
         0x232917,
         0x5e6747,
-        0x6d7f3d,
+        0x697b39,
         0xe0d8a8,
     ),
     dark_grad_theme(
@@ -694,7 +672,6 @@ pub const THEMES: &[Theme] = &[
         0xf5ece4,
         0xebe0d7,
         0xded0c6,
-        0xd1c2b8,
         0x1e2436,
         0x5d6375,
         0x4b5f90,
@@ -706,7 +683,6 @@ pub const THEMES: &[Theme] = &[
         0xe2e5ea,
         0xd6dae1,
         0xc7ccd5,
-        0xbac0ca,
         0x1b1f27,
         0x585e6c,
         0x434b5c,
@@ -754,7 +730,6 @@ pub const THEMES: &[Theme] = &[
         0xe8e4e1,
         0xddd6d0,
         0xd0c6be,
-        0xc4b8af,
         0x241c19,
         0x675a53,
         0xc94d29,
@@ -971,11 +946,20 @@ fn shift_rgb(c: Rgb, delta: i16) -> Rgb {
 
 /// Slightly elevated surface for cards, active tabs, and sheets.
 pub fn surface_elevated(t: &Theme) -> Hsla {
+    to_hsla(card_rgb(t))
+}
+fn card_rgb(t: &Theme) -> Rgb {
     if is_light(t) {
-        to_hsla(t.background)
+        t.background
     } else {
-        to_hsla(shift_rgb(t.surface, 10))
+        shift_rgb(t.surface, 10)
     }
+}
+pub fn card_muted(t: &Theme) -> Rgb {
+    ensure_min_contrast(t.muted, card_rgb(t), 4.5)
+}
+pub fn selected_muted(t: &Theme) -> Rgb {
+    ensure_min_contrast(t.muted, t.surface_hover, 4.5)
 }
 
 /// Hover of whatever rests on [`surface_elevated`]: `surface_hover` is almost
@@ -1110,6 +1094,18 @@ mod tests {
     /// Text on the accent (primary buttons…) takes whichever of the dark
     /// text or white reads better on it.
     #[test]
+    fn small_text_on_actual_fills() {
+        for t in THEMES {
+            for (fg, bg) in [
+                (on_accent_rgb(t), t.accent),
+                (selected_muted(t), t.surface_hover),
+                (card_muted(t), card_rgb(t)),
+            ] {
+                assert!(contrast_ratio(fg, bg) >= 4.5, "{} {}", t.name, contrast_ratio(fg, bg));
+            }
+        }
+    }
+    #[::core::prelude::v1::test]
     fn on_accent_picks_the_higher_contrast() {
         for t in THEMES {
             let chosen = on_accent_rgb(t);

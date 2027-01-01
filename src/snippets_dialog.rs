@@ -254,6 +254,7 @@ impl SnippetsDialog {
         cx.notify();
         let saved_name = draft_name.trim().to_string();
         let saved_text = text.clone();
+        let original = id.as_deref().and_then(|i| self.library.find(i)).cloned();
         let snippet = Snippet {
             id: id.clone().unwrap_or_else(crate::snippets::new_id),
             name: saved_name.clone(),
@@ -265,19 +266,21 @@ impl SnippetsDialog {
                 .background_executor()
                 .spawn(async move {
                     crate::snippets::edit(|lib| {
-                        // Checked again against the file as it is now.
+                        if !lib.unchanged(&snippet.id, original.as_ref()) {
+                            return Ok(Err(lib.clone()));
+                        }
                         if let Err(e) = lib.validate(id.as_deref(), &snippet.name, &snippet.text) {
-                            return Ok(Err(e));
+                            return Ok(Ok(Err(e)));
                         }
                         lib.upsert(snippet);
-                        Ok(Ok(lib.clone()))
+                        Ok(Ok(Ok(lib.clone())))
                     })
                 })
                 .await;
             let _ = this.update_in(cx, |d, window, cx| {
                 d.busy = false;
                 match result {
-                    Ok(Ok(lib)) => {
+                    Ok(Ok(Ok(lib))) => {
                         d.library = lib;
                         d.editing = Some(saved_id);
                         let (trim_field, baseline) =
@@ -292,8 +295,40 @@ impl SnippetsDialog {
                         d.baseline = baseline;
                         d.flash(tr!("Snippet saved").into(), cx);
                     }
-                    Ok(Err(invalid)) => d.fail(invalid, window, cx),
+                    Ok(Ok(Err(invalid))) => d.fail(invalid, window, cx),
+                    Ok(Err(latest)) => d.conflict(latest, window, cx),
                     Err(e) => d.error = Some((None, e)),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn conflict(&mut self, latest: Library, window: &mut Window, cx: &mut Context<Self>) {
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            tr!("This snippet changed or was deleted."),
+            Some(tr!("Reload to discard your draft or save a copy with another name.")),
+            &[tr!("Save as copy"), tr!("Reload"), tr!("Cancel")],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let choice = answer.await;
+            let _ = this.update_in(cx, |d, window, cx| {
+                match choice {
+                    Ok(0) => {
+                        d.library = latest;
+                        d.editing = None;
+                        d.baseline = Default::default();
+                        d.name.read(cx).focus(window);
+                        d.error = Some((Some(Field::Name), tr!("Choose a name for the copy.").into()));
+                    }
+                    Ok(1) => {
+                        d.library = latest;
+                        d.show(d.editing.clone(), window, cx);
+                    }
+                    _ => {}
                 }
                 cx.notify();
             });
@@ -396,6 +431,21 @@ impl SnippetsDialog {
         let (Some(id), Some(target)) = (self.editing.clone(), self.target) else {
             return;
         };
+        match crate::snippets::load() {
+            Ok(lib) if lib.find(&id) != self.library.find(&id) => {
+                self.library = lib;
+                self.show(Some(id), window, cx);
+                self.error = Some((None, tr!("This snippet changed or was deleted.").into()));
+                cx.notify();
+                return;
+            }
+            Err(e) => {
+                self.error = Some((None, e));
+                cx.notify();
+                return;
+            }
+            _ => {}
+        }
         let Some(text) = self.library.find(&id).map(|s| s.text.clone()) else {
             return;
         };

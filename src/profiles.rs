@@ -1020,6 +1020,7 @@ impl Profile {
                 }
                 if !proxy_jump.is_empty() {
                     t.proxy_jump = Some(proxy_jump.clone());
+                    t.pin_jump(ssh);
                 }
                 t.auth = *auth;
                 t.keychain_id = save_password.then(|| self.id.clone());
@@ -1053,15 +1054,22 @@ impl Profile {
                 user,
                 save_password,
                 options,
-            } => Launch::Vnc(crate::vnc_client::VncTarget {
-                host: host.clone(),
-                port: *port,
-                user: user.clone(),
-                keychain_id: save_password.then(|| self.id.clone()),
-                name: Some(self.name.clone()),
-                options: options.clone(),
-                gateway: None,
-            }),
+            } => {
+                let mut t = crate::vnc_client::VncTarget {
+                    tunnel_route: None,
+                    host: host.clone(),
+                    port: *port,
+                    user: user.clone(),
+                    keychain_id: save_password.then(|| self.id.clone()),
+                    name: Some(self.name.clone()),
+                    options: options.clone(),
+                    gateway: None,
+                };
+                if options.ssh_tunnel {
+                    t.tunnel_route = Some(crate::route::jumps(&crate::vnc_client::ssh_tunnel_login(&t), ssh));
+                }
+                Launch::Vnc(t)
+            }
             ProfileKind::Rdp {
                 host,
                 port,
@@ -1272,6 +1280,16 @@ pub(crate) fn atomic_write_private(path: &std::path::Path, content: &str) -> Res
 /// Publish a private file atomically. Only replace an existing entry when the
 /// caller has permission for this exact path, including any extension.
 pub(crate) fn publish_private(path: &std::path::Path, content: &str, replace: bool) -> std::io::Result<()> {
+    publish_if(path, content, replace, || true)
+}
+
+/// Check the source version after the slow sync, immediately before publication.
+pub(crate) fn publish_if(
+    path: &std::path::Path,
+    content: &str,
+    replace: bool,
+    current: impl FnOnce() -> bool,
+) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     if let Some(dir) = path.parent() {
@@ -1287,6 +1305,9 @@ pub(crate) fn publish_private(path: &std::path::Path, content: &str, replace: bo
         f.write_all(content.as_bytes())?;
         f.sync_all()?;
         drop(f);
+        if !current() {
+            return Err(std::io::ErrorKind::WouldBlock.into());
+        }
         if replace {
             std::fs::rename(&tmp, path)
         } else {
@@ -1467,16 +1488,12 @@ pub(crate) fn credential_owner(account: &str) -> &str {
 /// mark the saved profile `profile_id` as keeping it, so the next launch
 /// reads it and the profile editor doesn't drop it. `Ok(true)` when the
 /// profiles changed.
-pub fn keep_server_secret(keychain_id: &str, profile_id: Option<&str>, secret: &str) -> Result<bool, String> {
+pub fn keep_server_secret(keychain_id: &str, launch: Launch, secret: &str) -> Result<bool, String> {
     Store::edit_credentials(|store, changes| {
-        let changed = if let Some(pid) = profile_id {
-            if !store.profiles.iter().any(|p| p.id == pid) {
-                return Err(tr!("The connection no longer exists.").into());
-            }
-            store.enable_save_password(pid)
-        } else {
-            false
-        };
+        if !crate::route::owns(store, keychain_id, &launch, &SshConfig::load_default(), false) {
+            return Err(tr!("Connections changed on disk. Reload and try again.").into());
+        }
+        let changed = store.enable_save_password(keychain_id);
         changes.insert(keychain_id.to_owned(), Some(secret.to_owned()));
         Ok(changed)
     })
@@ -1566,7 +1583,14 @@ impl Store {
             // Secrets of a profile or gateway that is gone go with it, even
             // when the edit that removed it didn't list them.
             for (account, revision) in &before.credential_slots {
-                if !changes.contains_key(account) && !next.has_owner(credential_owner(account)) {
+                let owner = credential_owner(account);
+                let retired_reply = account.split_once(":reply:").is_some_and(|(_, id)| {
+                    !next
+                        .profiles
+                        .iter()
+                        .any(|p| p.id == owner && p.login_script.iter().any(|step| step.secret.as_deref() == Some(id)))
+                });
+                if !changes.contains_key(account) && (retired_reply || !next.has_owner(owner)) {
                     retired.push(crate::keychain::slot(account, Some(revision)));
                     next.credential_slots.remove(account);
                 }
@@ -1612,8 +1636,11 @@ impl Store {
     /// Save a copy of `p` as `name`, with its own copy of its saved secrets.
     /// It reads the Keychain, which may ask: call it off the interface thread.
     pub fn duplicate_profile(p: &Profile, name: String) -> Result<(), String> {
-        let (copy, secrets) = Self::copy_with_secrets(p, name, crate::keychain::try_get)?;
         Self::edit_credentials(|s, changes| {
+            if !s.profiles.contains(p) {
+                return Err(tr!("Connections changed on disk. Reload and try again.").into());
+            }
+            let (copy, secrets) = Self::copy_with_secrets(p, name, crate::keychain::try_get_locked)?;
             changes.extend(secrets);
             s.upsert(copy);
             Ok(())
@@ -2073,6 +2100,10 @@ impl Store {
             let gw = self
                 .gateway_chain(p.group.as_deref())
                 .or_else(|| inherited_group.and_then(|g| self.gateway_chain(Some(g))));
+            let mut gw = gw;
+            if let Some(g) = &mut gw {
+                g.pin_jumps(ssh);
+            }
             l.set_gateway(gw);
         }
         l
@@ -2712,6 +2743,7 @@ mod tests {
 
         let vnc = |user: &str, port| {
             Launch::Vnc(crate::vnc_client::VncTarget {
+                tunnel_route: None,
                 host: "mac.lan".into(),
                 port,
                 user: user.into(),
@@ -2813,6 +2845,7 @@ mod tests {
                 group: Some(g.clone()),
                 color: None,
                 login_script: vec![crate::script::Step {
+                    secret: None,
                     expect: "/\\$ $/".into(),
                     send: "sudo -i".into(),
                 }],

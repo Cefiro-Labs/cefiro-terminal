@@ -18,7 +18,9 @@
 pub mod html;
 pub mod sys;
 
-use std::ffi::{CStr, c_char, c_void};
+#[cfg(test)]
+use std::ffi::CStr;
+use std::ffi::{c_char, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
@@ -37,19 +39,6 @@ pub fn init_sys() {
         let cb: sys::GhosttySysDecodePngFn = decode_png_cb;
         let _ = sys::ghostty_sys_set(sys::GHOSTTY_SYS_OPT_DECODE_PNG, cb as *const c_void);
     });
-}
-
-/// Returns the linked `libghostty-vt` version string (e.g. `"1.0.2"`).
-#[allow(dead_code)]
-pub fn version() -> &'static str {
-    unsafe {
-        let p = sys::ghostty_version();
-        if p.is_null() {
-            ""
-        } else {
-            CStr::from_ptr(p).to_str().unwrap_or("")
-        }
-    }
 }
 
 const MAX_KITTY_PNG_DIM: u32 = 8192;
@@ -231,13 +220,12 @@ impl CellWide {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScrollViewport {
-    #[allow(dead_code)]
+    #[cfg(test)]
     Top,
     Bottom,
     /// Negative scrolls up into older history; positive scrolls down toward bottom.
     Delta(isize),
-    #[allow(dead_code)]
-    Row(usize),
+
     /// Negative jumps to earlier prompts (OSC 133); positive jumps forward.
     DeltaPrompt(isize),
 }
@@ -1330,6 +1318,7 @@ impl Terminal {
 
     pub fn scroll_viewport(&mut self, behavior: ScrollViewport) {
         let c = match behavior {
+            #[cfg(test)]
             ScrollViewport::Top => sys::GhosttyTerminalScrollViewport {
                 tag: sys::GHOSTTY_TERMINAL_SCROLL_VIEWPORT_TOP,
                 value: sys::GhosttyTerminalScrollViewportValue { _padding: [0; 2] },
@@ -1341,10 +1330,6 @@ impl Terminal {
             ScrollViewport::Delta(delta) => sys::GhosttyTerminalScrollViewport {
                 tag: sys::GHOSTTY_TERMINAL_SCROLL_VIEWPORT_DELTA,
                 value: sys::GhosttyTerminalScrollViewportValue { delta },
-            },
-            ScrollViewport::Row(row) => sys::GhosttyTerminalScrollViewport {
-                tag: sys::GHOSTTY_TERMINAL_SCROLL_VIEWPORT_ROW,
-                value: sys::GhosttyTerminalScrollViewportValue { row },
             },
             ScrollViewport::DeltaPrompt(delta_prompt) => sys::GhosttyTerminalScrollViewport {
                 tag: sys::GHOSTTY_TERMINAL_SCROLL_VIEWPORT_DELTA_PROMPT,
@@ -1392,7 +1377,7 @@ impl Terminal {
     /// (scrollback included), as returned by [`Self::grid_ref_to_screen`].
     /// Screen rows shift when history is evicted: to find a cell again after
     /// writes, keep a [`TrackedRef`] instead.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn screen_grid_ref(&self, col: u16, row: u32) -> Option<sys::GhosttyGridRef> {
         self.grid_ref_at(sys::GHOSTTY_POINT_TAG_SCREEN, col, row)
     }
@@ -1807,6 +1792,7 @@ impl Terminal {
     }
 
     /// Format the whole screen as plain text (used by tests and diagnostics).
+    #[cfg(test)]
     pub fn format_plain(&self) -> String {
         let mut fmt: sys::GhosttyFormatter = ptr::null_mut();
         if unsafe { sys::ghostty_formatter_terminal_new(ptr::null(), &mut fmt, self.raw) } != sys::GHOSTTY_SUCCESS {
@@ -2127,8 +2113,6 @@ pub struct RenderCursor {
     pub viewport_x: u16,
     pub viewport_y: u16,
     pub shape: CursorShape,
-    #[allow(dead_code)]
-    pub password_input: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -2288,7 +2272,7 @@ impl RenderState {
         (cols, rows)
     }
 
-    pub fn cursor(&self) -> Option<RenderCursor> {
+    pub fn cursor(&self) -> (Option<RenderCursor>, bool) {
         let mut c = sys::GhosttyRenderStateCursor {
             size: std::mem::size_of::<sys::GhosttyRenderStateCursor>(),
             viewport_has_value: false,
@@ -2307,38 +2291,16 @@ impl RenderState {
                 ptr::from_mut(&mut c).cast(),
             )
         };
-        if res != sys::GHOSTTY_SUCCESS || !c.visible || !c.viewport_has_value {
-            return None;
+        if res != sys::GHOSTTY_SUCCESS {
+            return (None, false);
         }
-        Some(RenderCursor {
+        // A hidden cursor can still signal secure input.
+        let visible = (c.visible && c.viewport_has_value).then(|| RenderCursor {
             viewport_x: c.viewport_x,
             viewport_y: c.viewport_y,
             shape: CursorShape::from_c(c.visual_style),
-            password_input: c.password_input,
-        })
-    }
-
-    /// True when the terminal cursor reports password input, even if the cursor is hidden.
-    pub fn password_input(&self) -> bool {
-        let mut c = sys::GhosttyRenderStateCursor {
-            size: std::mem::size_of::<sys::GhosttyRenderStateCursor>(),
-            viewport_has_value: false,
-            viewport_x: 0,
-            viewport_y: 0,
-            wide_tail: false,
-            visible: false,
-            blinking: false,
-            password_input: false,
-            visual_style: sys::GHOSTTY_CURSOR_STYLE_BLOCK,
-        };
-        let res = unsafe {
-            sys::ghostty_render_state_get(
-                self.raw,
-                sys::GHOSTTY_RENDER_STATE_DATA_CURSOR,
-                ptr::from_mut(&mut c).cast(),
-            )
-        };
-        res == sys::GHOSTTY_SUCCESS && c.password_input
+        });
+        (visible, c.password_input)
     }
 
     pub fn colors(&self) -> RenderColors {
@@ -2954,7 +2916,7 @@ impl Search {
 
     /// Catch up completely and return `(viewport matches, selected match)`.
     /// Blocks for as long as the history takes: the UI uses [`Self::refresh`].
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub fn collect_viewport_spans(&mut self, term: &Terminal) -> (Vec<ViewportSpan>, Vec<ViewportSpan>) {
         self.force = true;
         let f = self.refresh(term, Duration::MAX);

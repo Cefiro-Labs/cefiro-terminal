@@ -611,6 +611,7 @@ pub fn target_launch(target: &Target, ssh: &SshConfig) -> Launch {
     match target.scheme {
         Scheme::Ssh => Launch::Ssh(crate::ssh::SshTarget::resolve(&target.spec(), ssh)),
         Scheme::Vnc => Launch::Vnc(crate::vnc_client::VncTarget {
+            tunnel_route: None,
             host: target.host.clone(),
             port: target.port.unwrap_or(Scheme::Vnc.default_port()),
             user: target.user.clone().unwrap_or_default(),

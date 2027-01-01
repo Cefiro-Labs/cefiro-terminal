@@ -1255,7 +1255,7 @@ fn paint_triangle_dots(ctx: &PaintCtx, window: &mut Window) {
             r: 0.14,
             g: 0.20,
             b: 0.07,
-            a: ctx.effect_alpha(0.26),
+            a: ctx.effect_alpha(0.11),
         }),
         window,
     );

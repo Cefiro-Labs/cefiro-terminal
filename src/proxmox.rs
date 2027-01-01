@@ -29,8 +29,8 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::profiles::Launch;
 use crate::remote::{Input, Remote};
-use crate::session::{GridSize, Resizer, Session};
-use crate::ssh::{ChanReader, ChanWriter, Tty, runtime};
+use crate::session::{GridSize, Session};
+use crate::ssh::{Tty, runtime};
 pub use crate::web::AccessError;
 pub use crate::web::ListError;
 use crate::web::{
@@ -482,13 +482,6 @@ impl ProxmoxResource {
 
 // ---- Session entry points ---------------------------------------------------
 
-struct TermResizer(flume::Sender<GridSize>);
-impl Resizer for TermResizer {
-    fn resize(&self, size: GridSize, _: u16, _: u16) {
-        let _ = self.0.send(size);
-    }
-}
-
 /// Open a Proxmox VE machine session (`Auto`, `noVNC`, or `termproxy` native
 /// terminal), optionally restoring a saved terminal snapshot first.
 ///
@@ -498,61 +491,19 @@ impl Resizer for TermResizer {
 /// terminal mode.
 pub fn connect_session_with_snapshot(target: ProxmoxTarget, snapshot: Option<&[u8]>) -> Session {
     if target.mode == ProxmoxMode::Server {
-        let (screen_tx, screen_rx) = flume::bounded::<Vec<u8>>(1);
-        let (keys_tx, keys_rx) = flume::unbounded::<Vec<u8>>();
-        struct IdleResize;
-        impl Resizer for IdleResize {
-            fn resize(&self, _: GridSize, _: u16, _: u16) {}
-        }
-        let mut session = Session::from_streams(
-            GridSize { cols: 80, rows: 24 },
-            Box::new(ChanReader {
-                rx: screen_rx,
-                pending: Vec::new(),
-            }),
-            Box::new(ChanWriter(keys_tx)),
-            Box::new(IdleResize),
-        );
-        session.launch = Some(Launch::Proxmox(target));
-        // Keep the stream open until the dashboard pane is closed.
-        runtime().spawn(async move {
-            let _hold = screen_tx;
-            while keys_rx.recv_async().await.is_ok() {}
-        });
-        return session;
+        return crate::console::dashboard(Launch::Proxmox(target));
     }
-    let (screen_tx, screen_rx) = flume::bounded::<Vec<u8>>(256);
-    let (keys_tx, keys_rx) = flume::unbounded::<Vec<u8>>();
-    let backlog = keys_tx.downgrade();
-    let (resize_tx, resize_rx) = flume::unbounded::<GridSize>();
     let snap = (target.console != ConsoleKind::Novnc).then_some(snapshot).flatten();
-    let mut session = Session::from_streams_with_snapshot(
-        GridSize { cols: 80, rows: 24 },
-        Box::new(ChanReader {
-            rx: screen_rx,
-            pending: Vec::new(),
-        }),
-        Box::new(ChanWriter(keys_tx)),
-        Box::new(TermResizer(resize_tx)),
-        snap,
-    );
-    session.watch_backlog(backlog);
-    session.launch = Some(Launch::Proxmox(target.clone()));
-    let (remote, input) = Remote::new(session.waker());
-    {
-        let o = &target.vnc_options;
-        // Only while not watching only: the view checks `view_only` live.
-        remote.offer_clipboard.store(o.clipboard.to_remote(), Ordering::Relaxed);
-        remote.cmd_as_ctrl.store(o.cmd_as_ctrl, Ordering::Relaxed);
-        remote.actual_size.store(o.actual_size, Ordering::Relaxed);
-        remote.view_only.store(o.view_only, Ordering::Relaxed);
-    }
-    session.remote = Some(remote.clone());
-    session.link = remote.link.clone();
-    session.watch_screen(screen_tx.downgrade());
-    let down = session.down.clone();
-    let tty = Tty::new(screen_tx.clone(), keys_rx.clone());
-    session.secret_prompt = tty.secret_prompt.clone();
+    let crate::console::Console {
+        session,
+        screen_tx,
+        keys_rx,
+        resize_rx,
+        remote,
+        input,
+        tty,
+        down,
+    } = crate::console::machine(Launch::Proxmox(target.clone()), &target.vnc_options, snap);
 
     runtime().spawn(async move {
         use crate::session::{DownInfo, DownWait, set_down, set_down_wait};
@@ -1239,7 +1190,11 @@ async fn open_interactive_client(target: &ProxmoxTarget, tty: &Tty) -> Result<Ap
 /// secret the server refuses is asked for again, and replaced in the Keychain
 /// only by one that works.
 async fn authenticate_interactive(target: &ProxmoxTarget, api: &mut ApiClient, tty: &Tty) -> Result<AuthCreds> {
-    let saved = crate::keychain::get_async(target.keychain_id.clone()).await;
+    let saved = crate::route::saved(
+        target.keychain_id.clone(),
+        crate::profiles::Launch::Proxmox(target.clone()),
+    )
+    .await;
     let user = target.user.trim();
     if user.is_empty() {
         bail!("{}", tr!("Proxmox user or API token ID is required"));
@@ -1274,8 +1229,8 @@ async fn authenticate_interactive(target: &ProxmoxTarget, api: &mut ApiClient, t
         ProxmoxAuth::ApiToken => tr!("API token secret for {}: ", user),
         ProxmoxAuth::Password => tr!("Password for {} on {}: ", user, api.host),
     };
-    if let Some(secret) = saved.filter(|s| !s.is_empty()) {
-        match sign_in(target, api, &secret, tty).await? {
+    if let Some(secret) = saved.as_ref().filter(|s| !s.is_empty()) {
+        match sign_in(target, api, secret, tty).await? {
             Some((creds, _)) => return Ok(creds),
             // Kept: the server may be the one that is wrong (a realm that is
             // down answers the same). One that works replaces it.
@@ -1291,7 +1246,12 @@ async fn authenticate_interactive(target: &ProxmoxTarget, api: &mut ApiClient, t
         return Err(Refused(tr!("Proxmox rejected the credentials.").into()).into());
     };
     if proved && let Some(id) = &target.keychain_id {
-        crate::keychain::set(id, secret);
+        crate::route::remember(
+            id,
+            crate::profiles::Launch::Proxmox(target.clone()),
+            secret,
+            saved.as_deref(),
+        );
     }
     Ok(creds)
 }
@@ -4413,7 +4373,7 @@ mod tests {
     }
 
     fn machine(host: &str, port: u16, id: &str) -> ProxmoxTarget {
-        ProxmoxTarget {
+        let t = ProxmoxTarget {
             mode: ProxmoxMode::Machine,
             host: host.into(),
             port,
@@ -4424,7 +4384,9 @@ mod tests {
             user: "root".into(),
             keychain_id: Some(id.into()),
             ..Default::default()
-        }
+        };
+        crate::route::fixture(id, crate::profiles::Launch::Proxmox(t.clone()));
+        t
     }
 
     /// Wait until the session has printed `text`.

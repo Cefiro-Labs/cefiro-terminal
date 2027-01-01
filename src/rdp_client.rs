@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use sha2::Digest;
 
 mod clipboard;
+pub(crate) use clipboard::MAX_CLIP as CLIPBOARD_LIMIT;
 mod uplink;
 
 use self::clipboard::{ChannelGuard, ClipBackend, ClipEvent, ClipState, Verdict};
@@ -1051,30 +1052,7 @@ impl rustls::client::danger::ServerCertVerifier for RdpTofuVerifier {
     }
 }
 
-/// Reads one ASN.1 DER TLV `(tag, body, rest)`.
-fn der_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
-    let (&tag, rest) = input.split_first()?;
-    let (&first_len, mut rest) = rest.split_first()?;
-    let len = if first_len < 0x80 {
-        first_len as usize
-    } else {
-        let count = (first_len & 0x7f) as usize;
-        if count == 0 || count > 4 || rest.len() < count {
-            return None;
-        }
-        let mut n = 0usize;
-        for &b in &rest[..count] {
-            n = (n << 8) | b as usize;
-        }
-        rest = &rest[count..];
-        n
-    };
-    if rest.len() < len {
-        return None;
-    }
-    let (body, tail) = rest.split_at(len);
-    Some((tag, body, tail))
-}
+use crate::cert_store::der_tlv;
 
 /// Extracts the raw `subjectPublicKey` bit-string bytes from an X.509 DER certificate
 /// (matching `ironrdp_tls::extract_tls_server_public_key` for CredSSP and TOFU pinning).
@@ -1300,7 +1278,7 @@ async fn run(
     {
         return Err(Final(why).into());
     }
-    let saved = crate::keychain::get_async(target.keychain_id.clone()).await;
+    let saved = crate::route::saved(target.keychain_id.clone(), crate::profiles::Launch::Rdp(target.clone())).await;
     let (user, password) = match handover {
         Some(typed) => typed,
         None => {
@@ -1456,11 +1434,8 @@ async fn run(
                 },
                 _ => false,
             };
-            if is_auth_err
-                && saved.is_some()
-                && let Some(id) = &target.keychain_id
-            {
-                crate::keychain::forget(id);
+            if is_auth_err && let (Some(id), Some(value)) = (&target.keychain_id, saved.as_deref()) {
+                crate::route::refused(id, crate::profiles::Launch::Rdp(target.clone()), value);
             }
             let text = format!("RDP: {e}");
             // Some servers just hang up on a wrong password. Never try one
@@ -1492,7 +1467,7 @@ async fn run(
     // own sign-in window.
     let mut to_save = target.keychain_id.as_ref().filter(|_| saved.is_none());
     if nla && let Some(id) = to_save.take() {
-        crate::keychain::set(id, &password);
+        crate::route::remember(id, crate::profiles::Launch::Rdp(target.clone()), &password, None);
     }
     continuity
         .lock()
@@ -1697,7 +1672,7 @@ async fn run(
                 ActiveStageOutput::SaveSessionInfo { logon_complete: true } => {
                     continuity.lock().unwrap_or_else(|e| e.into_inner()).settle();
                     if let Some(id) = to_save.take() {
-                        crate::keychain::set(id, &password);
+                        crate::route::remember(id, crate::profiles::Launch::Rdp(target.clone()), &password, None);
                     }
                 }
                 ActiveStageOutput::AutoReconnectFailed => {

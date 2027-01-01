@@ -164,6 +164,8 @@ pub struct SshTarget {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity: Option<Box<IdentityOptions>>,
     pub proxy_jump: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jump_route: Option<String>,
     #[serde(default)]
     pub auth: AuthMethod,
     /// Profile id under which the password is kept in the Keychain.
@@ -190,6 +192,14 @@ pub struct SshTarget {
 impl SshTarget {
     /// Resolve "alias", "user@host" or "user@host:port" against ~/.ssh/config.
     pub fn resolve(spec: &str, cfg: &SshConfig) -> Self {
+        let mut t = Self::resolve_one(spec, cfg);
+        t.pin_jump(cfg);
+        t
+    }
+    pub fn pin_jump(&mut self, cfg: &SshConfig) {
+        self.jump_route = self.proxy_jump.as_deref().map(|j| crate::route::jumps(j, cfg));
+    }
+    pub(crate) fn resolve_one(spec: &str, cfg: &SshConfig) -> Self {
         // The last `@`: a user name may have one (`ana@corp.example@host`).
         let (user, rest) = match spec.rsplit_once('@') {
             Some((u, r)) => (Some(u.to_string()), r),
@@ -218,6 +228,7 @@ impl SshTarget {
                 })
             }),
             proxy_jump: r.proxy_jump,
+            jump_route: None,
             auth: AuthMethod::Auto,
             keychain_id: None,
             forwards: r.forwards,
@@ -377,18 +388,8 @@ impl SshTarget {
         let Launch::Ssh(now) = store.launch(profile, cfg) else {
             return false;
         };
-        // Two networks can use the same address: the way there counts too.
-        let route = |t: &SshTarget| {
-            (
-                t.proxy_jump.clone(),
-                t.gateway.as_ref().map(|g| g.id.clone()),
-                t.proxy.kind,
-                t.proxy.without_password().value,
-            )
-        };
         now.keychain_id.as_deref() == Some(id)
-            && (now.host.as_str(), now.port, now.user.as_str()) == (self.host.as_str(), self.port, self.user.as_str())
-            && route(&now) == route(self)
+            && crate::route::route(&Launch::Ssh(now)) == crate::route::route(&Launch::Ssh(self.clone()))
     }
 
     /// The Keychain account of the saved password, with the check that ties
@@ -1347,9 +1348,18 @@ fn connect_and_auth<'a>(
             let cfg = tokio::task::spawn_blocking(SshConfig::load_default)
                 .await
                 .unwrap_or_default();
+            if target
+                .jump_route
+                .as_ref()
+                .is_some_and(|p| *p != crate::route::jumps(jump, &cfg))
+            {
+                tty.hold_retries();
+                bail!("{}", tr!("The SSH jump route changed. Reopen the connection."));
+            }
             let mut jt = SshTarget::resolve(last, &cfg);
             if !earlier.is_empty() {
                 jt.proxy_jump = Some(earlier.join(","));
+                jt.pin_jump(&cfg);
             }
             // Behind a gateway, the first hop goes through it too.
             jt.gateway = target.gateway.clone();
@@ -1458,17 +1468,19 @@ fn refused_for_good(e: &anyhow::Error) -> bool {
 /// long as the stream.
 pub(crate) async fn open_tunnel(
     jump: &str,
+    expected: Option<&str>,
     host: &str,
     port: u16,
     host_key: HostKeyPolicy,
     via: Option<&crate::gateway::Gateway>,
     tty: &Tty,
 ) -> Result<Box<dyn crate::proxy::Stream>> {
-    until_closed(tty, tunnel(jump, host, port, host_key, via, tty)).await
+    until_closed(tty, tunnel(jump, expected, host, port, host_key, via, tty)).await
 }
 
 async fn tunnel(
     jump: &str,
+    expected: Option<&str>,
     host: &str,
     port: u16,
     host_key: HostKeyPolicy,
@@ -1476,6 +1488,7 @@ async fn tunnel(
     tty: &Tty,
 ) -> Result<Box<dyn crate::proxy::Stream>> {
     let to = JumpTo {
+        expected: expected.map(str::to_owned),
         jump: jump.to_string(),
         host_key,
         via: via.cloned(),
@@ -1540,6 +1553,7 @@ async fn tunnel(
 /// Which SSH gateway, and how to get to it.
 #[derive(PartialEq)]
 struct JumpTo {
+    expected: Option<String>,
     jump: String,
     host_key: HostKeyPolicy,
     via: Option<crate::gateway::Gateway>,
@@ -1555,9 +1569,18 @@ impl JumpTo {
         let cfg = tokio::task::spawn_blocking(SshConfig::load_default)
             .await
             .unwrap_or_default();
+        if self
+            .expected
+            .as_ref()
+            .is_some_and(|p| *p != crate::route::jumps(&self.jump, &cfg))
+        {
+            tty.hold_retries();
+            bail!("{}", tr!("The SSH jump route changed. Reopen the connection."));
+        }
         let mut jt = SshTarget::resolve(last, &cfg);
         if !earlier.is_empty() {
             jt.proxy_jump = Some(earlier.join(","));
+            jt.pin_jump(&cfg);
         }
         jt.options.host_key = self.host_key;
         // A jump gateway that hangs from another gateway is reached through it.
@@ -1734,6 +1757,7 @@ async fn authenticate(
         tried: Vec::new(),
         saved: None,
         saved_read: false,
+        attempted: None,
         password_accepted: false,
     };
     let none = within(limit, login.handle.authenticate_none(&target.user)).await?;
@@ -1783,6 +1807,7 @@ struct Login<'a> {
     /// before asking.
     saved: Option<String>,
     saved_read: bool,
+    attempted: Option<String>,
     /// A password was one of the factors accepted: what is typed later is
     /// another thing, not to be saved in its place.
     password_accepted: bool,
@@ -2100,6 +2125,7 @@ impl Login<'_> {
                 crate::keychain::try_get_for(&id, still).ok().flatten()
             };
             self.saved = tokio::task::spawn_blocking(read).await.ok().flatten();
+            self.attempted = self.saved.clone();
         }
     }
 
@@ -2110,7 +2136,7 @@ impl Login<'_> {
             return;
         }
         if let Some((id, still)) = self.target.saved_password()
-            && let Err(e) = crate::keychain::try_set_for(&id, pass, still)
+            && let Err(e) = crate::keychain::replace_for(&id, None, Some(pass), still)
         {
             eprintln!("cefiro-terminal: {e}");
         }
@@ -2118,8 +2144,10 @@ impl Login<'_> {
 
     /// The server didn't take the saved password.
     fn forget_saved(&self) {
-        if let Some((id, still)) = self.target.saved_password() {
-            crate::keychain::forget_for(&id, still);
+        if let Some((id, still)) = self.target.saved_password()
+            && let Some(attempted) = self.attempted.as_deref()
+        {
+            let _ = crate::keychain::replace_for(&id, Some(attempted), None, still);
         }
         self.tty.error(tr!("The saved password is no longer valid."));
     }

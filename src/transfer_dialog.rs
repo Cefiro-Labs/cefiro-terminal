@@ -87,6 +87,7 @@ pub struct TransferDialog {
     /// Export: what goes in the file for `selected`, and its saved secrets.
     needed: BTreeSet<String>,
     secrets: Vec<Secret>,
+    include_scripts: bool,
     filter: Entity<TextInput>,
     password: Entity<TextInput>,
     confirm: Entity<TextInput>,
@@ -174,6 +175,7 @@ impl TransferDialog {
             items,
             needed: BTreeSet::new(),
             secrets: Vec::new(),
+            include_scripts: false,
             filter,
             password,
             confirm,
@@ -244,6 +246,7 @@ impl TransferDialog {
 
     /// `selected` changed: what goes with it is worked out once, not per frame.
     fn selection_changed(&mut self) {
+        self.include_scripts = false;
         self.needed = transfer::closure(&self.store, &self.selected);
         self.secrets = transfer::secrets(&self.store, &self.needed);
     }
@@ -314,6 +317,8 @@ impl TransferDialog {
         let dir = dirs::document_dir().or_else(dirs::home_dir).unwrap_or_default();
         let name = format!("{}.{}", tr!("Cefiro Terminal connections"), transfer::EXTENSION);
         let rx = cx.prompt_for_new_path(&dir, Some(&name));
+        let include_scripts = self.include_scripts;
+        let displayed = self.store.clone();
         let (selected, chosen) = (self.selected.clone(), self.chosen.clone());
         self.seq += 1;
         let seq = self.seq;
@@ -338,10 +343,14 @@ impl TransferDialog {
                 .background_executor()
                 .spawn(async move {
                     let store = Store::load()?;
-                    let (text, summary) = transfer::export(
+                    if *displayed != store {
+                        return Err(tr!("Connections changed on disk. Reload and try again.").into());
+                    }
+                    let (text, summary) = transfer::export_with_scripts(
                         &store,
                         &selected,
                         &chosen,
+                        include_scripts,
                         &password,
                         transfer::Kdf::DEFAULT,
                         crate::keychain::try_get,
@@ -676,6 +685,16 @@ impl TransferDialog {
                 )
             });
 
+        let scripts = self
+            .store
+            .profiles
+            .iter()
+            .filter(|p| self.needed.contains(&p.id) && !p.login_script.is_empty())
+            .collect::<Vec<_>>();
+        let count = scripts
+            .iter()
+            .filter(|p| p.login_script.iter().all(|s| s.secret.is_none()))
+            .count();
         let secret_list = if self.secrets.is_empty() {
             empty_card(tr!("Nothing you're exporting has a saved secret."))
         } else {
@@ -714,7 +733,33 @@ impl TransferDialog {
                     .child(ui::note(tr!(
                         "Passwords and keys go in the file only if you tick them, encrypted like the rest."
                     )))
-                    .child(secret_list),
+                    .child(secret_list)
+                    .when(count > 0, |d| {
+                        d.child(
+                            div()
+                                .id("include-scripts")
+                                .flex()
+                                .gap(px(8.))
+                                .items_center()
+                                .cursor_pointer()
+                                .child(ui::check_box(self.include_scripts, false))
+                                .child(
+                                    ui::note(tr!("Include login scripts with plain-text replies ({})", count)).flex_1(),
+                                )
+                                .when(!busy, |d| {
+                                    d.on_click(cx.listener(|d, _, _, cx| {
+                                        d.include_scripts = !d.include_scripts;
+                                        cx.notify();
+                                    }))
+                                }),
+                        )
+                    })
+                    .when(scripts.len() > count, |d| {
+                        d.child(ui::note(tr!(
+                            "Scripts with Keychain replies are excluded ({}).",
+                            scripts.len() - count
+                        )))
+                    }),
             )
             .child(
                 group(tr!("File password"))

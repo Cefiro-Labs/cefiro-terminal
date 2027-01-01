@@ -77,7 +77,7 @@ fn identities() -> Result<Vec<SecIdentity>, String> {
 }
 
 /// Reads one ASN.1 DER TLV `(tag, body, rest)`.
-fn der_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+pub(crate) fn der_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
     let (&tag, rest) = input.split_first()?;
     let (&first_len, mut rest) = rest.split_first()?;
     let len = if first_len < 0x80 {
@@ -377,5 +377,21 @@ mod tests {
         let mut cert = vec![0x30, cert_body.len() as u8];
         cert.extend_from_slice(&cert_body);
         assert_eq!(cert_not_after(&cert), Some((2028, 6, 15)));
+    }
+
+    #[test]
+    fn truncated_der_never_returns_a_partial_body() {
+        for invalid in [
+            &[][..],
+            &[4],
+            &[4, 0x80],
+            &[4, 0x85],
+            &[4, 0x82, 1],
+            &[4, 0x84, 255, 255, 255, 255],
+            &[4, 2, 1],
+        ] {
+            assert!(der_tlv(invalid).is_none());
+        }
+        assert_eq!(der_tlv(&[4, 1, 7, 9]), Some((4, &[7][..], &[9][..])));
     }
 }

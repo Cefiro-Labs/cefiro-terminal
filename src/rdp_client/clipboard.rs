@@ -35,7 +35,7 @@ use crate::remote::Remote;
 use crate::vnc_client::{clipboard_mark, copied_on_mac_since, set_clipboard};
 
 /// Largest clipboard text passed either way.
-const MAX_CLIP: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_CLIP: usize = 4 * 1024 * 1024;
 /// The largest answer put together: that text in UTF-16, its NUL and the
 /// clipboard header.
 const MAX_CLIP_DATA: usize = MAX_CLIP * 2 + 2 + CLIP_HEADER;
@@ -368,9 +368,19 @@ impl ClipState {
         mode: ClipboardMode,
         stage: &mut ActiveStage,
     ) -> Result<Vec<ActiveStageOutput>> {
-        if !mode.to_remote()
-            || text.len() > MAX_CLIP
-            || (self.local.as_deref() == Some(text.as_str()) && !self.refused)
+        if !mode.to_remote() || text.len() > MAX_CLIP {
+            if self.local.take().is_none() || !mode.to_remote() {
+                return Ok(Vec::new());
+            }
+            return Self::send(stage, |c| {
+                if c.is_ready() {
+                    c.initiate_copy(&[])
+                } else {
+                    Ok(Vec::new().into())
+                }
+            });
+        }
+        if (self.local.as_deref() == Some(text.as_str()) && !self.refused)
             || self.from_remote.as_deref() == Some(text.as_str())
         {
             return Ok(Vec::new());
@@ -703,6 +713,15 @@ mod tests {
         TEST_CLIPBOARD.lock().unwrap().iter().any(|t| t == text)
     }
 
+    #[test]
+    fn oversized_offer_retires_the_previous_text() {
+        let mut b = Bench::new(ClipboardMode::Both);
+        assert!(b.offer("A"));
+        assert!(!b.offer(&"B".repeat(MAX_CLIP + 1)));
+        assert!(b.request().is_none());
+        assert!(b.offer("C"));
+        assert_eq!(b.request(), Some(utf16("C")));
+    }
     #[test]
     fn text_crosses_both_ways_while_working_on_the_desktop() {
         let mut b = Bench::new(ClipboardMode::Both);

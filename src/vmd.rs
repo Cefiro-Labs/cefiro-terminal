@@ -147,6 +147,11 @@ pub fn request_timeout(req: &Value, timeout: Duration) -> Result<Value, String> 
 
 /// [`request_timeout`] with the VM's error as it wrote it, in English.
 fn request_raw(req: &Value, timeout: Duration) -> Result<Value, String> {
+    checked_reply(exchange(req, timeout)?)
+}
+
+/// A refusal is a valid reply. Only transport failures leave completion unknown.
+fn exchange(req: &Value, timeout: Duration) -> Result<Value, String> {
     let mut s = UnixStream::connect(control()).map_err(|e| tr!("the gateway VM isn't running ({e})", e = e))?;
     s.set_read_timeout(Some(timeout)).ok();
     s.set_write_timeout(Some(timeout)).ok();
@@ -165,7 +170,10 @@ fn request_raw(req: &Value, timeout: Duration) -> Result<Value, String> {
     if read == 0 {
         return Err(tr!("the gateway VM closed the connection without answering").into());
     }
-    let v: Value = serde_json::from_str(&line).map_err(|_| tr!("invalid answer from the VM").to_string())?;
+    serde_json::from_str(&line).map_err(|_| tr!("invalid answer from the VM").to_string())
+}
+
+fn checked_reply(v: Value) -> Result<Value, String> {
     if v["ok"] == true {
         Ok(v)
     } else {
@@ -755,6 +763,29 @@ fn vm_gateways_twice() -> Result<Vec<Value>, String> {
     vm_gateways().or_else(|_| vm_gateways())
 }
 
+/// After a lost reply check the exact generation once, never replay creation.
+/// A known refusal must not be hidden by a stale entry in the list.
+fn created(
+    id: &str,
+    reply: Result<Value, String>,
+    list: impl FnOnce() -> Result<Vec<Value>, String>,
+) -> Result<(), String> {
+    let uncertain = reply.is_err() || reply.as_ref().is_ok_and(|v| v["uncertain"] == true);
+    match reply.and_then(checked_reply) {
+        Ok(_) => Ok(()),
+        Err(_)
+            if uncertain
+                && list().is_ok_and(|gs| {
+                    gs.iter()
+                        .any(|g| g["id"] == id && g["state"].as_str().is_some_and(|s| !s.starts_with("down")))
+                }) =>
+        {
+            Ok(())
+        }
+        Err(e) => Err(crate::vm_text::translate(&e)),
+    }
+}
+
 /// How many lists in a row may fail while a tunnel comes up before the
 /// connection gives up on the VM.
 const LIST_TRIES: u8 = 3;
@@ -1108,7 +1139,11 @@ fn gateway_up_leader(
             }
         }
         progress(&tr!("Connecting the VPN “{}”…", gw.name));
-        if let Err(e) = request(&up_request(&id, up_req, parent, &gw.routing)) {
+        // Creation is sent once. A lost reply can still leave this exact
+        // generation running. Continue through the normal owner/idle path.
+        let timeout = vpn::proto::GATEWAY_CREATE_TIMEOUT + FAST_TIMEOUT * 3;
+        let reply = exchange(&up_request(&id, up_req, parent, &gw.routing), timeout);
+        if let Err(e) = created(&id, reply, vm_gateways_twice) {
             return (Err(tr!("VPN “{}”: {e}", gw.name, e = e)), false);
         }
     }
@@ -1887,6 +1922,22 @@ impl Latency {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn creation_reconciles_only_unknown_results_for_the_same_generation() {
+        let up = || Ok(vec![json!({"id":"one","state":"up"})]);
+        assert!(created("one", Err("lost".into()), up).is_ok());
+        assert!(created("two", Err("lost".into()), up).is_err());
+        assert!(created("one", Ok(json!({"ok":false,"uncertain":true})), up).is_ok());
+        assert!(created("one", Ok(json!({"ok":false,"error":"refused"})), || panic!()).is_err());
+        assert!(created("one", Ok(json!({"ok":true})), || panic!()).is_ok());
+        assert!(
+            created("one", Err("lost".into()), || Ok(vec![
+                json!({"id":"one","state":"down"})
+            ]))
+            .is_err()
+        );
+    }
 
     #[test]
     fn a_question_hides_only_secrets() {
