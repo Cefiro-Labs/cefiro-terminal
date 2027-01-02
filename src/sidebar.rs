@@ -362,25 +362,53 @@ pub struct Sidebar {
 }
 
 /// Subsequence match; lower score is better. None = no match.
-fn fuzzy(query: &str, text: &str) -> Option<usize> {
-    if query.is_empty() {
-        return Some(0);
+fn fuzzy(query: &str, text: &str) -> Option<i32> {
+    if query.trim().is_empty() {
+        return None;
     }
-    let text = text.to_lowercase();
-    let mut score = 0;
-    let mut last = 0;
-    let mut chars = text.char_indices();
-    for q in query.to_lowercase().chars() {
-        loop {
-            let (i, c) = chars.next()?;
-            if c == q {
-                score += i - last;
-                last = i;
-                break;
-            }
+    crate::palette::fuzzy_score(&crate::palette::fold(query.trim()), &crate::palette::fold(text)).map(|s| -s)
+}
+
+#[derive(PartialEq, Eq)]
+enum SearchTarget {
+    Profile(String, String),
+    Alias(String, String),
+    Gateway(String),
+    Direct,
+}
+struct Results {
+    hits: Vec<Item>,
+    gateways: Vec<crate::gateway::Gateway>,
+    direct: bool,
+}
+impl Results {
+    fn len(&self) -> usize {
+        self.hits.len() + self.gateways.len() + usize::from(self.direct)
+    }
+    fn target(&self, i: usize) -> Option<SearchTarget> {
+        if let Some(item) = self.hits.get(i) {
+            let route = crate::route::route(&item.launch);
+            return Some(match &item.profile {
+                Some(p) => SearchTarget::Profile(p.id.clone(), route),
+                None => SearchTarget::Alias(item.name.clone(), route),
+            });
+        }
+        if let Some(g) = self.gateways.get(i - self.hits.len()) {
+            return Some(SearchTarget::Gateway(g.id.clone()));
+        }
+        (self.direct && i == self.len() - 1).then_some(SearchTarget::Direct)
+    }
+    fn initial(&self, q: &str) -> usize {
+        let i = default_row(q, &self.hits);
+        if is_address(q) && i == self.hits.len() {
+            self.len().saturating_sub(1)
+        } else {
+            i
         }
     }
-    Some(score)
+    fn restore(&self, old: Option<SearchTarget>) -> usize {
+        (0..self.len()).find(|&i| self.target(i) == old).unwrap_or(usize::MAX)
+    }
 }
 
 /// Whether what was typed in the search box is an address to connect to,
@@ -425,21 +453,20 @@ impl Sidebar {
             match ev {
                 InputEvent::Changed => {
                     sb.query = input.read(cx).text().to_string();
-                    sb.selected = default_row(&sb.query, &sb.visible());
+                    sb.selected = sb.results().initial(&sb.query);
                     // Below the results it may be out of view.
                     sb.reveal_search_row.set(sb.selected > 0);
                 }
                 InputEvent::Up => {
                     if !sb.query.is_empty() {
-                        sb.selected = sb.selected.saturating_sub(1);
+                        sb.selected = sb.selected.min(sb.results().len()).saturating_sub(1);
                         sb.scroll_to_search_row();
                     }
                 }
                 InputEvent::Down => {
                     if !sb.query.is_empty() {
-                        let quick = usize::from(!sb.query.trim().is_empty());
-                        let last = (sb.visible().len() + quick).saturating_sub(1);
-                        sb.selected = (sb.selected + 1).min(last);
+                        let last = sb.results().len().saturating_sub(1);
+                        sb.selected = sb.selected.checked_add(1).unwrap_or(0).min(last);
                         sb.scroll_to_search_row();
                     }
                 }
@@ -728,6 +755,7 @@ impl Sidebar {
                 })
                 .await;
             let _ = this.update(cx, |sb, cx| {
+                let old = sb.results().target(sb.selected);
                 sb.watch_sig = sig;
                 sb.watch_paths = watch_paths;
                 let mut items = Vec::new();
@@ -760,6 +788,10 @@ impl Sidebar {
                 }
                 items.extend(aliases);
                 sb.items = items;
+                if !sb.query.trim().is_empty() {
+                    sb.selected = sb.results().restore(old);
+                    sb.reveal_search_row.set(true);
+                }
                 sb.totals = sb
                     .groups
                     .iter()
@@ -808,14 +840,32 @@ impl Sidebar {
     }
 
     /// Items matching the query (name, subtitle, or folder path), best first.
-    fn visible(&self) -> Vec<Item> {
-        let mut v: Vec<(usize, usize, Item)> = self
+    fn results(&self) -> Results {
+        let query = self.query.trim();
+        if query.is_empty() {
+            return Results {
+                hits: vec![],
+                gateways: vec![],
+                direct: false,
+            };
+        }
+        let gateways = self
+            .gateways
+            .iter()
+            .filter(|g| {
+                fuzzy(query, &g.name).is_some()
+                    || fuzzy(query, &g.subtitle()).is_some()
+                    || fuzzy(query, g.kind.label()).is_some()
+            })
+            .cloned()
+            .collect();
+        let mut v: Vec<(i32, usize, Item)> = self
             .items
             .iter()
             .enumerate()
             .filter_map(|(i, h)| {
                 let s = fuzzy(&self.query, &h.name)
-                    .or_else(|| fuzzy(&self.query, &h.subtitle).map(|s| s + 1000))
+                    .or_else(|| fuzzy(query, &h.subtitle).map(|s| 1000 + s))
                     .or_else(|| {
                         (!h.folder_path.is_empty())
                             .then(|| fuzzy(&self.query, &h.folder_path).map(|s| s + 2000))
@@ -825,17 +875,27 @@ impl Sidebar {
             })
             .collect();
         v.sort_by_key(|(s, i, _)| (*s, *i));
-        v.into_iter().map(|(_, _, h)| h).collect()
+        Results {
+            hits: v.into_iter().map(|(_, _, h)| h).collect(),
+            gateways,
+            direct: true,
+        }
     }
 
-    /// Return in the search field: the highlighted hit, else quick connect
-    /// (see [`default_row`] for which one is highlighted to begin with).
+    /// Only the visible, selected result can act on Return.
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let vis = self.visible();
-        if let Some(item) = vis.get(self.selected).cloned() {
-            self.open(&item, window, cx);
-        } else {
-            self.quick_connect(window, cx);
+        let results = self.results();
+        match results.target(self.selected) {
+            Some(SearchTarget::Profile(..) | SearchTarget::Alias(..)) => {
+                self.open(&results.hits[self.selected], window, cx)
+            }
+            Some(SearchTarget::Gateway(_)) => {
+                let g = results.gateways[self.selected - results.hits.len()].clone();
+                self.clear_search(cx);
+                self.with_ws(cx, |ws, cx| ws.gateway_dialog(Some(g), None, window, cx));
+            }
+            Some(SearchTarget::Direct) => self.quick_connect(window, cx),
+            None => {}
         }
     }
 
@@ -1333,16 +1393,23 @@ impl Sidebar {
         show_path: bool,
     ) -> Stateful<Div> {
         let subtitle = if show_path && !item.folder_path.is_empty() {
-            format!("{} · {}", item.folder_path, item.subtitle)
+            match item.launch.gateway() {
+                Some(gw) => format!("{} · {}", gw.name, item.subtitle),
+                None => format!("{} · {}", item.subtitle, item.folder_path),
+            }
         } else {
             item.subtitle.clone()
         };
         // Long names and addresses get cut with "…": show them whole on
         // hover, and always when the address is not shown at all.
-        let long = !detailed || subtitle.chars().count() > 28 || item.name.chars().count() > 24;
+        let long = show_path || !detailed || subtitle.chars().count() > 28 || item.name.chars().count() > 24;
         let session = st.session.describe();
         let tip = (long || session.is_some()).then(|| {
-            let mut tip = format!("{}\n{}", item.name, subtitle);
+            let mut tip = format!("{}\n{}", item.name, item.subtitle);
+            if show_path && !item.folder_path.is_empty() {
+                tip.push('\n');
+                tip.push_str(&item.folder_path);
+            }
             if let Some(line) = &session {
                 tip.push('\n');
                 tip.push_str(line);
@@ -1359,6 +1426,7 @@ impl Sidebar {
                 to_hsla(item_color(item, active)),
             ))
             .child(row_label(item.name.clone(), detailed.then_some(subtitle), fill))
+            .when(show_path && st.selected, |d| d.child(crate::ui::kbd("↩")))
             .when_some(st.session.open, |d, (_, link)| d.child(session_mark(link, fill)))
     }
 
@@ -1399,7 +1467,11 @@ impl Sidebar {
         let total = self.totals.get(&g.id).copied().unwrap_or(0);
         let (gid_toggle, gid_drop) = (g.id.clone(), g.id.clone());
         let node_id = SelectedNode::Gateway(g.id.clone());
-        let is_selected = self.selected_node.as_ref() == Some(&node_id);
+        let is_selected = if tree {
+            self.selected_node.as_ref() == Some(&node_id)
+        } else {
+            self.selected == i
+        };
         self.rows.borrow_mut().push((node_id.clone(), self.child_count.get()));
         let (sel_click, sel_right) = (node_id.clone(), node_id);
         let fill = row_fill(is_selected, false);
@@ -1441,7 +1513,7 @@ impl Sidebar {
         });
         let id = (if tree { "gateway" } else { "gateway-hit" }, i);
         let row = list_row(id, indent_px, detailed).tooltip(crate::ui::tooltip(tip));
-        row_state(row, is_selected, is_selected && look.list_focused, false)
+        row_state(row, is_selected, is_selected && (!tree || look.list_focused), false)
             .when(tree, |d| {
                 d.drag_over::<DraggedNode>(move |s, _, _, _| {
                     s.bg(to_hsla(t.accent).opacity(0.14))
@@ -1456,6 +1528,7 @@ impl Sidebar {
             .child(row_label(g.name.clone(), detailed.then_some(subtitle), fill))
             .when_some(badge, |d, badge| d.child(badge))
             .when(tree, |d| d.child(count_label(total, fill)))
+            .when(!tree && is_selected, |d| d.child(crate::ui::kbd(tr!("Edit ↩"))))
             .on_click(cx.listener(move |sb, ev: &ClickEvent, window, cx| {
                 cx.stop_propagation();
                 if !sb.click_arm.click(&sel_click, ev.click_count()) {
@@ -1468,7 +1541,10 @@ impl Sidebar {
                 if tree && ev.click_count() <= 2 {
                     sb.toggle_folder(&gid_toggle);
                 }
-                if ev.click_count() >= 2 {
+                if !tree || ev.click_count() >= 2 {
+                    if !tree {
+                        sb.clear_search(cx);
+                    }
                     let g = edit.clone();
                     sb.with_ws(cx, |ws, cx| ws.gateway_dialog(Some(g), None, window, cx));
                 } else {
@@ -2050,7 +2126,7 @@ impl Render for Sidebar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme();
         let settings = crate::settings::get();
-        let filtering = !self.query.is_empty();
+        let filtering = !self.query.trim().is_empty();
         let look = Look {
             compact: settings.sidebar_compact,
             list_focused: self.focus.is_focused(window),
@@ -2097,7 +2173,11 @@ impl Render for Sidebar {
             list = self
                 .counted(list)
                 .child(section_label("results-label", 2.).child(heading_text(tr!("Results"))));
-            let vis = self.visible();
+            let Results {
+                hits: vis,
+                gateways: matching_gws,
+                ..
+            } = self.results();
             for (i, item) in vis.iter().enumerate() {
                 let it = item.clone();
                 let highlighted = i == self.selected;
@@ -2120,17 +2200,6 @@ impl Render for Sidebar {
                         },
                     )));
             }
-            let q = self.query.to_lowercase();
-            let matching_gws: Vec<crate::gateway::Gateway> = self
-                .gateways
-                .iter()
-                .filter(|g| {
-                    g.name.to_lowercase().contains(&q)
-                        || g.subtitle().to_lowercase().contains(&q)
-                        || g.kind.label().to_lowercase().contains(&q)
-                })
-                .cloned()
-                .collect();
             if vis.is_empty() && matching_gws.is_empty() {
                 list = self.counted(list).child(
                     div()
@@ -2141,23 +2210,25 @@ impl Render for Sidebar {
                         .child(tr!("No matches")),
                 );
             }
-            let typed = self.query.trim().to_string();
-            if !typed.is_empty() {
-                self.search_rows.borrow_mut().push(self.child_count.get());
-                let quick = self.quick_row(&typed, self.selected == vis.len(), cx);
-                list = self.counted(list).child(quick);
-            }
-            if self.reveal_search_row.take() {
-                self.scroll_to_search_row();
-            }
+            let quick_index = vis.len() + matching_gws.len();
             if !matching_gws.is_empty() {
                 list = self
                     .counted(list)
                     .child(section_label("gateways-label", 10.).child(heading_text(tr!("Gateways"))));
                 for (i, g) in matching_gws.into_iter().enumerate() {
-                    let row = self.gateway_row(10_000 + i, g, 0.0, false, look, cx);
+                    self.search_rows.borrow_mut().push(self.child_count.get());
+                    let row = self.gateway_row(vis.len() + i, g, 0.0, false, look, cx);
                     list = self.counted(list).child(row);
                 }
+            }
+            let typed = self.query.trim().to_string();
+            if !typed.is_empty() {
+                self.search_rows.borrow_mut().push(self.child_count.get());
+                let quick = self.quick_row(&typed, self.selected == quick_index, cx);
+                list = self.counted(list).child(quick);
+            }
+            if self.reveal_search_row.take() {
+                self.scroll_to_search_row();
             }
         } else {
             let root_locals: Vec<(usize, Item)> = self
@@ -2508,9 +2579,30 @@ mod tests {
 
     #[test]
     fn fuzzy_matching() {
+        assert!(fuzzy("produccion", "Producción").is_some());
+        assert_eq!(fuzzy("prod", "1234prod"), fuzzy("prod", "á234prod"));
+        assert!(fuzzy("abc", "---------abc") < fuzzy("abc", "a--------b-c"));
         assert!(fuzzy("pdb", "prod-db").is_some());
         assert!(fuzzy("xyz", "prod-db").is_none());
         assert!(fuzzy("prod", "prod-db").unwrap() < fuzzy("pdb", "prod-db").unwrap());
+    }
+
+    #[test]
+    fn only_a_visible_search_target_can_be_submitted() {
+        use super::{Results, SearchTarget};
+        let mut r = Results {
+            hits: vec![],
+            gateways: vec![],
+            direct: false,
+        };
+        assert!(r.target(0).is_none());
+        r.direct = true;
+        r.gateways.push(crate::gateway::Gateway::new_socks5());
+        assert!(matches!(r.target(r.initial("gw")), Some(SearchTarget::Gateway(_))));
+        assert!(matches!(r.target(r.initial("a@b")), Some(SearchTarget::Direct)));
+        let old = r.target(0);
+        r.gateways.clear();
+        assert!(r.target(r.restore(old)).is_none());
     }
 
     #[test]

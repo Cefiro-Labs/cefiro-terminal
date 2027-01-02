@@ -726,10 +726,23 @@ pub struct Exported {
 
 /// The file text for the items `selected` (and their [`closure`]) with the
 /// ticked secrets `chosen` (Keychain accounts), read with `read`.
-pub fn export(
+#[cfg(test)]
+fn export(
     store: &Store,
     selected: &BTreeSet<String>,
     chosen: &BTreeSet<String>,
+    password: &str,
+    kdf: Kdf,
+    read: impl Fn(&str) -> Result<Option<String>, String>,
+) -> Result<(String, Exported), String> {
+    export_with_scripts(store, selected, chosen, false, password, kdf, read)
+}
+
+pub fn export_with_scripts(
+    store: &Store,
+    selected: &BTreeSet<String>,
+    chosen: &BTreeSet<String>,
+    include_scripts: bool,
     password: &str,
     kdf: Kdf,
     read: impl Fn(&str) -> Result<Option<String>, String>,
@@ -807,6 +820,9 @@ pub fn export(
         .filter(|p| ids.contains(&p.id))
         .map(|p| {
             let mut p = p.clone();
+            if !include_scripts || p.login_script.iter().any(|s| s.secret.is_some()) {
+                p.login_script.clear();
+            }
             let id = p.id.clone();
             if let Some(proxy) = profile_proxy_mut(&mut p) {
                 clean(proxy, &id);
@@ -942,6 +958,14 @@ fn same_vpn_target(a: &GatewayKind, b: &GatewayKind) -> bool {
 
 /// Merge `bundle` into `store`; the secrets to save come back apart.
 fn merge(store: &mut Store, bundle: &Bundle, policy: Policy) -> Result<(Outcome, SecretChanges), String> {
+    if bundle
+        .profiles
+        .iter()
+        .flat_map(|p| &p.login_script)
+        .any(|s| s.secret.is_some())
+    {
+        return Err(tr!("Imported login scripts cannot reference local Keychain replies.").into());
+    }
     let items: Vec<(&str, ItemKind)> = bundle
         .groups
         .iter()
@@ -1922,6 +1946,40 @@ mod tests {
     }
 
     #[test]
+    fn scripts_require_opt_in_and_protected_steps_never_travel() {
+        let mut store = sample("exp");
+        let set = |s: &mut Store, secret| {
+            s.profiles
+                .iter_mut()
+                .find(|p| p.id == "p-exp-web")
+                .unwrap()
+                .login_script = vec![crate::script::Step {
+                secret,
+                send: "marker".into(),
+                ..Default::default()
+            }]
+        };
+        set(&mut store, None);
+        let count = |b: Bundle| b.profiles.iter().map(|p| p.login_script.len()).sum::<usize>();
+        assert_eq!(count(exported(&store, &["p-exp-web"], &[])), 0);
+        let opt_in = |s: &Store| {
+            let (text, _) = export_with_scripts(
+                s,
+                &ids(&["p-exp-web"]),
+                &BTreeSet::new(),
+                true,
+                "long enough",
+                LIGHT,
+                no_keychain,
+            )
+            .unwrap();
+            count(open(&text, "long enough").unwrap())
+        };
+        assert_eq!(opt_in(&store), 1);
+        set(&mut store, Some("local".into()));
+        assert_eq!(opt_in(&store), 0);
+    }
+    #[test]
     fn export_takes_what_items_need_and_only_ticked_secrets() {
         let s = sample("exp");
         // The profile brings the gateway above it and that one's folder; the
@@ -2098,6 +2156,7 @@ mod tests {
                 color: None,
                 group: None,
                 via: None,
+                jump_route: None,
                 idle_minutes: 0,
                 routing: Default::default(),
             }],
@@ -2458,6 +2517,7 @@ mod tests {
                 },
                 routing: Default::default(),
                 via: None,
+                jump_route: None,
             }],
             ..Default::default()
         };

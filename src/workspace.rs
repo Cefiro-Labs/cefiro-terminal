@@ -310,7 +310,16 @@ fn refresh_gateway(launch: &mut Launch) {
 fn refresh_gateway_from(launch: &mut Launch, store: Option<&Store>) {
     if let Some(id) = launch.gateway().map(|g| g.id.clone()) {
         launch.set_gateway(Some(match store {
-            Some(store) => current_gateway(store, &id),
+            Some(store) => {
+                let mut g = current_gateway(store, &id);
+                if g.hops()
+                    .iter()
+                    .any(|h| matches!(h.kind, crate::gateway::GatewayKind::Ssh { .. }))
+                {
+                    g.pin_jumps(&crate::ssh_config::SshConfig::load_default());
+                }
+                g
+            }
             None => Gateway::missing(&id),
         }));
     }
@@ -810,13 +819,45 @@ pub fn restart_to_update(window: &mut Window, cx: &mut App) {
             }
             Err(_) => false,
         };
-        // Saved before reopening, so the new version restores it (once: the
-        // install left the mark). Always attempt relaunch once installed so
-        // the updater never stays wedged in `Phase::Installing`.
+        // The bundle has already been replaced. A save retry must never run the installer.
+        if installed {
+            loop {
+                let error = match cx.update(|cx| save_session_inner(cx, true)) {
+                    Ok(Ok(())) => break,
+                    Ok(Err(e)) => e,
+                    Err(_) => {
+                        crate::updater::fail_install_if_stuck(tr!("Update installed. Restart pending.").into());
+                        return;
+                    }
+                };
+                let message = tr!("Update installed. The latest session could not be saved: {}", error);
+                let choice = handle.update(cx, |_, window, cx| {
+                    window.prompt(
+                        PromptLevel::Warning,
+                        &message,
+                        Some(tr!("Reopening with the earlier session will lose changes made during installation.")),
+                        &[tr!("Retry save"), tr!("Reopen earlier session"), tr!("Cancel")],
+                        cx,
+                    )
+                });
+                let action = match choice {
+                    Ok(answer) => answer.await.ok(),
+                    Err(_) => None,
+                };
+                match action {
+                    Some(0) => continue,
+                    Some(1) => break,
+                    _ => {
+                        crate::updater::fail_install_if_stuck(message);
+                        let _ = handle.update(cx, |_, window, cx| crate::update_dialog::open(window, cx));
+                        return;
+                    }
+                }
+            }
+        }
         let reopening = installed
             && cx
                 .update(|cx| {
-                    let _ = save_session_with_snapshots(cx);
                     let app = match crate::updater::state().installed {
                         Some(app) => app,
                         None => {
@@ -1783,6 +1824,7 @@ impl Workspace {
                 color: _,
                 mut launch,
                 script,
+                script_revision,
                 terminal,
                 snapshot,
                 profile,
@@ -1795,12 +1837,36 @@ impl Workspace {
                 // Refresh persisted gateway snapshots against the current Store so edits or
                 // deletions take effect on session restore (fail-closed if deleted), with the
                 // gateways it is reached through.
+                // Compare against the original route too: refreshing the gateway
+                // can change the destination without changing the profile.
+                let saved_route = (!from_layout && (script_revision.is_some() || !script.is_empty()))
+                    .then(|| crate::route::route(&launch));
                 if !from_layout {
                     refresh_gateway_from(&mut launch, store);
                 }
                 let saved_profile = profile
                     .as_ref()
                     .and_then(|id| store?.profiles.iter().find(|p| &p.id == id));
+                let script = if from_layout {
+                    script
+                } else {
+                    saved_profile
+                        .filter(|p| {
+                            let unchanged = script_revision.as_ref().map_or_else(
+                                || p.login_script == script,
+                                |rev| *rev == crate::route::fingerprint(&p.login_script),
+                            );
+                            unchanged
+                                && !p.login_script.is_empty()
+                                && saved_route.as_ref().is_some_and(|r| *r == crate::route::route(&launch))
+                                && store.is_some_and(|s| {
+                                    crate::route::route(&s.launch(p, &crate::ssh_config::SshConfig::load_default()))
+                                        == crate::route::route(&launch)
+                                })
+                        })
+                        .map(|p| p.login_script.clone())
+                        .unwrap_or_default()
+                };
                 let color = saved_profile.and_then(|p| p.color.as_deref()).map(color_by_name);
                 let excluded = crate::settings::get().disable_history
                     || terminal.exclude_history
@@ -1908,6 +1974,7 @@ impl Workspace {
                         color: [c.r, c.g, c.b],
                         launch,
                         script: v.session().script.clone(),
+                        script_revision: None,
                         terminal: v.session().terminal.clone(),
                         snapshot,
                         profile: v.session().profile_id.clone(),
@@ -2051,8 +2118,52 @@ impl Workspace {
         session.profile_id = setup.profile_id;
         // The log first: it picks up what was printed before the script takes it.
         session.set_terminal(setup.terminal, &title);
-        session.set_login_script(setup.script);
+        let protected = setup.script.iter().any(|s| s.secret.is_some());
+        if protected {
+            session.script = setup.script;
+        } else {
+            session.set_login_script(setup.script);
+        }
         let term = cx.new(|cx| TerminalView::new(session, title, window, cx));
+        if protected {
+            let session = term.read(cx).session();
+            let (id, launch, steps) = (
+                session.profile_id.clone(),
+                session.launch.clone(),
+                session.script.clone(),
+            );
+            let weak = term.downgrade();
+            let connection = session.link.connection();
+            let writes = session.activity().1;
+            let replies = cx.background_executor().spawn(async move {
+                match (id, launch) {
+                    (Some(id), Some(launch)) => crate::script::unlock(&id, &launch, &steps),
+                    _ => Err(tr!("The connection no longer exists.").to_owned()),
+                }
+            });
+            cx.spawn(async move |_, cx| {
+                let result = replies.await;
+                let _ = weak.update(cx, |v, cx| {
+                    let session = v.session_mut();
+                    let references = session.script.clone();
+                    match result {
+                        // A Keychain prompt may have been open while the user
+                        // signed in manually. Never answer the old prompt then.
+                        Ok(run) if session.link.connection() == connection && session.activity().1 == writes => {
+                            session.set_login_script(run);
+                        }
+                        Ok(_) => session.set_login_script(vec![]),
+                        Err(e) => {
+                            session.set_login_script(vec![]);
+                            session.write_to_screen(format!("\r\n{}\r\n", tr!("Login script: {e}", e = e)));
+                        }
+                    }
+                    session.script = references;
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
         if let Some(color) = color {
             self.colors.insert(term.entity_id(), color);
         }
@@ -3639,7 +3750,7 @@ impl Workspace {
                 shortcut: None,
                 // Inserting needs a pane to type into.
                 enabled: restore.pane.is_some(),
-                target: Target::Snippet(s.id),
+                target: Target::Snippet(s),
             });
         }
         items

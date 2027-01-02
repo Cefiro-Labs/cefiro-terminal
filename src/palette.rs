@@ -20,23 +20,13 @@ const ROW_H: f32 = 32.;
 
 // ---- matching -----------------------------------------------------------------
 
-fn fold_char(c: char) -> char {
-    match c {
-        'á' | 'à' | 'â' | 'ä' | 'ã' | 'å' | 'Á' | 'À' | 'Â' | 'Ä' | 'Ã' | 'Å' => 'a',
-        'é' | 'è' | 'ê' | 'ë' | 'É' | 'È' | 'Ê' | 'Ë' => 'e',
-        'í' | 'ì' | 'î' | 'ï' | 'Í' | 'Ì' | 'Î' | 'Ï' => 'i',
-        'ó' | 'ò' | 'ô' | 'ö' | 'õ' | 'Ó' | 'Ò' | 'Ô' | 'Ö' | 'Õ' => 'o',
-        'ú' | 'ù' | 'û' | 'ü' | 'Ú' | 'Ù' | 'Û' | 'Ü' => 'u',
-        'ñ' | 'Ñ' => 'n',
-        'ç' | 'Ç' => 'c',
-        c => c,
-    }
-}
-
-/// `s` for comparing: lowercase and without accents, so «configuracion»
-/// finds «Configuración».
+/// Normalize human labels without changing the displayed or inserted text.
 pub(crate) fn fold(s: &str) -> String {
-    s.chars().flat_map(|c| fold_char(c).to_lowercase()).collect()
+    use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
+    s.nfd()
+        .filter(|c| !is_combining_mark(*c))
+        .flat_map(char::to_lowercase)
+        .collect()
 }
 
 /// How well `token` (folded, no spaces) matches `text` (folded) as a
@@ -63,7 +53,7 @@ pub(crate) fn fuzzy_score(token: &str, text: &str) -> Option<i32> {
                 score += 8;
             }
             match prev {
-                Some(p) if p + 1 == found => score += 6,
+                Some(p) if p + 1 == found => score += 9,
                 Some(p) => score -= (found - p - 1).min(5) as i32,
                 None => {}
             }
@@ -135,7 +125,7 @@ pub(crate) enum Target {
     /// Edit the gateway with this id.
     Gateway(String),
     /// Insert the snippet with this id into the pane the palette was opened from.
-    Snippet(String),
+    Snippet(crate::snippets::Snippet),
 }
 
 pub(crate) struct Item {
@@ -334,6 +324,30 @@ impl Palette {
     fn run(&mut self, pos: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(&ix) = self.shown.get(pos) else { return };
         let Some(ws) = self.ws.upgrade() else { return };
+        if let Target::Snippet(original) = &self.items[ix].target {
+            match crate::snippets::load() {
+                Ok(lib) if lib.find(&original.id) != Some(original) => {
+                    if let Some(new) = lib.find(&original.id) {
+                        let item = &mut self.items[ix];
+                        item.title = new.name.clone();
+                        item.detail = crate::snippets::summary(&new.text);
+                        item.target = Target::Snippet(new.clone());
+                    } else {
+                        self.items.remove(ix);
+                    }
+                    self.refilter(cx);
+                    self.error = Some(tr!("This snippet changed or was deleted.").into());
+                    cx.notify();
+                    return;
+                }
+                Err(e) => {
+                    self.error = Some(e.into());
+                    cx.notify();
+                    return;
+                }
+                _ => {}
+            }
+        }
         let item = &self.items[ix];
         if !item.enabled {
             self.error = Some(tr!("“{}” is not available here.", item.title).into());
@@ -371,17 +385,14 @@ impl Palette {
                 ws.gateway_dialog(Some(g), None, window, cx);
                 Ok(())
             }
-            Target::Snippet(id) => {
+            Target::Snippet(snippet) => {
                 let pane = restore
                     .pane
                     .filter(|p| ws.has_pane(*p))
                     .ok_or_else(|| tr!("Focus a terminal pane to insert a snippet.").to_string())?;
-                let text = crate::snippets::load()?
-                    .find(id)
-                    .map(|s| s.text.clone())
-                    .ok_or_else(|| tr!("That snippet no longer exists.").to_string())?;
+                let text = &snippet.text;
                 ws.close_palette(&restore, window, cx);
-                ws.insert_snippet_text(pane, &text, window, cx);
+                ws.insert_snippet_text(pane, text, window, cx);
                 Ok(())
             }
         });
@@ -410,10 +421,11 @@ impl Render for Palette {
         for (pos, &ix) in self.shown.iter().enumerate() {
             let item = &self.items[ix];
             let on = pos == self.selected;
+            let secondary = if on { crate::theme::selected_muted(t) } else { t.muted };
             let fg = if item.enabled {
                 to_hsla(t.foreground)
             } else {
-                to_hsla(t.muted).opacity(0.75)
+                to_hsla(secondary)
             };
             list = list.child(
                 div()
@@ -439,7 +451,7 @@ impl Render for Palette {
                     .child(ui::icon(
                         item.icon,
                         14.,
-                        to_hsla(if on && item.enabled { t.foreground } else { t.muted }),
+                        to_hsla(if on && item.enabled { t.foreground } else { secondary }),
                     ))
                     .child(
                         div()
@@ -452,16 +464,20 @@ impl Render for Palette {
                     .child(
                         div()
                             .flex_1()
-                            .one_line(item.detail.clone())
+                            .one_line(if item.title.contains(&item.detail) {
+                                String::new()
+                            } else {
+                                item.detail.clone()
+                            })
                             .text_size(px(12.))
-                            .text_color(to_hsla(t.muted)),
+                            .text_color(to_hsla(secondary)),
                     )
                     .when(!item.enabled, |d| {
                         d.child(
                             div()
                                 .flex_none()
                                 .text_size(px(11.))
-                                .text_color(to_hsla(t.muted))
+                                .text_color(to_hsla(secondary))
                                 .child(tr!("Unavailable")),
                         )
                     })
@@ -474,7 +490,7 @@ impl Render for Palette {
                             .w(px(64.))
                             .text_right()
                             .text_size(px(11.))
-                            .text_color(to_hsla(t.muted))
+                            .text_color(to_hsla(secondary))
                             .child(item.kind.label()),
                     )
                     .on_click(cx.listener(move |p, _, window, cx| {
@@ -499,7 +515,8 @@ impl Render for Palette {
         }
         ui::sheet_frame(640.)
             .id("command-palette")
-            .h(px(440.))
+            // Header, search, footer and nine complete results at the default scale.
+            .h(px(138. + ROW_H * 9.))
             .on_key_down(cx.listener(|p, ev: &KeyDownEvent, window, cx| {
                 let k = &ev.keystroke;
                 let ctrl = k.modifiers.control;
@@ -533,6 +550,7 @@ impl Render for Palette {
                     .flex_none()
                     .px(px(ui::SHEET_X))
                     .py(px(8.))
+                    .line_height(px(16.))
                     .border_t_1()
                     .border_color(hairline(t))
                     .text_size(px(11.))

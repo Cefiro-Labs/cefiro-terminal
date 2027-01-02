@@ -459,6 +459,28 @@ const INPUTS: &[(&str, &str, bool)] = &[
     ("dns_search", "corp.example, lab.example", false),
 ];
 
+/// Snapshot OpenVPN only when it is the active protocol. Passwords and
+/// imported certificate bytes never enter this options draft.
+struct OpenVpnDraft {
+    server: String,
+    timeout: String,
+    mtu: String,
+}
+impl OpenVpnDraft {
+    fn apply(self, mut options: OpenvpnOptions) -> Result<OpenvpnOptions, InvalidNumber> {
+        options.server = self.server;
+        options.timeout = number(tr!("The timeout"), &self.timeout).map_err(|message| InvalidNumber {
+            key: "ovpn_timeout",
+            message,
+        })?;
+        options.mtu = number(tr!("The MTU"), &self.mtu).map_err(|message| InvalidNumber {
+            key: "ovpn_mtu",
+            message,
+        })?;
+        Ok(options)
+    }
+}
+
 /// A validation failure identifies the input independently of the language.
 struct InvalidNumber {
     key: &'static str,
@@ -1448,10 +1470,16 @@ impl GatewayDialog {
             }
             number(label, &self.text(key, cx)).map_err(|message| InvalidNumber { key, message })
         };
-        let mut ovpn = self.ovpn.clone();
-        ovpn.server = self.text("ovpn_server", cx);
-        ovpn.timeout = numeric(Kind::Openvpn, "ovpn_timeout", tr!("The timeout"))?;
-        ovpn.mtu = numeric(Kind::Openvpn, "ovpn_mtu", tr!("The MTU"))?;
+        let ovpn = if self.kind == Kind::Openvpn {
+            OpenVpnDraft {
+                server: self.text("ovpn_server", cx),
+                timeout: self.text("ovpn_timeout", cx),
+                mtu: self.text("ovpn_mtu", cx),
+            }
+            .apply(self.ovpn.clone())?
+        } else {
+            OpenvpnOptions::default()
+        };
         let mut oc = self.oc.clone();
         oc.usergroup = self.text("usergroup", cx);
         oc.servercert = self.text("servercert", cx);
@@ -1814,6 +1842,7 @@ impl GatewayDialog {
             color: self.color.clone(),
             group: self.group.clone(),
             via: None,
+            jump_route: None,
             idle_minutes: if kind.is_vpn() { self.idle_minutes } else { 0 },
             kind: kind.build(value.clone(), &fields),
             routing,
@@ -4791,6 +4820,7 @@ fn changed_since(store: &Store, opened: &Gateway, slots: &[Option<String>; 2]) -
     let unplaced = |g: &Gateway| Gateway {
         group: None,
         via: None,
+        jump_route: None,
         ..g.clone()
     };
     elsewhere || unplaced(now) != unplaced(opened) || secret_revisions(store, &opened.id) != *slots

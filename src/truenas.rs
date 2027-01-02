@@ -679,8 +679,12 @@ fn login_ex_result(r: &Value) -> Result<Login> {
 /// turns down is asked for again, and stays in the Keychain until one that
 /// works replaces it. Returns a secret typed now, to save in the Keychain
 /// once it proved right.
-async fn login_interactive(target: &TrueNasTarget, api: &mut ApiConn, tty: &Tty) -> Result<Option<String>> {
-    let saved = crate::keychain::get_async(target.keychain_id.clone()).await;
+async fn login_interactive(
+    target: &TrueNasTarget,
+    api: &mut ApiConn,
+    tty: &Tty,
+    saved: Option<String>,
+) -> Result<Option<String>> {
     let user = target.user.trim();
     if user.is_empty() && target.auth == TrueNasAuth::Password {
         bail!("{}", tr!("The TrueNAS user is missing."));
@@ -1678,12 +1682,22 @@ pub(crate) async fn run_machine(
         r = open_api(gw, &target.host, target.port, &target.user, Some(tty)) => r.map_err(list_err)?,
         _ = crate::remote::until_closed(input) => return Ok(()),
     };
+    let previous = crate::route::saved(
+        target.keychain_id.clone(),
+        crate::profiles::Launch::TrueNas(target.clone()),
+    )
+    .await;
     let mut newly_typed = tokio::select! {
-        r = login_interactive(target, &mut api, tty) => r?,
+        r = login_interactive(target, &mut api, tty,previous.clone()) => r?,
         _ = crate::remote::until_closed(input) => return Ok(()),
     };
     if let (Some(id), Some(secret)) = (&target.keychain_id, newly_typed.take()) {
-        crate::keychain::set(id, &secret);
+        crate::route::remember(
+            id,
+            crate::profiles::Launch::TrueNas(target.clone()),
+            &secret,
+            previous.as_deref(),
+        );
     }
     api.learn_version().await;
 
@@ -4780,6 +4794,7 @@ mod tests {
             keychain_id: Some(id.clone()),
             ..nas_target(host, port)
         };
+        crate::route::fixture(&id, crate::profiles::Launch::TrueNas(target.clone()));
         // TrueNAS turns down the saved one: it is asked for, and stays saved.
         let (ended, text) = machine_attempt(&target, Attempt::Asked, &["bad"]);
         assert!(ended.unwrap_err().is::<Refused>(), "{text}");

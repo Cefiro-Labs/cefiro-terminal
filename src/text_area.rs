@@ -23,16 +23,8 @@ impl EventEmitter<InputEvent> for TextArea {}
 
 pub struct TextArea {
     focus: FocusHandle,
-    text: String,
-    /// Cursor as a char index into `text`.
-    cursor: usize,
-    /// The other end of the selection (char index).
-    anchor: Option<usize>,
-    undo: Vec<(String, usize)>,
-    redo: Vec<(String, usize)>,
-    typing: bool,
+    buffer: crate::edit_buffer::Buffer,
     dragging: bool,
-    marked: Option<String>,
     placeholder: SharedString,
     /// Visible lines.
     rows: usize,
@@ -69,28 +61,10 @@ impl LineSpan {
     }
 }
 
-fn byte_at(s: &str, char_idx: usize) -> usize {
-    s.char_indices().nth(char_idx).map_or(s.len(), |(b, _)| b)
-}
-
+use crate::edit_buffer::{byte_at, char_to_utf16, utf16_to_char};
 /// Char offset within `line` corresponding to byte offset `byte`.
 fn char_at_byte(line: &str, byte: usize) -> usize {
     line.char_indices().take_while(|(b, _)| *b < byte).count()
-}
-
-fn utf16_to_char(s: &str, u16_idx: usize) -> usize {
-    let mut acc = 0;
-    for (i, c) in s.chars().enumerate() {
-        if acc >= u16_idx {
-            return i;
-        }
-        acc += c.len_utf16();
-    }
-    s.chars().count()
-}
-
-fn char_to_utf16(s: &str, char_idx: usize) -> usize {
-    s.chars().take(char_idx).map(char::len_utf16).sum()
 }
 
 /// Split `text` into lines in a single O(N) pass (one more than its `\n`s).
@@ -123,14 +97,8 @@ impl TextArea {
     pub fn new(placeholder: impl Into<SharedString>, rows: usize, cx: &mut Context<Self>) -> Self {
         Self {
             focus: cx.focus_handle().tab_stop(true),
-            text: String::new(),
-            cursor: 0,
-            anchor: None,
-            undo: Vec::new(),
-            redo: Vec::new(),
-            typing: false,
+            buffer: Default::default(),
             dragging: false,
-            marked: None,
             placeholder: placeholder.into(),
             rows: rows.max(2),
             scroll_y: px(0.),
@@ -142,18 +110,14 @@ impl TextArea {
     }
 
     pub fn text(&self) -> &str {
-        &self.text
+        &self.buffer.text
     }
 
     /// Replace the text (line breaks normalized to `\n`), caret at the start.
     pub fn set_text(&mut self, text: impl Into<String>) {
-        self.text = text.into().replace("\r\n", "\n").replace('\r', "\n");
-        self.cursor = 0;
-        self.anchor = None;
-        self.undo.clear();
-        self.redo.clear();
-        self.typing = false;
-        self.marked = None;
+        self.buffer = Default::default();
+        self.buffer.text = text.into().replace("\r\n", "\n").replace('\r', "\n");
+        self.buffer.cursor = 0;
         self.scroll_x = px(0.);
         self.scroll_y = px(0.);
         self.follow_caret = true;
@@ -163,177 +127,71 @@ impl TextArea {
         window.focus(&self.focus);
     }
 
-    fn len(&self) -> usize {
-        self.text.chars().count()
-    }
-
-    fn selection(&self) -> Option<Range<usize>> {
-        let a = self.anchor?;
-        (a != self.cursor).then(|| a.min(self.cursor)..a.max(self.cursor))
-    }
-
     fn move_to(&mut self, pos: usize, extend: bool) {
-        if !extend {
-            self.anchor = None;
-        } else if self.anchor.is_none() {
-            self.anchor = Some(self.cursor);
-        }
-        self.cursor = pos.min(self.len());
-        self.typing = false;
+        self.buffer.move_to(pos, extend);
         self.follow_caret = true;
     }
-
     fn edit(&mut self, typing: bool, f: impl FnOnce(&mut Self)) -> bool {
-        const MAX_UNDO: usize = 200;
-        let before = (self.text.clone(), self.cursor);
+        let before = self.buffer.snapshot();
         f(self);
         self.follow_caret = true;
         self.goal_x = None;
-        if self.text == before.0 {
-            return false;
-        }
-        if !(typing && self.typing) {
-            self.undo.push(before);
-            if self.undo.len() > MAX_UNDO {
-                self.undo.remove(0);
-            }
-        }
-        self.redo.clear();
-        self.typing = typing;
-        true
+        self.buffer.record(before, typing)
     }
-
-    fn undo(&mut self) -> bool {
-        let Some((text, cursor)) = self.undo.pop() else {
-            return false;
-        };
-        self.redo.push((std::mem::replace(&mut self.text, text), self.cursor));
-        self.cursor = cursor;
-        self.anchor = None;
-        self.typing = false;
-        true
-    }
-
-    fn redo(&mut self) -> bool {
-        let Some((text, cursor)) = self.redo.pop() else {
-            return false;
-        };
-        self.undo.push((std::mem::replace(&mut self.text, text), self.cursor));
-        self.cursor = cursor;
-        self.anchor = None;
-        self.typing = false;
-        true
-    }
-
     fn changed(&mut self, cx: &mut Context<Self>) {
         cx.emit(InputEvent::Changed);
         cx.notify();
     }
 
-    fn delete_selection(&mut self) -> bool {
-        let sel = self.selection();
-        self.anchor = None;
-        match sel {
-            Some(r) => {
-                self.remove_chars(r);
-                true
-            }
-            None => false,
-        }
-    }
-
     fn insert(&mut self, s: &str) {
-        self.delete_selection();
+        self.buffer.delete_selection();
         let s = s.replace("\r\n", "\n").replace('\r', "\n");
-        let b = byte_at(&self.text, self.cursor);
-        self.text.insert_str(b, &s);
-        self.cursor += s.chars().count();
-    }
-
-    fn remove_chars(&mut self, range: Range<usize>) {
-        let (a, b) = (byte_at(&self.text, range.start), byte_at(&self.text, range.end));
-        self.text.replace_range(a..b, "");
-        self.cursor = range.start;
-    }
-
-    fn word_left(&self) -> usize {
-        let chars: Vec<char> = self.text.chars().collect();
-        let mut i = self.cursor;
-        while i > 0 && !chars[i - 1].is_alphanumeric() {
-            i -= 1;
-        }
-        while i > 0 && chars[i - 1].is_alphanumeric() {
-            i -= 1;
-        }
-        i
-    }
-
-    fn word_right(&self) -> usize {
-        let chars: Vec<char> = self.text.chars().collect();
-        let mut i = self.cursor;
-        while i < chars.len() && !chars[i].is_alphanumeric() {
-            i += 1;
-        }
-        while i < chars.len() && chars[i].is_alphanumeric() {
-            i += 1;
-        }
-        i
-    }
-
-    fn word_at(&self, idx: usize) -> Range<usize> {
-        let chars: Vec<char> = self.text.chars().collect();
-        let idx = idx.min(chars.len());
-        let (mut a, mut b) = (idx, idx);
-        while a > 0 && chars[a - 1].is_alphanumeric() {
-            a -= 1;
-        }
-        while b < chars.len() && chars[b].is_alphanumeric() {
-            b += 1;
-        }
-        a..b
+        let b = byte_at(&self.buffer.text, self.buffer.cursor);
+        self.buffer.text.insert_str(b, &s);
+        self.buffer.cursor += s.chars().count();
     }
 
     fn line_start(&self) -> usize {
-        let spans = line_spans(&self.text);
-        spans[line_col(&spans, self.cursor).0].char_start
+        let spans = line_spans(&self.buffer.text);
+        spans[line_col(&spans, self.buffer.cursor).0].char_start
     }
 
     fn line_end(&self) -> usize {
-        let spans = line_spans(&self.text);
-        let span = spans[line_col(&spans, self.cursor).0];
+        let spans = line_spans(&self.buffer.text);
+        let span = spans[line_col(&spans, self.buffer.cursor).0];
         span.char_start + span.char_len
     }
 
     /// The x of char index `idx` in its painted line, if painted.
     fn x_of(&self, idx: usize) -> Option<Pixels> {
-        let spans = line_spans(&self.text);
+        let spans = line_spans(&self.buffer.text);
         let (line, col) = line_col(&spans, idx);
         let shaped = self.layout.as_ref()?.lines.get(line)?;
-        Some(shaped.x_for_index(byte_at(spans[line].slice(&self.text), col)))
+        Some(shaped.x_for_index(byte_at(spans[line].slice(&self.buffer.text), col)))
     }
 
     /// The char index nearest `x` in line `line`.
     fn index_at(&self, line: usize, x: Pixels) -> usize {
-        let spans = line_spans(&self.text);
+        let spans = line_spans(&self.buffer.text);
         let line = line.min(spans.len() - 1);
         let span = spans[line];
         let Some(shaped) = self.layout.as_ref().and_then(|l| l.lines.get(line)) else {
             return span.char_start + span.char_len;
         };
         let byte = shaped.closest_index_for_x(x);
-        span.char_start + char_at_byte(span.slice(&self.text), byte)
+        span.char_start + char_at_byte(span.slice(&self.buffer.text), byte)
     }
 
     /// Move one line up (`-1`) or down (`1`), keeping the column's x.
     fn vertical(&mut self, delta: isize, extend: bool) {
-        let spans = line_spans(&self.text);
-        let (line, _) = line_col(&spans, self.cursor);
-        let goal = self.goal_x.or_else(|| self.x_of(self.cursor)).unwrap_or(px(0.));
+        let spans = line_spans(&self.buffer.text);
+        let (line, _) = line_col(&spans, self.buffer.cursor);
+        let goal = self.goal_x.or_else(|| self.x_of(self.buffer.cursor)).unwrap_or(px(0.));
         let target = line as isize + delta;
         let to = if target < 0 {
             0
         } else if target as usize >= spans.len() {
-            self.len()
+            self.buffer.len()
         } else {
             self.index_at(target as usize, goal)
         };
@@ -349,7 +207,7 @@ impl TextArea {
     }
 
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.marked.is_some() {
+        if self.buffer.marked.is_some() {
             return;
         }
         let k = &ev.keystroke;
@@ -368,16 +226,20 @@ impl TextArea {
             "tab" => window.focus_next(),
             "backspace" => {
                 let changed = self.edit(false, |this| {
-                    if !this.delete_selection() && this.cursor > 0 {
+                    if !this.buffer.delete_selection() && this.buffer.cursor > 0 {
                         let from = if cmd {
                             let start = this.line_start();
-                            if start == this.cursor { this.cursor - 1 } else { start }
+                            if start == this.buffer.cursor {
+                                this.buffer.cursor - 1
+                            } else {
+                                start
+                            }
                         } else if m.alt {
-                            this.word_left()
+                            this.buffer.word_left()
                         } else {
-                            this.cursor - 1
+                            this.buffer.cursor - 1
                         };
-                        this.remove_chars(from..this.cursor);
+                        this.buffer.remove_chars(from..this.buffer.cursor);
                     }
                 });
                 if changed {
@@ -386,10 +248,14 @@ impl TextArea {
             }
             "delete" => {
                 let changed = self.edit(false, |this| {
-                    if !this.delete_selection() && this.cursor < this.len() {
-                        let to = if m.alt { this.word_right() } else { this.cursor + 1 };
-                        let c = this.cursor;
-                        this.remove_chars(c..to);
+                    if !this.buffer.delete_selection() && this.buffer.cursor < this.buffer.len() {
+                        let to = if m.alt {
+                            this.buffer.word_right()
+                        } else {
+                            this.buffer.cursor + 1
+                        };
+                        let c = this.buffer.cursor;
+                        this.buffer.remove_chars(c..to);
                     }
                 });
                 if changed {
@@ -397,25 +263,25 @@ impl TextArea {
                 }
             }
             "left" => {
-                let to = match self.selection() {
+                let to = match self.buffer.selection() {
                     Some(sel) if !m.shift && !cmd && !m.alt => sel.start,
                     _ if cmd => self.line_start(),
-                    _ if m.alt => self.word_left(),
-                    _ => self.cursor.saturating_sub(1),
+                    _ if m.alt => self.buffer.word_left(),
+                    _ => self.buffer.cursor.saturating_sub(1),
                 };
                 self.move_to(to, m.shift);
             }
             "right" => {
-                let to = match self.selection() {
+                let to = match self.buffer.selection() {
                     Some(sel) if !m.shift && !cmd && !m.alt => sel.end,
                     _ if cmd => self.line_end(),
-                    _ if m.alt => self.word_right(),
-                    _ => self.cursor + 1,
+                    _ if m.alt => self.buffer.word_right(),
+                    _ => self.buffer.cursor + 1,
                 };
                 self.move_to(to, m.shift);
             }
             "up" if cmd => self.move_to(0, m.shift),
-            "down" if cmd => self.move_to(self.len(), m.shift),
+            "down" if cmd => self.move_to(self.buffer.len(), m.shift),
             "up" => self.vertical(-1, m.shift),
             "down" => self.vertical(1, m.shift),
             "pageup" => self.vertical(-(self.rows as isize), m.shift),
@@ -423,23 +289,27 @@ impl TextArea {
             "home" => self.move_to(self.line_start(), m.shift),
             "end" => self.move_to(self.line_end(), m.shift),
             "a" if cmd => {
-                self.cursor = self.len();
-                self.anchor = (self.cursor > 0).then_some(0);
+                self.buffer.cursor = self.buffer.len();
+                self.buffer.anchor = (self.buffer.cursor > 0).then_some(0);
             }
             "z" if cmd => {
-                let changed = if m.shift { self.redo() } else { self.undo() };
+                let changed = if m.shift {
+                    self.buffer.redo()
+                } else {
+                    self.buffer.undo()
+                };
                 if changed {
                     self.follow_caret = true;
                     self.changed(cx);
                 }
             }
             "c" | "x" if cmd => {
-                if let Some(sel) = self.selection() {
-                    let picked: String = self.text.chars().skip(sel.start).take(sel.len()).collect();
+                if let Some(sel) = self.buffer.selection() {
+                    let picked: String = self.buffer.text.chars().skip(sel.start).take(sel.len()).collect();
                     cx.write_to_clipboard(ClipboardItem::new_string(picked));
                     if k.key == "x"
                         && self.edit(false, |this| {
-                            this.delete_selection();
+                            this.buffer.delete_selection();
                         })
                     {
                         self.changed(cx);
@@ -465,18 +335,18 @@ impl TextArea {
 
     fn on_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus);
-        self.marked = None;
+        self.buffer.marked = None;
         self.goal_x = None;
         let at = self.position_at(ev.position);
         match (ev.click_count, at) {
             (n, Some(at)) if n >= 3 => {
-                let spans = line_spans(&self.text);
+                let spans = line_spans(&self.buffer.text);
                 let span = spans[line_col(&spans, at).0];
                 self.move_to(span.char_start, false);
                 self.move_to(span.char_start + span.char_len, true);
             }
             (2, Some(at)) => {
-                let word = self.word_at(at);
+                let word = self.buffer.word_at(at);
                 self.move_to(word.start, false);
                 self.move_to(word.end, true);
             }
@@ -499,7 +369,7 @@ impl TextArea {
             return;
         }
         if let Some(at) = self.position_at(ev.position)
-            && at != self.cursor
+            && at != self.buffer.cursor
         {
             self.move_to(at, true);
             cx.notify();
@@ -530,10 +400,10 @@ impl EntityInputHandler for TextArea {
         _w: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<String> {
-        let a = utf16_to_char(&self.text, range.start);
-        let b = utf16_to_char(&self.text, range.end).max(a);
-        *adjusted = Some(char_to_utf16(&self.text, a)..char_to_utf16(&self.text, b));
-        Some(self.text.chars().skip(a).take(b - a).collect())
+        let a = utf16_to_char(&self.buffer.text, range.start);
+        let b = utf16_to_char(&self.buffer.text, range.end).max(a);
+        *adjusted = Some(char_to_utf16(&self.buffer.text, a)..char_to_utf16(&self.buffer.text, b));
+        Some(self.buffer.text.chars().skip(a).take(b - a).collect())
     }
 
     fn selected_text_range(
@@ -542,27 +412,13 @@ impl EntityInputHandler for TextArea {
         _w: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
-        let (range, reversed) = match self.selection() {
-            Some(sel) => (
-                char_to_utf16(&self.text, sel.start)..char_to_utf16(&self.text, sel.end),
-                self.cursor == sel.start,
-            ),
-            None => {
-                let c = char_to_utf16(&self.text, self.cursor);
-                (c..c, false)
-            }
-        };
-        Some(UTF16Selection { range, reversed })
+        self.buffer.selected_utf16()
     }
-
     fn marked_text_range(&self, _w: &mut Window, _cx: &mut Context<Self>) -> Option<Range<usize>> {
-        let m = self.marked.as_ref()?;
-        let c = char_to_utf16(&self.text, self.cursor);
-        Some(c..c + m.encode_utf16().count())
+        self.buffer.marked_utf16()
     }
-
     fn unmark_text(&mut self, _w: &mut Window, cx: &mut Context<Self>) {
-        self.marked = None;
+        self.buffer.marked = None;
         cx.notify();
     }
 
@@ -573,14 +429,9 @@ impl EntityInputHandler for TextArea {
         _w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let had_marked = self.marked.take().is_some();
+        let had_marked = self.buffer.marked.take().is_some();
         self.edit(true, |this| {
-            if let Some(r) = range.filter(|r| !had_marked && r.start < r.end) {
-                let a = utf16_to_char(&this.text, r.start).min(this.len());
-                let b = utf16_to_char(&this.text, r.end).min(this.len());
-                this.anchor = None;
-                this.remove_chars(a..b);
-            }
+            this.buffer.select_replacement(range, had_marked);
             this.insert(text);
         });
         self.changed(cx);
@@ -595,11 +446,11 @@ impl EntityInputHandler for TextArea {
         cx: &mut Context<Self>,
     ) {
         if self.edit(false, |this| {
-            this.delete_selection();
+            this.buffer.delete_selection();
         }) {
             self.changed(cx);
         }
-        self.marked = (!new_text.is_empty()).then(|| new_text.to_string());
+        self.buffer.marked = (!new_text.is_empty()).then(|| new_text.to_string());
         cx.notify();
     }
 
@@ -611,9 +462,9 @@ impl EntityInputHandler for TextArea {
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         let painted = self.layout.as_ref()?;
-        let spans = line_spans(&self.text);
-        let (line, _) = line_col(&spans, self.cursor);
-        let x = self.x_of(self.cursor)?;
+        let spans = line_spans(&self.buffer.text);
+        let (line, _) = line_col(&spans, self.buffer.cursor);
+        let x = self.x_of(self.buffer.cursor)?;
         Some(Bounds::new(
             point(painted.origin.x + x, painted.origin.y + px(line as f32 * LINE_H)),
             size(px(2.), px(LINE_H)),
@@ -636,14 +487,14 @@ impl Render for TextArea {
         let focused = self.focus.is_focused(window);
         if !focused {
             // A dead key left halfway doesn't wait for the focus to come back.
-            self.marked = None;
+            self.buffer.marked = None;
         }
         let entity = cx.entity();
         let focus = self.focus.clone();
-        let text = self.text.clone();
-        let cursor = self.cursor;
-        let selection = self.selection();
-        let marked = self.marked.clone();
+        let text = self.buffer.text.clone();
+        let cursor = self.buffer.cursor;
+        let selection = self.buffer.selection();
+        let marked = self.buffer.marked.clone();
         let placeholder = self.placeholder.clone();
         let (scroll_x, scroll_y, follow) = (self.scroll_x, self.scroll_y, self.follow_caret);
         // The last 2 are its borders.

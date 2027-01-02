@@ -214,6 +214,7 @@ enum SelectionKind {
 /// Short bottom pill about the clipboard: a copy, or a paste that did not go.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ClipboardNotice {
+    OfferTooLarge(usize),
     TooLong,
     Unrepresentable,
     /// Triggered by the user (e.g. right-click on a selection or OCR copy).
@@ -1480,6 +1481,7 @@ impl TerminalView {
             ClipboardNotice::Copied => std::time::Duration::from_millis(1200),
             ClipboardNotice::ProgramCopied
             | ClipboardNotice::ProgramCopyBlocked
+            | ClipboardNotice::OfferTooLarge(_)
             | ClipboardNotice::TooLong
             | ClipboardNotice::OcrNoText
             | ClipboardNotice::PasteReadOnly
@@ -2334,6 +2336,11 @@ impl TerminalView {
                 to_hsla(th.ansi[3]),
                 tr!("Nothing pasted. The selected VM keyboard can't type all the characters.").into(),
             ),
+            ClipboardNotice::OfferTooLarge(limit) => (
+                "alert",
+                to_hsla(th.ansi[3]),
+                tr!("Nothing pasted. The clipboard limit is {} MiB.", limit).into(),
+            ),
             ClipboardNotice::TooLong => (
                 "alert",
                 to_hsla(th.ansi[3]),
@@ -2417,14 +2424,48 @@ impl TerminalView {
             cx.stop_propagation();
             return;
         }
-        if m.platform && r.cmd_as_ctrl.load(std::sync::atomic::Ordering::Relaxed) && !cefiro_terminal_shortcut(k) {
-            if k.key == "v"
-                && (r.offer_clipboard.load(std::sync::atomic::Ordering::Relaxed)
-                    || r.clipboard_sync.load(std::sync::atomic::Ordering::Relaxed))
-                && let Some(t) = cx.read_from_clipboard().and_then(|c| c.text())
-            {
-                Self::send_remote(r, RemoteInput::Clipboard(t.to_string()));
+        let as_ctrl =
+            m.platform && r.cmd_as_ctrl.load(std::sync::atomic::Ordering::Relaxed) && !cefiro_terminal_shortcut(k);
+        let control = m.control
+            || native.is_some_and(|n| n.control)
+            || as_ctrl
+            || self.latched.has(Mod::Control)
+            || self.remote_held.holds(Mod::Control);
+        let alt = m.alt || self.latched.has(Mod::Alt) || self.remote_held.holds(Mod::Alt);
+        if keyboard::secure_attention(&k.key, code, control, alt) {
+            self.chord_held = true;
+            self.release_remote_input();
+            if !native.map_or(ev.is_held, |n| n.repeat) {
+                self.ask_ctrl_alt_del(window, cx);
             }
+            cx.stop_propagation();
+            return;
+        }
+        let sync = r.clipboard_sync.load(std::sync::atomic::Ordering::Relaxed);
+        if m.platform
+            && k.key == "v"
+            && (sync || (as_ctrl && r.offer_clipboard.load(std::sync::atomic::Ordering::Relaxed)))
+        {
+            let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) else {
+                cx.stop_propagation();
+                return;
+            };
+            let limit = if sync {
+                crate::rdp_client::CLIPBOARD_LIMIT
+            } else {
+                crate::vnc_client::MAX_COPY_TEXT
+            };
+            let oversized = text.len() > limit;
+            // Deliver even a rejected offer: RDP and SPICE must retire the old one.
+            Self::send_remote(r, RemoteInput::Clipboard(text.to_string()));
+            if oversized {
+                self.latched.clear();
+                self.show_clipboard_notice(ClipboardNotice::OfferTooLarge(limit / (1024 * 1024)), cx);
+                cx.stop_propagation();
+                return;
+            }
+        }
+        if as_ctrl {
             if !self.latched.is_empty() {
                 if !self.latched.has(Mod::Control) {
                     self.latched.click(Mod::Control);
@@ -2448,15 +2489,12 @@ impl TerminalView {
                 // It pastes: the on-screen modifiers are not for what comes next.
                 self.latched.clear();
                 cx.notify();
-                if let Some(t) = cx.read_from_clipboard().and_then(|c| c.text()) {
-                    if r.clipboard_sync.load(std::sync::atomic::Ordering::Relaxed) {
-                        Self::send_remote(r, RemoteInput::Clipboard(t.to_string()));
-                        for input in self.remote_held.chord(&[Mod::Control], "v", code) {
-                            Self::send_remote(r, input);
-                        }
-                    } else {
-                        self.type_clipboard_to_remote(r, cx);
+                if sync {
+                    for input in self.remote_held.chord(&[Mod::Control], "v", code) {
+                        Self::send_remote(r, input);
                     }
+                } else {
+                    self.type_clipboard_to_remote(r, cx);
                 }
                 cx.stop_propagation();
             }
@@ -2541,6 +2579,7 @@ impl TerminalView {
                 if yes
                     && v.session.link.epoch() == epoch
                     && let Some(r) = v.active_remote()
+                    && !r.view_only.load(std::sync::atomic::Ordering::Relaxed)
                 {
                     Self::send_remote(&r, RemoteInput::CtrlAltDel);
                 }
@@ -2565,7 +2604,8 @@ impl TerminalView {
         }
         cx.notify();
         let has = |m| mods.contains(&m) || self.remote_held.holds(m);
-        if key == "delete" && has(Mod::Control) && has(Mod::Alt) {
+        if keyboard::secure_attention(key, code, has(Mod::Control), has(Mod::Alt)) {
+            self.release_remote_input();
             self.ask_ctrl_alt_del(window, cx);
             return;
         }
@@ -4963,8 +5003,7 @@ impl TerminalView {
         let colors = self.render_state.colors();
         self.cached_bg = colors.background;
         self.cached_cursor_color = colors.cursor.unwrap_or(th.cursor);
-        self.cached_cursor = self.render_state.cursor();
-        self.cached_password_input = self.render_state.password_input();
+        (self.cached_cursor, self.cached_password_input) = self.render_state.cursor();
 
         let resized = rrows != self.row_cache.len() || rcols != self.cached_cols;
         let full = dirty == RenderDirty::Full || resized || font_or_theme_changed;

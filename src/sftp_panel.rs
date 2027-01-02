@@ -234,15 +234,27 @@ async fn read_entries(sftp: &SftpSession, path: String, cancel: &Cancel) -> Resu
 
 /// Delete each of `entries` where it was listed (a folder with all it
 /// holds), and say how each went, by name.
-async fn delete_entries(sftp: &SftpSession, entries: Vec<Entry>) -> Vec<(String, Result<(), String>)> {
+async fn delete_entries(
+    sftp: &SftpSession,
+    entries: Vec<Entry>,
+    cancel: &Cancel,
+    report: impl Fn(usize, &str),
+) -> Vec<(String, Result<(), String>)> {
     let mut out = Vec::with_capacity(entries.len());
     for e in entries {
+        if cancel.check().is_err() || sftp.is_closed() {
+            break;
+        }
         let remote = e.remote();
+        report(out.len(), &remote);
         let r = if e.is_dir {
-            remove_dir_all(sftp, &remote).await
+            remove_folder(sftp, &remote, cancel, |path| report(out.len(), path)).await
         } else {
             sftp.remove_file(remote).await.map_err(|e| e.to_string())
         };
+        if r.as_ref().is_err_and(|e| e == CANCELLED) {
+            break;
+        }
         out.push((e.name, r.map_err(|e| sftp.lost().unwrap_or(e))));
     }
     out
@@ -451,7 +463,14 @@ use names::{DownloadJob, LocalPlan, RemoteTree, name_key, numbered, quarantine};
 pub use session::SftpSession;
 use session::{encode_name, local_name, shown};
 
+struct Deletion {
+    cancel: Cancel,
+    total: usize,
+    current: Arc<std::sync::Mutex<(usize, String)>>,
+}
+
 pub struct SftpPanel {
+    deletion: Option<Deletion>,
     label: String,
     /// `user@host[:port]` of the SSH tab, so transfers name their host.
     address: String,
@@ -2248,14 +2267,21 @@ async fn download_items(
 }
 
 /// Delete a remote folder and everything in it (symlinks are unlinked, never followed).
+#[cfg(test)]
 pub async fn remove_dir_all(sftp: &SftpSession, remote: &str) -> Result<(), String> {
-    let mut tree = walk_remote(sftp, remote, &Cancel::default(), Walk::Delete).await?;
+    remove_folder(sftp, remote, &Cancel::default(), |_| {}).await
+}
+
+async fn remove_folder(sftp: &SftpSession, remote: &str, cancel: &Cancel, report: impl Fn(&str)) -> Result<(), String> {
+    let mut tree = walk_remote(sftp, remote, cancel, Walk::Delete).await?;
     // Nothing is deleted from a folder that can't go away whole.
     if let Some((path, e)) = tree.unread.pop() {
         return Err(format!("{}: {e}", shown(&path)));
     }
     let files = tree.files.into_iter().map(|(path, _, _)| path);
     for path in tree.symlinks.into_iter().chain(tree.specials).chain(files) {
+        cancel.check()?;
+        report(&path);
         sftp.remove_file(path).await.map_err(|e| e.to_string())?;
     }
     // Deepest first; "" (the root itself) last.
@@ -2267,6 +2293,8 @@ pub async fn remove_dir_all(sftp: &SftpSession, remote: &str) -> Result<(), Stri
         } else {
             join_remote(remote, &d)
         };
+        cancel.check()?;
+        report(&p);
         sftp.remove_dir(p).await.map_err(|e| e.to_string())?;
     }
     Ok(())
@@ -2833,6 +2861,7 @@ impl SftpPanel {
             transfer_list: ListState::new(0, ListAlignment::Top, px(200.)),
             next_transfer: 0,
             editing: Vec::new(),
+            deletion: None,
             menu: None,
             selected: Default::default(),
             anchor: None,
@@ -2865,10 +2894,28 @@ impl SftpPanel {
                     .upgrade()
                     .and_then(|t| t.read(cx).session().launch.as_ref().map(Launch::address))
                     .unwrap_or_default();
-                panel.editing = Editing::recover(&src.scope, src.profile_id.as_deref(), &panel.address);
+
                 panel.show_hidden = src.options.show_hidden;
                 panel.source = Some(src);
                 panel.connect(cx);
+                let scope = panel.transfer_scope();
+                let address = panel.address.clone();
+                let profile = panel.source.as_ref().and_then(|s| s.profile_id.clone());
+                let recovered = cx
+                    .background_executor()
+                    .spawn(async move { Editing::recover(&scope, profile.as_deref(), &address) });
+                cx.spawn(async move |this, cx| {
+                    let mut edits = recovered.await;
+                    let _ = this.update(cx, |p, cx| {
+                        let scope = p.transfer_scope();
+                        for e in &mut edits {
+                            e.check_route(&scope);
+                        }
+                        p.editing.extend(edits);
+                        cx.notify();
+                    });
+                })
+                .detach();
             }
         }
         panel
@@ -3070,6 +3117,10 @@ impl SftpPanel {
         self.loading = true;
         self.status = Some(tr!("Opening SFTP…").into());
         self.handle = Some(handle.clone());
+        let scope = self.transfer_scope();
+        for e in &mut self.editing {
+            e.check_route(&scope);
+        }
         let task = cx.spawn(async move |this, cx| {
             let res = on_tokio(async move {
                 let ch = handle.channel_open_session().await.map_err(|e| e.to_string())?;
@@ -3666,6 +3717,9 @@ impl SftpPanel {
 
     /// Delete one row after a confirmation that names it by its whole path.
     fn delete(&mut self, entry: Entry, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(original) = self.sftp.clone() else {
+            return;
+        };
         let remote = entry.remote();
         let detail = if entry.is_dir {
             tr!("The folder and everything in it will be deleted on the server. This can't be undone.")
@@ -3683,20 +3737,7 @@ impl SftpPanel {
             if answer.await != Ok(0) {
                 return;
             }
-            let is_dir = entry.is_dir;
-            let _ = this.update(cx, |p, cx| {
-                p.remote_op(
-                    tr!("Couldn't delete"),
-                    move |s| async move {
-                        if is_dir {
-                            remove_dir_all(&s, &remote).await
-                        } else {
-                            s.remove_file(remote).await.map_err(|e| e.to_string())
-                        }
-                    },
-                    cx,
-                )
-            });
+            let _ = this.update(cx, |p, cx| p.start_delete(original, vec![entry], cx));
         });
         // One-shot: runs to completion on its own (it only holds a weak panel).
         task.detach();
@@ -3763,7 +3804,13 @@ impl SftpPanel {
             return;
         }
         let Some(src) = &self.source else { return };
-        let mut edit = match Editing::new(&src.scope, src.profile_id.as_deref(), &self.address, &remote, safe_name) {
+        let mut edit = match Editing::new(
+            &self.transfer_scope(),
+            src.profile_id.as_deref(),
+            &self.address,
+            &remote,
+            safe_name,
+        ) {
             Ok(e) => e,
             Err(e) => {
                 self.error = Some(e.to_string());
@@ -3808,6 +3855,7 @@ impl SftpPanel {
             if ok {
                 let _ = this.update(cx, |p, cx| {
                     if !p.editing.iter().any(|e| e.remote == remote && e.origin == Origin::Here) {
+                        edit.check_route(&p.transfer_scope());
                         p.editing.push(edit);
                         open_in_editor(&local);
                         cx.notify();
@@ -3834,6 +3882,9 @@ impl SftpPanel {
         }
         let Some(sftp) = self.sftp.clone() else { return };
         let Some(e) = self.editing.get_mut(i) else { return };
+        if e.origin != Origin::Here {
+            return;
+        }
         let Some(modified) = mtime(&e.local) else { return };
         e.busy = true;
         e.paused = false;
@@ -4034,11 +4085,6 @@ impl SftpPanel {
         let Some(e) = self.editing.get(i).filter(|e| !e.busy) else {
             return;
         };
-        if !e.paused && !e.dirty() {
-            self.editing.remove(i).discard();
-            cx.notify();
-            return;
-        }
         let path = e.local.clone();
         let answer = window.prompt(
             PromptLevel::Warning,
@@ -4325,7 +4371,10 @@ impl SftpPanel {
     /// Delete the picked rows after one confirmation that names them by
     /// their whole paths, then say how each went.
     fn delete_many(&mut self, entries: Vec<Entry>, window: &mut Window, cx: &mut Context<Self>) {
-        if entries.is_empty() || self.sftp.is_none() {
+        let Some(original) = self.sftp.clone() else {
+            return;
+        };
+        if entries.is_empty() {
             return;
         }
         let n = entries.len();
@@ -4354,18 +4403,56 @@ impl SftpPanel {
         );
         cx.spawn(async move |this, cx| {
             if answer.await == Ok(0) {
-                let _ = this.update(cx, |p, cx| p.when_fresh(cx, move |p, cx| p.start_delete(entries, cx)));
+                let _ = this.update(cx, |p, cx| p.start_delete(original, entries, cx));
             }
         })
         .detach();
     }
 
-    fn start_delete(&mut self, entries: Vec<Entry>, cx: &mut Context<Self>) {
-        let Some(sftp) = self.sftp.clone() else { return };
+    fn start_delete(&mut self, sftp: Arc<SftpSession>, entries: Vec<Entry>, cx: &mut Context<Self>) {
+        if self.deletion.is_some()
+            || self.handle_stale()
+            || sftp.is_closed()
+            || !self.sftp.as_ref().is_some_and(|s| Arc::ptr_eq(s, &sftp))
+        {
+            self.error = Some(tr!("Deletion did not start. Check the connection and selection.").into());
+            cx.notify();
+            return;
+        }
         let dir = entries.first().map(|e| e.dir.clone());
+        let total = entries.len();
+        let cancel = Cancel::default();
+        let current = Arc::new(std::sync::Mutex::new((0, String::new())));
+        self.deletion = Some(Deletion {
+            cancel: cancel.clone(),
+            total,
+            current: current.clone(),
+        });
+        self.error = None;
+        cx.notify();
         cx.spawn(async move |this, cx| {
-            let results = on_tokio(async move { delete_entries(&sftp, entries).await }).await;
+            let (done, rx) = flume::bounded(1);
+            runtime().spawn(async move {
+                let results = delete_entries(&sftp, entries, &cancel, |n, path| {
+                    *current.lock().unwrap_or_else(|e| e.into_inner()) = (n, shown(path).to_string());
+                })
+                .await;
+                let _ = done.send(results);
+            });
+            let results = loop {
+                match rx.try_recv() {
+                    Ok(results) => break results,
+                    Err(flume::TryRecvError::Disconnected) => break vec![],
+                    Err(flume::TryRecvError::Empty) => {
+                        cx.background_executor().timer(Duration::from_millis(100)).await;
+                        if this.update(cx, |_, cx| cx.notify()).is_err() {
+                            return;
+                        }
+                    }
+                }
+            };
             let _ = this.update(cx, |p, cx| {
+                p.deletion = None;
                 // The names picked are those of the folder listed now.
                 let listed = dir.as_deref() == Some(p.cwd.as_str());
                 for (name, r) in &results {
@@ -4374,6 +4461,19 @@ impl SftpPanel {
                     }
                 }
                 p.error = delete_error(&results);
+                if results.len() < total {
+                    let failed = results.iter().filter(|(_, r)| r.is_err()).count();
+                    let counts = tr!(
+                        "Deleted {} · Failed {} · Remaining {}",
+                        results.len() - failed,
+                        failed,
+                        total - results.len()
+                    );
+                    p.error = Some(match p.error.take() {
+                        Some(e) => format!("{counts}\n{e}"),
+                        None => counts,
+                    });
+                }
                 match p.error.clone() {
                     None => p.show_notice(tr!("Deleted {} items", results.len()), cx),
                     Some(e) if p.handle_stale() || p.sftp_closed() => return p.handle_error(e, false, cx),
@@ -5315,7 +5415,7 @@ impl SftpPanel {
     /// one. It stays paused until Retry, which checks the server first.
     fn adopt_edit(&mut self, i: usize, cx: &mut Context<Self>) {
         let Some(src) = &self.source else { return };
-        let (scope, profile) = (src.scope.clone(), src.profile_id.clone());
+        let (scope, profile) = (self.transfer_scope(), src.profile_id.clone());
         let Some(remote) = self.editing.get(i).map(|e| e.remote.clone()) else {
             return;
         };
@@ -5566,6 +5666,9 @@ impl Drop for SftpPanel {
     /// Parts left to resume go with the panel, and the transfers under way
     /// stop: nobody would be left to show or resume them.
     fn drop(&mut self) {
+        if let Some(job) = &self.deletion {
+            job.cancel.cancel();
+        }
         self.leave();
     }
 }
@@ -5751,6 +5854,37 @@ impl Render for SftpPanel {
                     .child(list)
                     .children(notice),
             )
+            .when_some(self.deletion.as_ref(), |d, job| {
+                let (done, path) = job.current.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let cancelled = job.cancel.check().is_err();
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .p(px(8.))
+                        .child(crate::ui::note_line(tr!(
+                            "Deleting {} of {} · {}",
+                            (done + 1).min(job.total),
+                            job.total,
+                            path
+                        )))
+                        .child(
+                            crate::ui::btn(
+                                "stop-deletion",
+                                tr!("Stop after current item"),
+                                crate::ui::ButtonKind::Secondary,
+                            )
+                            .on_click(cx.listener(|p, _, _, cx| {
+                                if let Some(job) = &p.deletion {
+                                    job.cancel.cancel();
+                                    cx.notify();
+                                }
+                            }))
+                            .when(cancelled, crate::ui::disabled),
+                        ),
+                )
+            })
             .children(error)
             .children(footer)
             .children(editing)
@@ -7156,7 +7290,11 @@ pub(crate) mod tests {
         let paths: Vec<String> = picked.iter().map(Entry::remote).collect();
         assert_eq!(paths, [format!("{old}/data"), format!("{old}/notes.txt")]);
         // Deleting what was picked takes those of "old", and nothing else.
-        let results = delete_entries(&sftp, picked).await;
+        let stop = super::Cancel::default();
+        let partial = delete_entries(&sftp, picked.clone(), &stop, |_, _| stop.cancel()).await;
+        assert!(partial.is_empty());
+        assert!(root.join("old/data/inside").exists() && root.join("old/notes.txt").exists());
+        let results = delete_entries(&sftp, picked, &cancel, |_, _| {}).await;
         assert!(results.iter().all(|(_, r)| r.is_ok()), "{results:?}");
         assert!(!root.join("old/data").exists() && !root.join("old/notes.txt").exists());
         assert_eq!(fs::read(root.join("new/data/inside")).unwrap(), b"new");

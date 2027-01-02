@@ -544,7 +544,7 @@ impl NasView {
         let (entry, target, nas) = (id.clone(), self.target.clone(), self.nas);
         let kept = cx.background_executor().spawn(async move {
             match nas {
-                Nas::TrueNas => crate::profiles::keep_server_secret(&entry, target.server_id.as_deref(), &secret),
+                Nas::TrueNas => crate::profiles::keep_server_secret(&entry, nas.launch(target), &secret),
                 Nas::Unraid => Store::edit_credentials(|store, changes| {
                     if store.unraid_key_owner(&entry, &target).is_none() {
                         return Err(tr!("Connections changed on disk. Reload and try again.").into());
@@ -575,6 +575,10 @@ impl NasView {
     /// Read everything again: on the live connection when there is one,
     /// else on a new one (which then follows the server's events).
     fn refresh(&mut self, cx: &mut Context<Self>) {
+        if self.dashboard.needs_secret {
+            self.focus_secret(Asked::ByUser, cx);
+            return;
+        }
         let req_id = self.dashboard.start(&self.link);
         cx.notify();
         if let Some(tx) = &self.live
@@ -1621,9 +1625,10 @@ impl Render for NasView {
                 v.refresh(cx);
             }
         }));
+        let blocked = loading || self.dashboard.needs_secret;
         let refresh = match refresh_tip {
-            Some(tip) => crate::ui::with_tip(refresh, loading, tip),
-            None => refresh.when(loading, crate::ui::disabled),
+            Some(tip) => crate::ui::with_tip(refresh, blocked, tip),
+            None => refresh.when(blocked, crate::ui::disabled),
         };
         let buttons = div().child(refresh).when(connected, |d| {
             let shell = if self.compact {

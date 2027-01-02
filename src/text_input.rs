@@ -26,19 +26,8 @@ impl EventEmitter<InputEvent> for TextInput {}
 
 pub struct TextInput {
     focus: FocusHandle,
-    text: String,
-    /// Cursor as a char index into `text`.
-    cursor: usize,
-    /// The other end of the selection (char index); `None` or equal to the
-    /// cursor means nothing is selected.
-    anchor: Option<usize>,
-    /// Text and cursor before each change, for ⌘Z / ⇧⌘Z.
-    undo: Vec<(String, usize)>,
-    redo: Vec<(String, usize)>,
-    /// The last change was typing: more typing joins the same undo step.
-    typing: bool,
+    buffer: crate::edit_buffer::Buffer,
     dragging: bool,
-    marked: Option<String>,
     placeholder: SharedString,
     masked: bool,
     revealable: bool,
@@ -68,37 +57,13 @@ impl Drop for TextInput {
     }
 }
 
-fn byte_at(s: &str, char_idx: usize) -> usize {
-    s.char_indices().nth(char_idx).map_or(s.len(), |(b, _)| b)
-}
-
-fn utf16_to_char(s: &str, u16_idx: usize) -> usize {
-    let mut acc = 0;
-    for (i, c) in s.chars().enumerate() {
-        if acc >= u16_idx {
-            return i;
-        }
-        acc += c.len_utf16();
-    }
-    s.chars().count()
-}
-
-fn char_to_utf16(s: &str, char_idx: usize) -> usize {
-    s.chars().take(char_idx).map(char::len_utf16).sum()
-}
-
+use crate::edit_buffer::{byte_at, char_to_utf16, utf16_to_char};
 impl TextInput {
     pub fn new(placeholder: impl Into<SharedString>, cx: &mut Context<Self>) -> Self {
         Self {
             focus: cx.focus_handle().tab_stop(true),
-            text: String::new(),
-            cursor: 0,
-            anchor: None,
-            undo: Vec::new(),
-            redo: Vec::new(),
-            typing: false,
+            buffer: Default::default(),
             dragging: false,
-            marked: None,
             placeholder: placeholder.into(),
             masked: false,
             revealable: false,
@@ -179,83 +144,20 @@ impl TextInput {
     }
 
     pub fn select_all(&mut self) {
-        self.cursor = self.len();
-        self.anchor = (self.cursor > 0).then_some(0);
-        self.typing = false;
+        self.buffer.cursor = self.buffer.len();
+        self.buffer.anchor = (self.buffer.cursor > 0).then_some(0);
+        self.buffer.typing = false;
     }
 
-    /// Selected chars, if any.
-    fn selection(&self) -> Option<Range<usize>> {
-        let a = self.anchor?;
-        (a != self.cursor).then(|| a.min(self.cursor)..a.max(self.cursor))
-    }
-
-    /// Move the cursor; with `extend` the selection grows from where it was.
     fn move_to(&mut self, pos: usize, extend: bool) {
-        if !extend {
-            self.anchor = None;
-        } else if self.anchor.is_none() {
-            self.anchor = Some(self.cursor);
-        }
-        self.cursor = pos.min(self.len());
-        self.typing = false;
+        self.buffer.move_to(pos, extend);
     }
-
-    /// Run a change and record an undo step if the text really changed.
     fn edit(&mut self, typing: bool, f: impl FnOnce(&mut Self)) -> bool {
-        const MAX_UNDO: usize = 200;
-        let before = (self.text.clone(), self.cursor);
+        let before = self.buffer.snapshot();
         f(self);
-        if self.text == before.0 {
-            return false;
-        }
-        if !(typing && self.typing) {
-            self.undo.push(before);
-            if self.undo.len() > MAX_UNDO {
-                self.undo.remove(0);
-            }
-        }
-        self.redo.clear();
-        self.typing = typing;
-        true
-    }
 
-    fn undo(&mut self) -> bool {
-        let Some((text, cursor)) = self.undo.pop() else {
-            return false;
-        };
-        self.redo.push((std::mem::replace(&mut self.text, text), self.cursor));
-        self.cursor = cursor;
-        self.anchor = None;
-        self.typing = false;
-        true
+        self.buffer.record(before, typing)
     }
-
-    fn redo(&mut self) -> bool {
-        let Some((text, cursor)) = self.redo.pop() else {
-            return false;
-        };
-        self.undo.push((std::mem::replace(&mut self.text, text), self.cursor));
-        self.cursor = cursor;
-        self.anchor = None;
-        self.typing = false;
-        true
-    }
-
-    /// The word around a char index (double click).
-    fn word_at(&self, idx: usize) -> Range<usize> {
-        let chars: Vec<char> = self.text.chars().collect();
-        let idx = idx.min(chars.len());
-        let (mut a, mut b) = (idx, idx);
-        while a > 0 && chars[a - 1].is_alphanumeric() {
-            a -= 1;
-        }
-        while b < chars.len() && chars[b].is_alphanumeric() {
-            b += 1;
-        }
-        a..b
-    }
-
     fn char_at_x(&self, x: Pixels) -> Option<usize> {
         let (line, origin) = self.layout.as_ref()?;
         Some(self.display_byte_to_char(line.closest_index_for_x(x - origin.x)))
@@ -266,24 +168,24 @@ impl TextInput {
     }
 
     pub fn text(&self) -> &str {
-        &self.text
+        &self.buffer.text
     }
 
+    pub fn protect(&mut self, masked: bool) {
+        self.masked = masked;
+        self.revealed = false;
+        if !masked {
+            self.set_text("");
+        }
+    }
     pub fn set_text(&mut self, text: impl Into<String>) {
-        self.text = text.into().replace(['\n', '\r'], " ");
-        self.cursor = self.text.chars().count();
-        self.anchor = None;
-        self.undo.clear();
-        self.redo.clear();
-        self.typing = false;
+        self.buffer = Default::default();
+        self.buffer.text = text.into().replace(['\n', '\r'], " ");
+        self.buffer.cursor = self.buffer.text.chars().count();
     }
 
     pub fn focus(&self, window: &mut Window) {
         window.focus(&self.focus);
-    }
-
-    fn len(&self) -> usize {
-        self.text.chars().count()
     }
 
     fn changed(&mut self, cx: &mut Context<Self>) {
@@ -291,59 +193,16 @@ impl TextInput {
         cx.notify();
     }
 
-    fn delete_selection(&mut self) -> bool {
-        let sel = self.selection();
-        self.anchor = None;
-        match sel {
-            Some(r) => {
-                self.remove_chars(r);
-                true
-            }
-            None => false,
-        }
-    }
-
     fn insert(&mut self, s: &str) {
-        self.delete_selection();
+        self.buffer.delete_selection();
         let s = s.replace(['\n', '\r'], " ");
-        let b = byte_at(&self.text, self.cursor);
-        self.text.insert_str(b, &s);
-        self.cursor += s.chars().count();
-    }
-
-    fn remove_chars(&mut self, range: Range<usize>) {
-        let (a, b) = (byte_at(&self.text, range.start), byte_at(&self.text, range.end));
-        self.text.replace_range(a..b, "");
-        self.cursor = range.start;
-    }
-
-    /// Start of the word before the cursor (Option+Backspace / Option+Left).
-    fn word_left(&self) -> usize {
-        let chars: Vec<char> = self.text.chars().collect();
-        let mut i = self.cursor;
-        while i > 0 && !chars[i - 1].is_alphanumeric() {
-            i -= 1;
-        }
-        while i > 0 && chars[i - 1].is_alphanumeric() {
-            i -= 1;
-        }
-        i
-    }
-
-    fn word_right(&self) -> usize {
-        let chars: Vec<char> = self.text.chars().collect();
-        let mut i = self.cursor;
-        while i < chars.len() && !chars[i].is_alphanumeric() {
-            i += 1;
-        }
-        while i < chars.len() && chars[i].is_alphanumeric() {
-            i += 1;
-        }
-        i
+        let b = byte_at(&self.buffer.text, self.buffer.cursor);
+        self.buffer.text.insert_str(b, &s);
+        self.buffer.cursor += s.chars().count();
     }
 
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.marked.is_some() {
+        if self.buffer.marked.is_some() {
             return;
         }
         let k = &ev.keystroke;
@@ -357,17 +216,17 @@ impl TextInput {
             "tab" if m.shift => window.focus_prev(),
             "tab" => window.focus_next(),
             "backspace" => {
-                self.marked = None;
+                self.buffer.marked = None;
                 let changed = self.edit(false, |this| {
-                    if !this.delete_selection() && this.cursor > 0 {
+                    if !this.buffer.delete_selection() && this.buffer.cursor > 0 {
                         let from = if cmd {
                             0
                         } else if m.alt {
-                            this.word_left()
+                            this.buffer.word_left()
                         } else {
-                            this.cursor - 1
+                            this.buffer.cursor - 1
                         };
-                        this.remove_chars(from..this.cursor);
+                        this.buffer.remove_chars(from..this.buffer.cursor);
                     }
                 });
                 if changed {
@@ -375,12 +234,16 @@ impl TextInput {
                 }
             }
             "delete" => {
-                self.marked = None;
+                self.buffer.marked = None;
                 let changed = self.edit(false, |this| {
-                    if !this.delete_selection() && this.cursor < this.len() {
-                        let to = if m.alt { this.word_right() } else { this.cursor + 1 };
-                        let c = this.cursor;
-                        this.remove_chars(c..to);
+                    if !this.buffer.delete_selection() && this.buffer.cursor < this.buffer.len() {
+                        let to = if m.alt {
+                            this.buffer.word_right()
+                        } else {
+                            this.buffer.cursor + 1
+                        };
+                        let c = this.buffer.cursor;
+                        this.buffer.remove_chars(c..to);
                     }
                 });
                 if changed {
@@ -388,49 +251,53 @@ impl TextInput {
                 }
             }
             "left" => {
-                self.marked = None;
-                let to = match self.selection() {
+                self.buffer.marked = None;
+                let to = match self.buffer.selection() {
                     // Without Shift, a selection collapses to its start.
                     Some(sel) if !m.shift && !cmd && !m.alt => sel.start,
                     _ if cmd => 0,
-                    _ if m.alt => self.word_left(),
-                    _ => self.cursor.saturating_sub(1),
+                    _ if m.alt => self.buffer.word_left(),
+                    _ => self.buffer.cursor.saturating_sub(1),
                 };
                 self.move_to(to, m.shift);
             }
             "right" => {
-                self.marked = None;
-                let to = match self.selection() {
+                self.buffer.marked = None;
+                let to = match self.buffer.selection() {
                     Some(sel) if !m.shift && !cmd && !m.alt => sel.end,
-                    _ if cmd => self.len(),
-                    _ if m.alt => self.word_right(),
-                    _ => self.cursor + 1,
+                    _ if cmd => self.buffer.len(),
+                    _ if m.alt => self.buffer.word_right(),
+                    _ => self.buffer.cursor + 1,
                 };
                 self.move_to(to, m.shift);
             }
             "home" => {
-                self.marked = None;
+                self.buffer.marked = None;
                 self.move_to(0, m.shift);
             }
             "end" => {
-                self.marked = None;
-                self.move_to(self.len(), m.shift);
+                self.buffer.marked = None;
+                self.move_to(self.buffer.len(), m.shift);
             }
             "a" if cmd => self.select_all(),
             "z" if cmd => {
-                self.marked = None;
-                let changed = if m.shift { self.redo() } else { self.undo() };
+                self.buffer.marked = None;
+                let changed = if m.shift {
+                    self.buffer.redo()
+                } else {
+                    self.buffer.undo()
+                };
                 if changed {
                     self.changed(cx);
                 }
             }
             "c" | "x" if cmd => {
-                if let Some(sel) = self.selection().filter(|_| !self.is_masked()) {
-                    let picked: String = self.text.chars().skip(sel.start).take(sel.len()).collect();
+                if let Some(sel) = self.buffer.selection().filter(|_| !self.is_masked()) {
+                    let picked: String = self.buffer.text.chars().skip(sel.start).take(sel.len()).collect();
                     cx.write_to_clipboard(ClipboardItem::new_string(picked));
                     if k.key == "x"
                         && self.edit(false, |this| {
-                            this.delete_selection();
+                            this.buffer.delete_selection();
                         })
                     {
                         self.changed(cx);
@@ -441,7 +308,7 @@ impl TextInput {
                 if let Some(t) = cx.read_from_clipboard().and_then(|c| c.text()) {
                     let clean = t.trim_matches(['\r', '\n']);
                     if !clean.is_empty() {
-                        self.marked = None;
+                        self.buffer.marked = None;
                         self.edit(false, |this| this.insert(clean));
                         self.changed(cx);
                     }
@@ -457,12 +324,12 @@ impl TextInput {
 
     fn on_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus);
-        self.marked = None;
+        self.buffer.marked = None;
         let at = self.char_at_x(ev.position.x);
         match (ev.click_count, at) {
             (n, _) if n >= 3 => self.select_all(),
             (2, Some(at)) => {
-                let word = self.word_at(at);
+                let word = self.buffer.word_at(at);
                 self.move_to(word.start, false);
                 self.move_to(word.end, true);
             }
@@ -485,7 +352,7 @@ impl TextInput {
             return;
         }
         if let Some(at) = self.char_at_x(ev.position.x)
-            && at != self.cursor
+            && at != self.buffer.cursor
         {
             self.move_to(at, true);
             cx.notify();
@@ -498,9 +365,9 @@ impl TextInput {
 
     fn display_text(&self) -> String {
         if self.is_masked() {
-            "•".repeat(self.len())
+            "•".repeat(self.buffer.len())
         } else {
-            self.text.clone()
+            self.buffer.text.clone()
         }
     }
 
@@ -537,27 +404,13 @@ impl EntityInputHandler for TextInput {
         _w: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
-        let (range, reversed) = match self.selection() {
-            Some(sel) => (
-                char_to_utf16(&self.text, sel.start)..char_to_utf16(&self.text, sel.end),
-                self.cursor == sel.start,
-            ),
-            None => {
-                let c = char_to_utf16(&self.text, self.cursor);
-                (c..c, false)
-            }
-        };
-        Some(UTF16Selection { range, reversed })
+        self.buffer.selected_utf16()
     }
-
     fn marked_text_range(&self, _w: &mut Window, _cx: &mut Context<Self>) -> Option<Range<usize>> {
-        let m = self.marked.as_ref()?;
-        let c = char_to_utf16(&self.text, self.cursor);
-        Some(c..c + m.encode_utf16().count())
+        self.buffer.marked_utf16()
     }
-
     fn unmark_text(&mut self, _w: &mut Window, cx: &mut Context<Self>) {
-        self.marked = None;
+        self.buffer.marked = None;
         cx.notify();
     }
 
@@ -568,16 +421,9 @@ impl EntityInputHandler for TextInput {
         _w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let had_marked = self.marked.take().is_some();
-        // A non-empty range outside of composition means "replace these
-        // characters" (e.g. the press-and-hold accent popup).
+        let had_marked = self.buffer.marked.take().is_some();
         self.edit(true, |this| {
-            if let Some(r) = range.filter(|r| !had_marked && r.start < r.end) {
-                let a = utf16_to_char(&this.text, r.start).min(this.len());
-                let b = utf16_to_char(&this.text, r.end).min(this.len());
-                this.anchor = None;
-                this.remove_chars(a..b);
-            }
+            this.buffer.select_replacement(range, had_marked);
             this.insert(text);
         });
         self.changed(cx);
@@ -592,11 +438,11 @@ impl EntityInputHandler for TextInput {
         cx: &mut Context<Self>,
     ) {
         if self.edit(false, |this| {
-            this.delete_selection();
+            this.buffer.delete_selection();
         }) {
             self.changed(cx);
         }
-        self.marked = (!new_text.is_empty()).then(|| new_text.to_string());
+        self.buffer.marked = (!new_text.is_empty()).then(|| new_text.to_string());
         cx.notify();
     }
 
@@ -608,7 +454,7 @@ impl EntityInputHandler for TextInput {
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         let (line, origin) = self.layout.as_ref()?;
-        let x = line.x_for_index(byte_at(&self.display_text(), self.cursor));
+        let x = line.x_for_index(byte_at(&self.display_text(), self.buffer.cursor));
         Some(Bounds::new(
             point(origin.x + x, element_bounds.top()),
             size(px(2.), element_bounds.size.height),
@@ -633,18 +479,19 @@ impl Render for TextInput {
         self.sync_secure(focused && window.is_window_active());
         if !focused {
             // A dead key left halfway doesn't wait for the focus to come back.
-            self.marked = None;
+            self.buffer.marked = None;
         }
         let entity = cx.entity();
         let focus = self.focus.clone();
         let display = self.display_text();
-        let cursor_byte = byte_at(&display, self.cursor);
-        let marked = self.marked.clone();
+        let cursor_byte = byte_at(&display, self.buffer.cursor);
+        let marked = self.buffer.marked.clone();
         let is_masked = self.is_masked();
-        let empty = self.text.is_empty() && marked.is_none();
+        let empty = self.buffer.text.is_empty() && marked.is_none();
         let placeholder = self.placeholder.clone();
         // Selection as byte offsets into the displayed text.
         let selection = self
+            .buffer
             .selection()
             .map(|sel| byte_at(&display, sel.start)..byte_at(&display, sel.end));
         let scroll_x = self.scroll_x;

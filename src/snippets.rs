@@ -60,6 +60,10 @@ impl Library {
     }
 
     /// Remove snippet `id`; false if it was not there.
+    pub fn unchanged(&self, id: &str, original: Option<&Snippet>) -> bool {
+        self.find(id) == original
+    }
+
     pub fn remove(&mut self, id: &str) -> bool {
         let before = self.snippets.len();
         self.snippets.retain(|s| s.id != id);
@@ -79,10 +83,11 @@ impl Library {
             return Err(Invalid::Name(tr!("The name can't contain control characters.").into()));
         }
         let folded = crate::palette::fold(name);
-        if self
-            .snippets
-            .iter()
-            .any(|s| Some(s.id.as_str()) != id && crate::palette::fold(s.name.trim()) == folded)
+        if !id.and_then(|id| self.find(id)).is_some_and(|s| s.name.trim() == name)
+            && self
+                .snippets
+                .iter()
+                .any(|s| Some(s.id.as_str()) != id && crate::palette::fold(s.name.trim()) == folded)
         {
             return Err(Invalid::Name(tr!("Another snippet already has that name.").into()));
         }
@@ -210,6 +215,23 @@ mod tests {
             name: name.into(),
             text: text.into(),
         }
+    }
+
+    #[test]
+    fn conflicts_include_deletion_and_normalized_names() {
+        let original = snip("a", "Configuración", "one");
+        let mut lib = Library {
+            snippets: vec![original.clone()],
+        };
+        assert_eq!(lib.search("Configuracio\u{301}n").len(), 1);
+        assert!(lib.validate(None, "Configuracio\u{301}n", "two").is_err());
+        lib.upsert(snip("b", "Configuracio\u{301}n", "old"));
+        assert!(lib.validate(Some("a"), "Configuración", "edit").is_ok());
+        assert!(lib.unchanged("a", Some(&original)));
+        lib.upsert(snip("a", "Configuración", "other"));
+        assert!(!lib.unchanged("a", Some(&original)));
+        lib.remove("a");
+        assert!(!lib.unchanged("a", Some(&original)));
     }
 
     #[test]

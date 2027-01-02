@@ -253,7 +253,6 @@
 "Couldn't create" = "No se pudo crear"
 "Couldn't create the log in {}: {e}" = "No se pudo crear el registro en {}: {e}"
 "couldn't create {target}" = "no se pudo crear {target}"
-"Couldn't delete" = "No se pudo borrar"
 "Couldn't duplicate the connection: {e}" = "No se pudo duplicar la conexión: {e}"
 "Couldn't duplicate the serial descriptor." = "No se pudo duplicar el descriptor serie."
 "Couldn't duplicate the socket." = "No se pudo duplicar el socket."
@@ -834,7 +833,6 @@
 "Press a key to close." = "Pulsa una tecla para cerrar."
 "Press R or Return to reconnect · Esc to close the tab." = "Pulsa R o Intro para reconectar · Esc para cerrar la pestaña."
 "Press Return or Esc to close the tab." = "Pulsa Intro o Esc para cerrar la pestaña."
-"Presses Return automatically after each step (saved as plain text)." = "Pulsa Intro automáticamente tras cada paso (se guarda en texto plano)."
 "Previous pane" = "Panel anterior"
 "Previous Prompt" = "Prompt anterior"
 "Previous Tab" = "Pestaña anterior"
@@ -1732,7 +1730,6 @@
 "That connection name is not valid." = "Ese nombre de conexión no es válido."
 "That gateway no longer exists." = "Ese gateway ya no existe."
 "That pane has closed." = "Ese panel se ha cerrado."
-"That snippet no longer exists." = "Ese fragmento ya no existe."
 "The Mac's clipboard is not shared with this session." = "El portapapeles del Mac no se comparte con esta sesión."
 "The RDP link has no “full address”." = "El enlace RDP no tiene «full address»."
 "The link contains an unsupported RDP setting." = "El enlace contiene un ajuste RDP no admitido."
@@ -2420,3 +2417,57 @@
 "internal {service} connection error: {e}" = "error interno de conexión a {service}: {e}"
 "tower.local or 192.168.1.30" = "tower.local o 192.168.1.30"
 "{vms} VMs and {cts} containers ({running} running)" = "{vms} VM y {cts} contenedores ({running} en marcha)"
+
+"The SSH jump route changed. Reopen the connection." = "Ha cambiado la ruta de salto SSH. Vuelve a abrir la conexión."
+
+"This snippet changed or was deleted." = "El fragmento ha cambiado o se ha eliminado."
+
+"Reload to discard your draft or save a copy with another name." = "Recarga para descartar el borrador o guarda una copia con otro nombre."
+
+"Choose a name for the copy." = "Elige un nombre para la copia."
+
+"Save as copy" = "Guardar como copia"
+
+"Reload" = "Recargar"
+
+"Edit ↩" = "Editar ↩"
+
+"Nothing pasted. The clipboard limit is {} MiB." = "No se ha pegado nada. El límite del portapapeles es de {} MiB."
+
+"Update installed. Restart pending." = "Actualización instalada. Reinicio pendiente."
+
+"Update installed. The latest session could not be saved: {}" = "Actualización instalada. No se ha podido guardar la última sesión: {}"
+
+"Reopening with the earlier session will lose changes made during installation." = "Si vuelves a abrir la sesión anterior, se perderán los cambios realizados durante la instalación."
+
+"Retry save" = "Reintentar guardado"
+
+"Reopen earlier session" = "Abrir sesión anterior"
+
+"Secret" = "Secreto"
+
+"Saved in Keychain" = "Guardada en el Llavero"
+
+"Enter the secret reply again for this destination and prompt." = "Vuelve a escribir la respuesta secreta para este destino y esta solicitud."
+
+"Each step presses Return. Secret replies use the Keychain. Other replies are plain text." = "Cada paso pulsa Intro. Las respuestas secretas se guardan en el Llavero. Las demás, en texto plano."
+
+"Imported login scripts cannot reference local Keychain replies." = "Los scripts importados no pueden usar respuestas del Llavero local."
+
+"Include login scripts with plain-text replies ({})" = "Incluir scripts de inicio con respuestas en texto plano ({})"
+
+"Scripts with Keychain replies are excluded ({})." = "Se excluyen los scripts con respuestas del Llavero ({})."
+
+"Settings could not be saved: {}" = "No se han podido guardar los ajustes: {}"
+
+"Settings changed while saving. Try again." = "Los ajustes han cambiado durante el guardado. Inténtalo de nuevo."
+
+"No settings folder." = "No hay carpeta de ajustes."
+
+"Deletion did not start. Check the connection and selection." = "No se inició el borrado. Comprueba la conexión y la selección."
+
+"Deleted {} · Failed {} · Remaining {}" = "Eliminados {} · Fallidos {} · Pendientes {}"
+
+"Deleting {} of {} · {}" = "Eliminando {} de {} · {}"
+
+"Stop after current item" = "Detener tras el elemento actual"

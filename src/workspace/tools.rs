@@ -1,7 +1,7 @@
 //! Window-wide search and offline layout previews. Layouts persist only the
 //! split tree, profile references and a fingerprint of the original route.
 use super::*;
-use crate::proxy::{Proxy, ProxyKind};
+use crate::route::route;
 use crate::ssh_config::SshConfig;
 use crate::text_input::{InputEvent, TextInput};
 use crate::ui::{self, ButtonKind, OneLine};
@@ -34,46 +34,6 @@ fn load() -> Result<Layouts, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Layouts::new()),
         Err(e) => Err(e.to_string()),
     }
-}
-
-/// A proxy without its credentials: a new password, or the same one moved to
-/// the Keychain, is still the same route.
-fn proxy_route(proxy: &Proxy) -> Proxy {
-    let value = match proxy.kind {
-        ProxyKind::Command => proxy.value.clone(),
-        _ => crate::proxy::split_password(&proxy.value).0,
-    };
-    Proxy {
-        kind: proxy.kind,
-        value,
-        keychain_id: None,
-    }
-}
-
-fn route(launch: &Launch) -> String {
-    use crate::gateway::GatewayKind;
-    use sha2::{Digest, Sha256};
-    let hops = launch.gateway().map(|g| {
-        g.hops()
-            .into_iter()
-            .map(|h| {
-                let kind = match &h.kind {
-                    GatewayKind::Proxy { proxy } => GatewayKind::Proxy {
-                        proxy: proxy_route(proxy),
-                    },
-                    kind => kind.clone(),
-                };
-                (&h.id, kind)
-            })
-            .collect::<Vec<_>>()
-    });
-    let own = match launch {
-        Launch::Ssh(t) => Some((&t.proxy_jump, proxy_route(&t.proxy))),
-        _ => None,
-    };
-    let bytes = serde_json::to_vec(&(format!("{:?}", launch.tag()), launch.address(), hops, own))
-        .expect("serializable launch route");
-    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Whether a layout takes a pane for a local terminal: one that starts a
@@ -158,6 +118,7 @@ impl Node {
                 title,
                 launch,
                 script,
+                script_revision: None,
                 terminal,
                 profile: profile.clone(),
                 snapshot: None,
@@ -219,6 +180,7 @@ struct Tools {
     by_command: bool,
     task: Option<Task<()>>,
     searching: bool,
+    writing: bool,
 }
 
 impl Workspace {
@@ -281,6 +243,7 @@ impl Tools {
             by_command: false,
             task: None,
             searching: false,
+            writing: false,
         }
     }
 
@@ -370,50 +333,82 @@ impl Tools {
         }
     }
 
-    fn mutate(&mut self, f: impl FnOnce(&mut Layouts) -> Result<(), String>) -> Result<(), String> {
-        let mut layouts = load()?;
-        f(&mut layouts)?;
-        let json = serde_json::to_string_pretty(&layouts).map_err(|e| e.to_string())?;
-        crate::profiles::atomic_write_private(&layout_path(), &json)?;
-        self.layouts = layouts;
-        self.preview = None;
-        self.selected.clear();
-        Ok(())
+    fn mutate(
+        &mut self,
+        saved: Option<String>,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut Layouts) -> Result<(), String> + Send + 'static,
+    ) {
+        if self.writing {
+            return;
+        }
+        self.writing = true;
+        self.error = None;
+        cx.notify();
+        let task = cx.background_executor().spawn(async move {
+            static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let mut layouts = load()?;
+            f(&mut layouts)?;
+            let json = serde_json::to_string_pretty(&layouts).map_err(|e| e.to_string())?;
+            crate::profiles::atomic_write_private(&layout_path(), &json)?;
+            Ok::<_, String>(layouts)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |d, cx| {
+                d.writing = false;
+                match result {
+                    Ok(layouts) => {
+                        d.layouts = layouts;
+                        d.preview = None;
+                        d.selected.clear();
+                        if let Some(name) = saved {
+                            if d.input.read(cx).text().trim() == name {
+                                d.input.update(cx, |i, cx| {
+                                    i.set_text("");
+                                    cx.notify();
+                                });
+                            }
+                            d.show(name, cx);
+                        }
+                    }
+                    Err(e) => d.error = Some(e),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn save(&mut self, cx: &mut Context<Self>) {
-        let name = self.input.read(cx).text().trim().to_owned();
-        let Some(ws) = self.ws.upgrade() else { return };
-        self.error = self
-            .mutate(|layouts| {
-                if name.is_empty() {
-                    return Err(tr!("Enter a layout name.").into());
-                }
-                if layouts.contains_key(&name) {
-                    return Err(tr!("That layout name is already in use.").into());
-                }
-                if ws.read(cx).tabs.is_empty() {
-                    return Err(tr!("Open a tab before saving the layout.").into());
-                }
-                let mut index = 0;
-                let nodes = ws
-                    .read(cx)
-                    .tabs
-                    .iter()
-                    .map(|t| Node::capture(&t.root, &mut index, cx))
-                    .collect();
-                layouts.insert(name.clone(), nodes);
-                Ok(())
-            })
-            .err();
-        if self.error.is_none() {
-            self.input.update(cx, |i, cx| {
-                i.set_text(String::new());
-                cx.notify();
-            });
-            self.show(name, cx);
+        if self.writing {
+            return;
         }
-        cx.notify();
+        let name = self.input.read(cx).text().trim().to_owned();
+        let Some(ws) = self.ws.upgrade() else {
+            return;
+        };
+        let mut index = 0;
+        let nodes: Vec<_> = ws
+            .read(cx)
+            .tabs
+            .iter()
+            .map(|t| Node::capture(&t.root, &mut index, cx))
+            .collect();
+        self.mutate(Some(name.clone()), cx, move |layouts| {
+            if name.is_empty() {
+                return Err(tr!("Enter a layout name.").into());
+            }
+            if layouts.contains_key(&name) {
+                return Err(tr!("That layout name is already in use.").into());
+            }
+            if nodes.is_empty() {
+                return Err(tr!("Open a tab before saving the layout.").into());
+            }
+            layouts.insert(name, nodes);
+            Ok(())
+        });
     }
 
     fn remove(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -430,15 +425,13 @@ impl Tools {
                 return;
             }
             let _ = this.update(cx, |d, cx| {
-                d.error = d
-                    .mutate(|layouts| {
-                        if layouts.get(&name) != expected.as_ref() {
-                            return Err(tr!("Reopen the list to see the latest layouts.").into());
-                        }
-                        layouts.remove(&name);
-                        Ok(())
-                    })
-                    .err();
+                d.mutate(None, cx, move |layouts| {
+                    if layouts.get(&name) != expected.as_ref() {
+                        return Err(tr!("Reopen the list to see the latest layouts.").into());
+                    }
+                    layouts.remove(&name);
+                    Ok(())
+                });
                 cx.notify();
             });
         })
@@ -584,7 +577,8 @@ impl Render for Tools {
                         )
                         .child(
                             ui::btn(("layout-delete", i), tr!("Delete"), ButtonKind::Ghost)
-                                .on_click(cx.listener(move |d, _, w, cx| d.remove(remove.clone(), w, cx))),
+                                .on_click(cx.listener(move |d, _, w, cx| d.remove(remove.clone(), w, cx)))
+                                .when(self.writing, ui::disabled),
                         ),
                 );
             }
@@ -653,7 +647,8 @@ impl Render for Tools {
                     .when(!searching, |d| {
                         d.child(
                             ui::field_btn("layout-save", tr!("Save current window"), ButtonKind::Secondary)
-                                .on_click(cx.listener(|d, _, _, cx| d.save(cx))),
+                                .on_click(cx.listener(|d, _, _, cx| d.save(cx)))
+                                .when(self.writing, ui::disabled),
                         )
                     }),
             )
@@ -706,6 +701,7 @@ mod tests {
         let mut store = Store::default();
         let mut p = Profile::new_ssh(None, "example.test");
         p.login_script.push(crate::script::Step {
+            secret: None,
             expect: "x".into(),
             send: "do not serialize".into(),
         });
@@ -749,5 +745,60 @@ mod tests {
             layout.selected(&HashSet::from([1]), &store, &ssh),
             Ok(Some(SavedPane::Leaf { profile: None, .. }))
         ));
+    }
+
+    #[test]
+    fn layouts_include_fallback_usb_and_resolved_jump() {
+        use crate::{
+            proxmox::ProxmoxTarget,
+            serial::{SerialOptions, UsbIdentity},
+        };
+        let mut t = ProxmoxTarget {
+            host: "pve.test".into(),
+            node: "n".into(),
+            vmid: Some(102),
+            ..Default::default()
+        };
+        let a = route(&Launch::Proxmox(t.clone()));
+        t.fallback_hosts.push("secondary.test".into());
+        assert_ne!(a, route(&Launch::Proxmox(t)));
+        let serial = |id: &str| Launch::Serial {
+            device: "/dev/cu.example".into(),
+            baud: 115200,
+            options: SerialOptions {
+                usb: Some(UsbIdentity {
+                    vendor_id: 1,
+                    product_id: 2,
+                    serial: Some(id.to_string()),
+                    location_id: None,
+                    interface: None,
+                }),
+                ..Default::default()
+            },
+        };
+        assert_ne!(route(&serial("A")), route(&serial("B")));
+        let mut p = Profile::new_ssh(None, "server.example");
+        if let crate::profiles::ProfileKind::Ssh { proxy_jump, .. } = &mut p.kind {
+            *proxy_jump = "bastion".into()
+        }
+        let store = Store::default();
+        let a = SshConfig::parse("Host bastion\n HostName first.example");
+        let b = SshConfig::parse("Host bastion\n HostName second.example");
+        assert_ne!(
+            crate::ssh::SshTarget::resolve("bastion", &a).host,
+            crate::ssh::SshTarget::resolve("bastion", &b).host
+        );
+        assert_ne!(route(&store.launch(&p, &a)), route(&store.launch(&p, &b)));
+        p.kind = crate::profiles::ProfileKind::Vnc {
+            host: "bastion".into(),
+            port: 5900,
+            user: String::new(),
+            save_password: false,
+            options: crate::vnc_client::VncOptions {
+                ssh_tunnel: true,
+                ..Default::default()
+            },
+        };
+        assert_ne!(route(&store.launch(&p, &a)), route(&store.launch(&p, &b)));
     }
 }

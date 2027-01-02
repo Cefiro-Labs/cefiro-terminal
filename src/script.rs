@@ -22,7 +22,81 @@ pub struct Step {
     /// Text to wait for; `/regex/` for a regular expression; empty = right away.
     pub expect: String,
     /// What to type (escapes: \n \r \t \e \\); Enter is added after it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub send: String,
+    /// Opaque identifier. The value only exists in the Keychain and in a running script.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret: Option<String>,
+}
+
+fn account(profile: &str, id: &str) -> String {
+    format!("{profile}:reply:{id}")
+}
+
+pub fn stage(
+    store: &crate::profiles::Store,
+    p: &crate::profiles::Profile,
+    typed: Vec<(String, String)>,
+    changes: &mut crate::profiles::SecretChanges,
+) -> Result<(), String> {
+    let before = store.profiles.iter().find(|old| old.id == p.id);
+    for id in before
+        .into_iter()
+        .flat_map(|p| &p.login_script)
+        .filter_map(|s| s.secret.as_deref())
+    {
+        if !p.login_script.iter().any(|s| s.secret.as_deref() == Some(id)) {
+            changes.insert(account(&p.id, id), None);
+        }
+    }
+    if !p.login_script.iter().any(|s| s.secret.is_some()) {
+        return Ok(());
+    }
+    let cfg = crate::ssh_config::SshConfig::load_default();
+    let route = crate::route::route(&store.launch(p, &cfg));
+    for step in &p.login_script {
+        let Some(id) = &step.secret else {
+            continue;
+        };
+        let key = account(&p.id, id);
+        if let Some((_, value)) = typed.iter().find(|(k, value)| k == id && !value.is_empty()) {
+            let data = serde_json::to_string(&(&route, &step.expect, value)).map_err(|e| e.to_string())?;
+            changes.insert(key, Some(data));
+        } else if !before.is_some_and(|old| {
+            old.login_script.contains(step) && crate::route::route(&store.launch(old, &cfg)) == route
+        }) || !store.credential_slots.contains_key(&key)
+        {
+            return Err(tr!("Enter the secret reply again for this destination and prompt.").into());
+        }
+    }
+    Ok(())
+}
+
+/// Resolve all replies before starting. Never run a partial script after a denied prompt.
+pub fn unlock(profile: &str, launch: &crate::profiles::Launch, steps: &[Step]) -> Result<Vec<Step>, String> {
+    let cfg = crate::ssh_config::SshConfig::load_default();
+    let route = crate::route::route(launch);
+    let mut run = steps.to_vec();
+    for step in &mut run {
+        let Some(id) = step.secret.take() else {
+            continue;
+        };
+        let key = account(profile, &id);
+        let saved = crate::keychain::try_get_for(&key, |store| {
+            store.credential_slots.contains_key(&key)
+                && store.profiles.iter().any(|p| {
+                    p.id == profile && p.login_script == steps && crate::route::route(&store.launch(p, &cfg)) == route
+                })
+        })?;
+        let Some((_, _, reply)) = saved
+            .and_then(|s| serde_json::from_str::<(String, String, String)>(&s).ok())
+            .filter(|(r, p, _)| r == &route && p == &step.expect)
+        else {
+            return Err(tr!("Enter the secret reply again for this destination and prompt.").into());
+        };
+        step.send = reply;
+    }
+    Ok(run)
 }
 
 /// One run of a script: feeds on output, yields what to type.
@@ -178,11 +252,50 @@ mod tests {
 
     fn step(e: &str, s: &str) -> Step {
         Step {
+            secret: None,
             expect: e.into(),
             send: s.into(),
         }
     }
 
+    #[test]
+    fn protected_reply_is_bound_to_profile_prompt_and_route() {
+        use crate::profiles::{Profile, Store};
+        let _dir = crate::profiles::test_dir::fresh("script");
+        let mut p = Profile::new_ssh(None, "one.example");
+        p.login_script.push(Step {
+            expect: "Password:".into(),
+            secret: Some("r1".into()),
+            ..Default::default()
+        });
+        Store::edit_credentials(|store, changes| {
+            stage(store, &p, vec![("r1".into(), "protected-marker".into())], changes)?;
+            store.upsert(p.clone());
+            Ok(())
+        })
+        .unwrap();
+        let store = Store::load().unwrap();
+        assert!(!toml::to_string(&store).unwrap().contains("protected-marker"));
+        let launch = store.launch(&p, &Default::default());
+        let reply = unlock(&p.id, &launch, &p.login_script).unwrap();
+        assert_eq!(reply[0].send, "protected-marker");
+        let mut changed = p.login_script.clone();
+        changed[0].expect = "other".into();
+        assert!(unlock(&p.id, &launch, &changed).is_err());
+        assert!(unlock(&p.id, &crate::profiles::Launch::local(), &p.login_script).is_err());
+        assert!(unlock("other", &launch, &p.login_script).is_err());
+        let key = account(&p.id, "r1");
+        crate::keychain::mock::fail(&key, crate::keychain::mock::Op::Get, -128);
+        assert!(unlock(&p.id, &launch, &p.login_script).is_err());
+        crate::keychain::mock::heal(&key);
+        // An import replacing the script also retires its obsolete slot.
+        Store::edit(|s| {
+            s.profiles[0].login_script.clear();
+            Ok(())
+        })
+        .unwrap();
+        assert!(!Store::load().unwrap().credential_slots.contains_key(&key));
+    }
     #[test]
     fn steps_in_order() {
         let mut r = Runner::new(&[

@@ -30,3 +30,19 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --locked --release --all-targets -- -D warnings
       - run: cargo test --locked
+
+  # The app exercises SSH stalls and reader teardown on localhost. Cargo
+  # doesn't run the patched VNC library's own clipboard and decoder tests.
+  vnc-patch:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master 2026-12-10
+        with:
+          toolchain: stable
+      - name: Test the vendored VNC library in isolation
+        run: |
+          cp -R patches/vnc-rs "$RUNNER_TEMP/vnc"
+          cp Cargo.lock "$RUNNER_TEMP/vnc/"
+          cargo test --manifest-path "$RUNNER_TEMP/vnc/Cargo.toml" --lib

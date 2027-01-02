@@ -504,6 +504,7 @@ fn stamp(file: &Path) -> FileStamp {
 }
 
 /// The settings file as this process last read or wrote it.
+#[derive(Clone)]
 struct Seen {
     file: PathBuf,
     stamp: FileStamp,
@@ -695,17 +696,51 @@ pub fn update(f: impl FnOnce(&mut Settings)) -> Settings {
     };
     if way_is_clear() {
         // Sent under the lock, so the writer sees the changes in order.
-        disk().pending += 1;
-        let _ = PERSIST.send(Persist::Save(Box::new(snapshot.clone())));
+        let mut disk = disk();
+        disk.pending += 1;
+        let _ = PERSIST.send(Persist::Save(Box::new((snapshot.clone(), disk.seen.clone(), path()))));
     }
     snapshot
 }
 
 /// What the settings writer thread does next.
 enum Persist {
-    Save(Box<Settings>),
+    Save(Box<(Settings, Option<Seen>, Option<PathBuf>)>),
     /// Answer once everything sent before is on disk.
     Flush(flume::Sender<()>),
+}
+
+static SAVE_ERROR: Mutex<Option<String>> = Mutex::new(None);
+pub fn save_error() -> Option<String> {
+    SAVE_ERROR.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn publish_settings(file: &Path, base: Option<&Seen>, ours: &Settings) -> Result<Settings, String> {
+    for _ in 0..3 {
+        let version = stamp(file);
+        let mut next = ours.clone();
+        if let Some(base) = base.filter(|b| b.file == file && b.stamp != version) {
+            let read = read_file(file);
+            if let Some(problem) = read.problem {
+                return Err(problem);
+            }
+            if let Some(theirs) = read.settings {
+                next = sanitize(merge(&base.settings, ours, &theirs));
+            }
+        }
+        let text = toml::to_string_pretty(&next).map_err(|e| e.to_string())?;
+        let path = if file.is_symlink() {
+            file.canonicalize().map_err(|e| e.to_string())?
+        } else {
+            file.to_owned()
+        };
+        match crate::profiles::publish_if(&path, &text, true, || stamp(file) == version) {
+            Ok(()) => return Ok(next),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Err(tr!("Settings changed while saving. Try again.").into())
 }
 
 /// `settings.toml` is written on its own thread: a durable write
@@ -730,20 +765,33 @@ static PERSIST: LazyLock<flume::Sender<Persist>> = LazyLock::new(|| {
                         Persist::Flush(ack) => acks.push(ack),
                     }
                 }
-                if let (Some(s), Some(p)) = (latest, path()) {
-                    let written = toml::to_string_pretty(&s)
-                        .is_ok_and(|text| crate::profiles::atomic_write_private(&p, &text).is_ok());
-                    if !written {
-                        eprintln!("cefiro-terminal: could not save settings to {}", p.display());
-                    }
+                if let Some(payload) = latest {
+                    let (ours, base, file) = *payload;
+                    let result = file
+                        .as_ref()
+                        .ok_or_else(|| tr!("No settings folder.").to_owned())
+                        .and_then(|p| publish_settings(p, base.as_ref(), &ours));
+                    let _lock = SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
                     let mut disk = disk();
                     disk.pending = disk.pending.saturating_sub(saves);
-                    if written {
-                        disk.seen = Some(Seen {
-                            stamp: stamp(&p),
-                            file: p,
-                            settings: *s,
-                        });
+                    *SAVE_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = result.as_ref().err().cloned();
+                    match result {
+                        Ok(settings) => {
+                            let file = file.unwrap();
+                            if disk.pending == 0 && settings != ours {
+                                let current = get();
+                                apply(merge(&ours, &current, &settings));
+                            }
+                            disk.seen = Some(Seen {
+                                stamp: stamp(&file),
+                                file,
+                                settings,
+                            });
+                        }
+                        Err(e) => {
+                            eprintln!("cefiro-terminal: {e}");
+                            GENERATION.fetch_add(1, Ordering::Relaxed);
+                        }
                     }
                 }
                 for ack in acks {
@@ -940,6 +988,28 @@ mod tests {
         assert!(move_aside(&file));
     }
 
+    #[test]
+    fn writer_merges_an_edit_after_enqueue() {
+        let (_dir, file) = temp_file("queued");
+        let before = Settings::default();
+        std::fs::write(&file, toml::to_string(&before).unwrap()).unwrap();
+        let base = Seen {
+            file: file.clone(),
+            stamp: stamp(&file),
+            settings: before.clone(),
+        };
+        let mut ours = before.clone();
+        ours.font_size = 19.;
+        let mut theirs = before;
+        theirs.sftp_width = 408.;
+        std::fs::write(&file, toml::to_string(&theirs).unwrap()).unwrap();
+        publish_settings(&file, Some(&base), &ours).unwrap();
+        let now = read_file(&file).settings.unwrap();
+        assert_eq!((now.font_size, now.sftp_width), (19., 408.));
+        std::fs::write(&file, "[").unwrap();
+        assert!(publish_settings(&file, Some(&base), &ours).is_err());
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "[");
+    }
     #[test]
     fn merge_keeps_the_changes_of_both_sides() {
         let before = Settings {

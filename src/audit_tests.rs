@@ -192,6 +192,7 @@ fn backspace_keeps_utf8_valid() {
 #[test]
 fn prompt_survives_large_read() {
     let steps = [crate::script::Step {
+        secret: None,
         expect: "ready>".into(),
         send: "hello".into(),
     }];

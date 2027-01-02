@@ -65,6 +65,9 @@ pub struct Gateway {
     /// (see `Store::gateway_chain`); never set in `profiles.toml`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub via: Option<Box<Gateway>>,
+    /// Resolution at launch, so a later SSH alias edit cannot silently reroute a tab.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jump_route: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -283,6 +286,18 @@ impl GatewayKind {
 }
 
 impl Gateway {
+    /// Pin aliases on every SSH hop when building or refreshing a launch.
+    pub fn pin_jumps(&mut self, ssh: &crate::ssh_config::SshConfig) {
+        let mut hop = Some(self);
+        while let Some(h) = hop {
+            h.jump_route = match &h.kind {
+                GatewayKind::Ssh { jump } => Some(crate::route::jumps(jump, ssh)),
+                _ => None,
+            };
+            hop = h.via.as_deref_mut();
+        }
+    }
+
     /// A new SOCKS5 gateway, ready for the editor.
     pub fn new_socks5() -> Self {
         Gateway {
@@ -291,6 +306,7 @@ impl Gateway {
             color: None,
             group: None,
             via: None,
+            jump_route: None,
             idle_minutes: 0,
             kind: GatewayKind::Proxy {
                 proxy: Proxy {
@@ -311,6 +327,7 @@ impl Gateway {
             color: None,
             group: None,
             via: None,
+            jump_route: None,
             idle_minutes: 0,
             kind: GatewayKind::Missing,
             routing: Routing::default(),
@@ -557,9 +574,11 @@ async fn open(
                 .map_err(|_| tr!("the gateway “{}” didn't answer in time", gw.name))?
                 .map_err(proxy_failed)
         }
-        (GatewayKind::Ssh { jump }, outer) => crate::ssh::open_tunnel(jump, host, port, host_key, outer, tty)
-            .await
-            .map_err(|e| tr!("gateway “{}”: {e}", gw.name, e = format!("{:#}", e))),
+        (GatewayKind::Ssh { jump }, outer) => {
+            crate::ssh::open_tunnel(jump, gw.jump_route.as_deref(), host, port, host_key, outer, tty)
+                .await
+                .map_err(|e| tr!("gateway “{}”: {e}", gw.name, e = format!("{:#}", e)))
+        }
         (GatewayKind::Missing, _) => Err(lasting(gw.problem().unwrap_or_default())),
         // The VPNs of the micro-VM, alone or inside other VPNs of the VM,
         // which `vmd` brings up first. Never through what runs on the Mac.
@@ -734,6 +753,7 @@ pub(crate) mod testing {
             color: None,
             group: None,
             via: None,
+            jump_route: None,
             idle_minutes: 0,
             kind: super::GatewayKind::Proxy {
                 proxy: crate::proxy::Proxy {
@@ -784,6 +804,7 @@ mod tests {
                 color: Some("green".into()),
                 group: None,
                 via: None,
+                jump_route: None,
                 idle_minutes: 0,
                 routing: Default::default(),
                 kind: GatewayKind::Proxy {
@@ -800,6 +821,7 @@ mod tests {
                 color: None,
                 group: None,
                 via: None,
+                jump_route: None,
                 idle_minutes: 0,
                 routing: Default::default(),
                 kind: GatewayKind::Ssh {
@@ -812,6 +834,7 @@ mod tests {
                 color: None,
                 group: None,
                 via: None,
+                jump_route: None,
                 idle_minutes: 30,
                 routing: Default::default(),
                 kind: GatewayKind::Openconnect {
@@ -833,6 +856,7 @@ mod tests {
                 color: None,
                 group: None,
                 via: None,
+                jump_route: None,
                 idle_minutes: 0,
                 routing: Default::default(),
                 kind: GatewayKind::Ipsec {
@@ -849,6 +873,7 @@ mod tests {
                 color: None,
                 group: None,
                 via: None,
+                jump_route: None,
                 idle_minutes: 0,
                 routing: Default::default(),
                 kind: GatewayKind::Fortivpn {

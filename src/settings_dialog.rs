@@ -167,6 +167,9 @@ fn change(f: impl FnOnce(&mut Settings), cx: &mut App) {
 /// What to say about a `settings.toml` that could not be used as it was at
 /// launch, if there was one: what was left out, and what became of the file.
 fn file_notice() -> Option<String> {
+    if let Some(e) = settings::save_error() {
+        return Some(tr!("Settings could not be saved: {}", e));
+    }
     let issue = settings::file_issue()?;
     let what = if issue.ignored.is_empty() {
         tr!("settings.toml could not be read, so the defaults are in use.").to_string()

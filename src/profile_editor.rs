@@ -925,6 +925,12 @@ struct ApiTestState {
 
 // ---- profile editor -------------------------------------------------------------
 
+struct ScriptRow {
+    expect: Entity<TextInput>,
+    reply: Entity<TextInput>,
+    secret: Option<String>,
+}
+
 pub struct ProfileEditor {
     workspace: WeakEntity<Workspace>,
     id: String,
@@ -1019,8 +1025,8 @@ pub struct ProfileEditor {
     /// «Test connection»: the probe running, or what it found.
     conn_test: Option<crate::conn_test::Run>,
     test_seq: u64,
-    /// Login script rows: (expect, send).
-    script: Vec<(Entity<TextInput>, Entity<TextInput>)>,
+    /// Prompt, reply and optional Keychain reference.
+    script: Vec<ScriptRow>,
     tab: EditorTab,
     /// RDP display, devices and experience options.
     rdp: crate::rdp_client::RdpOptions,
@@ -1464,11 +1470,14 @@ impl ProfileEditor {
             script: profile
                 .login_script
                 .iter()
-                .map(|st| {
-                    (
-                        mk(tr!("login: or /regex/"), st.expect.clone(), cx),
-                        mk(tr!("what to type"), st.send.clone(), cx),
-                    )
+                .map(|st| ScriptRow {
+                    expect: mk(tr!("login: or /regex/"), st.expect.clone(), cx),
+                    reply: if st.secret.is_some() {
+                        cx.new(|cx| TextInput::new(tr!("Saved in Keychain"), cx).masked())
+                    } else {
+                        mk(tr!("what to type"), st.send.clone(), cx)
+                    },
+                    secret: st.secret.clone(),
                 })
                 .collect(),
             tab: EditorTab::General,
@@ -1617,7 +1626,11 @@ impl ProfileEditor {
         self.watch(&e, window, cx);
         self.watch(&s, window, cx);
         e.read(cx).focus(window);
-        self.script.push((e, s));
+        self.script.push(ScriptRow {
+            expect: e,
+            reply: s,
+            secret: None,
+        });
         cx.notify();
     }
 
@@ -1658,7 +1671,10 @@ impl ProfileEditor {
             self.vnc_ssh_user.clone(),
         ];
         v.extend(self.forwards.iter().map(|(_, i)| i.clone()));
-        for (e, s) in &self.script {
+        for ScriptRow {
+            expect: e, reply: s, ..
+        } in &self.script
+        {
             v.push(e.clone());
             v.push(s.clone());
         }
@@ -1710,6 +1726,9 @@ impl ProfileEditor {
             self.proxy_kind,
             self.proxy_clear,
         );
+        for row in &self.script {
+            out.push_str(if row.secret.is_some() { "secret|" } else { "text|" });
+        }
         for (k, _) in &self.forwards {
             out.push_str(&format!("{k:?},"));
         }
@@ -2437,12 +2456,22 @@ impl ProfileEditor {
         }
         let mut login_script: Vec<Step> = Vec::new();
         if EditorTab::for_kind(self.kind, self.opens()).contains(&EditorTab::Login) {
-            for (e, s) in &self.script {
+            for ScriptRow {
+                expect: e,
+                reply: s,
+                secret,
+            } in &self.script
+            {
                 let step = Step {
                     expect: e.read(cx).text().to_string(),
-                    send: s.read(cx).text().to_string(),
+                    secret: secret.clone(),
+                    send: if secret.is_some() {
+                        String::new()
+                    } else {
+                        s.read(cx).text().to_string()
+                    },
                 };
-                if step.expect.is_empty() && step.send.is_empty() {
+                if step.secret.is_none() && step.expect.is_empty() && step.send.is_empty() {
                     continue;
                 }
                 // Step by step, to point at the row that fails.
@@ -2538,6 +2567,7 @@ impl ProfileEditor {
             self.api_secret.read(cx).text().to_string()
         };
         let keep_password = profile.kind.keeps_password();
+        let replies = self.script_replies(cx);
         let saved = profile.clone();
         let opened_in = self.original.group.clone();
         let opened = self.existing.then(|| self.original.clone());
@@ -2561,6 +2591,7 @@ impl ProfileEditor {
                 {
                     changes.insert(profile.id.clone(), None);
                 }
+                crate::script::stage(s, &profile, replies, changes)?;
                 apply_proxy_change(s, &mut profile, proxy_change, changes);
                 s.upsert(profile);
                 Ok(())
@@ -2836,44 +2867,52 @@ impl ProfileEditor {
             && self.orig_has_saved_secret
             && self.original.kind.auth_target() == p.kind.auth_target()
             && self.same_original_route();
+        let replies = self.script_replies(cx);
         let mut copy = p.clone();
-        let opened_in = self.original.group.clone();
+        let original = self.original.clone();
+        let original_route = self.gateway_for(original.group.as_deref());
         let job = move || {
-            // Read the saved secrets here, off the interface thread: the
-            // Keychain may ask. A denied read stops the copy.
-            let api = if !keeps {
-                None
-            } else if !typed_secret.is_empty() {
-                Some(typed_secret)
-            } else if read_saved {
-                crate::keychain::try_get(&orig_id)?
-            } else {
-                None
-            };
-            let proxy = if !copy_proxy {
-                None
-            } else if !proxy_typed.is_empty() {
-                Some(proxy_typed)
-            } else {
-                crate::keychain::try_get(&crate::proxy::keychain_account(&orig_id))?
-            };
-            if copy_proxy
-                && proxy.is_none()
-                && let ProfileKind::Ssh { proxy: px, .. } = &mut copy.kind
-            {
-                px.keychain_id = None;
-            }
             Store::edit_credentials(|s, changes| {
                 if let Some(why) = save_refused(s, None, &copy) {
                     return Err(why);
                 }
-                copy.group = s.settle_location(&orig_id, opened_in.as_deref(), copy.group.take())?;
+                copy.group = s.settle_location(&orig_id, original.group.as_deref(), copy.group.take())?;
+                // Check the source and destination under the same lock as
+                // the Keychain reads. A stale draft cannot copy a new secret.
+                if (read_saved || (copy_proxy && proxy_typed.is_empty()))
+                    && !can_copy_credentials(s, &original, &original_route, &copy)
+                {
+                    return Err(changed_elsewhere());
+                }
+                let api = if !keeps {
+                    None
+                } else if !typed_secret.is_empty() {
+                    Some(typed_secret)
+                } else if read_saved {
+                    crate::keychain::try_get_locked(&orig_id)?
+                } else {
+                    None
+                };
+                let proxy = if !copy_proxy {
+                    None
+                } else if !proxy_typed.is_empty() {
+                    Some(proxy_typed)
+                } else {
+                    crate::keychain::try_get_locked(&crate::proxy::keychain_account(&orig_id))?
+                };
+                if copy_proxy
+                    && proxy.is_none()
+                    && let ProfileKind::Ssh { proxy: px, .. } = &mut copy.kind
+                {
+                    px.keychain_id = None;
+                }
                 if let Some(secret) = api {
                     changes.insert(copy.id.clone(), Some(secret));
                 }
                 if let Some(secret) = proxy {
                     changes.insert(crate::proxy::keychain_account(&copy.id), Some(secret));
                 }
+                crate::script::stage(s, &copy, replies, changes)?;
                 s.upsert(copy.clone());
                 Ok(())
             })
@@ -3120,10 +3159,24 @@ impl ProfileEditor {
             })
     }
 
+    fn script_replies(&self, cx: &App) -> Vec<(String, String)> {
+        self.script
+            .iter()
+            .filter_map(|r| Some((r.secret.clone()?, r.reply.read(cx).text().to_owned())))
+            .collect()
+    }
     fn render_script(&self, cx: &mut Context<Self>) -> Div {
         let mut col = div().flex().flex_col().gap(px(8.));
         let word = |text: &'static str| note(text).flex_none().whitespace_nowrap();
-        for (i, (e, s)) in self.script.iter().enumerate() {
+        for (
+            i,
+            ScriptRow {
+                expect: e,
+                reply: s,
+                secret,
+            },
+        ) in self.script.iter().enumerate()
+        {
             col = col.child(
                 div()
                     .flex()
@@ -3133,6 +3186,34 @@ impl ProfileEditor {
                     .child(div().flex_1().min_w_0().child(e.clone()))
                     .child(word(tr!("type")))
                     .child(div().flex_1().min_w_0().child(s.clone()))
+                    .child(
+                        div()
+                            .id(("script-secret", i))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .cursor_pointer()
+                            .child(crate::ui::check_box(secret.is_some(), false))
+                            .child(word(tr!("Secret")))
+                            .on_click(cx.listener(move |ed, _, window, cx| {
+                                if ed.saving {
+                                    return;
+                                }
+                                let Some(r) = ed.script.get_mut(i) else {
+                                    return;
+                                };
+                                let protect = r.secret.is_none();
+                                r.secret = protect.then(|| crate::profiles::new_id("reply"));
+                                r.reply.update(cx, |field, cx| {
+                                    field.protect(protect);
+                                    field.set_placeholder(tr!("what to type"));
+                                    field.focus(window);
+                                    cx.notify();
+                                });
+                                ed.error = None;
+                                cx.notify();
+                            })),
+                    )
                     .child(remove_btn(("step-del", i)).on_click(cx.listener(move |ed, _, _, cx| {
                         if i < ed.script.len() {
                             ed.script.remove(i);
@@ -3152,7 +3233,7 @@ impl ProfileEditor {
                 )
                 .child(
                     note(tr!(
-                        "Presses Return automatically after each step (saved as plain text)."
+                        "Each step presses Return. Secret replies use the Keychain. Other replies are plain text."
                     ))
                     .flex_1()
                     .min_w_0(),
@@ -5744,7 +5825,20 @@ impl ProfileEditor {
             let secret = if !typed_secret.is_empty() {
                 typed_secret
             } else {
-                crate::keychain::get_async(keychain_id).await.unwrap_or_default()
+                crate::route::saved(
+                    keychain_id,
+                    crate::profiles::Launch::Proxmox(crate::proxmox::ProxmoxTarget {
+                        host: host.clone(),
+                        port,
+                        auth,
+                        user: user.clone(),
+                        gateway: gw.clone(),
+                        fallback_hosts: fallbacks.clone(),
+                        ..Default::default()
+                    }),
+                )
+                .await
+                .unwrap_or_default()
             };
             if secret.is_empty() {
                 let _ = tx.send(Err(crate::proxmox::ListError::Other(
@@ -5972,7 +6066,20 @@ impl ProfileEditor {
             let secret = if !typed_secret.is_empty() {
                 typed_secret
             } else {
-                crate::keychain::get_async(keychain_id).await.unwrap_or_default()
+                crate::route::saved(
+                    keychain_id,
+                    crate::profiles::Launch::Proxmox(crate::proxmox::ProxmoxTarget {
+                        host: host.clone(),
+                        port,
+                        auth,
+                        user: user.clone(),
+                        gateway: gw.clone(),
+                        fallback_hosts: fallback_hosts.clone(),
+                        ..Default::default()
+                    }),
+                )
+                .await
+                .unwrap_or_default()
             };
             if secret.is_empty() {
                 let _ = tx.send(Err(crate::proxmox::ListError::Other(
@@ -8260,6 +8367,17 @@ fn machines_need_server(n: usize) -> String {
     }
 }
 
+fn can_copy_credentials(
+    store: &Store,
+    original: &Profile,
+    route: &Option<crate::gateway::Gateway>,
+    copy: &Profile,
+) -> bool {
+    store.profiles.contains(original)
+        && &store.gateway_chain(original.group.as_deref()) == route
+        && &store.gateway_chain(copy.group.as_deref()) == route
+}
+
 /// Whether what is saved under the id of `opened` is no longer what an
 /// editor opened: it was changed in another window, by an import or by its
 /// dashboard. One that was deleted hasn't changed: saving it brings it back
@@ -8622,6 +8740,21 @@ vmid = 7
 
     fn saved(store: &Store, id: &str) -> Profile {
         store.profiles.iter().find(|p| p.id == id).unwrap().clone()
+    }
+
+    #[test]
+    fn copying_credentials_rechecks_the_source_and_both_routes() {
+        let mut s = servers();
+        let original = saved(&s, "pve");
+        let mut copy = original.clone();
+        copy.id = "copy".into();
+        let route = s.gateway_chain(original.group.as_deref());
+        assert!(super::can_copy_credentials(&s, &original, &route, &copy));
+        copy.group = Some("missing".into());
+        assert!(!super::can_copy_credentials(&s, &original, &route, &copy));
+        copy.group = original.group.clone();
+        s.profiles.retain(|p| p.id != original.id);
+        assert!(!super::can_copy_credentials(&s, &original, &route, &copy));
     }
 
     #[test]

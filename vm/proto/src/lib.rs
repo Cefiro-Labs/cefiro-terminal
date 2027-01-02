@@ -11,6 +11,9 @@
 //! - [`Field`] and [`Invalid`]: which setting an error is about, so the gateway
 //!   editor can open its section and focus it.
 
+/// Time allowed to create a gateway, before polling tunnel readiness.
+pub const GATEWAY_CREATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// A message for the user, in English. Cefiro Terminal shows it in the language of its
 /// interface: each text in `msg!` has its translations in Cefiro Terminal's
 /// `locales/vm/`, and the app finds them in the logs and answers it shows

@@ -580,6 +580,7 @@ m9u3dEwFU8QdrP125CFGLtKkieHhnGcwvX1Tn4yjvC0ZlALebA1z5ib2
 
     fn target(port: u16, user: &str, encryption: VncEncryption) -> VncTarget {
         VncTarget {
+            tunnel_route: None,
             host: "127.0.0.1".into(),
             port,
             user: user.into(),
@@ -755,6 +756,7 @@ m9u3dEwFU8QdrP125CFGLtKkieHhnGcwvX1Tn4yjvC0ZlALebA1z5ib2
         crate::keychain::set(&id, "saved-secret");
         let mut t = target(port, "", VncEncryption::Required);
         t.keychain_id = Some(id.clone());
+        crate::route::fixture(&id, crate::profiles::Launch::Vnc(t.clone()));
         let s = connect_session(t);
         wait_for(&s, "(yes/no)?");
         s.write(b"yes\r".to_vec());
@@ -768,6 +770,7 @@ m9u3dEwFU8QdrP125CFGLtKkieHhnGcwvX1Tn4yjvC0ZlALebA1z5ib2
         crate::keychain::set(&id2, "wrong-secret");
         let mut t2 = target(port2, "ana", VncEncryption::Required);
         t2.keychain_id = Some(id2.clone());
+        crate::route::fixture(&id2, crate::profiles::Launch::Vnc(t2.clone()));
         let s2 = connect_session(t2);
         wait_for(&s2, "(yes/no)?");
         s2.write(b"yes\r".to_vec());

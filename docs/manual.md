@@ -81,7 +81,10 @@ Cefiro Terminal updates itself from the [GitHub releases](https://github.com/Cef
   VM does not stop, the previous app is put back. Finally it saves the session and reopens
   Cefiro Terminal with its windows and tabs, even if **Restore previous session** is off. During those
   seconds nothing else quits Cefiro Terminal (⌘Q, the Dock, logging out or shutting down, which macOS
-  then cancels): the app is never left half replaced. If something fails, the installed app does not
+  then cancels): the app is never left half replaced. If the last session save fails after installation,
+  **Retry save** retries just the save, **Reopen earlier session** accepts losing changes made
+  during installation, and **Cancel** leaves the current windows open with a restart pending.
+  If installation fails, the installed app does not
   change and the sheet reopens to say why, with **Retry** and **Show DMG
   in Finder** to install it by hand. If the new version is already installed but Cefiro Terminal
   cannot reopen, the sheet says so and offers **Quit Cefiro Terminal**: when you open it again
@@ -228,7 +231,9 @@ Cefiro Terminal updates itself from the [GitHub releases](https://github.com/Cef
   field (name and text, ignoring case and accents); **New snippet** starts one,
   **Save** (Return in the name, ⌘Return in the text) keeps it, **Delete…** asks
   first and closing with unsaved changes asks before discarding them. Names are
-  unique. **Insert** types the saved snippet into the pane that was focused when
+  unique. If another window changed or deleted the snippet, **Reload** discards your draft
+  and **Save as copy** keeps it for a new name. Insertion stops if the preview has changed.
+  **Insert** types the saved snippet into the pane that was focused when
   the sheet opened, always through the Safe paste preview, which names the pane
   and every other pane of an active broadcast. It never presses Return:
   line breaks at the end of a snippet are left out, so you check the command and
@@ -257,7 +262,9 @@ Cefiro Terminal updates itself from the [GitHub releases](https://github.com/Cef
   The preview is offline. Select panes, then choose **Connect selected** to open them in
   a new window. Missing profiles, unsaved remote connections, VPN consoles and changed destinations or
   routes stay unavailable. To accept a new route, open the connection separately and save
-  a new layout. Delete an old layout from the same sheet.
+  a new layout. Layouts saved before route verification was extended also need to be saved
+  again. The check includes cluster fallback hosts, USB adapter identity, SSH jump aliases
+  and the gateway chain. Delete an old layout from the same sheet.
 - With no tabs, the window shows the welcome screen: **New local terminal** (⌘T), **Search or
   connect…** (⌘P), **New connection…** and **Settings…** (⌘,); below, more discreet, up to 4
   saved connections, the local terminals (or the detected shells), **New folder…** and
@@ -385,6 +392,9 @@ on a cold launch too, once the windows are restored.
 
 ## Settings (⌘,)
 
+When another window or editor changes the settings file during a save, Cefiro merges
+independent changes. A failed write is reported in Settings.
+
 34 themes: 14 fixed-color (Cefiro Terminal, Obsidian, Catppuccin Mocha/Latte, Dracula, Nord,
 Gruvbox, Solarized, One Dark, Tokyo Night…) and 20 with an animated gradient background, with an
 automatic **Light/Dark following macOS** mode (choosing a different theme for each mode).
@@ -430,7 +440,9 @@ The sidebar shows your profiles in folders (which can be nested) and, separately
   the address and, after them, **SSH · what you typed** connects directly (Return uses it
   if there are no matches, and also when you typed an address, `user@host[:port]`, unless a result
   has exactly that name or SSH address: results that only resemble it are not opened in its place;
-  you can also reach it with ↓ or a click).
+  you can also reach it with ↓ or a click). Use ↑ and ↓ to select a connection, edit a
+  matching gateway or connect over SSH. Return does nothing on a blank search or after
+  the selected destination disappears. Names match with or without accents.
 - The list has two sections: **On this Mac** (local terminals; a click opens a tab) and
   **Connections** (folders, gateways and profiles). Drag connections, folders and gateways
   to move them. What is collapsed is remembered.
@@ -463,6 +475,8 @@ The sidebar shows your profiles in folders (which can be nested) and, separately
   environment variable names are checked too. **Save and connect** (**Save and open** in Local)
   saves and opens the connection. If saving fails (for example, the Keychain is locked),
   nothing changes and the editor keeps what you typed.
+- An older tab cannot reuse the saved password after the account or destination changes.
+  If an SSH jump alias changes, reopen the connection to use the new route.
 - **Test connection** tries what is in the editor, without saving it: first the route (the
   inherited gateways, the first ProxyJump hop or the proxy), then the connection, then the
   server's greeting (SSH, VNC and RDP). The report says which step failed, what was checked and
@@ -504,7 +518,9 @@ right-click menu has **Export…** for what is inside it.
 
 - **Export**: tick what goes in the file. Folders and gateways above it and the servers its linked
   machines use go with it (marked *needed*). Saved passwords, VPN configurations and keys go only
-  if you tick them one by one under **Saved secrets**. The list shows what each item may have
+  if you tick them one by one under **Saved secrets**. Login scripts are excluded by default.
+  **Include login scripts with plain-text replies** includes only scripts without Keychain
+  replies. Changing the export selection resets this choice. The list shows what each item may have
   saved (a VPN's password and keys are always listed); a ticked secret that isn't in the Keychain
   is counted when the export ends. If `profiles.toml` can't be read, the sheet says why instead of
   showing an empty list. Everything is encrypted with a password of
@@ -921,7 +937,14 @@ text appears (or `/regex/` if it is between slashes; empty = as soon as it start
 reply and presses Return. It accepts `\n \t \e`. Useful for menus, `sudo -i`, `cd`, etc.
 Each read is matched before old data is discarded. When the unmatched text exceeds
 16 KiB, about 8 KiB are retained for matches spanning the next read.
-It is saved as plain text in `profiles.toml`: for passwords, the Keychain is better.
+Replies are plain text in `profiles.toml` unless you tick **Secret** beside the reply.
+Review the prompt, tick **Secret** to mask an existing reply and save to move it to the
+macOS Keychain. Cancel leaves the original unchanged. Unticking clears the field so a
+protected reply never appears in plain text. Re-enter it when changing the prompt or
+destination, or saving a copy. Missing or denied Keychain access stops the entire script.
+If you type in the pane while the Keychain is opening, the delayed script is skipped.
+Session files store a script fingerprint. Restoring a tab only runs an unchanged script
+from its original profile and destination. Earlier backups may still contain plain text.
 
 The script runs once on each connection, from its first pair: again after a reconnection, and
 never on the text that Cefiro Terminal prints while the connection is down. A pair whose text
@@ -931,6 +954,9 @@ the same text. What you type while it is still connecting (a password, the answe
 host key) doesn't start that minute.
 
 ### Remote desktop: RDP and VNC
+
+When ⌘V shares clipboard text, oversized offers stop before the paste shortcut reaches the
+desktop. The limit is 4 MiB for RDP and 1 MiB for VNC and SPICE. Typed paste has a separate limit.
 
 **RDP** (Windows; IronRDP) and **VNC** (vnc-rs) profiles. The pane first shows the
 connection console (password, server fingerprint) and, once connected, becomes the
@@ -1037,7 +1063,7 @@ Tabs, splits and session restore work the same as with a terminal.
   to a full window (the first time, macOS needs some seconds to prepare it); ⌥ + click, without dragging, is an Alt + click on the remote; the other ⌘ shortcuts
   remain Cefiro Terminal's. A bar over the image (not covering it) offers **Copy text**
   (OCR, ⇧⌘C), **Paste** (⇧⌘V; while it types it becomes **Stop pasting** and a notice says
-  which desktop it is typing into), **Ctrl+Alt+Del** (asks for confirmation first, since some systems
+  which desktop it is typing into), **Ctrl+Alt+Del** (including physical Control+Option+forward Delete, asks for confirmation first, since some systems
   restart immediately), **Keys** and, if the pane was opened from a profile, a button to edit the
   connection (as long as the profile is still saved).
 - **Function and special keys**: macOS maps the top row to system controls (brightness, volume, Mission
@@ -1196,6 +1222,8 @@ server and gateway. Each connection still checks the TLS certificate.
     tries again with a growing wait (**Refresh** tries now) and then reads everything, so nothing that
     changed meanwhile is missed. On servers without events, or with an account that may not receive
     them, it says **Not live** and why, and **Refresh** reads the list as before.
+    After **Sign in again**, Refresh waits for you to submit the new credentials.
+    The same applies to the Unraid dashboard.
 - **Machine mode**: connects directly to a **VM**, a **container**, an **app** or the
   **system shell**. It can inherit host, Keychain credentials and gateway from an already saved
   **Server** profile, or carry its own. **Choose from the server…** lists what the
@@ -1338,11 +1366,16 @@ as `%E9`.
 - With the keyboard in the list: ↑ ↓ (⇧ extends the selection), Home, End and Page Up/Down;
   ⌘A selects every listed row, Return opens a folder or downloads, ⌘↑ goes to the parent
   folder, ⌘⌫ deletes (it asks) and Esc clears the selection, then the filter.
+  During deletion the panel shows the selected item count and current path. **Stop after
+  current item** lets the in-flight request finish. A partially deleted folder counts
+  as remaining. A dropped connection never restarts deletion.
 - **Edit locally** opens a private copy with the app the Mac has for it and uploads saves in
   sequence. A file that Terminal would run when opened (`.command`, `.tool`, `.terminal`) opens in
   the text editor instead. Unconfirmed edits
   survive closing a tab under `~/Library/Application Support/Cefiro Terminal/edits/`.
   Reopen SFTP on the same connection and route to find them. Recovered edits are paused.
+  Automatic cleanup checks the content of the local copy, even if its date stayed the same.
+  A changed gateway, jump host or SSH host key, or an older unverified route, requires **Use here**.
   **Show in Finder** shows the local copy, **Save a copy…** saves it as a file wherever you choose,
   **Retry** checks the server file and sends it, and **Discard** asks before deleting the
   local copy. Before replacing the server file, Cefiro compares its size, modification time and

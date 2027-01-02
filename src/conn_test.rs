@@ -576,6 +576,7 @@ mod tests {
         crate::ssh::runtime().block_on(async {
             let (port, _) = serve_once(b"RFB 003.008\n").await;
             let r = probe(Launch::Vnc(crate::vnc_client::VncTarget {
+                tunnel_route: None,
                 host: "127.0.0.1".into(),
                 port,
                 ..Default::default()
@@ -600,6 +601,7 @@ mod tests {
             // Something that isn't a VNC server.
             let (port, _) = serve_once(b"SSH-2.0-x\r\n\r\n").await;
             let r = probe(Launch::Vnc(crate::vnc_client::VncTarget {
+                tunnel_route: None,
                 host: "127.0.0.1".into(),
                 port,
                 ..Default::default()
@@ -754,6 +756,7 @@ mod tests {
                 proxy.value = format!("127.0.0.1:{sport}");
             }
             let r = probe(Launch::Vnc(crate::vnc_client::VncTarget {
+                tunnel_route: None,
                 host: "vnc-box.invalid".into(),
                 port: 5901,
                 options: crate::vnc_client::VncOptions {
