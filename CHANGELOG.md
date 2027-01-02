@@ -2,6 +2,11 @@
 
 All notable changes to **Cefiro Terminal** are documented here. Detailed release notes for every version live in [`docs/releases/`](docs/releases/) and on [GitHub Releases](https://github.com/Cefiro-Labs/cefiro-terminal/releases). Security-relevant fixes are explicitly called out in each release entry.
 
+## [v0.5.5] — 2027-01-02
+
+- Stronger SFTP edit recovery and cancellable bulk deletion, conflict-safe snippets and settings, accent-insensitive sidebar search, and improved text contrast across themes.
+- **Safety / security fixes:** bind saved credentials, copied profiles, SFTP recovery and saved layouts to the full resolved route; support macOS Keychain storage for secret login-script replies and exclude scripts from exports by default; confirm physical `Ctrl+Alt+Del` shortcuts; and stop oversized remote clipboard paste offers before sending the paste shortcut. See [the full release notes](docs/releases/v0.5.5.md).
+
 ## [v0.5.4] — 2026-12-30
 
 - Manage Unraid VMs and Docker containers from a dashboard. Open VM consoles, container shells, logs and the host shell over SSH.
